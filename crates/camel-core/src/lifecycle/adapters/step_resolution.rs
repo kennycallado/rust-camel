@@ -390,6 +390,10 @@ pub(crate) fn resolve_steps(
     idempotent_repositories: &IdempotentRegistry,
     claim_check_repositories: &ClaimCheckRegistry,
     cache_repositories: &CacheRegistry,
+    // Transaction-manager registry for the `Transacted` arm
+    // (sqltrans-exec 1.2). `None` in unit tests; production callers
+    // always pass the shared registry.
+    transaction_managers: Option<&crate::TransactionManagerRegistry>,
     intercept: crate::intercept::InterceptRules,
 ) -> Result<Vec<CompiledStep>, CamelError> {
     use crate::lifecycle::adapters::step_compilers::{CompilationContext, build_registry};
@@ -407,6 +411,8 @@ pub(crate) fn resolve_steps(
         idempotent_repositories,
         claim_check_repositories,
         cache_repositories,
+        transaction_managers,
+        transacted_block: None,
         intercept,
     };
     compiler_registry.compile_steps(steps, &ctx)
@@ -622,6 +628,7 @@ mod tests {
             &crate::IdempotentRegistry::new(),
             &crate::ClaimCheckRegistry::new(),
             &crate::CacheRegistry::new(),
+            None,
             crate::intercept::InterceptRules::default(),
         )
         .unwrap_err();
@@ -654,6 +661,7 @@ mod tests {
             &crate::IdempotentRegistry::new(),
             &crate::ClaimCheckRegistry::new(),
             &crate::CacheRegistry::new(),
+            None,
             crate::intercept::InterceptRules::default(),
         )
         .unwrap_err();
@@ -692,6 +700,7 @@ mod tests {
             &crate::IdempotentRegistry::new(),
             &crate::ClaimCheckRegistry::new(),
             &crate::CacheRegistry::new(),
+            None,
             crate::intercept::InterceptRules::default(),
         )
         .unwrap_err();
@@ -779,6 +788,8 @@ mod tests {
             idempotent_repositories: &idempotent,
             claim_check_repositories: &claim_check,
             cache_repositories: &cache,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         };
 
@@ -1074,6 +1085,7 @@ mod tests {
             &crate::IdempotentRegistry::new(),
             &crate::ClaimCheckRegistry::new(),
             &crate::CacheRegistry::new(),
+            None,
             crate::intercept::InterceptRules::default(),
         )
         .unwrap();
@@ -1108,6 +1120,7 @@ mod tests {
             &crate::IdempotentRegistry::new(),
             &crate::ClaimCheckRegistry::new(),
             &crate::CacheRegistry::new(),
+            None,
             crate::intercept::InterceptRules::default(),
         )
         .unwrap_err();
@@ -1211,6 +1224,8 @@ mod tests {
             idempotent_repositories: idempotent,
             claim_check_repositories: claim_check,
             cache_repositories: cache,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         }
     }

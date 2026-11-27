@@ -13,6 +13,7 @@ use super::{
 };
 use crate::intercept::InterceptAction;
 use crate::lifecycle::adapters::CompositeStepLifecycle;
+use crate::lifecycle::adapters::join_scope_baked::bake_join_scope;
 use crate::lifecycle::application::route_definition::BuilderStep;
 
 pub(crate) struct EndpointsCompiler;
@@ -41,7 +42,9 @@ fn compile_to(
         (Err(e), None) => Err(e),
         (Ok(resolved), _) => Ok(CompileOutcome::Matched(CompiledStep::Process {
             kind_hint: SpanKindHint::Internal,
-            processor: resolved.producer,
+            // The FINAL URI rules join-scope membership (sqltrans-exec
+            // 1.3): a SkipTo landing on a joined sql URI wraps here too.
+            processor: bake_join_scope(ctx, uri, resolved.producer),
             body_contract: resolved.body_contract,
             lifecycle: resolved.lifecycle,
             label: None,
@@ -70,7 +73,11 @@ fn compile_to_layered(
         (Err(e), None) => return Err(e),
         (Ok(resolved), _) => resolved,
     };
-    let processor = factory.wrap(resolved.producer)?;
+    // The decorator sits INSIDE the layer (sqltrans-exec 1.3): wrap the
+    // producer first, then let the factory compose its layer around it, so
+    // a worker-task layer still calls through the baked scope.
+    let producer = bake_join_scope(ctx, uri, resolved.producer);
+    let processor = factory.wrap(producer)?;
     Ok(CompileOutcome::Matched(CompiledStep::Process {
         kind_hint: SpanKindHint::Internal,
         processor,
@@ -101,8 +108,12 @@ fn compile_divert(
     real_uri: &str,
     copy_uri: &str,
 ) -> Result<CompileOutcome, CamelError> {
-    // Real side: the un-intercepted resolution path, verbatim.
+    // Real side: the un-intercepted resolution path, verbatim. The real
+    // send's FINAL URI is the authored URI, so its joined-sql wrap is
+    // judged here (sqltrans-exec 1.3); the copy stage below stays unwrapped
+    // — its target is outside the block.
     let real = resolve_send(ctx, real_uri)?;
+    let real_producer = bake_join_scope(ctx, real_uri, real.producer);
     // Copy side: producer (+ endpoint lifecycle) from the copy target.
     let (copy_producer, copy_lifecycle) = resolve_producer_with_lifecycle(ctx, copy_uri)
         .map_err(|e| enrich_intercept_error(e, copy_uri))?;
@@ -111,7 +122,7 @@ fn compile_divert(
     // task tracker with the lifecycle handle, so route shutdown drains the
     // same tracker the processor admits into.
     let tap = camel_processor::WireTapService::new(copy_producer);
-    let processor = camel_processor::compose_divert(tap.clone(), real.producer);
+    let processor = camel_processor::compose_divert(tap.clone(), real_producer);
 
     let mut children: Vec<Arc<dyn StepLifecycle>> = Vec::with_capacity(3);
     if let Some(lc) = copy_lifecycle {
@@ -746,6 +757,8 @@ mod tests {
             idempotent_repositories,
             claim_check_repositories,
             cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         }
     }

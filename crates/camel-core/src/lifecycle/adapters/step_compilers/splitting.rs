@@ -669,6 +669,8 @@ mod tests {
             idempotent_repositories,
             claim_check_repositories,
             cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         }
     }

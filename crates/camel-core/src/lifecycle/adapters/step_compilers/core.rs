@@ -1006,6 +1006,8 @@ mod tests {
             idempotent_repositories: &idempotent_repositories,
             claim_check_repositories: &claim_check_repositories,
             cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         };
 
@@ -1120,6 +1122,8 @@ mod tests {
             idempotent_repositories: idempotent,
             claim_check_repositories: claim_check,
             cache_repositories: cache,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         };
 
@@ -1311,6 +1315,8 @@ mod tests {
             idempotent_repositories: &idempotent_repositories,
             claim_check_repositories: &claim_check_repositories,
             cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         };
 
@@ -1470,6 +1476,8 @@ mod tests {
             idempotent_repositories: idempotent,
             claim_check_repositories: claim_check,
             cache_repositories: cache,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         }
     }
@@ -1926,6 +1934,8 @@ mod tests {
             idempotent_repositories: idempotent,
             claim_check_repositories: claim_check,
             cache_repositories: cache,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         }
     }

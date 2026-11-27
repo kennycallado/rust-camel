@@ -205,6 +205,7 @@ impl CamelContextBuilder {
         execution_factory: Option<ExecutionFactory>,
         health_registry: Arc<HealthCheckRegistry>,
         metrics: Arc<dyn MetricsCollector>,
+        transaction_managers: Arc<crate::TransactionManagerRegistry>,
     ) -> Arc<RuntimeBus> {
         let execution: Arc<dyn RuntimeExecutionPort> = if let Some(factory) = execution_factory {
             factory(controller.clone())
@@ -227,7 +228,10 @@ impl CamelContextBuilder {
             .with_uow(Arc::new(store))
             .with_execution(execution)
             .with_health_registry(health_registry)
-            .with_metrics(metrics),
+            .with_metrics(metrics)
+            // Share the context's ONE registry (never merge): bus and
+            // controller must resolve the SAME managers (sqltrans-exec 1.2).
+            .with_transaction_registry(transaction_managers),
         )
     }
 
@@ -329,6 +333,16 @@ impl CamelContextBuilder {
         // `total_in_flight()` — one counter, one linearizable verdict.
         let in_flight_total = Arc::new(InFlightGauge::new());
 
+        // ONE shared transaction-manager registry (sqltrans-exec 1.2):
+        // the SAME Arc is handed to the route controller (compile-time
+        // `Transacted` resolution) and the RuntimeBus (the context's
+        // user-facing register API), so a manager registered on the
+        // context after build() is visible to both. The bus is built
+        // after the controller, hence the registry is created here and
+        // pushed into each side explicitly.
+        let transaction_managers: Arc<crate::TransactionManagerRegistry> =
+            Arc::new(crate::TransactionManagerRegistry::new());
+
         let (controller, actor_join, supervision_join) =
             if let Some(config) = self.supervision_config {
                 let (crash_tx, crash_rx) = tokio::sync::mpsc::channel(64);
@@ -355,6 +369,7 @@ impl CamelContextBuilder {
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
+                controller_impl.set_transaction_managers(Arc::clone(&transaction_managers));
                 controller_impl.set_health_registry(Arc::clone(&health_registry));
                 controller_impl
                     .set_tracer_metrics(Arc::clone(&metrics_handle) as Arc<dyn MetricsCollector>);
@@ -392,6 +407,7 @@ impl CamelContextBuilder {
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
+                controller_impl.set_transaction_managers(Arc::clone(&transaction_managers));
                 controller_impl.set_health_registry(Arc::clone(&health_registry));
                 controller_impl
                     .set_tracer_metrics(Arc::clone(&metrics_handle) as Arc<dyn MetricsCollector>);
@@ -407,6 +423,7 @@ impl CamelContextBuilder {
             self.execution_factory,
             Arc::clone(&health_registry),
             Arc::clone(&metrics_handle) as Arc<dyn MetricsCollector>,
+            Arc::clone(&transaction_managers),
         );
         let runtime_handle: Arc<dyn camel_api::RuntimeHandle> = runtime.clone();
         controller
@@ -474,6 +491,75 @@ mod tests {
             repo.is_some(),
             "default 'memory' idempotent repository should be registered"
         );
+    }
+
+    /// sqltrans-exec 1.2: a manager registered on the context AFTER build()
+    /// is visible to the controller's compile path — bus and controller
+    /// share ONE registry Arc, so the route-add compile lowers the
+    /// transacted block instead of failing the (now removed) dark gate.
+    #[tokio::test]
+    async fn controller_sees_manager_registered_after_build() {
+        use crate::lifecycle::application::route_definition::{BuilderStep, RouteDefinition};
+        use camel_api::BoxProcessorExt;
+        use camel_api::datasource::{DatasourceCatalog, DatasourceConfig, GetPoolFuture};
+
+        /// Catalog serving one postgres URL for `pg` (mirrors the UrlSeam
+        /// fixture in commands_tests): the walk's URL seam needs it once the
+        /// manager resolves.
+        struct PgCatalog;
+        impl DatasourceCatalog for PgCatalog {
+            fn get_config(&self, _name: &str) -> Option<DatasourceConfig> {
+                Some(DatasourceConfig {
+                    db_url: "postgres://localhost:5432/db".to_string(),
+                    provider: Some("sqlx".to_string()),
+                    max_connections: Some(5),
+                    min_connections: Some(1),
+                    idle_timeout_secs: None,
+                    max_lifetime_secs: None,
+                    ssl_mode: None,
+                    ssl_root_cert: None,
+                    ssl_cert: None,
+                    ssl_key: None,
+                    extra: std::collections::HashMap::new(),
+                })
+            }
+            fn get_pool<'a>(&'a self, _name: &'a str) -> GetPoolFuture<'a> {
+                Box::pin(async { Err(CamelError::Config("test catalog serves no pool".into())) })
+            }
+            fn register_factory(
+                &self,
+                _kind: &str,
+                _factory: Arc<dyn camel_api::datasource::PoolFactory>,
+            ) -> Result<(), CamelError> {
+                Ok(())
+            }
+        }
+
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("build context");
+        let manager: Arc<dyn camel_api::TransactionManager> =
+            Arc::new(crate::test_support::FakeTransactionManager::new("pg"));
+        ctx.register_transaction_manager("pg", manager)
+            .expect("register the pg manager after build");
+        ctx.install_datasource_catalog(Arc::new(PgCatalog))
+            .expect("install the pg catalog");
+
+        let definition = RouteDefinition::new(
+            "direct:start",
+            vec![BuilderStep::Transacted {
+                datasource: "pg".into(),
+                steps: vec![BuilderStep::Processor(camel_api::OpaqueProcessor(
+                    camel_api::BoxProcessor::from_fn(|ex| Box::pin(async move { Ok(ex) })),
+                ))],
+            }],
+        )
+        .with_route_id("tx-late-manager");
+
+        ctx.add_route_definition(definition)
+            .await
+            .expect("a transacted block whose manager is registered must compile");
     }
 
     #[tokio::test]

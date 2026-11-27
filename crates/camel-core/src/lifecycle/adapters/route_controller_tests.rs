@@ -6804,6 +6804,197 @@ async fn b_prime_emit_on_reply_drop_aggregate_post_pipeline_err() {
 #[cfg(test)]
 #[path = "route_controller_drainclaim_tests.rs"]
 mod drainclaim;
+// ── sqltrans-exec 1.2: `Transacted` lowering through the controller ──
+
+/// Session the fake manager hands out: Active + committable, so the block
+/// finalizes through the R7 commit path and the body observes the binding.
+#[derive(Default)]
+struct BlockSessionDouble {
+    rollback_only: std::sync::atomic::AtomicBool,
+}
+
+impl camel_api::transaction::TransactionSession for BlockSessionDouble {
+    fn datasource(&self) -> &str {
+        "pg"
+    }
+
+    fn state(&self) -> camel_api::TransactionState {
+        camel_api::TransactionState::Active
+    }
+
+    fn begin(&self) -> camel_api::transaction::BeginFuture<'_> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn set_rollback_only(&self) {
+        self.rollback_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_rollback_only(&self) -> bool {
+        self.rollback_only
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn commit(&self) -> camel_api::transaction::FinalizeFuture<'_> {
+        Box::pin(std::future::ready(Ok(
+            camel_api::transaction::TransactionOutcome::Committed,
+        )))
+    }
+
+    fn rollback(&self) -> camel_api::transaction::FinalizeFuture<'_> {
+        Box::pin(std::future::ready(Ok(
+            camel_api::transaction::TransactionOutcome::RolledBack,
+        )))
+    }
+}
+
+/// Manager that always opens the SAME session Arc — the spy compares
+/// pointers, so identity is the assertion.
+struct BlockManagerDouble {
+    session: Arc<dyn camel_api::transaction::TransactionSession>,
+}
+
+impl camel_api::transaction::TransactionManager for BlockManagerDouble {
+    fn datasource(&self) -> &str {
+        "pg"
+    }
+
+    fn acquire_deadline(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
+        let session = Arc::clone(&self.session);
+        Box::pin(std::future::ready(Ok(session)))
+    }
+}
+
+/// sqltrans-exec 1.2: a `Transacted` block lowers to a RUNNING segment —
+/// the compiled block opens the manager's session, installs the
+/// `BLOCK_SESSION` binding naming "pg" for the body, and the baked scope id
+/// is stable across executions (ONE id per COMPILED block).
+#[tokio::test]
+async fn transacted_block_lowers_to_running_segment() {
+    use camel_api::transaction::join::current_block_session;
+
+    let session: Arc<dyn camel_api::transaction::TransactionSession> =
+        Arc::new(BlockSessionDouble::default());
+    let manager = BlockManagerDouble {
+        session: Arc::clone(&session),
+    };
+
+    let mut controller = build_controller_with_components();
+    let managers = crate::TransactionManagerRegistry::new();
+    let registered: Arc<dyn camel_api::transaction::TransactionManager> = Arc::new(manager);
+    managers.register("pg", registered).expect("register pg");
+    controller.set_transaction_managers(Arc::new(managers));
+
+    // Spy body: records the block binding observed while running. The Arcs
+    // the closure holds are the SAME pointers the manager handed out.
+    let observed: Arc<std::sync::Mutex<Option<(String, u64)>>> = Arc::default();
+    let spy_session = Arc::clone(&session);
+    let spy_seen = Arc::clone(&observed);
+    let steps = vec![BuilderStep::Transacted {
+        datasource: "pg".into(),
+        steps: vec![BuilderStep::Processor(OpaqueProcessor(
+            BoxProcessor::from_fn(move |ex| {
+                let spy_session = Arc::clone(&spy_session);
+                let spy_seen = Arc::clone(&spy_seen);
+                Box::pin(async move {
+                    let running = current_block_session()
+                        .expect("the block body must see the BLOCK_SESSION binding");
+                    assert_eq!(running.datasource(), "pg");
+                    assert!(
+                        Arc::ptr_eq(&running.session(), &spy_session),
+                        "the body must observe the manager's own session"
+                    );
+                    *spy_seen.lock().expect("spy lock") =
+                        Some((running.datasource().to_owned(), running.scope().get()));
+                    Ok(ex)
+                })
+            }),
+        ))],
+    }];
+
+    let producer_ctx = ProducerContext::new();
+    let mut compiled = controller
+        .resolve_steps(
+            steps,
+            &producer_ctx,
+            &controller.registry,
+            None,
+            &crate::lifecycle::adapters::step_resolution::FunctionStagingMode::DirectAdd,
+        )
+        .expect("a registered datasource must compile");
+
+    let mut segment = match compiled.pop().expect("one compiled step") {
+        CompiledStep::Segment { segment, .. } => segment,
+        other => panic!("expected CompiledStep::Segment, got {other:?}"),
+    };
+
+    // Two runs must observe the SAME scope id: the compiler bakes ONE id per
+    // block, so clones and repeated executions agree on it.
+    let outcome = segment.run(camel_api::Exchange::default()).await;
+    assert!(
+        matches!(outcome, camel_api::PipelineOutcome::Completed(_)),
+        "run 1 must complete, got {outcome:?}"
+    );
+    let run1 = observed
+        .lock()
+        .expect("spy lock")
+        .clone()
+        .expect("spy observed run 1");
+
+    let outcome = segment.run(camel_api::Exchange::default()).await;
+    assert!(
+        matches!(outcome, camel_api::PipelineOutcome::Completed(_)),
+        "run 2 must complete, got {outcome:?}"
+    );
+    let run2 = observed
+        .lock()
+        .expect("spy lock")
+        .clone()
+        .expect("spy observed run 2");
+
+    assert_eq!(run1.0, "pg");
+    assert_eq!(run2.0, "pg");
+    assert_eq!(
+        run1.1, run2.1,
+        "the baked scope id must be stable across runs"
+    );
+}
+
+/// sqltrans-exec 1.2: an unregistered datasource fails CLOSED at compile
+/// with the typed `ManagerMissing` naming it — the dark gate is gone, the
+/// typed failure is not.
+#[test]
+fn unregistered_datasource_fails_manager_missing_at_compile() {
+    use camel_api::TransactionError;
+
+    let controller = build_controller_with_components();
+    let err = controller
+        .resolve_steps(
+            vec![BuilderStep::Transacted {
+                datasource: "pg".into(),
+                steps: vec![BuilderStep::Processor(OpaqueProcessor(
+                    BoxProcessor::from_fn(|ex| Box::pin(async move { Ok(ex) })),
+                ))],
+            }],
+            &ProducerContext::new(),
+            &controller.registry,
+            None,
+            &crate::lifecycle::adapters::step_resolution::FunctionStagingMode::DirectAdd,
+        )
+        .expect_err("an unregistered datasource must not compile");
+
+    match err {
+        CamelError::Transaction(TransactionError::ManagerMissing { datasource }) => {
+            assert_eq!(datasource, "pg");
+        }
+        other => panic!("expected Transaction(ManagerMissing), got {other:?}"),
+    }
+}
 
 // ── dispatch-cancellation (Task 3): per-dispatch marker at pipeline entry ──
 

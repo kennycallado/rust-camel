@@ -28,6 +28,7 @@ mod error_handling;
 mod middleware;
 mod routing;
 mod splitting;
+mod transacted;
 mod transforms;
 
 /// A compiled pipeline step.
@@ -176,6 +177,19 @@ pub(crate) struct CompilationContext<'a> {
     /// `CachePeekStale` compiler arms to resolve repository names into
     /// `Arc<dyn CacheRepository>`.
     pub cache_repositories: &'a CacheRegistry,
+    /// Transaction-manager registry (sqltrans-exec 1.2). Used by the
+    /// `Transacted` compiler arm to resolve the block datasource into
+    /// `Arc<dyn TransactionManager>`. `None` in contexts built without a
+    /// registry (unit tests): the arm then fails closed with
+    /// `ManagerMissing`, exactly like an empty registry.
+    pub transaction_managers: Option<&'a crate::TransactionManagerRegistry>,
+    /// Enclosing transacted block: `(datasource, scope)` (sqltrans-exec
+    /// 1.3). `Some` only for steps compiled as block children — the
+    /// `Transacted` arm derives a context with this set, and send-step
+    /// compilation bakes the scope into joined sql producers
+    /// ([`crate::lifecycle::adapters::join_scope_baked`]). `None` means
+    /// pool-path compilation, unchanged.
+    pub transacted_block: Option<(String, camel_api::transaction::join::JoinScope)>,
     /// Route send-point interception rules captured at compile time.
     /// Consulted by send-step compilation (Task 4/5).
     pub intercept: InterceptRules,
@@ -290,20 +304,6 @@ impl StepCompilerRegistry {
         step_index: usize,
         ctx: &CompilationContext,
     ) -> Result<Option<CompiledStep>, CamelError> {
-        // Dark slice: route ADDITION is still gated here. A `transacted` block
-        // can now pass load validation (boot registers one manager per catalog
-        // datasource), but the executor wiring that lowers the block into a
-        // running `TransactedSegment` is the family's NEXT slice: there is no
-        // block session to join yet, so a block that reaches lowering fails
-        // closed with the frozen typed join error naming the block datasource.
-        // Never silently skip the block, never panic.
-        if let BuilderStep::Transacted { datasource, .. } = &step {
-            return Err(CamelError::Transaction(
-                camel_api::TransactionError::JoinSessionMissing {
-                    datasource: datasource.clone(),
-                },
-            ));
-        }
         // Capture the span label, kind hint, and declared To URI BEFORE the
         // dispatch loop moves the step. The URI is the authored text, so a
         // `SkipTo`/`DivertCopyTo` interception inside a compiler never
@@ -426,6 +426,7 @@ pub(crate) fn build_registry() -> StepCompilerRegistry {
     reg.register(Box::new(transforms::TransformsCompiler));
     reg.register(Box::new(routing::RoutingCompiler));
     reg.register(Box::new(control_flow::ControlFlowCompiler));
+    reg.register(Box::new(transacted::TransactedCompiler));
     reg.register(Box::new(middleware::MiddlewareCompiler));
     reg.register(Box::new(splitting::SplittingCompiler));
     reg.register(Box::new(error_handling::ErrorHandlingCompiler));
@@ -618,6 +619,8 @@ mod segment_tests {
             idempotent_repositories: &idempotent_repositories,
             claim_check_repositories: &claim_check_repositories,
             cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: InterceptRules::default(),
         };
 
@@ -712,6 +715,8 @@ mod segment_tests {
             idempotent_repositories: &idempotent_repositories,
             claim_check_repositories: &claim_check_repositories,
             cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: InterceptRules::default(),
         };
 
@@ -796,6 +801,8 @@ mod segment_tests {
             idempotent_repositories: &idempotent_repositories,
             claim_check_repositories: &claim_check_repositories,
             cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: InterceptRules::default(),
         };
 
@@ -886,6 +893,8 @@ mod segment_tests {
             idempotent_repositories: &idempotent_repositories,
             claim_check_repositories: &claim_check_repositories,
             cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: InterceptRules::default(),
         };
 
@@ -1040,6 +1049,8 @@ mod dispatch_tests {
             idempotent_repositories,
             claim_check_repositories,
             cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
             intercept: InterceptRules::default(),
         }
     }
@@ -1594,12 +1605,12 @@ mod dispatch_tests {
         );
     }
 }
-
 #[cfg(test)]
 mod transacted_lowering_tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    use camel_api::BoxProcessorExt;
     use camel_bean::BeanRegistry;
     use camel_component_api::NoOpComponentContext;
     use camel_component_api::test_support::NoopRuntimeObservability;
@@ -1608,14 +1619,16 @@ mod transacted_lowering_tests {
     use crate::lifecycle::adapters::route_controller::SharedLanguageRegistry;
     use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
 
+    #[allow(clippy::too_many_arguments)]
     fn dummy_context<'a>(
         producer_ctx: &'a ProducerContext,
         languages: &'a SharedLanguageRegistry,
-        beans: &'a Arc<std::sync::Mutex<BeanRegistry>>,
+        beans: &'a Arc<Mutex<BeanRegistry>>,
         staging: &'a FunctionStagingMode,
         idempotent: &'a crate::IdempotentRegistry,
         claim_check: &'a crate::ClaimCheckRegistry,
         cache: &'a crate::CacheRegistry,
+        transaction_managers: Option<&'a crate::TransactionManagerRegistry>,
     ) -> CompilationContext<'a> {
         CompilationContext {
             producer_ctx,
@@ -1629,17 +1642,19 @@ mod transacted_lowering_tests {
             idempotent_repositories: idempotent,
             claim_check_repositories: claim_check,
             cache_repositories: cache,
+            transaction_managers,
+            transacted_block: None,
             intercept: crate::intercept::InterceptRules::default(),
         }
     }
 
-    /// Dark slice: a `Transacted` block with a REGISTERED manager still has no
-    /// block session at lowering, so the route-add backstop fails closed with
-    /// the frozen typed join error naming the block datasource — never skip
-    /// the block and never panic. (The load walk resolves the manager; the
-    /// session is the executor slice's job.)
+    /// sqltrans-exec 1.2: with a manager registered for the block datasource,
+    /// the `Transacted` arm lowers the block into a running
+    /// `CompiledStep::Segment` — the manager resolves through
+    /// `resolve_transaction_manager` and the children compile recursively
+    /// (replaces the dark-gate twin of the pre-lowering slices).
     #[test]
-    fn registered_manager_dark_gate_no_block_compiles() {
+    fn registered_manager_block_compiles_to_segment() {
         let producer_ctx = ProducerContext::default();
         let languages: SharedLanguageRegistry = Arc::new(Mutex::new(HashMap::new()));
         let beans = Arc::new(Mutex::new(BeanRegistry::new()));
@@ -1647,6 +1662,12 @@ mod transacted_lowering_tests {
         let idempotent = crate::IdempotentRegistry::new();
         let claim_check = crate::ClaimCheckRegistry::new();
         let cache = crate::CacheRegistry::new();
+        let managers = crate::TransactionManagerRegistry::new();
+        let manager: Arc<dyn camel_api::TransactionManager> =
+            Arc::new(crate::test_support::FakeTransactionManager::new("pg"));
+        managers
+            .register("pg", manager)
+            .expect("register the pg manager");
         let ctx = dummy_context(
             &producer_ctx,
             &languages,
@@ -1655,26 +1676,26 @@ mod transacted_lowering_tests {
             &idempotent,
             &claim_check,
             &cache,
+            Some(&managers),
         );
 
-        let err = build_registry()
+        let compiled = build_registry()
             .compile_step(
                 BuilderStep::Transacted {
                     datasource: "pg".into(),
-                    steps: vec![BuilderStep::To("sql:select 1?datasource=pg".into())],
+                    steps: vec![BuilderStep::Processor(camel_api::OpaqueProcessor(
+                        BoxProcessor::from_fn(|ex| Box::pin(async move { Ok(ex) })),
+                    ))],
                 },
                 0,
                 &ctx,
             )
-            .expect_err("a transacted block must not compile without a block session");
+            .expect("a block whose datasource resolves a manager must compile")
+            .expect("the Transacted arm must claim the step");
 
-        match err {
-            CamelError::Transaction(camel_api::TransactionError::JoinSessionMissing {
-                datasource,
-            }) => {
-                assert_eq!(datasource, "pg");
-            }
-            other => panic!("expected Transaction::JoinSessionMissing, got {other:?}"),
-        }
+        assert!(
+            matches!(compiled, CompiledStep::Segment { .. }),
+            "the block must lower into a Segment, got {compiled:?}"
+        );
     }
 }

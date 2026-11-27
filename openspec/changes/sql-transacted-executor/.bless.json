@@ -1,0 +1,80 @@
+{
+  "kind": "spec",
+  "change": "sql-transacted-executor",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "REJECTED",
+      "expert": "experts/e_opus",
+      "session": "ses_de230d6ebffehm64ELEHsVfr1Z",
+      "hash": "sha256:b623f75fce0216bdc2a1b6ef814fc34808f0c57d48b2481a7dc40be7116fa5e4",
+      "summary": "1 critical semantic finding: per-child task-local JOIN_SCOPE baking breaks never-auto-commit across a tower::buffer::Buffer worker-task hop (LayeredTo admitted inside blocks by the walk). 2 important (pg_p2 fixture un-pinned; bakes_join_scope scenario conflated PG+unit tiers), 3 minor (fixture count eight vs eleven; lane-row wording; double blank line). D5: gate stopped, returned to design."
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_opus",
+      "session": "ses_de224fa9fffeVxiOSlaWi8zeO6",
+      "hash": "sha256:d98216b748e89a84136cbf50a1275e83b4adec3aba6e72c76e5d8cc1cf70cde4",
+      "summary": "No semantic findings. 5 fixes (scenario title rename; proposal eight->eleven + lane wording + affected crates; design wrap-set completeness + bd rc-jrs8u citations; camel-component-sql package name) \u2014 ALL APPLIED. Advisories for plan: concrete unit-fixture names, intercept-step pool-path note, pg_p6 stays unit tier."
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS",
+      "expert": "experts/e_opus",
+      "session": "ses_de22277fbffeQ0uMjZsqV5TxK2",
+      "hash": "sha256:31f66e62035be54e648ddf515d95eabdbb62fbad9b914402953f0ef31399091c",
+      "summary": "All five round-2 fixes verified in place. Spec blessed for planning. Non-blocking note adopted post-bless: proposal.md and the delta's ADDED prose rename 'camel-sql producer' to 'camel-component-sql producer' (package naming only; covered by the plan-bless hash). Plan-stage advisories: concrete unit-fixture names (missing-session, mismatched-scope, buffered-layer); interceptor steps take the pool path like direct: callees (pin or state); pg_p6 stays unit/slot tier."
+    }
+  ],
+  "substitutions": {
+    "policy": "order names e_opus for blessing gates (owner authorized 2026-11-27); e_glm fallback if anthropic rate-limits or refuses; e_gpt provider-dead; reviews r_glm; holistic reviewer must not be the blesser when another family is reachable (r_gpt if revived, else e_opus for forensics)"
+  },
+  "budget": {
+    "spec_dispatches_used": 3,
+    "spec_cap": 3,
+    "plan_dispatches_used": 0,
+    "plan_cap": 2
+  },
+  "verdict": "BLESS (spec round 3 + plan round 2)",
+  "expert": "experts/e_opus",
+  "hash": "sha256:31f66e62035be54e648ddf515d95eabdbb62fbad9b914402953f0ef31399091c",
+  "plan_review": {
+    "reviewer": "reviewers/r_glm",
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "FIX-THEN-REVIEW",
+        "session": "ses_de21b1fc0ffeJgJ4jzJ6l8AUh9",
+        "summary": "5 important + 5 minor; all applied"
+      },
+      {
+        "round": 2,
+        "verdict": "APPROVE-AFTER-TWO-EDITS",
+        "session": "ses_de21008d5ffexDw25vLMTiP0db",
+        "summary": "9/10 verified; buffer-test arrange corrected (scope installed INSIDE the buffered service, mirroring the decorator placement); 1.1 acceptance parenthetical fixed. Both edits applied verbatim as prescribed."
+      }
+    ]
+  },
+  "plan_bless": {
+    "expert": "experts/e_opus",
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "BLESS-WITH-FIXES",
+        "session": "ses_de20b844effeAsz1iNuc7SsjTD",
+        "summary": "8 findings (1 critical: joined batch must not run its own COMMIT - BatchTxMode Own/Joined; 3 important: registry threading direction via context_builder+with_transaction_registry, twin-test replacement moved into 1.2, rollback-only via drop guard incl. dropped-future case; 4 minor: CheckedOutBackend::lend delegation + TxPhase-named arms, 18 CompilationContext literals need the new fields, stale backstop wording sweep in context.rs/route_definition.rs/camel-bundles + gates-local + .review.json acceptance, 1.1 proves execution-not-joining). ALL APPLIED. New STAGE-3 obligations: route_transacted_block_joined_batch_atomic (2.3), pg_lend_dropped_mid_statement_marks_rollback_only (2.2)."
+      },
+      {
+        "round": 2,
+        "verdict": "BLESS (conditional, edits self-executed)",
+        "session": "ses_de203bbd0ffeIrirJHRF6kmdBc",
+        "summary": "All 8 round-1 fixes verified correct. 3 bookkeeping edits (A: registry Files lines moved 1.3->1.2; B: 1.2 acceptance four tests; C: 1.5 stale twin-test Files entry removed) applied verbatim as prescribed; expert: 'Neither I nor anyone else needs to run another dispatch at this gate.'"
+      }
+    ],
+    "verdict": "BLESS",
+    "hash": "sha256:e74b7e3c346fcd3c7035ae1add1fc20f3fa2262028b632cd2ad370bd2b252048",
+    "dispatches_used": 2,
+    "dispatch_cap": 2
+  }
+}

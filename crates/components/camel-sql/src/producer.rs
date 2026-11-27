@@ -1,3 +1,37 @@
+//! The sql producer: one statement (or batch) per exchange, on a pooled
+//! connection — or on the block session's guarded connection when the step
+//! joins a `transacted` block (sqltrans-exec 1.4).
+//!
+//! # Pool path (standalone steps)
+//!
+//! `Service::call` initializes the endpoint's pool lazily through the pool
+//! cell, acquires one connection per statement run, and releases it through
+//! `release_after_error` on failure (rollback + keep/discard per the
+//! classifier). Batches keep their own sqlx transaction (`BatchTxMode::Own`).
+//!
+//! # Join path (joined steps inside a transacted block)
+//!
+//! When the load-time compiler baked a [`JoinScope`] into the producer's
+//! task (sqltrans-exec 1.3), the step is a joined step of that block: call
+//! branches BEFORE any pool initialization, resolves the block session from
+//! the task-local cell, verifies the datasource and the baked scope, and
+//! lends the session's connection through [`SqlTxSession::lend`] for exactly
+//! one statement run. A batch borrows the block's own transaction
+//! (`BatchTxMode::Joined` — no begin/commit here: the block's transaction is
+//! the unit of atomicity, so the batch never commits the whole block
+//! mid-route). The join branch never initializes a pool: a missing block
+//! session, a datasource mismatch, a scope mismatch, or a downcast failure
+//! is a typed `TransactionError` propagated through
+//! `CamelError::Transaction`, never a silent autocommit.
+//!
+//! # Intercept note (task 1.3 placement contract)
+//!
+//! Intercepted sends follow their FINAL URI: the load-time compiler wraps
+//! `SkipTo` targets landing on joined sql URIs (the final URI decides), and
+//! `DivertCopyTo` copy stages take the POOL path — only the real send of a
+//! diversion is wrapped, so its copy stages execute outside the block
+//! transaction exactly as a standalone step would.
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,6 +41,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use camel_api::datasource::DatasourceCatalog;
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::join;
+use camel_api::transaction::join::JoinScope;
 use serde_json::json;
 use sqlx::Acquire;
 use sqlx::Any;
@@ -25,6 +62,7 @@ use crate::bind_kinds::{
 use crate::config::{SqlEndpointConfig, SqlOutputType, enrich_db_url_with_ssl, redact_db_url};
 use crate::headers;
 use crate::query::{PreparedQuery, is_select_query, parse_query_template, resolve_params};
+use crate::session::SqlTxSession;
 use crate::utils::{fetch_error, is_retryable_sqlx_error, row_to_json};
 use camel_component_api::retry_async;
 use camel_component_api::{
@@ -170,6 +208,16 @@ impl Service<Exchange> for SqlProducer {
             config.resolve_defaults();
             config.resolve_file_query().await?;
 
+            // sqltrans-exec 1.4: a baked scope makes this a joined step of a
+            // transacted block — join through the block session instead of
+            // initializing a pool. The branch returns BEFORE pool init, so a
+            // joined step can never allocate or touch the endpoint pool (a
+            // missing/mismatched join is a typed TransactionError, never a
+            // silent autocommit).
+            if let Some(baked_scope) = JoinScope::current() {
+                return run_joined_statement(config, exchange, baked_scope).await;
+            }
+
             // Get or initialize the connection pool
             let pool: &Arc<AnyPool> = pool_cell
                 .get_or_try_init(|| async {
@@ -263,35 +311,7 @@ impl Service<Exchange> for SqlProducer {
                 run_batch(pool.as_ref(), &config, &mut exchange).await?;
             } else if config.use_placeholder {
                 // Placeholder processing enabled (default): parse template, resolve params, apply header override
-                let template = parse_query_template(&query_str, config.placeholder)?;
-                let mut prepared = resolve_params(&template, &exchange, &config.in_separator)?;
-
-                // CamelSql.Parameters header override
-                if let Some(params_value) = exchange.input.header(headers::PARAMETERS) {
-                    if let Some(arr) = params_value.as_array() {
-                        if arr.len() != prepared.bindings.len() {
-                            warn!(
-                                expected = prepared.bindings.len(),
-                                got = arr.len(),
-                                header = headers::PARAMETERS,
-                                "Parameter count mismatch — SQL has {} placeholders but header provides {} values",
-                                prepared.bindings.len(),
-                                arr.len()
-                            );
-                        }
-                        debug!(
-                            "Overriding bindings from {} header with {} parameters",
-                            headers::PARAMETERS,
-                            arr.len()
-                        );
-                        prepared.bindings = arr.clone();
-                    } else {
-                        warn!(
-                            header = headers::PARAMETERS,
-                            "Header is present but not a JSON array — ignoring parameter override"
-                        );
-                    }
-                }
+                let prepared = resolve_single_prepared(&exchange, query_str, &config)?;
 
                 debug!(
                     "Executing prepared SQL ({} bindings)",
@@ -306,10 +326,7 @@ impl Service<Exchange> for SqlProducer {
             } else {
                 // use_placeholder=false: execute query as-is without template parsing
                 debug!("Executing raw SQL (placeholder processing disabled)");
-                let prepared = PreparedQuery {
-                    sql: query_str,
-                    bindings: vec![],
-                };
+                let prepared = resolve_single_prepared(&exchange, query_str, &config)?;
 
                 if is_select_query(&prepared.sql) {
                     run_select(pool.as_ref(), &prepared, &config, &mut exchange).await?;
@@ -693,20 +710,41 @@ async fn execute_modify_borrowed(
     Ok(())
 }
 
+/// Transaction ownership for one batch run (sqltrans-exec 1.4).
+///
+/// `Own`: the batch begins and commits its own sqlx transaction on the
+/// borrowed connection (the pool path, as today). `Joined`: planning and
+/// item execution run straight on the LENT `&mut AnyConnection` with NO
+/// begin/commit — the block's own transaction is the unit of atomicity, so
+/// the batch must not commit the whole block mid-route (its own COMMIT would
+/// leave later joined steps in autocommit, silently breaking the canonical
+/// joined-batch-rollback scenario).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchTxMode {
+    /// The batch owns its transaction: begin/commit around the items.
+    Own,
+    /// The block session owns the transaction: run straight on the lent
+    /// connection, no begin/commit.
+    Joined,
+}
+
 /// Executes a batch of queries from a JSON array body on the borrowed
-/// connection, inside the batch's own transaction.
+/// connection. `BatchTxMode::Own` wraps the items in the batch's own
+/// sqlx transaction; `BatchTxMode::Joined` runs the items straight on the
+/// block session's lent connection inside the block's open transaction.
 ///
 /// Bind-kind safety (bd rc-fef4z, rc-7e681, rc-0eiqm): sqlx keys its
 /// statement cache by SQL text alone and fixes parameter OIDs at the first
 /// `Parse`, so a position that carries different Rust bind kinds across
 /// items silently reinterprets bits. Every item is resolved up front, all
 /// planning and the whole-batch/read-back decision go through the shared
-/// `plan_batch_binds` entry point on this in-flight transaction, and
+/// `plan_batch_binds` entry point on the in-flight transaction, and
 /// execution follows the returned `BatchPlan`.
 async fn execute_batch_borrowed(
     db: &mut DbHandle<'_>,
     config: &SqlEndpointConfig,
     exchange: &mut Exchange,
+    tx_mode: BatchTxMode,
 ) -> Result<(), CamelError> {
     // Body must be JSON array of arrays
     let body_json = match &exchange.input.body {
@@ -758,26 +796,73 @@ async fn execute_batch_borrowed(
         .map(|prepared| (prepared.sql.clone(), prepared.bindings.clone()))
         .collect();
 
-    // Fix 2: Batch operations must be wrapped in a transaction. The
-    // transaction lives on the borrowed connection: standalone execution
-    // keeps its own batch transaction, and a joined step will borrow the
-    // session's transaction instead.
-    let mut tx = db.lend().begin().await.map_err(|e| {
-        // log-policy: handler-owned
-        // (category a: tx begin failure inside producer pipeline)
-        warn!(error = %e, "Failed to begin transaction");
-        CamelError::ProcessorError(format!("Failed to begin transaction: {}", e))
-    })?;
+    let total_rows_affected = match tx_mode {
+        BatchTxMode::Own => {
+            // Fix 2: Batch operations must be wrapped in a transaction. The
+            // transaction lives on the borrowed connection: standalone
+            // execution keeps its own batch transaction.
+            let mut tx = db.lend().begin().await.map_err(|e| {
+                // log-policy: handler-owned
+                // (category a: tx begin failure inside producer pipeline)
+                warn!(error = %e, "Failed to begin transaction");
+                CamelError::ProcessorError(format!("Failed to begin transaction: {}", e))
+            })?;
 
-    // Every plan, including the named read-backs, is decided BEFORE item 0
-    // executes: a mismatch discovered on a later shape still sends the whole
-    // batch to the aliases.
-    let plan = plan_batch_binds(&mut tx, &items).await?;
+            // Every plan, including the named read-backs, is decided BEFORE
+            // item 0 executes: a mismatch discovered on a later shape still
+            // sends the whole batch to the aliases.
+            let plan = plan_batch_binds(&mut tx, &items).await?;
 
+            let total_rows_affected =
+                run_batch_items(&mut tx, &plan, &prepared_items, config).await?;
+
+            // Commit the transaction
+            tx.commit().await.map_err(|e| {
+                // log-policy: handler-owned
+                // (category a: tx commit failure inside producer pipeline)
+                warn!(error = %e, "Failed to commit transaction");
+                CamelError::ProcessorError(format!("Failed to commit transaction: {}", e))
+            })?;
+
+            Ok(total_rows_affected)
+        }
+        BatchTxMode::Joined => {
+            // Joined step (sqltrans-exec 1.4): the block's own transaction is
+            // the unit of atomicity — planning and item execution run
+            // straight on the lent connection with NO begin/commit (the
+            // batch's own COMMIT would commit the whole block mid-route and
+            // leave later joined steps in autocommit).
+            let plan = plan_batch_binds(db.lend(), &items).await?;
+            run_batch_items(db.lend(), &plan, &prepared_items, config).await
+        }
+    }?;
+
+    exchange.input.set_header(
+        headers::UPDATE_COUNT,
+        serde_json::json!(total_rows_affected),
+    );
+
+    debug!(
+        "Batch execution completed, total rows affected: {}",
+        total_rows_affected
+    );
+
+    Ok(())
+}
+
+/// Runs the planned batch items on one connection (the `Own` arm's
+/// in-flight transaction or the `Joined` arm's lent session connection) and
+/// returns the total rows affected.
+async fn run_batch_items(
+    exec: &mut AnyConnection,
+    plan: &BatchPlan,
+    prepared_items: &[PreparedQuery],
+    config: &SqlEndpointConfig,
+) -> Result<u64, CamelError> {
     let mut total_rows_affected: u64 = 0;
 
     for (batch_idx, prepared) in prepared_items.iter().enumerate() {
-        let (query, targets) = match &plan {
+        let (query, targets) = match plan {
             // Uncached fallback: execute a semantically identical alias text
             // in its own cache namespace with persistent(false), so every
             // item prepares an unnamed statement whose parameter types
@@ -800,7 +885,7 @@ async fn execute_batch_borrowed(
 
         let query = bind_batch_item(query, &prepared.bindings, &targets, batch_idx)?;
 
-        let result = query.execute(&mut *tx).await.map_err(|e| {
+        let result = query.execute(&mut *exec).await.map_err(|e| {
             // log-policy: handler-owned
             // (category a: batch query execution failure inside producer pipeline)
             warn!("Batch query execution failed at index {}: {}", batch_idx, e);
@@ -830,25 +915,58 @@ async fn execute_batch_borrowed(
         total_rows_affected += result.rows_affected();
     }
 
-    // Commit the transaction
-    tx.commit().await.map_err(|e| {
-        // log-policy: handler-owned
-        // (category a: tx commit failure inside producer pipeline)
-        warn!(error = %e, "Failed to commit transaction");
-        CamelError::ProcessorError(format!("Failed to commit transaction: {}", e))
-    })?;
+    Ok(total_rows_affected)
+}
 
-    exchange.input.set_header(
-        headers::UPDATE_COUNT,
-        serde_json::json!(total_rows_affected),
-    );
+/// Resolves the single-statement [`PreparedQuery`] for one exchange: the
+/// template parse, parameter resolution, and the `CamelSql.Parameters`
+/// header override — shared verbatim by the pool path and the joined path
+/// (sqltrans-exec 1.4: "single statements share the pool path's helpers; no
+/// bind-path change").
+fn resolve_single_prepared(
+    exchange: &Exchange,
+    query_str: String,
+    config: &SqlEndpointConfig,
+) -> Result<PreparedQuery, CamelError> {
+    if !config.use_placeholder {
+        // use_placeholder=false: execute the query as-is without template
+        // parsing.
+        return Ok(PreparedQuery {
+            sql: query_str,
+            bindings: vec![],
+        });
+    }
+    let template = parse_query_template(&query_str, config.placeholder)?;
+    let mut prepared = resolve_params(&template, exchange, &config.in_separator)?;
 
-    debug!(
-        "Batch execution completed, total rows affected: {}",
-        total_rows_affected
-    );
+    // CamelSql.Parameters header override
+    if let Some(params_value) = exchange.input.header(headers::PARAMETERS) {
+        if let Some(arr) = params_value.as_array() {
+            if arr.len() != prepared.bindings.len() {
+                warn!(
+                    expected = prepared.bindings.len(),
+                    got = arr.len(),
+                    header = headers::PARAMETERS,
+                    "Parameter count mismatch — SQL has {} placeholders but header provides {} values",
+                    prepared.bindings.len(),
+                    arr.len()
+                );
+            }
+            debug!(
+                "Overriding bindings from {} header with {} parameters",
+                headers::PARAMETERS,
+                arr.len()
+            );
+            prepared.bindings = arr.clone();
+        } else {
+            warn!(
+                header = headers::PARAMETERS,
+                "Header is present but not a JSON array — ignoring parameter override"
+            );
+        }
+    }
 
-    Ok(())
+    Ok(prepared)
 }
 
 /// Runs one single-mode SELECT from the pool: StreamList keeps deferred
@@ -905,12 +1023,92 @@ async fn run_batch(
     let mut conn = acquire_connection(pool).await?;
     let executed = {
         let mut db = DbHandle::new(&mut conn);
-        execute_batch_borrowed(&mut db, config, exchange).await
+        execute_batch_borrowed(&mut db, config, exchange, BatchTxMode::Own).await
     };
     match executed {
         Ok(()) => Ok(()),
         Err(original) => Err(release_after_error(conn, original).await),
     }
+}
+
+/// Runs one joined statement on the block session's connection
+/// (sqltrans-exec 1.4).
+///
+/// Admission order, all typed and fail-closed: absent `BLOCK_SESSION` or a
+/// datasource mismatch → `JoinSessionMissing`; baked-scope mismatch →
+/// `JoinScopeMismatch` naming expected and found scope ids; a downcast
+/// failure → `JoinSessionMissing` (a miscompiled-session case). The
+/// statement run then goes through the session's `lend` + the existing
+/// `DbHandle` helpers — one statement per lend, and the joined branch never
+/// initializes a pool.
+async fn run_joined_statement(
+    config: SqlEndpointConfig,
+    mut exchange: Exchange,
+    baked_scope: JoinScope,
+) -> Result<Exchange, CamelError> {
+    let datasource = config.datasource_name.clone().unwrap_or_default();
+    // The segment's body task-local does not cross layer hops: a joined step
+    // polled outside the block body (the buffered-layer scenario) fails
+    // typed instead of auto-committing.
+    let Some(block) = join::current_block_session() else {
+        return Err(CamelError::Transaction(
+            TransactionError::JoinSessionMissing { datasource },
+        ));
+    };
+    if block.datasource() != datasource {
+        return Err(CamelError::Transaction(
+            TransactionError::JoinSessionMissing { datasource },
+        ));
+    }
+    let found_scope = block.scope();
+    if found_scope != baked_scope {
+        return Err(CamelError::Transaction(
+            TransactionError::JoinScopeMismatch {
+                datasource,
+                expected_scope: baked_scope.get(),
+                found_scope: found_scope.get(),
+            },
+        ));
+    }
+    // The session Arc is the port object; recover the concrete session by
+    // trait-object upcast (the `Any` supertrait).
+    let any: Arc<dyn std::any::Any + Send + Sync> = block.session();
+    let Ok(session) = any.downcast::<SqlTxSession>() else {
+        return Err(CamelError::Transaction(
+            TransactionError::JoinSessionMissing { datasource },
+        ));
+    };
+
+    if config.batch {
+        // Joined batch: the block's own transaction is the unit of
+        // atomicity — the batch runs straight on the lent connection with
+        // no begin/commit of its own (BatchTxMode::Joined).
+        let mut guard = session.lend().await.map_err(CamelError::Transaction)?;
+        let executed = {
+            let mut db = DbHandle::new(guard.conn());
+            execute_batch_borrowed(&mut db, &config, &mut exchange, BatchTxMode::Joined).await
+        };
+        guard.acknowledge(executed.is_ok());
+        executed?;
+        return Ok(exchange);
+    }
+
+    // Single statement: identical query resolution to the pool path.
+    let query_str = SqlProducer::resolve_query_source(&exchange, &config);
+    let prepared = resolve_single_prepared(&exchange, query_str, &config)?;
+
+    let mut guard = session.lend().await.map_err(CamelError::Transaction)?;
+    let executed = {
+        let mut db = DbHandle::new(guard.conn());
+        if is_select_query(&prepared.sql) {
+            execute_select_borrowed(&mut db, &prepared, &config, &mut exchange).await
+        } else {
+            execute_modify_borrowed(&mut db, &prepared, &config, &mut exchange).await
+        }
+    };
+    guard.acknowledge(executed.is_ok());
+    executed?;
+    Ok(exchange)
 }
 
 // Pool-facing adapters for the existing producer suite: the tests drive the
@@ -2134,5 +2332,221 @@ mod tests {
         tx.rollback()
             .await
             .expect("roll back the planning transaction");
+    }
+
+    // ── sqltrans-exec 1.4: joined-step producer fixtures ──────────────────
+
+    use crate::session::ExecFuture;
+    use crate::session::TxIo;
+    use crate::session::TxIoFailure;
+    use crate::session::TxTimer;
+    use camel_api::transaction::TransactionSession;
+    use camel_api::transaction::join::BlockSession;
+    use tower::ServiceExt;
+
+    /// Minimal backend for building a real [`SqlTxSession`] in the join
+    /// tests: the tests fail during admission (before any SQL), and the
+    /// scripted contract lends no connection.
+    struct NoopJoinIo;
+
+    impl TxIo for NoopJoinIo {
+        fn exec(&mut self, _sql: &'static str) -> ExecFuture<'_> {
+            Box::pin(std::future::ready(Err(TxIoFailure::Lost)))
+        }
+
+        fn lend(&mut self) -> Option<&mut AnyConnection> {
+            None
+        }
+
+        fn detach(&mut self) {}
+
+        fn release(self: Box<Self>) {}
+    }
+
+    /// Timer on tokio's clock for the join-test sessions.
+    struct NoopJoinTimer;
+
+    impl TxTimer for NoopJoinTimer {
+        fn now(&self) -> tokio::time::Instant {
+            tokio::time::Instant::now()
+        }
+
+        fn sleep_until(
+            &self,
+            deadline: tokio::time::Instant,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(tokio::time::sleep_until(deadline))
+        }
+    }
+
+    /// A producer whose step carries the joined-step datasource only (no
+    /// db_url): the join branch must fail before any pool resolution.
+    fn joined_step_producer(route: &str) -> SqlProducer {
+        let mut config =
+            SqlEndpointConfig::from_uri("sql:insert into t (v) values (1)?datasource=pg")
+                .expect("joined step URI parses");
+        config.resolve_defaults();
+        assert_eq!(config.datasource_name.as_deref(), Some("pg"));
+        SqlProducer::new(config, Arc::new(OnceCell::new()), None, test_rt(), route)
+    }
+
+    /// A real block session handle for the join tests (admission fails
+    /// before any session I/O, so the backend stays a no-op).
+    fn noop_block_session() -> Arc<dyn TransactionSession> {
+        Arc::new(SqlTxSession::with_io(
+            "pg",
+            Box::new(NoopJoinIo),
+            Arc::new(NoopJoinTimer),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            4,
+        ))
+    }
+
+    /// sqltrans-exec 1.4: a baked scope with no `BLOCK_SESSION` in the task
+    /// (a joined step polled outside the block body task) fails typed
+    /// `JoinSessionMissing` and never initializes the pool — no autocommit.
+    #[tokio::test]
+    async fn joined_step_without_block_session_fails_typed() {
+        let mut producer = joined_step_producer("join-missing-route");
+        let exchange = Exchange::new(Message::default());
+
+        let result = JoinScope::new(7).set(producer.call(exchange)).await;
+
+        match result {
+            Err(CamelError::Transaction(TransactionError::JoinSessionMissing { datasource })) => {
+                assert_eq!(datasource, "pg");
+            }
+            Err(error) => panic!("expected typed JoinSessionMissing, got: {error}"),
+            Ok(_) => panic!("a joined step without a block session must fail"),
+        }
+        assert!(
+            producer.pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+    }
+
+    /// sqltrans-exec 1.4: the block session's scope and the step's baked
+    /// scope must agree — scope membership is lexical, so a mismatch is the
+    /// hard typed `JoinScopeMismatch` naming expected and found ids.
+    #[tokio::test]
+    async fn joined_step_scope_mismatch_fails_typed() {
+        let mut producer = joined_step_producer("join-scope-route");
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let exchange = Exchange::new(Message::default());
+
+        // BLOCK_SESSION carries scope 1; the step is baked with scope 2.
+        let result = block
+            .enter(JoinScope::new(2).set(producer.call(exchange)))
+            .await;
+
+        match result {
+            Err(CamelError::Transaction(TransactionError::JoinScopeMismatch {
+                datasource,
+                expected_scope,
+                found_scope,
+            })) => {
+                assert_eq!(datasource, "pg");
+                assert_eq!(expected_scope, 2, "the baked scope is expected");
+                assert_eq!(found_scope, 1, "the block session's scope is found");
+            }
+            Err(error) => panic!("expected typed JoinScopeMismatch, got: {error}"),
+            Ok(_) => panic!("a scope-mismatched join must fail"),
+        }
+        assert!(
+            producer.pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+    }
+
+    /// Producer wrapper that installs the baked scope around the inner call
+    /// (the task 1.3 decorator shape): the wrapper runs INSIDE the layer, so
+    /// the buffer's worker task — which carries no task-locals of its own —
+    /// sees the scope through [`JoinScope::set`].
+    struct BakedScopeFive<S> {
+        inner: S,
+    }
+
+    impl<S> Service<Exchange> for BakedScopeFive<S>
+    where
+        S: Service<Exchange, Response = Exchange, Error = CamelError> + Send + 'static,
+        S::Future: Send + 'static,
+    {
+        type Response = Exchange;
+        type Error = CamelError;
+        type Future = Pin<Box<dyn Future<Output = Result<Exchange, CamelError>> + Send>>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, req: Exchange) -> Self::Future {
+            Box::pin(JoinScope::new(5).set(self.inner.call(req)))
+        }
+    }
+
+    /// The delta's buffered-layer scenario, composed at the camel-api seam:
+    /// the producer service sits behind `tower::buffer::Buffer`; the inner
+    /// (worker-side) service installs baked scope 5 around the producer call
+    /// while `BLOCK_SESSION` is absent on the buffer's worker task (the
+    /// segment's body task-local does not cross the hop) — the producer
+    /// takes the joined branch and fails typed `JoinSessionMissing`, with
+    /// no write and no pool touch. Only camel-api types cross the seam.
+    #[tokio::test]
+    async fn joined_step_behind_buffer_layer_fails_join_session_missing() {
+        let producer = joined_step_producer("join-buffered-route");
+        let buffered = tower::buffer::Buffer::new(BakedScopeFive { inner: producer }, 16);
+        let exchange = Exchange::new(Message::default());
+
+        // The caller task holds no join cells; the scope lands on the
+        // buffer's worker task only.
+        let Err(error) = buffered.oneshot(exchange).await else {
+            panic!("a buffered joined step without a block session must fail");
+        };
+        // tower's Buffer erases the service error into `BoxError`: recover
+        // the typed CamelError by downcast.
+        let Some(camel_error) = error.downcast_ref::<CamelError>() else {
+            panic!("expected a CamelError behind the buffer error: {error}");
+        };
+        match camel_error {
+            CamelError::Transaction(TransactionError::JoinSessionMissing { datasource }) => {
+                assert_eq!(datasource, "pg");
+            }
+            other => panic!("expected typed JoinSessionMissing, got: {other}"),
+        }
+    }
+
+    /// The standalone pin for the join branch: no join cells on the task →
+    /// the pool path runs exactly as before (the branch is invisible to
+    /// standalone steps; the existing producer suite stays untouched).
+    #[tokio::test]
+    async fn standalone_producer_pool_path_unchanged() {
+        let mut config = SqlEndpointConfig::from_uri(
+            "sql:select 1 as v?db_url=sqlite::memory:&outputType=SelectOne",
+        )
+        .expect("standalone URI parses");
+        config.resolve_defaults();
+        let mut producer = SqlProducer::new(
+            config,
+            Arc::new(OnceCell::new()),
+            None,
+            Arc::new(RecordingRuntime {
+                health: Arc::new(RecordingHealth::default()),
+            }),
+            "standalone-route",
+        );
+        let exchange = Exchange::new(Message::default());
+
+        let result = producer
+            .call(exchange)
+            .await
+            .expect("the standalone pool path runs");
+
+        assert_eq!(result.input.header(headers::ROW_COUNT), Some(&json!(1)));
+        assert_eq!(result.input.body, Body::Json(json!({ "v": 1 })));
+        assert!(
+            producer.pool.get().is_some(),
+            "the pool path initializes the endpoint pool"
+        );
     }
 }

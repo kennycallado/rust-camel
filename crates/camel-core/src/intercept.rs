@@ -63,6 +63,18 @@ impl InterceptRules {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+
+    /// Build rules WITHOUT the `mock:` target validation.
+    ///
+    /// Crate-internal seam for the transacted-executor compiler tests
+    /// (sqltrans-exec 1.3): they pin `SkipTo` targets landing on joined
+    /// `sql:` URIs inside a transacted block, which [`Self::new`]
+    /// deliberately rejects (it guards the `mock:` interception seam). No
+    /// production path builds rules through this constructor.
+    #[cfg(test)]
+    pub(crate) fn unvalidated(rules: Vec<InterceptRule>) -> Self {
+        Self { rules }
+    }
 }
 
 #[cfg(test)]

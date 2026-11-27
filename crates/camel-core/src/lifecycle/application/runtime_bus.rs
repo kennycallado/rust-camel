@@ -108,6 +108,19 @@ impl RuntimeBus {
         self
     }
 
+    /// Replace the internally-created transaction registry with the
+    /// context's ONE shared registry (sqltrans-exec 1.2): the bus and the
+    /// route controller must resolve the SAME managers, so a manager
+    /// registered through the context after build() is visible to route
+    /// compilation. Replaces, never merges.
+    pub fn with_transaction_registry(
+        mut self,
+        registry: Arc<crate::TransactionManagerRegistry>,
+    ) -> Self {
+        self.transaction_registry = registry;
+        self
+    }
+
     /// Register the [`camel_api::TransactionManager`] for `datasource`.
     ///
     /// Duplicate-rejecting: the existing manager is preserved and

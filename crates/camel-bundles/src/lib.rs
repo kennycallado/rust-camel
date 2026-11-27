@@ -462,9 +462,9 @@ pub async fn boot(
         }
         // One transaction manager per catalog datasource (sqltrans-exec step
         // 9). Pool resolution is lazy through the installed catalog, so boot
-        // never connects. Load validation now resolves these managers; route
-        // addition still stops at the `JoinSessionMissing` backstop until the
-        // executor slice creates a block session.
+        // never connects. Load validation and route compilation resolve these
+        // managers, and the executor slice (bd rc-ggo3d) lowers a block on a
+        // catalog datasource to a running segment.
         for datasource in config.datasources.keys() {
             let manager: Arc<dyn camel_api::TransactionManager> =
                 Arc::new(camel_component_sql::SqlTransactionManager::new(

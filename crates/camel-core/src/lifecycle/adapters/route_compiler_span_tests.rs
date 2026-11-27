@@ -846,6 +846,8 @@ fn compile_to_via_registry(uri: &str, scheme: &'static str) -> CompiledStep {
         idempotent_repositories: &idempotent_repositories,
         claim_check_repositories: &claim_check_repositories,
         cache_repositories: &cache_repositories,
+        transaction_managers: None,
+        transacted_block: None,
         intercept: crate::intercept::InterceptRules::default(),
     };
 

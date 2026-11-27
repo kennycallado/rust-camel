@@ -2055,6 +2055,7 @@ mod expression_error_tests {
             &crate::IdempotentRegistry::new(),
             &crate::ClaimCheckRegistry::new(),
             &crate::CacheRegistry::new(),
+            None,
             crate::intercept::InterceptRules::default(),
         )
         .expect("route should compile");

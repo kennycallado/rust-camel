@@ -1220,14 +1220,24 @@ fn canonical_fan_in_nested_block_reports_nested_not_manager_missing() {
     );
 }
 
-#[test]
-fn registered_manager_and_catalog_url_pass_the_walk() {
+/// sqltrans-exec 1.5: the block lowers to `BuilderStep::Transacted` AND that
+/// lowered definition compiles to a RUNNING segment — the compile-level pin
+/// from task 1.2 re-applied to the walk's own output, so the two halves of
+/// the contract (walk + step compiler) are asserted on one definition.
+///
+/// The manager double below DOES open a session (the 1.2 spy pattern): the
+/// compiled block installs that session as the `BLOCK_SESSION` binding, the
+/// spy `sql:` producer observes it, and the baked scope id is stable across
+/// executions of the one compiled block.
+#[tokio::test]
+async fn registered_manager_and_catalog_url_pass_the_walk() {
     use camel_api::datasource::{DatasourceCatalog, DatasourceConfig, GetPoolFuture};
     use camel_api::runtime::{CanonicalRouteSpec, CanonicalStepSpec, CanonicalTransactedSpec};
 
     // The URL seam went live at the canonical boundary: a registered manager
     // plus a catalog-supplied postgres URL passes the walk, so the block is
-    // lowered (and the route-add backstop is the only remaining gate).
+    // lowered to `BuilderStep::Transacted` (and the route-add backstop is the
+    // only remaining gate).
     struct UrlSeamCatalog {
         db_url: &'static str,
     }
@@ -1285,8 +1295,225 @@ fn registered_manager_and_catalog_url_pass_the_walk() {
             definition.steps(),
             [BuilderStep::Transacted { datasource, .. }] if datasource == "pg"
         ),
-        "the block must lower to the dark BuilderStep::Transacted"
+        "the block must lower to BuilderStep::Transacted"
     );
+
+    // ── compile-level pin: the lowered definition RUNS ────────────────────
+    //
+    // `registry_with_pg()` carries the walk-seam manager (its `open_session`
+    // panics by design: the walk never opens one). Compilation resolves the
+    // manager from the context registry, so install a session-opening double
+    // here — the same shape task 1.2's spy test uses.
+    {
+        use camel_api::transaction::join::current_block_session;
+        use camel_api::{BoxProcessorExt, Exchange, PipelineOutcome, ProducerContext};
+        use camel_component_api::{Component, ComponentContext, Endpoint, RuntimeObservability};
+
+        use crate::lifecycle::adapters::route_controller::DefaultRouteController;
+        use crate::lifecycle::adapters::step_compilers::CompiledStep;
+        use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
+        use crate::shared::components::domain::Registry;
+
+        /// Session the compile-pin manager hands out: Active + committable,
+        /// so the block finalizes through the commit path.
+        struct PinSession;
+
+        impl camel_api::transaction::TransactionSession for PinSession {
+            fn datasource(&self) -> &str {
+                "pg"
+            }
+
+            fn state(&self) -> camel_api::TransactionState {
+                camel_api::TransactionState::Active
+            }
+
+            fn begin(&self) -> camel_api::transaction::BeginFuture<'_> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn set_rollback_only(&self) {}
+
+            fn is_rollback_only(&self) -> bool {
+                false
+            }
+
+            fn commit(&self) -> camel_api::transaction::FinalizeFuture<'_> {
+                Box::pin(std::future::ready(Ok(
+                    camel_api::transaction::TransactionOutcome::Committed,
+                )))
+            }
+
+            fn rollback(&self) -> camel_api::transaction::FinalizeFuture<'_> {
+                Box::pin(std::future::ready(Ok(
+                    camel_api::transaction::TransactionOutcome::RolledBack,
+                )))
+            }
+        }
+
+        /// Manager that always opens the SAME session Arc — the spy compares
+        /// pointers, so identity is the assertion.
+        struct PinManager {
+            session: Arc<dyn camel_api::transaction::TransactionSession>,
+        }
+
+        impl camel_api::transaction::TransactionManager for PinManager {
+            fn datasource(&self) -> &str {
+                "pg"
+            }
+
+            fn acquire_deadline(&self) -> Duration {
+                Duration::from_secs(5)
+            }
+
+            fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
+                let session = Arc::clone(&self.session);
+                Box::pin(std::future::ready(Ok(session)))
+            }
+        }
+
+        /// Observations made by the spy producer: `(datasource, scope id)`.
+        type Observed = Arc<Mutex<Vec<(String, u64)>>>;
+
+        /// Endpoint whose producer IS the spy: it asserts the block binding
+        /// is installed and records which datasource/scope it saw.
+        struct SpyEndpoint {
+            uri: String,
+            seen: Observed,
+            session: Arc<dyn camel_api::transaction::TransactionSession>,
+        }
+
+        impl Endpoint for SpyEndpoint {
+            fn uri(&self) -> &str {
+                &self.uri
+            }
+
+            fn create_consumer(
+                &self,
+                _rt: Arc<dyn RuntimeObservability>,
+            ) -> Result<Box<dyn camel_component_api::Consumer>, CamelError> {
+                Err(CamelError::EndpointCreationFailed("not a consumer".into()))
+            }
+
+            fn create_producer(
+                &self,
+                _rt: Arc<dyn RuntimeObservability>,
+                _ctx: &ProducerContext,
+            ) -> Result<camel_api::BoxProcessor, CamelError> {
+                let seen = Arc::clone(&self.seen);
+                let session = Arc::clone(&self.session);
+                Ok(camel_api::BoxProcessor::from_fn(move |ex| {
+                    let seen = Arc::clone(&seen);
+                    let session = Arc::clone(&session);
+                    Box::pin(async move {
+                        let running = current_block_session()
+                            .expect("the block body must see the BLOCK_SESSION binding");
+                        assert_eq!(running.datasource(), "pg");
+                        assert!(
+                            Arc::ptr_eq(&running.session(), &session),
+                            "the body must observe the manager's own session"
+                        );
+                        seen.lock()
+                            .expect("spy lock")
+                            .push((running.datasource().to_owned(), running.scope().get()));
+                        Ok(ex)
+                    })
+                }))
+            }
+        }
+
+        /// Component vending the spy endpoint for the `sql:` scheme: the
+        /// lowered block body resolves through this stub, so compilation
+        /// never touches a real database.
+        struct SpyComponent {
+            seen: Observed,
+            session: Arc<dyn camel_api::transaction::TransactionSession>,
+        }
+
+        #[async_trait]
+        impl Component for SpyComponent {
+            fn scheme(&self) -> &str {
+                "sql"
+            }
+
+            fn create_endpoint(
+                &self,
+                uri: &str,
+                _ctx: &dyn ComponentContext,
+            ) -> Result<Box<dyn Endpoint>, CamelError> {
+                Ok(Box::new(SpyEndpoint {
+                    uri: uri.to_string(),
+                    seen: Arc::clone(&self.seen),
+                    session: Arc::clone(&self.session),
+                }))
+            }
+        }
+
+        let session: Arc<dyn camel_api::transaction::TransactionSession> = Arc::new(PinSession);
+        let seen: Observed = Arc::default();
+
+        let managers = crate::TransactionManagerRegistry::new();
+        managers
+            .register(
+                "pg",
+                Arc::new(PinManager {
+                    session: Arc::clone(&session),
+                }),
+            )
+            .expect("register pg");
+
+        let registry = Arc::new(Mutex::new(Registry::new()));
+        registry
+            .lock()
+            .expect("registry lock")
+            .register(Arc::new(SpyComponent {
+                seen: Arc::clone(&seen),
+                session,
+            }));
+
+        let mut controller = DefaultRouteController::new(
+            Arc::clone(&registry),
+            Arc::new(camel_api::NoopPlatformService::default()),
+        );
+        controller.set_transaction_managers(Arc::new(managers));
+
+        let mut compiled = controller
+            .resolve_steps(
+                definition.steps().to_vec(),
+                &ProducerContext::new(),
+                &registry,
+                Some("route-tx-url"),
+                &FunctionStagingMode::DirectAdd,
+            )
+            .expect("the lowered block must compile through the step-compiler registry");
+
+        let CompiledStep::Segment { mut segment, .. } = compiled.pop().expect("one compiled step")
+        else {
+            panic!("the lowered block must compile to a segment, got {compiled:?}");
+        };
+
+        // Two runs must observe the SAME scope id: the compiler bakes ONE id
+        // per block, so repeated executions of the lowered definition agree.
+        for run in 1..=2 {
+            let outcome = segment.run(Exchange::default()).await;
+            assert!(
+                matches!(outcome, PipelineOutcome::Completed(_)),
+                "run {run} must complete, got {outcome:?}"
+            );
+        }
+
+        let observed = seen.lock().expect("spy lock").clone();
+        assert_eq!(
+            observed.len(),
+            2,
+            "both runs must execute the block body, saw {observed:?}"
+        );
+        assert_eq!(observed[0].0, "pg");
+        assert_eq!(observed[1].0, "pg");
+        assert_eq!(
+            observed[0].1, observed[1].1,
+            "the baked scope id must be stable across runs of the lowered definition"
+        );
+    }
 }
 
 #[test]

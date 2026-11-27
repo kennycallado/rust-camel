@@ -733,10 +733,9 @@ impl CamelContext {
     /// Transaction-manager registry used by canonical route lowering.
     ///
     /// Read-only handle: boot registers one manager per catalog datasource
-    /// (sqltrans-exec step 9), so a canonical `transacted` block on a
-    /// registered datasource passes the load walk and fails at the route-add
-    /// backstop with `JoinSessionMissing` — the executor wiring that creates
-    /// a block session is the next slice.
+    /// (sqltrans-exec step 9). A canonical `transacted` block on a registered
+    /// datasource passes the load walk and lowers to a running segment at
+    /// route compile (executor slice, bd rc-ggo3d).
     pub fn transaction_registry(&self) -> Arc<crate::TransactionManagerRegistry> {
         self.runtime.transaction_registry()
     }

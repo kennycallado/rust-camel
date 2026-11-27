@@ -340,6 +340,10 @@ pub(crate) struct RouteCompilerExt<'a> {
     pub(crate) idempotent_repositories: crate::SharedIdempotentRegistry,
     pub(crate) claim_check_repositories: crate::SharedClaimCheckRegistry,
     pub(crate) cache_repositories: crate::SharedCacheRegistry,
+    /// Shared transaction-manager registry (sqltrans-exec 1.2): the SAME
+    /// Arc the RuntimeBus holds, handed down to `resolve_steps` so the
+    /// `Transacted` arm resolves context-registered managers.
+    pub(crate) transaction_managers: Arc<crate::TransactionManagerRegistry>,
     /// Route send-point interception rules captured at compile time.
     pub(crate) intercept: &'a InterceptRules,
     /// Context-global accepted-not-completed gauge (drainclaim): the
@@ -404,6 +408,7 @@ impl RouteCompilerExt<'_> {
             self.idempotent_repositories.as_ref(),
             self.claim_check_repositories.as_ref(),
             self.cache_repositories.as_ref(),
+            Some(self.transaction_managers.as_ref()),
             self.intercept.clone(),
         )
     }

@@ -14,6 +14,7 @@ use super::{
     CompilationContext, CompileOutcome, CompiledStep, StepCompiler, StepCompilerRegistry,
     resolve_producer,
 };
+use crate::lifecycle::adapters::join_scope_baked::bake_join_scope;
 use crate::lifecycle::adapters::step_resolution::resolve_enrichment_strategy;
 use crate::lifecycle::application::route_definition::BuilderStep;
 
@@ -31,6 +32,9 @@ impl StepCompiler for TransformsCompiler {
             // ── Enrich ──
             BuilderStep::Enrich { uri, strategy, .. } => {
                 let producer = resolve_producer(ctx, &uri)?;
+                // Enrich has no intercept lookup, so `uri` IS the effective
+                // send URI the join-scope wrap judges (sqltrans-exec 1.3).
+                let producer = bake_join_scope(ctx, &uri, producer);
                 let strategy_arc = resolve_enrichment_strategy(strategy)?;
                 let svc = EnrichService::new(producer, strategy_arc);
                 Ok(CompileOutcome::Matched(CompiledStep::Process {

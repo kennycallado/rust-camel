@@ -90,6 +90,11 @@ pub struct DefaultRouteController {
     pub(super) idempotent_repositories: crate::SharedIdempotentRegistry,
     pub(super) claim_check_repositories: crate::SharedClaimCheckRegistry,
     pub(super) cache_repositories: crate::SharedCacheRegistry,
+    /// Shared transaction-manager registry (sqltrans-exec 1.2). Defaults
+    /// to an empty registry; the builder installs the SAME Arc the
+    /// RuntimeBus holds, so a manager registered on the context after
+    /// build() is visible at compile time.
+    pub(super) transaction_managers: Arc<crate::TransactionManagerRegistry>,
     /// F2 staging: prepared-but-not-inserted ManagedRoutes keyed by route_id.
     /// `prepare_*` writes here; `insert_prepared_route` drains via `remove()`.
     /// On insert-failure error paths, the caller (`reload_actions.rs`) must
@@ -184,6 +189,7 @@ impl DefaultRouteController {
             idempotent_repositories: Arc::new(crate::IdempotentRegistry::new()),
             claim_check_repositories: Arc::new(crate::ClaimCheckRegistry::new()),
             cache_repositories: Arc::new(crate::CacheRegistry::new()),
+            transaction_managers: Arc::new(crate::TransactionManagerRegistry::new()),
             prepared_staging: HashMap::new(),
             endpoint_index: super::endpoint_index::EndpointIndex::new(),
             bind_acks: Default::default(),
@@ -217,6 +223,7 @@ impl DefaultRouteController {
             idempotent_repositories: Arc::new(crate::IdempotentRegistry::new()),
             claim_check_repositories: Arc::new(crate::ClaimCheckRegistry::new()),
             cache_repositories: Arc::new(crate::CacheRegistry::new()),
+            transaction_managers: Arc::new(crate::TransactionManagerRegistry::new()),
             prepared_staging: HashMap::new(),
             endpoint_index: super::endpoint_index::EndpointIndex::new(),
             bind_acks: Default::default(),
@@ -250,6 +257,7 @@ impl DefaultRouteController {
             idempotent_repositories: Arc::new(crate::IdempotentRegistry::new()),
             claim_check_repositories: Arc::new(crate::ClaimCheckRegistry::new()),
             cache_repositories: Arc::new(crate::CacheRegistry::new()),
+            transaction_managers: Arc::new(crate::TransactionManagerRegistry::new()),
             prepared_staging: HashMap::new(),
             endpoint_index: super::endpoint_index::EndpointIndex::new(),
             bind_acks: Default::default(),
@@ -281,6 +289,17 @@ impl DefaultRouteController {
 
     pub(crate) fn set_cache_repositories(&mut self, repositories: crate::SharedCacheRegistry) {
         self.cache_repositories = repositories;
+    }
+
+    /// Install the shared transaction-manager registry (the SAME Arc the
+    /// RuntimeBus holds) so compile-time `Transacted` resolution sees
+    /// managers registered on the context, even after build
+    /// (sqltrans-exec 1.2).
+    pub(crate) fn set_transaction_managers(
+        &mut self,
+        managers: Arc<crate::TransactionManagerRegistry>,
+    ) {
+        self.transaction_managers = managers;
     }
 
     pub fn set_health_registry(&mut self, registry: Arc<HealthCheckRegistry>) {
@@ -476,6 +495,7 @@ impl DefaultRouteController {
             idempotent_repositories: Arc::clone(&self.idempotent_repositories),
             claim_check_repositories: Arc::clone(&self.claim_check_repositories),
             cache_repositories: Arc::clone(&self.cache_repositories),
+            transaction_managers: Arc::clone(&self.transaction_managers),
             intercept: &self.intercept,
             in_flight_total: Arc::clone(&self.in_flight_total),
         }
@@ -519,6 +539,7 @@ impl DefaultRouteController {
             &self.idempotent_repositories,
             &self.claim_check_repositories,
             &self.cache_repositories,
+            Some(self.transaction_managers.as_ref()),
             self.intercept.clone(),
         )
     }

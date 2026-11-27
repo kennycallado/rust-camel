@@ -443,12 +443,10 @@ pub enum BuilderStep {
     /// Both DSL load fan-ins build this variant today (sqltrans-exec step 3):
     /// the declarative and canonical lowering arms emit it after the ONE load
     /// walk (`crate::transacted_walk`) passes the block, so the variant
-    /// carries a walk-checked subtree. No route can EXECUTE the block yet —
-    /// step compilation still fails closed at the
-    /// `StepCompilerRegistry::compile_step` backstop
-    /// (`TransactionError::JoinSessionMissing`) until the executor wiring
-    /// creates a block session — even though boot now registers one
-    /// transaction manager per catalog datasource.
+    /// carries a walk-checked subtree. The executor slice (bd rc-ggo3d)
+    /// compiles it to a running segment on both lowering paths; the
+    /// `JoinSessionMissing` compile backstop is gone, and a joined step
+    /// outside a block still fails closed with that error.
     Transacted {
         /// Datasource name, resolved against the
         /// [`crate::TransactionManagerRegistry`] at load time.

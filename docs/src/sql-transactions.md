@@ -18,11 +18,21 @@ alternatives, the pool cost, and the at-least-once window are recorded in
 
 ## Status
 
-The surface, the model, the load validation and the manager registration
-exist; execution does not. Bundle boot registers one `SqlTransactionManager`
-per catalog datasource, so a `transacted` block passes load through the
-single walk and fails closed at route-add with `JoinSessionMissing` (the
-executor slice is pending).
+The surface, the model, the load validation, the manager registration and the
+execution are live. Bundle boot registers one `SqlTransactionManager` per
+catalog datasource, so a `transacted` block on a catalog datasource passes the
+single load walk, lowers to a running segment at route compile and executes.
+Joined SQL steps borrow the block's lent session instead of checking out a
+pooled connection of their own.
+
+Commit classes follow the 604d ruling. A definitive database rejection of
+`COMMIT` surfaces as the typed `CommitFailed` error carrying the driver
+reason. A connection-level failure with no definitive outcome (FATAL, an
+administrative shutdown, a transport loss) surfaces as `CommitUncertain` and
+detaches the connection: the block never claims a rollback it did not observe.
+`crates/camel-test/tests/sql_transacted_test.rs` pins both paths
+(`pg_p1_deferred_fk_violation_at_commit`,
+`pg_p2_backend_killed_mid_commit_is_uncertain`).
 
 Beyond the slice-1 rejections listed below, the load walk now rejects, each
 typed and naming the offender:
@@ -39,8 +49,9 @@ typed and naming the offender:
 
 ## What exists after slice 1 (`sqltrans-portmodel`)
 
-All of it is dark: it compiles and is tested, and it changes no runtime
-behavior.
+Slice 1 shipped this dark: it compiled and was tested, and it changed no
+runtime behavior. The executor slice (bd `rc-ggo3d`) lowered the route model
+into the compile seam, so everything listed here is live.
 
 - **Port.** `camel-api` exposes the provider-neutral `TransactionManager` and
   `TransactionSession` traits with typed `TransactionState`,
@@ -71,24 +82,46 @@ Blocks are found wherever they are authored: the route body, every
 `transactionMode=Managed` keeps its current endpoint-creation rejection; slice
 3 replaces that rejection with route-level validation.
 
-## Lands in slice 2 (`sqltrans-runtime`)
+## Slice 2 (`sqltrans-runtime`)
 
-- Beginning the transaction lazily at the first joined SQL step and committing
-  on a clean body exit, rolling back on error, cancellation or timeout.
-- Joining every SQL step on the block datasource into one transaction,
-  including sequential splits; `direct:` callees do not inherit the session.
-- Finalization semantics: bounded commit/rollback, uncertain-outcome detach,
-  pool-exhaustion and block-timeout errors, the `Busy` join error.
-- The `camel-sql` `TransactionManager` implementation over sqlx, and the
-  Docker PostgreSQL suite that proves the runtime scenarios.
+- The transaction begins lazily at the first joined SQL step and commits on a
+  clean body exit. An error, a cancellation or an expired block deadline
+  before the commit cutoff rolls the whole block back; past the cutoff the
+  block finalizes through the 604d path and detaches instead of claiming a
+  rollback.
+- Every SQL step on the block datasource joins one transaction, sequential
+  splits included; `direct:` callees do not inherit the session.
+- Finalization is bounded: commit/rollback within the grace window, detach on
+  an uncertain outcome, and the typed pool-exhaustion, block-timeout and
+  `Busy` join errors.
+- `camel-sql` implements `TransactionManager` over sqlx, and the Docker
+  PostgreSQL suite proves the runtime scenarios.
 
 ### Operational note
 
-Lands in slice 2. It will cover admission hygiene, detach semantics, block and
-acquire timeouts, restart-on-upgrade statement-cache clearing, and the
-PgBouncer requirement (session mode with `server_reset_query=DISCARD ALL`).
-It is not written here in advance, because slice 2 owns the behavior it
-describes.
+The block owns this operational surface; the design rationale is in ADR-0101
+§d, §f and §g, and the 604c admission ruling for the hygiene `ROLLBACK`.
+
+- **Admission hygiene.** Every checked-out connection gets one `ROLLBACK`
+  before the block's `BEGIN`, so a recycled connection never starts inside a
+  previous borrower's abandoned transaction. An unacknowledged hygiene
+  statement detaches the connection instead of beginning on it.
+- **Detach on uncertainty.** A connection whose outcome is uncertain never
+  re-enters the pool: finalization detaches it (`DiscardOnDrop`), and dropping
+  a session detaches through the same guard without issuing SQL.
+- **Timeouts.** The block deadline defaults to 30 s from entry
+  (`DEFAULT_BLOCK_TIMEOUT`) with a 5 s finalize grace for `COMMIT` and
+  `ROLLBACK`; the Rust seam `TransactedSegment::with_block_timeout` overrides
+  it per block. Connection acquisition is bounded by the datasource
+  `acquire_timeout` and surfaces the typed `PoolExhausted` error naming the
+  datasource, `max_connections` and the time waited.
+- **Restart on upgrade.** sqlx statement caches are per connection and do not
+  survive a process exit. Restart the process on upgrade; do not hot-patch a
+  running one.
+- **PgBouncer.** Session mode must keep its default
+  `server_reset_query = DISCARD ALL`, so a returned connection carries no
+  prepared statement, transaction state or `SET LOCAL` residue into the next
+  borrower. Transaction-pooling mode is not supported for blocks.
 
 ## Lands in slice 3 (`sqltrans-modes`)
 
@@ -98,14 +131,14 @@ describes.
 - The `txnreject` tests are rewritten to the new contract; URI-secret
   redaction is retained.
 
-## PostgreSQL-only in v1 (lands in slice 2)
+## PostgreSQL-only in v1
 
 Joined steps are probed for their dialect. PostgreSQL is supported; SQLite,
 MySQL and any dialect whose transaction-ending behavior cannot be proven from
 configuration are rejected at load. Standalone MySQL, SQLite and manual
 transaction usage outside blocks is unchanged.
 
-## At-least-once window (lands in slice 2)
+## At-least-once window
 
 Place the block inside the `idempotent_consumer` body. A rollback then fails
 the exchange and key disposition follows

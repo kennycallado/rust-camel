@@ -28,7 +28,8 @@ ruling of 2026-11-15 selected (b) and rejected (a) and (c) for the reasons
 recorded below. The e_opus split ruling of 2026-11-20 divided the family spec
 into three slices so that no gate re-litigates the design: slice 1 ships the
 port and the route model DARK, slice 2 execution and finalization, slice 3
-mode semantics.
+mode semantics. Slice 2's runtime landed dark on 2026-11-22; the executor
+slice (bd `rc-ggo3d`) later lowered the block onto it, so the block executes.
 
 The prior `txnreject` work (`9f5c0bc33`) already removed per-endpoint
 transaction handling: `transactionMode=Managed` is rejected at endpoint
@@ -131,8 +132,8 @@ transaction" without a route-level composition concept — which is surface (b).
   waited — never an unbounded wait.
 - A session admits at most one concurrent join (`try_lock`); a second join
   returns the typed `Busy` error naming the datasource. The block timeout
-  (default 30 s, override lands in slice 2) bounds body execution, with a 5 s
-  finalize grace for commit and rollback.
+  (default 30 s, override live via `TransactedSegment::with_block_timeout`)
+  bounds body execution, with a 5 s finalize grace for commit and rollback.
 - Finalization cost is bounded and the connection is detached
   (`DiscardOnDrop`) when its outcome is uncertain, so a poisoned connection
   never re-enters the pool.
@@ -184,9 +185,10 @@ a session's statements reach the same backend.
 
 Slices are separate changes with separate bd issues; each amends this ADR.
 
-- **S1 — `sqltrans-portmodel` (`rc-qv2iz.5`)**, this change, DARK. Ships the
-  `camel-api` `TransactionManager` / `TransactionSession` port and typed
-  errors, the `camel-core` `TransactionManagerRegistry` with fail-closed
+- **S1 — `sqltrans-portmodel` (`rc-qv2iz.5`)**: the port and the route model
+  shipped DARK here. It shipped the `camel-api` `TransactionManager` /
+  `TransactionSession` port and typed errors, the `camel-core`
+  `TransactionManagerRegistry` with fail-closed
   resolution, `BuilderStep::Transacted`, and the declarative authoring surfaces
   (YAML, JSON, template) with ALL load rejections. Those rejections hold on the
   DECLARATIVE load path, on the canonical lowering path, and at the internal
@@ -199,18 +201,21 @@ Slices are separate changes with separate bd issues; each amends this ADR.
   before the runtime side effect and before the duplicate-route check (bd
   `rc-ltfyp`). The typed `TransactionError` from the scan crosses the internal
   registration port; non-scan registration failures keep their existing
-  `invalid state: …` text. The `JoinSessionMissing` route-add backstop remains
-  in force until `rc-ggo3d` removes it deliberately; its surface stays
-  `RouteError` through the unchanged execution adapter. Bundle boot registers
+  `invalid state: …` text. While S1 was dark, the `JoinSessionMissing`
+  route-add backstop held every block at compile and its surface stayed
+  `RouteError` through the unchanged execution adapter. The executor slice
+  (bd `rc-ggo3d`) removed that backstop deliberately: a block on a catalog
+  datasource now lowers to a running segment at route compile, so runtime
+  behavior CHANGES with that slice — the block executes. Bundle boot registers
   one manager per catalog datasource, so a block on a catalog datasource passes
-  load; `Managed` keeps the current endpoint-creation rejection. Runtime
-  behavior is unchanged.
+  load; `Managed` keeps the current endpoint-creation rejection.
 - **S2 — `sqltrans-runtime` (`rc-qv2iz.6`)**: execution, finalization, join
   semantics, hygiene, detach, timeout, pool-exhaustion surface, camel-sql
   manager implementation over sqlx, and the docker suite. The registry seam
   S2 implements is the canonical lowering arm added in S1: load-time
   resolution is already the choke point, so S2 supplies managers, not a new
-  path.
+  path. The runtime landed dark on 2026-11-22; the executor slice (bd
+  `rc-ggo3d`) is the compile seam that turns it on.
 - **S3 — `sqltrans-modes` (`rc-qv2iz.7`)**: `transactionMode` semantics
   rework. `Managed` becomes join-required (a `Managed` step outside a block is
   a typed load error), `Auto` inside a block joins, and the endpoint-creation

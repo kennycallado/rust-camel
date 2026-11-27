@@ -39,6 +39,7 @@ use camel_api::transaction::{
     TransactionState,
 };
 use sqlx::Any;
+use sqlx::AnyConnection;
 use sqlx::AnyPool;
 use sqlx::pool::PoolConnection;
 use tokio::sync::Mutex as AsyncMutex;
@@ -154,7 +155,7 @@ fn commit_disposition(failure: &TxIoFailure) -> CommitDisposition {
 }
 
 /// Boxed one-statement execution against the guarded connection.
-type ExecFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TxIoFailure>> + Send + 'a>>;
+pub(crate) type ExecFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TxIoFailure>> + Send + 'a>>;
 
 /// Driver-facing statement IO for one checked-out connection.
 ///
@@ -168,6 +169,15 @@ pub(crate) trait TxIo: Send + 'static {
     /// when actually polled, so a future dropped by a deadline race counts as
     /// never issued.
     fn exec(&mut self, sql: &'static str) -> ExecFuture<'_>;
+
+    /// Lend the guarded connection for one joined statement run
+    /// (sqltrans-exec 1.4).
+    ///
+    /// `None` means this backend cannot lend (the detached placeholder, or a
+    /// scripted unit fixture whose unit contract keeps its statements off the
+    /// session's connection); lend's admission reports the typed
+    /// `SessionAborted` family instead of ever panicking.
+    fn lend(&mut self) -> Option<&mut AnyConnection>;
 
     /// Detach synchronously: close/discard the connection, never return it
     /// to the pool, send no SQL (R0/R3 semantics).
@@ -199,6 +209,10 @@ impl TxIo for AnyConnIo {
         })
     }
 
+    fn lend(&mut self) -> Option<&mut AnyConnection> {
+        self.conn.as_deref_mut()
+    }
+
     fn detach(&mut self) {
         // Detach first so the pool never sees this connection again; dropping
         // the detached handle closes it (same convention as the producer's
@@ -222,6 +236,10 @@ struct DetachedIo;
 impl TxIo for DetachedIo {
     fn exec(&mut self, _sql: &'static str) -> ExecFuture<'_> {
         Box::pin(std::future::ready(Err(TxIoFailure::Lost)))
+    }
+
+    fn lend(&mut self) -> Option<&mut AnyConnection> {
+        None
     }
 
     fn detach(&mut self) {}
@@ -275,6 +293,12 @@ impl TxIo for CheckedOutBackend {
             return Box::pin(std::future::ready(Err(TxIoFailure::Lost)));
         };
         io.exec(sql)
+    }
+
+    fn lend(&mut self) -> Option<&mut AnyConnection> {
+        // Delegate to the guarded backend: the checkout guard itself lends
+        // nothing — it owns the backend until the with_io hand-off.
+        self.io.as_mut().and_then(|io| io.lend())
     }
 
     fn detach(&mut self) {
@@ -673,6 +697,18 @@ impl SqlTxSession {
             // another begin/statement is mid-flight — the frozen Busy row.
             return Err(TransactionError::Busy { datasource });
         };
+        self.begin_locked(&mut slot).await
+    }
+
+    /// The begin phase machine judged INSIDE the held admission slot (604c
+    /// §B.1), shared verbatim by `begin_inner` and [`SqlTxSession::lend`] —
+    /// lend hands in its own held guard, so begin never re-locks a held
+    /// slot. Observable behavior identical to the pre-refactor `begin_inner`.
+    async fn begin_locked(
+        &self,
+        slot: &mut tokio::sync::MutexGuard<'_, Box<dyn TxIo>>,
+    ) -> Result<(), TransactionError> {
+        let datasource = self.datasource.to_string();
         match self.phase() {
             TxPhase::Open => return Ok(()),
             TxPhase::Clean => {}
@@ -683,14 +719,14 @@ impl SqlTxSession {
         self.store_phase(TxPhase::BeginPending);
         let begin_start = self.timer.now();
         let deadline = begin_start + self.acquire_deadline;
-        match run_statement(&mut **slot, SQL_BEGIN, deadline, self.timer.as_ref()).await {
+        match run_statement(&mut ***slot, SQL_BEGIN, deadline, self.timer.as_ref()).await {
             StmtOutcome::Ack => {
                 self.store_phase(TxPhase::Open);
                 Ok(())
             }
             StmtOutcome::Deadline => {
                 // §B.4: own timeout → detach, `PoolExhausted`; NO cleanup SQL.
-                self.detach_slot(&mut slot);
+                self.detach_slot(slot);
                 Err(TransactionError::PoolExhausted {
                     datasource,
                     max_connections: self.max_connections,
@@ -700,10 +736,58 @@ impl SqlTxSession {
             StmtOutcome::Failed(_) => {
                 // §B.5: any driver error → detach, `RollbackUncertain`; NO
                 // cleanup SQL (protocol position unknown, nothing durable).
-                self.detach_slot(&mut slot);
+                self.detach_slot(slot);
                 Err(TransactionError::RollbackUncertain { datasource })
             }
         }
+    }
+
+    /// Lends the session's guarded connection to one joined statement run
+    /// (sqltrans-exec 1.4): the producer's half of the block-join handshake.
+    ///
+    /// Admission, in order, all judged while the slot is held: `try_lock`
+    /// contention → typed [`TransactionError::Busy`]; a set `rollback_only`
+    /// flag → `SessionAborted` BEFORE any I/O (the canonical admission
+    /// rejection for further joined SQL after a handled DB error); then the
+    /// begin phase machine [`SqlTxSession::begin_locked`] — `Clean` sends
+    /// BEGIN under the begin deadline (the FIRST joined step), `Open` is the
+    /// no-op second-joined-step common case, every other phase is
+    /// `SessionAborted`. A backend that cannot lend (detached placeholder,
+    /// scripted unit fixture) returns the same typed family, never a panic.
+    ///
+    /// The returned [`LendGuard`] holds the slot for exactly ONE statement
+    /// run: `LendGuard::conn` hands the `&mut AnyConnection` to the caller,
+    /// and the slot releases when the guard drops. The guard is a DROP
+    /// GUARD: it marks `rollback_only` unless
+    /// [`LendGuard::acknowledge`] observed an `Ok` statement run — so a
+    /// returned error AND a lend future dropped mid-statement (a Timeout EIP
+    /// inside the block can drop the statement future, leaving the phase
+    /// `Open` with an unknown outcome) both mark the flag before the slot
+    /// releases. Fail-closed by construction: the segment's finalization then
+    /// rolls the block back per the canonical rollback-only rule.
+    pub(crate) async fn lend(&self) -> Result<LendGuard<'_>, TransactionError> {
+        let datasource = self.datasource.to_string();
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return Err(TransactionError::Busy { datasource });
+        };
+        // Canonical admission rejection: no further joined SQL after a
+        // handled DB error, before any I/O (not even the lazy BEGIN).
+        if self.is_rollback_only() {
+            return Err(TransactionError::SessionAborted { datasource });
+        }
+        // Lazy BEGIN under the held slot: `Clean` begins, `Open` proceeds on
+        // the open transaction, every other phase aborts (§B arms).
+        self.begin_locked(&mut slot).await?;
+        // Scripted/detached backends lend no connection: typed abort, no
+        // panic (sqltrans-exec 1.4 (e)).
+        if slot.lend().is_none() {
+            return Err(TransactionError::SessionAborted { datasource });
+        }
+        Ok(LendGuard {
+            session: self,
+            slot,
+            acknowledged: false,
+        })
     }
 
     /// `commit()` per 604d + R7.
@@ -885,6 +969,49 @@ fn release_to_pool(slot: &mut tokio::sync::MutexGuard<'_, Box<dyn TxIo>>) {
     io.release();
 }
 
+/// Held admission slot for one joined statement run (sqltrans-exec 1.4).
+///
+/// Owns the session's admission slot for exactly one statement run: `conn`
+/// hands the guarded `&mut AnyConnection` to the caller's statement run and
+/// the slot releases when the guard drops. The guard IS the lend drop guard:
+/// dropping it — after a returned statement error, or because the lend
+/// future itself was dropped mid-statement (a Timeout EIP inside the block
+/// can drop the statement future, leaving the phase `Open` with an unknown
+/// outcome) — marks the session `rollback_only` unless `acknowledge` already
+/// observed an `Ok` run. Fail-closed: the slot releases and the canonical
+/// rollback-only-before-pipeline rule holds before anything else joins.
+pub(crate) struct LendGuard<'s> {
+    session: &'s SqlTxSession,
+    slot: tokio::sync::MutexGuard<'s, Box<dyn TxIo>>,
+    acknowledged: bool,
+}
+
+impl LendGuard<'_> {
+    /// The guarded connection for the caller's ONE statement run.
+    ///
+    /// Infallible: admission verified `TxIo::lend` before the guard was
+    /// handed out, and the slot cannot be stolen while this guard holds it.
+    pub(crate) fn conn(&mut self) -> &mut AnyConnection {
+        self.slot
+            .lend()
+            .expect("admission verified the backend lends its connection") // allow-unwrap
+    }
+
+    /// Records the statement run's outcome: only `true` (an acknowledged
+    /// `Ok`) disarms the rollback-only marking in [`Drop::drop`].
+    pub(crate) fn acknowledge(&mut self, statement_ok: bool) {
+        self.acknowledged = statement_ok;
+    }
+}
+
+impl Drop for LendGuard<'_> {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            self.session.set_rollback_only();
+        }
+    }
+}
+
 /// Admission hygiene: ONE `ROLLBACK` on the freshly checked-out connection,
 /// raced against the same absolute instants as the checkout.
 ///
@@ -1010,6 +1137,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+    use camel_component_api::CamelError;
     use futures::task::noop_waker;
 
     const ACQUIRE: Duration = Duration::from_millis(50);
@@ -1083,6 +1211,13 @@ mod tests {
                     Scripted::Fail(failure) => Err(failure),
                 }
             })
+        }
+
+        /// Unit contract (sqltrans-exec 1.4): the scripted backend lends no
+        /// connection — lend's admission must report the typed abort family
+        /// instead of ever touching a real one.
+        fn lend(&mut self) -> Option<&mut AnyConnection> {
+            None
         }
 
         fn detach(&mut self) {
@@ -2334,5 +2469,211 @@ mod tests {
         );
         assert!(is_detached(&shared), "R0 detaches synchronously");
         assert!(!is_released(&shared), "R0 never returns the connection");
+    }
+
+    /// Scripted backend that DOES lend: one real in-memory sqlite pooled
+    /// connection stands in for the session's, so lend's `conn()` path is
+    /// drivable at unit tier. `exec` keeps the FakeIo scripting (record on
+    /// first poll); statements run through [`TxIo::lend`] hit the real
+    /// sqlite connection.
+    struct LendingFakeIo {
+        conn: Option<PoolConnection<Any>>,
+        shared: Arc<SyncMutex<FakeShared>>,
+    }
+
+    impl LendingFakeIo {
+        /// Wraps an already-acquired pooled connection (the caller awaits
+        /// the pool inside its own async test).
+        fn over(conn: PoolConnection<Any>, shared: Arc<SyncMutex<FakeShared>>) -> Box<dyn TxIo> {
+            Box::new(LendingFakeIo {
+                conn: Some(conn),
+                shared,
+            })
+        }
+    }
+
+    impl TxIo for LendingFakeIo {
+        fn exec(&mut self, sql: &'static str) -> ExecFuture<'_> {
+            Box::pin(async move {
+                self.shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .issued
+                    .push(sql);
+                let scripted = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .responses
+                    .get(&sql)
+                    .cloned()
+                    .unwrap_or(Scripted::Ack);
+                match scripted {
+                    Scripted::Ack => Ok(()),
+                    Scripted::Pending => std::future::pending().await,
+                    Scripted::Fail(failure) => Err(failure),
+                }
+            })
+        }
+
+        fn lend(&mut self) -> Option<&mut AnyConnection> {
+            self.conn.as_deref_mut()
+        }
+
+        fn detach(&mut self) {
+            self.conn = None;
+            self.shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .detached = true;
+        }
+
+        fn release(self: Box<Self>) {
+            self.shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .released = true;
+        }
+    }
+
+    /// sqltrans-exec 1.4: a backend whose `lend` returns `None` (the
+    /// scripted fixture contract) makes lend fail with the typed
+    /// `SessionAborted` family — never a panic — and the session stays
+    /// Open (BEGIN was already acknowledged; no cleanup SQL is sent).
+    #[tokio::test]
+    async fn lend_on_unlent_backend_fails_typed() {
+        let (io, shared) = FakeIo::channel();
+        let session = test_session(io, Arc::new(TokioTimer));
+        session.begin().await.expect("BEGIN must acknowledge");
+        assert_eq!(session.state(), TransactionState::Active);
+
+        let Err(error) = session.lend().await else {
+            panic!("a backend that lends no connection must fail the lend");
+        };
+        assert!(
+            matches!(error, TransactionError::SessionAborted { .. }),
+            "a backend that lends no connection aborts the lend: {error}"
+        );
+        assert_eq!(
+            session.state(),
+            TransactionState::Active,
+            "the lend failure must not move the acknowledged phase"
+        );
+        assert_eq!(
+            issued_of(&shared),
+            vec![SQL_BEGIN],
+            "the failed lend sends no cleanup SQL"
+        );
+    }
+
+    /// sqltrans-exec 1.4 (g): a statement that fails on the lent connection
+    /// marks the session rollback_only when the error returns (the drop
+    /// guard marks unless the run returned Ok), and the NEXT joined lend is
+    /// rejected with `SessionAborted` BEFORE any I/O — the canonical
+    /// admission rejection for further joined SQL after a handled DB error.
+    /// The port `begin()` stays `Ok` on the open phase per its unchanged
+    /// contract ("Ok(()) if already Open"); the typed rejection is lend's
+    /// admission, not the port begin.
+    #[tokio::test]
+    async fn lend_marks_rollback_only_on_statement_db_error() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new() // allow-test-wait: in-memory sqlite connect, no network
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite pool");
+        let conn = pool.acquire().await.expect("pooled sqlite connection"); // allow-test-wait: pool max 1, single holder
+        let shared = Arc::new(SyncMutex::new(FakeShared::default()));
+        let io = LendingFakeIo::over(conn, Arc::clone(&shared));
+        let session = test_session(io, Arc::new(TokioTimer));
+        session.begin().await.expect("BEGIN must acknowledge");
+
+        // One lend whose single statement fails with a database error: the
+        // missing table makes sqlite answer an affirmative error.
+        {
+            let mut guard = session.lend().await.expect("open session lends");
+            let executed = sqlx::query("SELECT * FROM sqltrans_lend_missing_table")
+                .fetch_all(guard.conn())
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    CamelError::ProcessorError(format!("scripted statement db error: {error}"))
+                });
+            assert!(executed.is_err(), "the scripted statement must fail");
+            guard.acknowledge(executed.is_ok());
+        }
+        // The guard dropped: the unacknowledged run marked rollback_only.
+        assert!(
+            session.is_rollback_only(),
+            "a failed statement run marks the session rollback_only"
+        );
+
+        // The next joined lend is rejected before any I/O.
+        let Err(error) = session.lend().await else {
+            panic!("a rollback-only session must reject the joined lend");
+        };
+        assert_eq!(
+            error,
+            TransactionError::SessionAborted {
+                datasource: "pg".to_owned()
+            },
+            "the canonical admission rejection after a handled DB error"
+        );
+        assert_eq!(
+            issued_of(&shared),
+            vec![SQL_BEGIN],
+            "the rejected lend sends no SQL"
+        );
+
+        // Port contract unchanged: begin on the still-Open phase is the
+        // idempotent Ok (604c §B.1); the typed rejection lives in lend.
+        assert_eq!(session.begin().await, Ok(()));
+    }
+
+    /// sqltrans-exec 1.4: a lend racing a held admission slot is rejected
+    /// with the typed `Busy` immediately (no await on the slot, no SQL).
+    #[tokio::test]
+    async fn lend_busy_when_slot_held() {
+        let (io, shared) = FakeIo::channel();
+        let session = test_session(io, Arc::new(TokioTimer));
+
+        let held = session
+            .slot
+            .try_lock()
+            .expect("the slot must be free before the fixture holds it");
+        // A lend racing a held admission slot is rejected immediately (no
+        // await on the slot, no SQL).
+        let Err(error) = session.lend().await else {
+            panic!("a held slot must reject the lend");
+        };
+        assert_eq!(
+            error,
+            TransactionError::Busy {
+                datasource: "pg".to_owned()
+            },
+            "the raced lend is rejected on the held slot before any phase read"
+        );
+        assert!(
+            issued_of(&shared).is_empty(),
+            "a busy-rejected lend sends no SQL"
+        );
+        drop(held);
+
+        // The slot freed: the lend gets PAST the Busy admission (its failure
+        // is now the unlent-backend abort of the scripted fixture, not the
+        // Busy row), and the freed-slot lend sent exactly its lazy BEGIN
+        // before discovering the backend lends no connection.
+        let Err(error) = session.lend().await else {
+            panic!("the scripted fixture lends no connection; lend must abort");
+        };
+        assert!(
+            matches!(error, TransactionError::SessionAborted { .. }),
+            "past the freed slot, the failure is the unlent-backend abort: {error}"
+        );
+        assert_eq!(
+            issued_of(&shared),
+            vec![SQL_BEGIN],
+            "the busy-rejected lend sent no SQL; the freed-slot lend sent only BEGIN"
+        );
     }
 }

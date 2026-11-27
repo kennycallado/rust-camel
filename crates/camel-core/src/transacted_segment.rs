@@ -51,11 +51,14 @@
 //!   finalization uncertainty is carried in the outcome, not substituted for
 //!   it". The `(None, Err(u))` row reports `u` itself (there is no primary to
 //!   protect).
-//! - **Scope id.** One id is allocated per block execution (shared counter
-//!   across clones) and exposed through the installed [`BlockSession`]; the
-//!   executor may force a loader-baked id via
-//!   [`TransactedSegment::run_with_scope`] when the `JOIN_SCOPE` baking
-//!   decorator lands (step 8/9 wiring).
+//! - **Scope id.** The id is allocated at COMPILE time — one per compiled
+//!   block by `next_join_scope()` — and baked via `with_baked_scope`, so
+//!   every execution (and every clone) of that block installs the SAME id
+//!   through the [`BlockSession`], which is what the joined-sql steps compare
+//!   against. `scope_seq` and [`TransactedSegment::run_with_scope`] remain
+//!   the unbaked fallback seams for hand-built segments (fixtures) that never
+//!   go through the compiler; their id space is disjoint from the compiled
+//!   one (see [`TransactedSegment::run`]).
 //!
 //! [`BLOCK_SESSION`]: camel_api::transaction::join::BLOCK_SESSION
 
@@ -87,6 +90,30 @@ use crate::lifecycle::adapters::route_compiler::DISPATCH_CANCEL;
 /// timeout": default 30 s, per-block override).
 pub const DEFAULT_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// First id of the per-segment fallback id space (see [`TransactedSegment::run`]).
+///
+/// Compiled ids come from the process-global [`next_join_scope`] counter
+/// starting at 0; the fallback space starts at `1 << 63` so the two can never
+/// meet in practice (that would need 2^63 allocations on either side). A
+/// hand-built segment therefore never shares a scope id with a compiled
+/// block — notably not id 0.
+const FALLBACK_SCOPE_BASE: u64 = 1 << 63;
+
+/// Allocate the next compile-time [`JoinScope`] from the process-global
+/// counter (sqltrans-exec 1.2).
+///
+/// The `Transacted` compiler arm calls this ONCE per compiled block and
+/// bakes the result via [`TransactedSegment::with_baked_scope`]: the id is
+/// then stable across every execution of that block (and shared by its
+/// clones), which is the contract the joined-sql steps compare against.
+/// Blocks compiled without baking keep the per-run `scope_seq` fallback,
+/// whose id space is disjoint from this counter's.
+#[must_use]
+pub(crate) fn next_join_scope() -> JoinScope {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    JoinScope::new(SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Outcome-aware structural segment for a `transacted { datasource }` block.
 ///
 /// Operates at the [`PipelineOutcome`] layer so a clean `Stopped` from the
@@ -105,8 +132,17 @@ pub struct TransactedSegment {
     /// The block body pipeline.
     pub body: OutcomeSegment,
     /// Per-execution scope allocation, shared across clones so two runs of
-    /// the same compiled block never observe the same scope id.
+    /// the same compiled block never observe the same scope id. Starts at
+    /// [`FALLBACK_SCOPE_BASE`], which keeps the fallback space disjoint from
+    /// the compiled one. Consulted only when no scope was baked (see
+    /// [`Self::with_baked_scope`]).
     scope_seq: Arc<AtomicU64>,
+    /// Scope id baked at COMPILE time (sqltrans-exec 1.2): the compiler
+    /// allocates ONE [`JoinScope`] per compiled block, so every execution —
+    /// and every clone — of that block installs the same id, which is what
+    /// the joined-sql steps compare against. `None` keeps the per-run
+    /// `scope_seq` fallback.
+    baked_scope: Option<JoinScope>,
 }
 
 impl TransactedSegment {
@@ -122,7 +158,8 @@ impl TransactedSegment {
             block_timeout: DEFAULT_BLOCK_TIMEOUT,
             manager,
             body,
-            scope_seq: Arc::new(AtomicU64::new(0)),
+            scope_seq: Arc::new(AtomicU64::new(FALLBACK_SCOPE_BASE)),
+            baked_scope: None,
         }
     }
 
@@ -134,17 +171,40 @@ impl TransactedSegment {
         self
     }
 
-    /// Run the block with a runtime-allocated scope id.
+    /// Bake the compile-time scope id into this segment (sqltrans-exec 1.2).
+    ///
+    /// The compiler allocates ONE [`JoinScope`] per compiled block from the
+    /// process-global counter and bakes it here: every run — and every clone
+    /// — of the block then installs the SAME id, which is what the joined
+    /// steps compare against. [`Self::run`] stops consulting `scope_seq`
+    /// when a scope is baked.
+    #[must_use]
+    pub(crate) fn with_baked_scope(mut self, scope: JoinScope) -> Self {
+        self.baked_scope = Some(scope);
+        self
+    }
+
+    /// Run the block with the baked compile-time scope id, or a fallback id.
+    ///
+    /// A baked scope (`Self::with_baked_scope`) wins: it is the id the
+    /// compiler allocated for this block and the one joined steps compare
+    /// against. Without a bake (hand-built segments, fixtures) the shared
+    /// `scope_seq` counter allocates from a disjoint high base (`1 << 63`)
+    /// upward — the compiled space starts at 0 — so a hand-built segment and
+    /// a compiled block can never carry the same scope id.
     pub async fn run(&mut self, exchange: Exchange) -> PipelineOutcome {
-        let scope = JoinScope::new(self.scope_seq.fetch_add(1, Ordering::Relaxed));
+        let scope = self
+            .baked_scope
+            .unwrap_or_else(|| JoinScope::new(self.scope_seq.fetch_add(1, Ordering::Relaxed)));
         self.run_in(exchange, scope).await
     }
 
     /// Run the block with a caller-chosen scope id.
     ///
-    /// The seam the executor (step 9) uses once joined sql steps carry a
-    /// loader-baked scope: the installed [`BlockSession`] must carry the SAME
-    /// id the joined steps compare against.
+    /// Explicit override seam: the installed [`BlockSession`] carries exactly
+    /// the id passed here, so a joined step comparing that id matches. The
+    /// production route is the compiler bake (`Self::with_baked_scope`); this
+    /// remains for callers that must force a known id.
     pub async fn run_with_scope(
         &mut self,
         exchange: Exchange,
@@ -1171,6 +1231,10 @@ mod tests {
                 .expect("the body recorded the installed binding")
         };
         assert_eq!(datasource, DS);
+        assert!(
+            first_scope >= FALLBACK_SCOPE_BASE,
+            "the unbaked fallback allocates from the disjoint high base, got {first_scope}"
+        );
 
         let outcome = seg.run(Exchange::new(Message::new("m"))).await;
         assert_completed_text(outcome, "observed");
@@ -1185,6 +1249,54 @@ mod tests {
             first_scope + 1,
             "every block execution allocates a fresh scope id"
         );
+    }
+
+    /// Baked scope (sqltrans-exec 1.2): a compile-time-baked scope id
+    /// survives cloning — the original and every clone install the SAME id
+    /// on each run, which is the joined-sql comparison contract. The
+    /// per-run `scope_seq` fallback would hand out fresh ids per execution
+    /// instead.
+    #[tokio::test]
+    async fn baked_scope_stable_across_segment_clones() {
+        let session = FakeSession::new(TransactionState::Fresh, committed(), rolled_back());
+        let seen_a = Arc::new(Mutex::new(None));
+        let mut original = segment(
+            session_manager(session.clone()),
+            BodyScript::Observe {
+                expected_session: session.clone(),
+                seen: Arc::clone(&seen_a),
+            },
+            Duration::from_secs(1),
+        )
+        .with_baked_scope(JoinScope::new(7));
+
+        // The clone keeps the baked scope but observes into its own sink so
+        // both runs are independently attributable.
+        let seen_b = Arc::new(Mutex::new(None));
+        let mut clone = {
+            let mut c = original.clone();
+            c.body = OutcomeSegment::new(Box::new(BodyScript::Observe {
+                expected_session: session,
+                seen: Arc::clone(&seen_b),
+            }));
+            c
+        };
+
+        let outcome = original.run(Exchange::new(Message::new("m"))).await;
+        assert_completed_text(outcome, "observed");
+        let outcome = clone.run(Exchange::new(Message::new("m"))).await;
+        assert_completed_text(outcome, "observed");
+
+        for (name, seen) in [("original", &seen_a), ("clone", &seen_b)] {
+            let guard = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (datasource, scope) = guard
+                .clone()
+                .expect("the body recorded the installed binding");
+            assert_eq!(datasource, DS);
+            assert_eq!(scope, 7, "{name} must install the baked scope id 7");
+        }
     }
 
     /// Admission: open-hook errors map onto the exchange failure unchanged
