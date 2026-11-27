@@ -209,8 +209,15 @@ enum Commands {
     LintGateParity,
     /// Enforce ADR-0090: the pre-1.0 policy is delete, not hide — no
     /// `#[deprecated]` attributes (including `#[cfg_attr(.., deprecated)]`
-    /// forms) anywhere in workspace Rust sources. Exits non-zero on
-    /// violations.
+    /// forms) anywhere in workspace Rust sources. An `#[allow(deprecated)]`
+    /// or `#[expect(deprecated)]` suppression (including `cfg_attr` forms)
+    /// is a violation unless a line comment `// allow-deprecated: <reason>`
+    /// with a non-empty reason sits on the attribute's first source line or
+    /// on the comment-only line directly above it. One marker line belongs
+    /// to one suppression. A suppression takes the marker on its own line
+    /// first. The marked count must equal the value in
+    /// `scripts/xtask/ratchet-allow-deprecated.max` (a missing or malformed
+    /// ratchet file is an error). Exits non-zero on violations.
     LintNoDeprecated,
     /// Scan component crate source for `UriOption::new` calls outside
     /// `#[cfg(test)]` modules. Enforces the single-source-of-truth
@@ -874,7 +881,7 @@ fn main() {
                 }
                 Ok(violations) => {
                     println!(
-                        "DEPRECATED-ATTRIBUTE VIOLATIONS ({} found):",
+                        "lint-no-deprecated VIOLATIONS ({} found):",
                         violations.len()
                     );
                     for v in &violations {

@@ -1,0 +1,37 @@
+# Exact-count ratchet for `cargo xtask lint-no-deprecated` (bd rc-efo1d,
+# mission 625). Same file shape as ratchet-test-sleep.max. Different rule:
+# the marked count must EQUAL the integer below.
+#
+# ADR-0090 policy: delete, do not hide. An `#[allow(deprecated)]` or
+# `#[expect(deprecated)]` suppression (including `cfg_attr` forms) is a
+# violation unless a line comment `// allow-deprecated: <reason>` with a
+# non-empty reason sits on the attribute's first source line or on the
+# comment-only line directly above it. One marker line belongs to one
+# suppression. A suppression takes the marker on its own line first.
+# Marked suppressions are counted here. Unmarked ones fail with file and
+# line.
+#
+# The integer below is the only data line of this file. It is the number of
+# marked suppressions under crates/ and bridges/. The lint fails when the
+# count is ABOVE it: do not raise this value to admit a new suppression
+# without an approved bd issue that records why the deprecated call cannot
+# be removed. The lint also fails when the count is BELOW it (stale
+# ratchet): a removed suppression must not leave slack for a silent new
+# one. A second data line is an error.
+#
+# To lower it: delete a suppression and its marker, edit the number down
+# to the new count, drop the entry below, then run
+# `cargo xtask lint-no-deprecated` to confirm.
+#
+# Marked inventory at seed (2026-11-27). Documentation only: the lint
+# counts markers and does not read this list, so a moved site passes.
+# - crates/camel-processor/src/lib.rs: pub use of error_handler items
+#   (seeded suppression, audit in bd rc-rgajy)
+# - crates/camel-test/src/harness.rs: tst006_error_handler_invoked_on_failure
+#   (seeded suppression, audit in bd rc-rgajy)
+# - crates/camel-test/src/harness.rs: tst007_dead_letter_channel_receives_failed_exchange
+#   (seeded suppression, audit in bd rc-rgajy)
+# - crates/components/camel-component-mcp/tests/server_resource_dispatch_test.rs:
+#   resources_subscribe_declines calls the deprecated rmcp subscribe method
+#   on purpose to prove the decline
+4

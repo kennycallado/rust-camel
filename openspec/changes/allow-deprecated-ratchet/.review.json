@@ -1,0 +1,104 @@
+{
+  "change": "allow-deprecated-ratchet",
+  "date": "2026-11-27",
+  "verdict": "APPROVE",
+  "impl_head": "a42e433f8",
+  "impl_hash": "sha256:3a7e7c8340360a0beed29d210befe7669604831c76a83a676200c5e7df675c0a",
+  "impl_hash_note": "sha256 of `git diff 38b71893d...a42e433f8 -- . ':(exclude)openspec'` (the six code and ratchet files). Commits after a42e433f8 change openspec files only.",
+  "reviewers": {
+    "task_reviews": "reviewers/r_glm",
+    "holistic": "reviewers/r_gpt"
+  },
+  "substitutions": "None. The mission order names experts/e_glm for the two blessings. It requires a holistic reviewer from another family when one is reachable. reviewers/r_gpt (openai family) was reachable and served all eight holistic rounds.",
+  "task_reviews": {
+    "1.1": "APPROVE",
+    "1.2": "APPROVE. One deviation accepted: #[cfg(test)] on lint_no_deprecated_src, because the walk moved to scan_src and dead_code failed under -D warnings.",
+    "1.3": "APPROVE",
+    "2.1": "APPROVE",
+    "3.1": "APPROVE",
+    "3.2": "APPROVE-WITH-FINDINGS. One MINOR: nested block comments in the shared scanner. Filed as bd rc-1vwdr and documented on line_comment_start.",
+    "3.3": "APPROVE",
+    "3.4": "APPROVE",
+    "3.5": "APPROVE",
+    "3.6": "APPROVE",
+    "3.7": "APPROVE",
+    "3.8": "APPROVE. Two plan deviations accepted: check_verbatim in an inherent impl block, and a closure that consumes the rest of the stream after syn::Attribute::parse_outer."
+  },
+  "holistic": {
+    "reviewer": "reviewers/r_gpt",
+    "final_verdict": "APPROVE",
+    "rounds": [
+      {
+        "round": 1,
+        "head": "197f1b732",
+        "verdict": "REJECT",
+        "findings": "4 IMPORTANT blocking and 1 MINOR: data after the first integer in the ratchet file; marker text inside a string literal or a block comment; two suppressions on one line with two markers; declaration and suppression checks tied with else-if; doc wording.",
+        "closed_by": "task 3.2"
+      },
+      {
+        "round": 2,
+        "head": "10d791a6f",
+        "verdict": "REJECT",
+        "findings": "2 IMPORTANT and 1 MINOR: nested block comment and an overlapping comment candidate; cfg_attr with a boolean literal condition (also a gap of the original declaration check); doc wording.",
+        "closed_by": "task 3.3 for the cfg_attr gap and the overlapping candidate. Nested block comments: bd rc-1vwdr and a doc caveat. The reviewer accepted the caveat in round 3."
+      },
+      {
+        "round": 3,
+        "head": "3cc11356d",
+        "verdict": "REJECT",
+        "findings": "3 SOUNDNESS: raw identifiers; a cfg_attr nested in a cfg_attr payload; an attribute that a macro body spells.",
+        "closed_by": "task 3.4 for the first two. Macro bodies: exclusion stated in the delta spec, guarded by a test, tracked as bd rc-12g39. The reviewer accepted the exclusion in round 4."
+      },
+      {
+        "round": 4,
+        "head": "6e8261438",
+        "verdict": "REJECT",
+        "findings": "1 SOUNDNESS and 1 SPEC: a comma inside angle brackets in a cfg_attr payload; a non-ASCII lifetime name in the shared scanner.",
+        "closed_by": "task 3.5. Shared-scanner defect: bd rc-t8scv. The reviewer accepted it as a limitation in round 5."
+      },
+      {
+        "round": 5,
+        "head": "e697401a8",
+        "verdict": "REJECT",
+        "findings": "1 SOUNDNESS: a comparison inside a cfg_attr payload item.",
+        "closed_by": "task 3.6. syn parses the payload. A payload that does not parse is a violation."
+      },
+      {
+        "round": 6,
+        "head": "896bc1fb3",
+        "verdict": "REJECT",
+        "findings": "1 SPEC: a valid marker after a byte-order mark or after a shebang was rejected (a false violation).",
+        "closed_by": "task 3.7"
+      },
+      {
+        "round": 7,
+        "head": "6afa4b97a",
+        "verdict": "REJECT",
+        "findings": "1 SOUNDNESS: an attribute in front of an Item::Verbatim node.",
+        "closed_by": "task 3.8"
+      },
+      {
+        "round": 8,
+        "head": "a42e433f8",
+        "verdict": "APPROVE",
+        "findings": "No blocking finding. One non-blocking observation: the recipe in tasks.md task 3.8 showed parse_outer.parse2 without the consumption of the rest of the stream. Corrected in tasks.md.",
+        "session": "ses_de19f9b2effeTkkxMLc63tRXGq"
+      }
+    ]
+  },
+  "accepted_limitations": [
+    "An attribute that a macro body spells is out of scope (delta spec exclusion, test macro_body_attribute_is_out_of_scope, bd rc-12g39).",
+    "The shared scanner does not track nested block comments (bd rc-1vwdr) and misreads a non-ASCII lifetime name (bd rc-t8scv). Both cases make a suppression COUNT as marked, so the exact ratchet still fails on any new suppression.",
+    "The walk covers crates/ and bridges/ only (bd rc-2y2fz).",
+    "clippy::deprecated is not a suppression for this rule (design: the bare path deprecated).",
+    "An attribute that a proc-macro generates is not in the source."
+  ],
+  "evidence": {
+    "conductor_probes": "/home/shared/tmp/allow-deprecated-ratchet/evidence/verification-probes-final.txt (runs of the real xtask binary on throwaway roots)",
+    "task_1_2_real_sites": "/home/shared/tmp/allow-deprecated-ratchet/evidence/task-1.2-real-sites.txt (the real lint failed on the four unmarked sites before the markers)",
+    "probes_p1_to_p4": "/home/shared/tmp/allow-deprecated-ratchet/evidence/probe-p1-unmasked-fifth.txt, probe-p2-five-marked.txt, probe-p3-three-marked.txt, probe-p4-four-marked.txt",
+    "tests_in_lint_module": 44,
+    "hard_rules": "All pass per the holistic reviewer: the same four #[allow(deprecated)] attributes under crates/ and bridges/, four added comment lines only, the ratchet file holds one data line 4, the seven mandated test names exist."
+  },
+  "note": "The delta spec and the design were amended seven times after the plan blessing, once per review round, without a new blessing (D5). The amendments are recorded in .bless.json under post-bless-amendment."
+}

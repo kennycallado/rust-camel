@@ -1,0 +1,130 @@
+{
+  "change": "allow-deprecated-ratchet",
+  "date": "2026-11-27",
+  "history": [
+    {
+      "kind": "spec",
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:2e1b689ce058f2bdf8b3423d1377675f6e9de3d322e1fb0954329109f954459d",
+      "expert": "experts/e_glm",
+      "session": "ses_de23f9dabffezXLB1UJxA6edYh",
+      "substitution": "The mission order names experts/e_glm for both blessing gates (e_gpt is provider-dead since 2026-11-25, e_opus is rate-limited). This replaces experts/e_gpt through the expert-override channel.",
+      "mechanism": "accepted: inline marker plus exact-count ratchet. No path allowlist was proposed.",
+      "fixes": [
+        {
+          "n": 1,
+          "class": "BEHAVIORAL",
+          "finding": "A global remedy line also prints for a declared #[deprecated]. The header DEPRECATED-ATTRIBUTE VIOLATIONS is wrong for a suppression. The module doc says allow(deprecated) never matches.",
+          "disposition": "applied. design decision 7: the remedy rides in each suppression snippet, no global remedy line, header renamed, module doc rewritten."
+        },
+        {
+          "n": 2,
+          "class": "WORDING",
+          "finding": "design said the existing tests do not change, but two old pass tests assert the defect.",
+          "disposition": "applied. design decision 5 states that tests 2 and 4 replace the two old pass tests."
+        },
+        {
+          "n": 3,
+          "class": "BEHAVIORAL",
+          "finding": "The #[expect(deprecated)] exclusion rationale was wrong. A live expect silences a deprecated call without a warning.",
+          "disposition": "applied as a SCOPE ADDITION: expect(deprecated) is a suppression under the same rule. Zero sites exist today, so the ratchet stays at 4. Test expect_deprecated_is_flagged."
+        },
+        {
+          "n": 4,
+          "class": "WORDING",
+          "finding": "bd rc-efo1d says a moved site fails. The mechanism pins the count, not the location.",
+          "disposition": "applied. Acceptance criterion added. Deviation recorded in a bd comment on rc-efo1d and in the park."
+        },
+        {
+          "n": 5,
+          "class": "BEHAVIORAL",
+          "finding": "One marker belongs to one suppression fails when two suppressions share one marker line.",
+          "disposition": "applied. design decision 2 tracks used marker lines in a BTreeSet. Scenario and test marker_marks_one_suppression."
+        },
+        {
+          "n": 6,
+          "class": "WORDING",
+          "finding": "The ratchet messages had no template, so a test cannot assert both numbers.",
+          "disposition": "applied. design decision 4 fixes both templates."
+        },
+        {
+          "n": 7,
+          "class": "WORDING",
+          "finding": "A marker SHALL NOT suppress a declaration had no scenario.",
+          "disposition": "applied. Scenario added and folded into test 7."
+        },
+        {
+          "n": 8,
+          "class": "WORDING",
+          "finding": "The walk covers crates/ and bridges/ only. A suppression under scripts/, examples/, benchmarks/, or fuzz/ passes.",
+          "disposition": "applied. Excluded bullet added. Follow-up bd rc-2y2fz."
+        }
+      ],
+      "post_fix_hash": "sha256:de4899597659123e22a53a2072ab77df4a12f93c71f51da26e083759b43eb221",
+      "process_note": "D5 in force: one spec dispatch, no re-bless round. Behavioral findings 1, 3 and 5 became design decisions and STAGE-2 tasks."
+    },
+    {
+      "kind": "plan",
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:ff37fe0c47694e432f1162f6fa2cf1cfda0d8181150d1adb5064b66b5ceff8e3",
+      "expert": "experts/e_glm",
+      "session": "ses_de223d4f5ffe3IWgRIbpNUiGT6",
+      "substitution": "Same as the spec round: experts/e_glm replaces experts/e_gpt, as the mission order names.",
+      "plan_review": "reviewers/r_glm returned APPROVE-WITH-FINDINGS with two minor worker traps (P1 blank line, read_ratchet_max path argument). Both were fixed before this bless.",
+      "fixes": [
+        {
+          "n": 1,
+          "class": "WORDING",
+          "finding": "git diff --numstat main is wrong when main moves past the merge base.",
+          "disposition": "applied. Task 2.1 uses the merge base and lists the three expected numstat lines."
+        },
+        {
+          "n": 2,
+          "class": "WORDING",
+          "finding": "No command wrote the probe sources.",
+          "disposition": "applied. The Probes block has a gen_marked shell function and the exact commands for P1 to P4."
+        },
+        {
+          "n": 3,
+          "class": "WORDING",
+          "finding": "Four gaps in the Environment section: clean-tree precondition, the red lint state between tasks 1.2 and 2.1, commit message rule, doc comments on new functions.",
+          "disposition": "applied. Four bullets added to the Environment section."
+        },
+        {
+          "n": 4,
+          "class": "WORDING",
+          "finding": "Paragraph 3 of the new module doc said an attribute counts only when its path is deprecated, which is false after task 1.2.",
+          "disposition": "applied. The paragraph now says a declaration counts. The clap doc says the value in the ratchet file."
+        },
+        {
+          "n": 5,
+          "class": "WORDING",
+          "finding": "The ratchet header told the reader to run the lint before the edit. The above message did not name the raise option.",
+          "disposition": "applied. Header order fixed. The above message ends with the raise option under an approved bd issue. Asserted substrings are unchanged."
+        }
+      ],
+      "post_fix_hash": "sha256:04c5d240d599a6ebdb0f885af8fff8e277dac9cf8a9077a2e8239f6c0ec85b7a",
+      "process_note": "The expert wrote that all five findings change wording only and that no re-bless is necessary. Expert dispatches used: 2 of 3."
+    },
+    {
+      "kind": "post-bless-amendment",
+      "date": "2026-11-27",
+      "reason": "Holistic review loop (reviewers/r_gpt): REJECT in rounds 1 to 7, APPROVE in round 8. D5 was in force: each behavioural finding became a task (3.2 to 3.8) and amended the delta spec and the design. No re-bless round was spent.",
+      "expert_dispatches_used": "2 of 3 (one spec, one plan). The third dispatch was not used.",
+      "tasks_added": [
+        "3.2",
+        "3.3",
+        "3.4",
+        "3.5",
+        "3.6",
+        "3.7",
+        "3.8"
+      ],
+      "final_artifacts_hash": "sha256:bc30dc323c69919a589abebb2372be165ca55e7aa9ae8e2c8397898ece7bbe74",
+      "final_code_commit": "a42e433f8",
+      "note": "The artifacts at final_artifacts_hash were not blessed by an expert. They carry the amendments of the review loop. The master decides whether that is acceptable for the merge."
+    }
+  ]
+}

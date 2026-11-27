@@ -275,6 +275,7 @@ async fn prompts_list_declines() {
 }
 
 #[tokio::test]
+// allow-deprecated: calls the deprecated rmcp subscribe method on purpose to prove the decline
 #[allow(deprecated)]
 async fn resources_subscribe_declines() {
     let (addr, _handle) = spawn_server("127.0.0.25:0").await;
