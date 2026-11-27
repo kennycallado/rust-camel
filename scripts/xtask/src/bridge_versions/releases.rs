@@ -32,6 +32,38 @@ pub fn release_download_base(tag: &str) -> String {
     format!("https://github.com/kennycallado/rust-camel/releases/download/{tag}")
 }
 
+/// Pick the first non-empty GitHub API token: `gh` before `github`.
+#[must_use]
+pub fn select_token<'a>(gh: Option<&'a str>, github: Option<&'a str>) -> Option<&'a str> {
+    gh.filter(|value| !value.is_empty())
+        .or_else(|| github.filter(|value| !value.is_empty()))
+}
+
+/// Read the GitHub API token from `GH_TOKEN`, then `GITHUB_TOKEN`.
+#[must_use]
+pub fn token_from_env() -> Option<String> {
+    let gh = std::env::var("GH_TOKEN").ok();
+    let github = std::env::var("GITHUB_TOKEN").ok();
+    select_token(gh.as_deref(), github.as_deref()).map(str::to_string)
+}
+
+/// Bearer `Authorization` header for an API request, or `None` without a token.
+#[must_use]
+pub fn api_auth_header(token: Option<&str>) -> Option<(&'static str, String)> {
+    let value = token.filter(|t| !t.is_empty())?;
+    Some(("Authorization", format!("Bearer {value}")))
+}
+
+/// Auth header only for the exact GitHub API host - never for asset downloads.
+#[must_use]
+pub fn auth_header_for_url(url: &str, token: Option<&str>) -> Option<(&'static str, String)> {
+    if url.starts_with("https://api.github.com/") {
+        api_auth_header(token)
+    } else {
+        None
+    }
+}
+
 /// Assets every bridge release matrix publishes.
 pub fn expected_assets(bridge: Bridge, version: &str) -> Vec<String> {
     let b = bridge.key();
@@ -136,6 +168,13 @@ pub fn classify_response(
                 "release {tag} not found - publish the release or fix bridges/versions.toml"
             ),
         }]),
+        401 | 403 | 429 => Err(vec![ReleaseFinding {
+            tag: tag.clone(),
+            url: api.clone(),
+            detail: format!(
+                "release {tag}: GitHub API returned {status} (rate limited or unauthorised) at {api} - failing closed; set GH_TOKEN or GITHUB_TOKEN for this step to raise the anonymous API quota"
+            ),
+        }]),
         _ => Err(vec![ReleaseFinding {
             tag: tag.clone(),
             url: api.clone(),
@@ -167,13 +206,19 @@ pub fn check_releases(registry: &Registry) -> (Vec<ReleasePass>, Vec<ReleaseFind
 
     let mut passes = Vec::new();
     let mut findings = Vec::new();
+    let token = token_from_env();
 
     for bridge in [Bridge::Cxf, Bridge::Jms, Bridge::Xml] {
         let version = registry.version(bridge);
         let tag = release_tag(bridge, version);
         let url = release_api_url(&tag);
 
-        match agent.get(&url).call() {
+        let mut request = agent.get(&url);
+        if let Some((name, value)) = auth_header_for_url(&url, token.as_deref()) {
+            request = request.header(name, &value);
+        }
+
+        match request.call() {
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 match response.body_mut().read_to_string() {
@@ -378,6 +423,144 @@ mod tests {
 
         assert_eq!(findings.len(), 1);
         assert!(findings[0].detail.contains("invalid JSON"));
+    }
+
+    #[test]
+    fn api_request_carries_bearer_when_token_env_is_set() {
+        assert_eq!(
+            select_token(Some("tok-a"), Some("tok-b")),
+            Some("tok-a"),
+            "GH_TOKEN takes precedence over GITHUB_TOKEN"
+        );
+        assert_eq!(
+            api_auth_header(Some("tok-a")),
+            Some(("Authorization", "Bearer tok-a".to_string())),
+            "a present token becomes a Bearer Authorization header"
+        );
+        assert_eq!(
+            select_token(Some(""), Some("tok-b")),
+            Some("tok-b"),
+            "an empty GH_TOKEN falls through to GITHUB_TOKEN"
+        );
+        assert_eq!(
+            select_token(None, Some("tok-b")),
+            Some("tok-b"),
+            "an absent GH_TOKEN falls through to GITHUB_TOKEN"
+        );
+    }
+
+    #[test]
+    fn api_request_has_no_authorization_without_token() {
+        assert_eq!(api_auth_header(None), None, "no token, no header");
+        assert_eq!(api_auth_header(Some("")), None, "empty token, no header");
+        assert_eq!(
+            select_token(None, None),
+            None,
+            "no token in the environment"
+        );
+        assert_eq!(select_token(Some(""), None), None, "only an empty token");
+        assert_eq!(
+            select_token(Some(""), Some("")),
+            None,
+            "two empty tokens are still no token"
+        );
+    }
+
+    #[test]
+    fn asset_request_never_carries_the_token() {
+        let token = Some("secret-token");
+        for url in [
+            "https://github.com/kennycallado/rust-camel/releases/download/jms-bridge-v0.9.1/jms-bridge-0.9.1-linux-musl-x86_64.tar.gz",
+            "http://api.github.com/repos/kennycallado/rust-camel/releases/tags/jms-bridge-v0.9.1",
+            "https://example.com/releases/tags/x",
+            "https://api.github.com.evil.example/repos/x",
+            "https://api.github.com@evil.example/repos/x",
+        ] {
+            assert_eq!(
+                auth_header_for_url(url, token),
+                None,
+                "no auth header may be sent to {url}"
+            );
+        }
+
+        assert_eq!(
+            auth_header_for_url(
+                "https://api.github.com/repos/kennycallado/rust-camel/releases/tags/jms-bridge-v0.9.1",
+                token
+            ),
+            Some(("Authorization", "Bearer secret-token".to_string())),
+            "the API host does carry the Bearer token"
+        );
+    }
+
+    #[test]
+    fn status_403_maps_to_named_rate_limit_finding() {
+        let findings =
+            classify_response(Bridge::Jms, "0.9.1", 403, None).expect_err("403 fails closed");
+
+        assert_eq!(findings.len(), 1, "403 yields exactly one finding");
+        let detail = findings[0].detail.as_str();
+        assert!(detail.contains("rate limited or unauthorised"), "{detail}");
+        assert!(detail.contains("403"), "{detail}");
+        assert!(detail.contains("set GH_TOKEN"), "{detail}");
+        assert!(detail.contains("failing closed"), "{detail}");
+        assert_eq!(findings[0].url, release_api_url("jms-bridge-v0.9.1"));
+    }
+
+    #[test]
+    fn status_401_and_429_use_the_same_named_finding() {
+        for status in [401, 429] {
+            let findings = classify_response(Bridge::Jms, "0.9.1", status, None)
+                .expect_err("auth status fails closed");
+
+            assert_eq!(findings.len(), 1, "status {status} yields one finding");
+            let detail = findings[0].detail.as_str();
+            assert!(
+                detail.contains("rate limited or unauthorised"),
+                "status {status}: {detail}"
+            );
+            assert!(detail.contains("set GH_TOKEN"), "status {status}: {detail}");
+        }
+
+        let findings = classify_response(Bridge::Jms, "0.8.8", 500, None)
+            .expect_err("500 keeps the generic wording");
+        assert!(
+            findings[0].detail.contains("unexpected HTTP status 500"),
+            "{}",
+            findings[0].detail
+        );
+    }
+
+    #[test]
+    fn token_never_appears_in_finding_details() {
+        const SENTINEL: &str = "ghs_sentinel_abc123";
+
+        let draft = PASS_BODY.replace(r#""draft":false"#, r#""draft":true"#);
+        let missing = body_with(&[JMS_ASSETS[0], JMS_ASSETS[1], JMS_ASSETS[2]], false);
+
+        let paths = [
+            classify_response(Bridge::Jms, "0.9.1", 401, None).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.9.1", 403, None).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.9.1", 429, None).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.9.1", 404, None).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.8.8", 500, None).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.8.8", 200, Some("<html>gateway</html>"))
+                .expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.8.8", 200, None).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.8.8", 200, Some(&draft)).expect_err("finding path"),
+            classify_response(Bridge::Jms, "0.8.8", 200, Some(&missing)).expect_err("finding path"),
+            vec![classify_transport_error("jms-bridge-v0.8.8", "timed out")],
+        ];
+
+        for findings in paths {
+            for finding in findings {
+                assert!(
+                    !finding.detail.contains(SENTINEL),
+                    "finding detail must not echo the token: {}",
+                    finding.detail
+                );
+            }
+        }
     }
 
     #[test]

@@ -496,6 +496,8 @@ jobs:
         run: cargo xtask lint-bridge-versions
       - name: lint-bridge-releases
         run: cargo xtask lint-bridge-versions --check-releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: lint-context-citations
         run: cargo xtask lint-context-citations
       - name: lint-metric-labels

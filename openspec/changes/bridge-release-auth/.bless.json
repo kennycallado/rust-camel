@@ -1,0 +1,44 @@
+{
+  "kind": "plan",
+  "change": "bridge-release-auth",
+  "mission": 627,
+  "bd": "rc-qln04",
+  "verdict": "APPROVE",
+  "expert": "@experts/e_glm",
+  "dispatches": 2,
+  "rounds": 2,
+  "cap": "mission order: at most 2 plan dispatches, no round 4 — cap reached",
+  "hash": "sha256:f265a3ea9cefa7caa7568e6411215a8588aa61098b0f9b633d8fd449cf504ef1",
+  "substitutions": "mission order blessing chain: e_opus (spec, done) then e_glm (plan); e_gpt provider-dead — no substitution beyond the order's own chain",
+  "reviewer": {
+    "agent": "@reviewers/r_glm",
+    "rounds": 2,
+    "final": "APPROVE"
+  },
+  "note": "round-2 plan verdict was APPROVE-WITH-FIXES with 3 editorial fixes and the explicit instruction 'Apply the three fixes verbatim, re-hash and record; no re-review is needed' — fixes applied verbatim, hash recomputed; the fixed state is the blessed state per the expert's instruction (a third dispatch would breach the mission's 2-dispatch plan cap). Round 2 also positively verified: lint-secrets-clean binding shape compiles, 20/20 scratch tests + clippy clean on a literal application of steps 2-5.",
+  "history": [
+    {
+      "round": 1,
+      "expert": "@experts/e_glm",
+      "verdict": "APPROVE-WITH-FIXES",
+      "hash": "sha256:fdf6b7c2c7eca1671c3cbec949c90db36f2328aeb6c25b05de4d59b78a39e4d5",
+      "fixes": [
+        "lint-secrets keyword-free binding in the Bearer format macro + lint-secrets/grep acceptance",
+        "pin test rewritten with literal enumerated finding paths (no ellipsis placeholders)",
+        "lookalike-host negatives in test 3, both-empty negatives in test 2",
+        "manual proof expected outcomes + invalid-token discriminator run"
+      ]
+    },
+    {
+      "round": 2,
+      "expert": "@experts/e_glm",
+      "verdict": "APPROVE-WITH-FIXES (resolved, no re-dispatch per expert instruction)",
+      "hash_in_review": "sha256:ab984610fa08e063bd0733d0655987c9d87018c303e9d1833de09c2db865ab81",
+      "fixes": [
+        "acceptance grep: tests 4-5 remedy assertions added as allowed hit class",
+        "expect -> expect_err in pin test spec",
+        "step 1 split: PIN test alone first (green), then remaining five (compile failure)"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "kind": "holistic-review",
+  "change": "bridge-release-auth",
+  "mission": 627,
+  "bd": "rc-qln04",
+  "verdict": "APPROVE",
+  "raw_verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_family": "reviewers",
+  "blesser_family": "experts (@experts/e_opus spec, @experts/e_glm plan) — holistic reviewer is NOT the blesser, per mission order",
+  "impl_hash": "sha256:1d6cc2f8552f7ad510c1c133721cad482593efa705b4d00e3d5d763e41f8764b",
+  "impl_head": "b801384ce",
+  "findings": [
+    {
+      "severity": "minor",
+      "disposition": "discarded-no-defect",
+      "text": "pin test asserts a structurally-guaranteed redaction invariant it cannot itself enforce (sentinel never threaded into classification); reviewer marked fix 'none required', doc-comment 'optional', 'do not re-open the blessed plan'. Invariant verified by construction (classification has no token parameter; zero println/log/panic/dbg sites) plus ureq 3.5.2 RedirectAuthHeaders::Never default. Applying it would invalidate the completed gate sweep for a non-defect."
+    },
+    {
+      "severity": "absurd",
+      "disposition": "discarded-absurd",
+      "text": "api_auth_header re-filters empty tokens select_token already filtered — belt-and-braces on a spec'd public seam entry point; reviewer marked no action."
+    }
+  ],
+  "gate_summary": "fmt/build/4 clippy legs/test -p xtask/gates-lanes-test.sh/gates-local sweep (31 registry gates + lane xtask) all exit 0; openspec validate valid; manual proofs: authenticated exit 0, anonymous exit 0, invalid-token exit 1 with exactly three named rate-limited findings and zero token leaks",
+  "deferred_to_ci": [
+    "real Actions runner delivery of secrets.GITHUB_TOKEN to the step env (nothing local can exercise the secrets context)",
+    "lint-bridge-releases green on a shared runner IP with authenticated quota (the original 403 failure mode)",
+    "cargo-audit and lint-commits (network gates, CI-owned per gates-local defaults)"
+  ]
+}
