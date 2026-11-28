@@ -1,0 +1,16 @@
+{
+  "change": "transacted-review-minors",
+  "kind": "plan (tasks.md; supersedes the spec blessing for drift checks)",
+  "expert": "experts/e_opus",
+  "date": "2026-11-28",
+  "hash_method": "scripts/bless-hash.sh (execs prebuilt `xtask hash-artifacts --change-dir`, a digest over the sorted artifact digests)",
+  "prior_spec_bless": "sha256:2d6942aa25ec52efe188db7fcace951e5f8d101ffd7a13901d3b9424218ea207 (proposal.md + design.md)",
+  "rounds": [
+    {
+      "hash": "sha256:c01d90950e62d1c7a0f276c5853418292b56ed0fc86d450314aa3e85258cf332",
+      "verdict": "BLESSED",
+      "notes": "hash independently recomputed by the expert. Non-blocking: the shared FakeTransactionSession is stricter than PinSession (live flag vs no-op) but both tests use the commit path, so assertions are unchanged — to be stated in the park's double inventory; the 1.1 diff-scope check must run before 1.2/1.3 or be limited to crates/camel-core."
+    }
+  ],
+  "substitution": "e_opus substituted for e_gpt at both blessing gates per the mission order (GLM family weekly-exhausted until 2026-11-30T22:29Z; r_gpt usage-limited). Plan-review loop collapsed into this blessing: no r_glm/r_gpt reviewer family reachable. Never self-blessed."
+}

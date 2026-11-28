@@ -1143,6 +1143,7 @@ async fn run_joined_statement(
         // Joined batch: the block's own transaction is the unit of
         // atomicity — the batch runs straight on the lent connection with
         // no begin/commit of its own (BatchTxMode::Joined).
+        // Lend-before-validate asymmetry (rc-ncnix, accepted at the mission-626 review): a caught malformed joined-batch body marks the session rollback-only and dooms the block, while the single path validates before its lend and leaves the block free to commit — do not reorder without a behaviour-changing spec delta.
         let mut guard = session.lend().await.map_err(CamelError::Transaction)?;
         let executed = {
             let mut db = DbHandle::new(guard.conn());

@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-11-28
+# skip_specs: internal tidying only (bd rc-ncnix, discovered-from rc-ggo3d).
+# No requirement, scenario or capability surface changes: two camel-core test
+# double pairs consolidate into crate::test_support, one triple-deref gains a
+# typed local binding, and one comment documents an already-blessed fail-closed
+# asymmetry. No observable production behaviour, public API or error text
+# changes. See proposal.md "What Changes" and design.md "No observable
+# behaviour change".
+skip_specs: true

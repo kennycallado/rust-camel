@@ -719,7 +719,8 @@ impl SqlTxSession {
         self.store_phase(TxPhase::BeginPending);
         let begin_start = self.timer.now();
         let deadline = begin_start + self.acquire_deadline;
-        match run_statement(&mut ***slot, SQL_BEGIN, deadline, self.timer.as_ref()).await {
+        let io: &mut dyn TxIo = &mut ***slot;
+        match run_statement(io, SQL_BEGIN, deadline, self.timer.as_ref()).await {
             StmtOutcome::Ack => {
                 self.store_phase(TxPhase::Open);
                 Ok(())

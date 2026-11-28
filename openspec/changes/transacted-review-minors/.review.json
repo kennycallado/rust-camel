@@ -1,0 +1,40 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@experts/e_opus",
+  "session": "ses_ddbb840fbffed4nNA1fyXx1EW7",
+  "date": "2026-11-28",
+  "scope": "holistic-whole-change",
+  "impl_commits": ["261238e7c refactor(transacted): fold test doubles, name the begin slot"],
+  "base": "737a4ab8c42a1b043114e691e53022983d873756",
+  "impl_source_diff_sha256": "164c1091541b0822f11ec21ab7b631122e34aae114e4158ee4b8d0027b462dfb",
+  "full_diff_sha256": "3d34e770c3791454145858a9a16d83adc6a6f172f9d4511e64c3ca4cf4149748",
+  "bless_hash": "sha256:c01d90950e62d1c7a0f276c5853418292b56ed0fc86d450314aa3e85258cf332",
+  "hash_method": "scripts/bless-hash.sh (prebuilt `xtask hash-artifacts` over the change dir) for the blessed plan; the two diff digests are sha256 over `git diff` with and without artifacts.",
+  "family_separation": "none — the GLM family is weekly-exhausted until 2026-11-30T22:29Z and r_gpt is usage-limited. @experts/e_opus blessed the spec, blessed the plan, and is also this reviewer. Recorded rather than claiming separation. Per-task reviewer dispatch was impossible for the same reason; the conductor verified each task's diff and test evidence (both named tests green, diff in scope) before this holistic pass.",
+  "findings": [
+    {
+      "severity": "minor",
+      "blocking": false,
+      "summary": "The finding-3 comment in producer.rs is one ~300-character source line; surrounding comments wrap at ~76 columns.",
+      "resolution": "It is the exact sentence task 1.3 prescribed and `cargo fmt --check --all` passes (rustfmt does not wrap comments by default). Cosmetic; no code change."
+    },
+    {
+      "severity": "minor",
+      "blocking": false,
+      "summary": "`FixedSessionManager` implements `camel_api::TransactionManager` while task 1.1 step 5 wrote `camel_api::transaction::TransactionManager`.",
+      "resolution": "Same trait via re-export; behaviour identical. Task text reads differently from the neighbouring impls; no code change."
+    },
+    {
+      "severity": "minor",
+      "blocking": false,
+      "summary": "`StubTxSession` (join_scope_baked.rs) is still behaviourally identical to the removed `PinSession`.",
+      "resolution": "Deliberate: the finding names only the two camel-core pairs, and design.md records StubTxSession as a future fold. No bd issue needed; scope was respected."
+    }
+  ],
+  "gate_evidence": {
+    "individual": "all 11 exit 0: fmt, build --workspace, clippy legs 1-4, camel-core --lib, camel-component-sql, workspace --lib, hexagonal boundaries, openspec validate (unit gates-table-transacted-review-minors Result=success)",
+    "gates_local": "exit 0 (unit gates-transacted-review-minors Result=success): 30 passed, 0 failed, 4 skipped (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit); lanes 3 passed, 1 docker opt-in skipped, 0 no-lane",
+    "deferred_to_ci": "docker/infra lanes, lint-commits (fetches origin/main), doc-guide-test and cargo-audit"
+  },
+  "notes": "Diff scope verified: five .rs files (coverage registry/test_support and two camel-core test modules; session.rs and producer.rs in camel-sql) plus openspec/changes/transacted-review-minors/**. No Cargo.toml/lock, docs, examples or unowned files. Finding 1 behaviour-preserving (both ptr_eq assertions intact, datasource/state/finalize/deadline equal; live rollback flag never written on the commands-test commit path). Finding 2 matches the typed binding exactly. Finding 3 is comment-only: lend stays before execute_batch_borrowed, single path still resolves before its lend. No behaviour or public API change; skip_specs correct. Plan-wording defect noted, not fixed: task 1.2's acceptance demanded the literal `&mut ***slot` be absent, which the typed binding necessarily contains; the corrected check (`run_statement(&mut ***slot` absent) holds and the deliverable matches design.md."
+}

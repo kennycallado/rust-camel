@@ -166,10 +166,16 @@ pub fn resolve_transaction_manager(
 /// Shared test-only doubles.
 ///
 /// `FakeTransactionManager` is used by both the registry and `RuntimeBus`
-/// suites. Opening a session is deliberately unimplemented in slice 1: the
-/// dark slice exercises registry resolution only, never session lifecycle.
+/// suites: it models the registry/walk manager, whose `open_session` panics by
+/// design because the dark registry/walk slice never opens a session.
+/// `FakeTransactionSession` and `FixedSessionManager` model a session-opening
+/// manager that always hands out the same session `Arc`, so identity-sensitive
+/// compile/runtime suites can share one pair.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     /// Minimal `TransactionManager` test double shared by the registry and
     /// `RuntimeBus` suites. Opening a session is deliberately unimplemented:
     /// the dark slice exercises registry resolution only, never session
@@ -193,6 +199,90 @@ pub(crate) mod test_support {
 
         fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
             panic!("the registry slice must never open a transaction session")
+        }
+
+        fn acquire_deadline(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(5)
+        }
+    }
+
+    /// Minimal `TransactionSession` test double: Active and committable, so a
+    /// block finalizes through the commit path and the body observes the
+    /// binding. The rollback flag is live but starts clear.
+    pub(crate) struct FakeTransactionSession {
+        datasource: String,
+        rollback_only: AtomicBool,
+    }
+
+    impl FakeTransactionSession {
+        pub(crate) fn new(datasource: impl Into<String>) -> Self {
+            Self {
+                datasource: datasource.into(),
+                rollback_only: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl camel_api::transaction::TransactionSession for FakeTransactionSession {
+        fn datasource(&self) -> &str {
+            &self.datasource
+        }
+
+        fn state(&self) -> camel_api::TransactionState {
+            camel_api::TransactionState::Active
+        }
+
+        fn begin(&self) -> camel_api::transaction::BeginFuture<'_> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn set_rollback_only(&self) {
+            self.rollback_only.store(true, Ordering::Relaxed);
+        }
+
+        fn is_rollback_only(&self) -> bool {
+            self.rollback_only.load(Ordering::Relaxed)
+        }
+
+        fn commit(&self) -> camel_api::transaction::FinalizeFuture<'_> {
+            Box::pin(std::future::ready(Ok(
+                camel_api::transaction::TransactionOutcome::Committed,
+            )))
+        }
+
+        fn rollback(&self) -> camel_api::transaction::FinalizeFuture<'_> {
+            Box::pin(std::future::ready(Ok(
+                camel_api::transaction::TransactionOutcome::RolledBack,
+            )))
+        }
+    }
+
+    /// Manager that always opens the SAME session `Arc` — identity-sensitive
+    /// suites compare pointers, so identity is the assertion. It keeps its own
+    /// `datasource` copy because it cannot borrow through the `Arc` in
+    /// `datasource()`.
+    pub(crate) struct FixedSessionManager {
+        datasource: String,
+        session: Arc<dyn camel_api::transaction::TransactionSession>,
+    }
+
+    impl FixedSessionManager {
+        pub(crate) fn new(session: Arc<dyn camel_api::transaction::TransactionSession>) -> Self {
+            Self {
+                datasource: session.datasource().to_owned(),
+                session,
+            }
+        }
+    }
+
+    impl camel_api::TransactionManager for FixedSessionManager {
+        fn datasource(&self) -> &str {
+            &self.datasource
+        }
+
+        fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
+            let session = Arc::clone(&self.session);
+            Box::pin(std::future::ready(Ok(session)))
         }
 
         fn acquire_deadline(&self) -> std::time::Duration {

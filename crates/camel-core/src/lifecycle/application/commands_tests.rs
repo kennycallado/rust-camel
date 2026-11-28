@@ -1315,63 +1315,6 @@ async fn registered_manager_and_catalog_url_pass_the_walk() {
         use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
         use crate::shared::components::domain::Registry;
 
-        /// Session the compile-pin manager hands out: Active + committable,
-        /// so the block finalizes through the commit path.
-        struct PinSession;
-
-        impl camel_api::transaction::TransactionSession for PinSession {
-            fn datasource(&self) -> &str {
-                "pg"
-            }
-
-            fn state(&self) -> camel_api::TransactionState {
-                camel_api::TransactionState::Active
-            }
-
-            fn begin(&self) -> camel_api::transaction::BeginFuture<'_> {
-                Box::pin(std::future::ready(Ok(())))
-            }
-
-            fn set_rollback_only(&self) {}
-
-            fn is_rollback_only(&self) -> bool {
-                false
-            }
-
-            fn commit(&self) -> camel_api::transaction::FinalizeFuture<'_> {
-                Box::pin(std::future::ready(Ok(
-                    camel_api::transaction::TransactionOutcome::Committed,
-                )))
-            }
-
-            fn rollback(&self) -> camel_api::transaction::FinalizeFuture<'_> {
-                Box::pin(std::future::ready(Ok(
-                    camel_api::transaction::TransactionOutcome::RolledBack,
-                )))
-            }
-        }
-
-        /// Manager that always opens the SAME session Arc — the spy compares
-        /// pointers, so identity is the assertion.
-        struct PinManager {
-            session: Arc<dyn camel_api::transaction::TransactionSession>,
-        }
-
-        impl camel_api::transaction::TransactionManager for PinManager {
-            fn datasource(&self) -> &str {
-                "pg"
-            }
-
-            fn acquire_deadline(&self) -> Duration {
-                Duration::from_secs(5)
-            }
-
-            fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
-                let session = Arc::clone(&self.session);
-                Box::pin(std::future::ready(Ok(session)))
-            }
-        }
-
         /// Observations made by the spy producer: `(datasource, scope id)`.
         type Observed = Arc<Mutex<Vec<(String, u64)>>>;
 
@@ -1449,16 +1392,17 @@ async fn registered_manager_and_catalog_url_pass_the_walk() {
             }
         }
 
-        let session: Arc<dyn camel_api::transaction::TransactionSession> = Arc::new(PinSession);
+        let session: Arc<dyn camel_api::transaction::TransactionSession> =
+            Arc::new(crate::test_support::FakeTransactionSession::new("pg"));
         let seen: Observed = Arc::default();
 
         let managers = crate::TransactionManagerRegistry::new();
         managers
             .register(
                 "pg",
-                Arc::new(PinManager {
-                    session: Arc::clone(&session),
-                }),
+                Arc::new(crate::test_support::FixedSessionManager::new(Arc::clone(
+                    &session,
+                ))),
             )
             .expect("register pg");
 

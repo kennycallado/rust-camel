@@ -6806,70 +6806,6 @@ async fn b_prime_emit_on_reply_drop_aggregate_post_pipeline_err() {
 mod drainclaim;
 // ── sqltrans-exec 1.2: `Transacted` lowering through the controller ──
 
-/// Session the fake manager hands out: Active + committable, so the block
-/// finalizes through the R7 commit path and the body observes the binding.
-#[derive(Default)]
-struct BlockSessionDouble {
-    rollback_only: std::sync::atomic::AtomicBool,
-}
-
-impl camel_api::transaction::TransactionSession for BlockSessionDouble {
-    fn datasource(&self) -> &str {
-        "pg"
-    }
-
-    fn state(&self) -> camel_api::TransactionState {
-        camel_api::TransactionState::Active
-    }
-
-    fn begin(&self) -> camel_api::transaction::BeginFuture<'_> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn set_rollback_only(&self) {
-        self.rollback_only
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn is_rollback_only(&self) -> bool {
-        self.rollback_only
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn commit(&self) -> camel_api::transaction::FinalizeFuture<'_> {
-        Box::pin(std::future::ready(Ok(
-            camel_api::transaction::TransactionOutcome::Committed,
-        )))
-    }
-
-    fn rollback(&self) -> camel_api::transaction::FinalizeFuture<'_> {
-        Box::pin(std::future::ready(Ok(
-            camel_api::transaction::TransactionOutcome::RolledBack,
-        )))
-    }
-}
-
-/// Manager that always opens the SAME session Arc — the spy compares
-/// pointers, so identity is the assertion.
-struct BlockManagerDouble {
-    session: Arc<dyn camel_api::transaction::TransactionSession>,
-}
-
-impl camel_api::transaction::TransactionManager for BlockManagerDouble {
-    fn datasource(&self) -> &str {
-        "pg"
-    }
-
-    fn acquire_deadline(&self) -> Duration {
-        Duration::from_secs(5)
-    }
-
-    fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
-        let session = Arc::clone(&self.session);
-        Box::pin(std::future::ready(Ok(session)))
-    }
-}
-
 /// sqltrans-exec 1.2: a `Transacted` block lowers to a RUNNING segment —
 /// the compiled block opens the manager's session, installs the
 /// `BLOCK_SESSION` binding naming "pg" for the body, and the baked scope id
@@ -6879,10 +6815,8 @@ async fn transacted_block_lowers_to_running_segment() {
     use camel_api::transaction::join::current_block_session;
 
     let session: Arc<dyn camel_api::transaction::TransactionSession> =
-        Arc::new(BlockSessionDouble::default());
-    let manager = BlockManagerDouble {
-        session: Arc::clone(&session),
-    };
+        Arc::new(crate::test_support::FakeTransactionSession::new("pg"));
+    let manager = crate::test_support::FixedSessionManager::new(Arc::clone(&session));
 
     let mut controller = build_controller_with_components();
     let managers = crate::TransactionManagerRegistry::new();
