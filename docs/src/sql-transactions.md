@@ -7,8 +7,8 @@ the datasource and the steps that share one database transaction:
 - transacted:
     datasource: pg
     steps:
-      - to: "sql:update account set balance = balance - 10 where id = 1?datasource=pg"
-      - to: "sql:insert into outbox (id, payload) values (#, #)?datasource=pg"
+      - to: "sql:update account set balance = balance - 10 where id = 1?datasource=pg&transactionMode=Managed"
+      - to: "sql:insert into outbox (id, payload) values (#, #)?datasource=pg&transactionMode=Managed"
 ```
 
 The scope and the commit point are lexical: they appear in the route text and
@@ -45,7 +45,10 @@ typed and naming the offender:
   (`DialectUnprovable`);
 - a dialect that does not support joined transactions in v1
   (`UnsupportedJoinDialect`);
-- a dynamic routing target inside a block (`DynamicTargetUnprovable`).
+- a dynamic routing target inside a block (`DynamicTargetUnprovable`);
+- a `transactionMode=Managed` step outside every block
+  (`ManagedOutsideBlock`), and a managed sql `from` URI
+  (`ManagedUnsupportedOnConsumer`).
 
 ## What exists after slice 1 (`sqltrans-portmodel`)
 
@@ -79,8 +82,11 @@ into the compile seam, so everything listed here is live.
 Blocks are found wherever they are authored: the route body, every
 `error_handler.on_exceptions` clause, and `circuit_breaker.fallback`.
 
-`transactionMode=Managed` keeps its current endpoint-creation rejection; slice
-3 replaces that rejection with route-level validation.
+`transactionMode=Managed` is join-required. A managed step outside every block
+is a typed route-level load error (`ManagedOutsideBlock`) that names the step —
+endpoint URI redacted — and requires an enclosing `transacted { datasource }`
+block; a managed sql `from` URI is rejected as
+`ManagedUnsupportedOnConsumer`. No endpoint-creation rejection remains.
 
 ## Slice 2 (`sqltrans-runtime`)
 
@@ -89,8 +95,12 @@ Blocks are found wherever they are authored: the route body, every
   before the commit cutoff rolls the whole block back; past the cutoff the
   block finalizes through the 604d path and detaches instead of claiming a
   rollback.
-- Every SQL step on the block datasource joins one transaction, sequential
-  splits included; `direct:` callees do not inherit the session.
+- A `sql:` step joins the transaction only when it carries
+  `transactionMode=Managed` and names the block's datasource, sequential splits
+  included; `direct:` callees do not inherit the session. An in-block `Auto`
+  step stays autonomous: it never joins, checks out its own pooled connection
+  and auto-commits each statement, so a block whose sql steps are all `Auto`
+  commits nothing as one unit.
 - Finalization is bounded: commit/rollback within the grace window, detach on
   an uncertain outcome, and the typed pool-exhaustion, block-timeout and
   `Busy` join errors.
@@ -123,13 +133,19 @@ The block owns this operational surface; the design rationale is in ADR-0101
   prepared statement, transaction state or `SET LOCAL` residue into the next
   borrower. Transaction-pooling mode is not supported for blocks.
 
-## Lands in slice 3 (`sqltrans-modes`)
+## Slice 3 (`sqltrans-modes`)
 
-- `transactionMode=Managed` becomes join-required: a `Managed` step outside a
-  block is a typed load error, and the endpoint-creation rejection is removed.
-- `Auto` inside a block joins the block transaction.
-- The `txnreject` tests are rewritten to the new contract; URI-secret
-  redaction is retained.
+- `transactionMode=Managed` is join-required: a `Managed` step outside a block
+  is a typed load error (`ManagedOutsideBlock`), and the endpoint-creation
+  rejection was removed.
+- `Auto` stays autonomous, inside a block included: it never joins, and a block
+  whose sql steps are all `Auto` commits nothing as one unit — each statement
+  auto-commits on its own connection.
+- A managed sql route source (`from`) is rejected at load
+  (`ManagedUnsupportedOnConsumer`): a block wraps pipeline steps, not route
+  sources.
+- The `txnreject` tests were rewritten to the new contract; URI-secret
+  redaction was retained.
 
 ## PostgreSQL-only in v1
 

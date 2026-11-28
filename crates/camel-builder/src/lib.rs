@@ -848,24 +848,22 @@ impl RouteBuilder {
 
     /// Add a transacted database block.
     ///
-    /// Every step in `steps` runs inside one database transaction bound to
-    /// `datasource`. Unlike [`split`](Self::split) and
-    /// [`multicast`](Self::multicast) there is no sub-builder: a block exposes
-    /// no configuration beyond its datasource and body, so the steps are
-    /// passed inline.
-    ///
-    /// Dark in slice 1: nothing registers a transaction manager, so a route
-    /// carrying this block fails closed at start with
-    /// `TransactionError::ManagerMissing`; camel-sql registers managers in
-    /// slice 2 (`rc-qv2iz.6`).
+    /// Steps carrying `transactionMode=Managed` on `datasource` join one
+    /// database transaction bound to `datasource`; `Auto` steps stay
+    /// autonomous, checking out their own pooled connection and auto-committing
+    /// each statement. A `Managed` step outside every block fails at load with
+    /// `TransactionError::ManagedOutsideBlock`. Unlike [`split`](Self::split)
+    /// and [`multicast`](Self::multicast) there is no sub-builder: a block
+    /// exposes no configuration beyond its datasource and body, so the steps
+    /// are passed inline.
     ///
     /// # Example
     /// ```ignore
     /// RouteBuilder::from("direct:orders")
     ///     .route_id("orders")
     ///     .transacted("pg", [
-    ///         BuilderStep::To("sql:insert into orders values (1)?datasource=pg".into()),
-    ///         BuilderStep::To("sql:insert into audit values (1)?datasource=pg".into()),
+    ///         BuilderStep::To("sql:insert into orders values (1)?datasource=pg&transactionMode=Managed".into()),
+    ///         BuilderStep::To("sql:insert into audit values (1)?datasource=pg&transactionMode=Managed".into()),
     ///     ])
     ///     .build()
     /// ```

@@ -1154,7 +1154,7 @@ fn canonical_fan_in_rejects_transaction_control_sql() {
         steps: vec![CanonicalStepSpec::Transacted(CanonicalTransactedSpec {
             datasource: "pg".into(),
             steps: vec![CanonicalStepSpec::To {
-                uri: "sql:update t set a=1; COMMIT?datasource=pg".into(),
+                uri: "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed".into(),
             }],
         })],
         circuit_breaker: None,
@@ -1172,7 +1172,8 @@ fn canonical_fan_in_rejects_transaction_control_sql() {
         matches!(
             &err,
             CamelError::Transaction(TransactionError::TransactionControlSql { step, statement })
-                if step == "sql:update t set a=1; COMMIT?datasource=pg" && statement == "COMMIT"
+                if step == "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed"
+                    && statement == "COMMIT"
         ),
         "expected TransactionControlSql naming step + statement, got {err:?}"
     );
@@ -1634,7 +1635,7 @@ fn canonical_block_rejects_parallel_split() {
             trace_item_threshold: None,
             stop_on_exception: false,
             steps: vec![CanonicalStepSpec::To {
-                uri: "sql:select 1?datasource=pg".into(),
+                uri: "sql:select 1?datasource=pg&transactionMode=Managed".into(),
             }],
         }],
     });
@@ -1668,10 +1669,10 @@ fn canonical_block_rejects_wiretap_and_multicast() {
         datasource: "pg".into(),
         steps: vec![
             CanonicalStepSpec::To {
-                uri: "sql:select 1?datasource=pg".into(),
+                uri: "sql:select 1?datasource=pg&transactionMode=Managed".into(),
             },
             CanonicalStepSpec::WireTap {
-                uri: "sql:select 1?datasource=pg".into(),
+                uri: "sql:select 1?datasource=pg&transactionMode=Managed".into(),
             },
         ],
     });
@@ -1683,7 +1684,8 @@ fn canonical_block_rejects_wiretap_and_multicast() {
         matches!(
             &err,
             CamelError::Transaction(TransactionError::WireTapInBlock { step, datasource })
-                if step == "sql:select 1?datasource=pg" && datasource == "pg"
+                if step == "sql:select 1?datasource=pg&transactionMode=Managed"
+                    && datasource == "pg"
         ),
         "expected WireTapInBlock naming the tapped URI, got {err:?}"
     );
@@ -1717,7 +1719,9 @@ fn canonical_block_rejects_wiretap_and_multicast() {
     let built = BuilderStep::Transacted {
         datasource: "pg".into(),
         steps: vec![BuilderStep::Multicast {
-            steps: vec![BuilderStep::To("sql:select 1?datasource=pg".into())],
+            steps: vec![BuilderStep::To(
+                "sql:select 1?datasource=pg&transactionMode=Managed".into(),
+            )],
             config: MulticastConfig::new(),
         }],
     };
@@ -1786,6 +1790,172 @@ fn canonical_block_rejects_nested_and_unnamed() {
                 if step == "sql:select 1"
         ),
         "expected UnnamedDatasource naming the step, got {err:?}"
+    );
+}
+
+/// sql-managed-join task 3.1: a `transactionMode=Managed` sql endpoint with
+/// NO enclosing transacted block fails the registration-seam walk with the
+/// named error, the rendered text carrying the REDACTED uri (the db_url
+/// credential string absent) and the "requires an enclosing transacted"
+/// guidance.
+#[test]
+fn managed_outside_a_block_fails_at_load_with_a_named_error() {
+    use camel_api::transaction::TransactionError;
+
+    let uri = "sql:select 1?db_url=postgres://u:p@h/db&transactionMode=Managed";
+    let definition = RouteDefinition::new("direct:start", vec![BuilderStep::To(uri.into())])
+        .with_route_id("managed-outside");
+
+    let err = match crate::transacted_walk::walk_route_definition_transacted_blocks(
+        &definition,
+        &|_datasource: &str| -> Option<Arc<dyn camel_api::transaction::TransactionManager>> {
+            None
+        },
+        &|_datasource: &str| -> Option<String> { None },
+    ) {
+        Ok(()) => panic!("a Managed sql endpoint outside a block must fail the walk"),
+        Err(e) => e,
+    };
+    let rendered = err.to_string();
+    match err {
+        CamelError::Transaction(TransactionError::ManagedOutsideBlock { uri: named }) => {
+            assert_eq!(
+                named,
+                camel_api::redact::redact_url(uri),
+                "the offender uri must be the redacted form"
+            );
+            assert!(
+                rendered.contains("requires an enclosing transacted"),
+                "the rendered error must carry the guidance, got: {rendered}"
+            );
+            assert!(
+                !rendered.contains("postgres://u:p@h/db"),
+                "the credential string must be absent from the rendered error"
+            );
+        }
+        other => panic!("expected ManagedOutsideBlock, got {other:?}"),
+    }
+}
+
+/// Regression guard: an `Auto` sql endpoint outside a block still loads —
+/// the outside-block scan is keyed on `transactionMode=Managed` alone.
+#[test]
+fn auto_step_outside_a_block_still_loads() {
+    let definition = RouteDefinition::new(
+        "direct:start",
+        vec![BuilderStep::To("sql:select 1?datasource=pg".into())],
+    )
+    .with_route_id("auto-outside");
+
+    assert!(
+        crate::transacted_walk::walk_route_definition_transacted_blocks(
+            &definition,
+            &|_datasource: &str| -> Option<Arc<dyn camel_api::transaction::TransactionManager>> {
+                None
+            },
+            &|_datasource: &str| -> Option<String> { None },
+        )
+        .is_ok(),
+        "an Auto sql endpoint outside a block is not a Managed offence"
+    );
+}
+
+/// A Managed sql step INSIDE a transacted block on the block datasource
+/// loads: the outside-block scan skips block subtrees and the block walk
+/// accepts a clean joined step (fake manager + postgres URL).
+#[test]
+fn managed_inside_a_block_loads() {
+    let definition = RouteDefinition::new(
+        "direct:start",
+        vec![BuilderStep::Transacted {
+            datasource: "pg".into(),
+            steps: vec![BuilderStep::To(
+                "sql:select 1?datasource=pg&transactionMode=Managed".into(),
+            )],
+        }],
+    )
+    .with_route_id("managed-inside");
+    let registry = registry_with_pg();
+
+    assert!(
+        crate::transacted_walk::walk_route_definition_transacted_blocks(
+            &definition,
+            &|datasource: &str| registry.get(datasource),
+            &|_datasource: &str| Some("postgres://localhost/pg".to_string()),
+        )
+        .is_ok(),
+        "a Managed sql step inside a block on the block datasource must load"
+    );
+}
+
+/// The outside scan SKIPS block subtrees: a block wrapping a Managed step
+/// plus a Managed step OUTSIDE the block reports the OUTSIDE step's uri.
+/// The two offenders carry DISTINCT statement texts so the redacted offender
+/// uri (query dropped) is unambiguous.
+#[test]
+fn managed_step_inside_block_is_skipped_by_the_outside_scan() {
+    use camel_api::transaction::TransactionError;
+
+    let outside_uri =
+        "sql:insert into audit values (1)?datasource=pg&transactionMode=Managed".to_string();
+    let definition = RouteDefinition::new(
+        "direct:start",
+        vec![
+            BuilderStep::Transacted {
+                datasource: "pg".into(),
+                steps: vec![BuilderStep::To(
+                    "sql:select 1?datasource=pg&transactionMode=Managed".into(),
+                )],
+            },
+            BuilderStep::To(outside_uri.clone()),
+        ],
+    )
+    .with_route_id("managed-partial");
+    let registry = registry_with_pg();
+
+    let err = match crate::transacted_walk::walk_route_definition_transacted_blocks(
+        &definition,
+        &|datasource: &str| registry.get(datasource),
+        &|_datasource: &str| Some("postgres://localhost/pg".to_string()),
+    ) {
+        Ok(()) => panic!("a Managed step outside the block must fail the walk"),
+        Err(e) => e,
+    };
+    match err {
+        CamelError::Transaction(TransactionError::ManagedOutsideBlock { uri: named }) => {
+            assert_eq!(
+                named,
+                camel_api::redact::redact_url(&outside_uri),
+                "the scan must name the OUTSIDE step, not the block-wrapped one"
+            );
+        }
+        other => panic!("expected ManagedOutsideBlock, got {other:?}"),
+    }
+}
+
+/// An `Auto` sql step inside a block is NOT a joined step, so the
+/// joined-step statement guards do not apply: transaction-control text in
+/// an unjoined in-block step still loads.
+#[test]
+fn auto_step_in_block_control_sql_allowed() {
+    let definition = RouteDefinition::new(
+        "direct:start",
+        vec![BuilderStep::Transacted {
+            datasource: "pg".into(),
+            steps: vec![BuilderStep::To("sql:select 1; COMMIT?datasource=pg".into())],
+        }],
+    )
+    .with_route_id("auto-in-block");
+    let registry = registry_with_pg();
+
+    assert!(
+        crate::transacted_walk::walk_route_definition_transacted_blocks(
+            &definition,
+            &|datasource: &str| registry.get(datasource),
+            &|_datasource: &str| Some("postgres://localhost/pg".to_string()),
+        )
+        .is_ok(),
+        "an Auto in-block sql step is exempt from the joined-step statement guards"
     );
 }
 

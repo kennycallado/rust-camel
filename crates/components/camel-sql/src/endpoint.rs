@@ -17,10 +17,11 @@ pub(crate) struct SqlEndpoint {
     pub(crate) catalog: Option<Arc<dyn DatasourceCatalog>>,
 }
 
-// URI-surface construction validates `transactionMode` in
-// `SqlEndpointConfig::validate_transaction_mode` (called from
-// `SqlComponent::create_endpoint`); these constructors take a config by value and
-// cannot reject, so programmatic callers may still pass `Managed`.
+// Programmatic construction accepts any config, including `Managed`: the
+// producer fails typed `ManagedOutsideBlock` at process time when no block
+// scope is installed, and the consumer fails typed
+// `ManagedUnsupportedOnConsumer` at start (before pool init). The URI surface
+// is caught earlier, by the load walk.
 impl SqlEndpoint {
     #[cfg(test)]
     pub fn new(uri: String, config: SqlEndpointConfig) -> Self {
@@ -66,25 +67,29 @@ impl Endpoint for SqlEndpoint {
         ctx: &ProducerContext,
     ) -> Result<BoxProcessor, CamelError> {
         let route_id = ctx.route_id().unwrap_or("unknown").to_string();
-        Ok(BoxProcessor::new(SqlProducer::new(
+        let mut producer = SqlProducer::new(
             self.config.clone(),
             Arc::clone(&self.pool),
             self.catalog.clone(),
             rt,
             route_id,
-        )))
+        );
+        producer.set_endpoint_uri(self.uri.clone());
+        Ok(BoxProcessor::new(producer))
     }
 
     fn create_consumer(
         &self,
         rt: Arc<dyn RuntimeObservability>,
     ) -> Result<Box<dyn Consumer>, CamelError> {
-        Ok(Box::new(SqlConsumer::new(
+        let mut consumer = SqlConsumer::new(
             self.config.clone(),
             Arc::clone(&self.pool),
             self.catalog.clone(),
             rt,
-        )))
+        );
+        consumer.set_endpoint_uri(self.uri.clone());
+        Ok(Box::new(consumer))
     }
 
     fn body_contract(&self) -> Option<BodyType> {

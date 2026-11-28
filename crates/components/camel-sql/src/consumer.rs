@@ -4,6 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use camel_api::datasource::DatasourceCatalog;
+use camel_api::transaction::TransactionError;
 use futures::TryStreamExt;
 use serde_json::Value as JsonValue;
 use sqlx::AnyPool;
@@ -70,6 +71,10 @@ pub struct SqlConsumer {
     /// Runtime observability for metrics and health — used by the
     /// `record_post_process_failure` helper for ADR-0012 (b′) metric calls.
     runtime: Arc<dyn RuntimeObservability>,
+    /// The endpoint's URI as written, for the typed `ManagedUnsupportedOnConsumer`
+    /// start error. Set by the endpoint constructors; programmatic `new` callers
+    /// may leave it unset.
+    endpoint_uri: Option<String>,
 }
 
 impl SqlConsumer {
@@ -85,7 +90,13 @@ impl SqlConsumer {
             catalog,
             stopped: false,
             runtime,
+            endpoint_uri: None,
         }
+    }
+
+    /// Records the endpoint URI used in typed error messages.
+    pub(crate) fn set_endpoint_uri(&mut self, uri: impl Into<String>) {
+        self.endpoint_uri = Some(uri.into());
     }
 
     /// Poll the database for new rows and process them.
@@ -523,6 +534,19 @@ impl Consumer for SqlConsumer {
             ));
         }
 
+        // `Managed` never works on a consumer: a transacted block wraps pipeline
+        // steps, not route sources, so there is no block transaction to join.
+        // Fail typed before any pool initialization.
+        if self.config.transaction_mode == TransactionMode::Managed {
+            return Err(CamelError::Transaction(
+                TransactionError::ManagedUnsupportedOnConsumer {
+                    uri: camel_api::redact::redact_url(
+                        self.endpoint_uri.as_deref().unwrap_or_default(),
+                    ),
+                },
+            ));
+        }
+
         // Step 1: Initialize the connection pool
         let route_id = context.route_id().to_string();
         let catalog = self.catalog.clone();
@@ -603,14 +627,6 @@ impl Consumer for SqlConsumer {
                 Ok(Arc::new(pool))
             })
             .await?;
-
-        // SQL-002: unreachable through the URI surface — `create_endpoint` rejects
-        // `transactionMode=Managed` first (`validate_transaction_mode`). Kept as a
-        // safety net for programmatic construction via `SqlEndpoint::new*`, which
-        // bypasses validation.
-        if self.config.transaction_mode == TransactionMode::Managed {
-            warn!("transactionManager not yet implemented; using Auto mode");
-        }
 
         // SQL-017/SQL-018: log processing and poll strategies
         if self.config.processing_strategy == ProcessingStrategy::Scheduled {
@@ -1175,6 +1191,83 @@ mod tests {
             err_msg.contains("cannot be restarted") || err_msg.contains("after stop"),
             "Expected restart error, got: {}",
             err_msg
+        );
+    }
+
+    // sql-managed-join 5.1: `Managed` never falls back with a warning on
+    // either surface, and neither surface initializes a pool.
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn managed_start_emits_no_fallback_warning() {
+        let uri = "sql:select 1?db_url=sqlite::memory:";
+        let redacted = "sql:select 1?[redacted]";
+
+        // Producer: Managed outside a block fails typed before pool init.
+        let mut producer_config =
+            SqlEndpointConfig::from_uri(uri).expect("Managed producer URI parses");
+        producer_config.resolve_defaults();
+        producer_config.transaction_mode = TransactionMode::Managed;
+        let mut producer = crate::producer::SqlProducer::new(
+            producer_config,
+            Arc::new(OnceCell::new()),
+            None,
+            test_rt(),
+            "managed-producer-route",
+        );
+        producer.set_endpoint_uri(uri);
+        let exchange = Exchange::new(Message::default());
+        match tower::Service::call(&mut producer, exchange).await {
+            Err(CamelError::Transaction(TransactionError::ManagedOutsideBlock { uri })) => {
+                assert_eq!(uri, redacted);
+            }
+            other => panic!("expected typed ManagedOutsideBlock, got: {other:?}"),
+        }
+        assert!(
+            producer.pool.get().is_none(),
+            "the producer must not initialize a pool"
+        );
+
+        // Consumer: Managed is unsupported on a route source; fail typed at
+        // start, after the double-start guard and before pool init.
+        let mut consumer_config =
+            SqlEndpointConfig::from_uri(uri).expect("Managed consumer URI parses");
+        consumer_config.resolve_defaults();
+        consumer_config.transaction_mode = TransactionMode::Managed;
+        let mut consumer =
+            SqlConsumer::new(consumer_config, Arc::new(OnceCell::new()), None, test_rt());
+        consumer.set_endpoint_uri(uri);
+
+        let (tx, mut rx) = mpsc::channel::<ExchangeEnvelope>(8);
+        tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_secs(2), rx.recv()).await {
+                    Ok(Some(env)) => {
+                        if let Some(reply_tx) = env.reply_tx {
+                            let _ = reply_tx.send(Ok(env.exchange));
+                        }
+                    }
+                    Ok(None) => break, // closed: drain complete
+                    Err(_) => break,   // stalled: drainer ends
+                }
+            }
+        });
+        let ctx = ConsumerContext::new(tx, CancellationToken::new(), "sql-test-route".to_string());
+        match consumer.start(ctx).await {
+            Err(CamelError::Transaction(TransactionError::ManagedUnsupportedOnConsumer {
+                uri,
+            })) => {
+                assert_eq!(uri, redacted);
+            }
+            other => panic!("expected typed ManagedUnsupportedOnConsumer, got: {other:?}"),
+        }
+        assert!(
+            consumer.pool.get().is_none(),
+            "the consumer must not initialize a pool"
+        );
+
+        assert!(
+            !logs_contain("transactionManager"),
+            "the deleted warn-and-continue fallback must not resurface"
         );
     }
 

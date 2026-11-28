@@ -32,6 +32,18 @@
 //! instead would let `ManagerMissing` (always-absent resolver in production)
 //! mask a per-arm rejection of the same block.
 //!
+//! Membership in step 3 is Managed-keyed (sql-managed-join): a sql step joins
+//! only when [`camel_core::transacted_walk::joins_block`] admits it — `sql:`
+//! on the block datasource with `transactionMode=Managed`. An in-block `Auto`
+//! step is exempt from the joined-step structural guards. The datasource and
+//! StreamList rules stay unconditional for every in-block sql step.
+//!
+//! Route-level scan (task 4.1): [`validate_transacted_blocks`] also rejects a
+//! `transactionMode=Managed` sql endpoint OUTSIDE every block
+//! ([`TransactionError::ManagedOutsideBlock`]) and a managed sql `from` URI
+//! ([`TransactionError::ManagedUnsupportedOnConsumer`]), so a managed endpoint
+//! can never silently auto-commit.
+//!
 //! Scope of the walk: [`validate_transacted_blocks`] inspects the whole
 //! declarative route, not only `route.steps`. Every
 //! `error_handler.on_exceptions[].steps` clause and the
@@ -143,6 +155,45 @@ pub fn validate_transacted_blocks(route: &DeclarativeRoute) -> Result<(), CamelE
     }
     if let Some(circuit_breaker) = &route.circuit_breaker {
         validate_transacted_steps(&circuit_breaker.fallback)?;
+    }
+
+    // Route-level Managed scan (task 4.1): a managed endpoint outside every
+    // block would silently auto-commit. Block subtrees are skipped by
+    // `walk_steps` (a `Transacted` step has no generic children) — the block
+    // walk above owns them.
+    let reject_managed_outside_block = |steps: &[DeclarativeStep]| -> Result<(), CamelError> {
+        walk_steps(steps, &mut |step| {
+            let Some(uri) = static_step_uri(step) else {
+                return Ok(());
+            };
+            if camel_core::transacted_walk::is_managed_sql_uri(uri) {
+                return Err(CamelError::Transaction(
+                    TransactionError::ManagedOutsideBlock {
+                        uri: camel_api::redact::redact_url(uri),
+                    },
+                ));
+            }
+            Ok(())
+        })
+    };
+    reject_managed_outside_block(&route.steps)?;
+    if let Some(error_handler) = &route.error_handler {
+        for clause in error_handler.on_exceptions.iter().flatten() {
+            reject_managed_outside_block(&clause.steps)?;
+        }
+    }
+    if let Some(circuit_breaker) = &route.circuit_breaker {
+        reject_managed_outside_block(&circuit_breaker.fallback)?;
+    }
+
+    // A managed sql CONSUMER has nothing to join: a transacted block wraps
+    // pipeline steps, never route sources.
+    if camel_core::transacted_walk::is_managed_sql_uri(&route.from) {
+        return Err(CamelError::Transaction(
+            TransactionError::ManagedUnsupportedOnConsumer {
+                uri: camel_api::redact::redact_url(&route.from),
+            },
+        ));
     }
     Ok(())
 }
@@ -292,17 +343,17 @@ fn block_has_joined_sql(steps: &[DeclarativeStep], datasource: &str) -> bool {
 }
 
 fn joined_sql_step(step: &DeclarativeStep, datasource: &str) -> bool {
-    match sql_step_facts_of(step) {
-        Some(facts) => facts.datasource.as_deref() == Some(datasource),
+    match static_step_uri(step) {
+        Some(uri) => is_joined_sql_uri(uri, datasource),
         None => false,
     }
 }
 
+/// Managed membership: delegates to the ONE camel-core predicate so the AST
+/// gate and the lowered walk cannot drift (`sql:` + block datasource +
+/// `transactionMode=Managed`).
 fn is_joined_sql_uri(uri: &str, datasource: &str) -> bool {
-    match sql_step_facts(uri) {
-        Some(facts) => facts.datasource.as_deref() == Some(datasource),
-        None => false,
-    }
+    camel_core::transacted_walk::joins_block(uri, datasource)
 }
 
 /// Facts for a step that addresses a statically authored endpoint URI.
@@ -558,10 +609,12 @@ mod tests {
         let steps = vec![block(
             "pg",
             vec![
-                sql("sql:select 1?datasource=pg"),
+                sql("sql:select 1?datasource=pg&transactionMode=Managed"),
                 split(
                     true,
-                    vec![sql("sql:insert into t values (1)?datasource=pg")],
+                    vec![sql(
+                        "sql:insert into t values (1)?datasource=pg&transactionMode=Managed",
+                    )],
                 ),
             ],
         )];
@@ -580,10 +633,12 @@ mod tests {
         let steps = vec![block(
             "pg",
             vec![
-                sql("sql:select 1?datasource=pg"),
+                sql("sql:select 1?datasource=pg&transactionMode=Managed"),
                 split(
                     false,
-                    vec![sql("sql:insert into t values (1)?datasource=pg")],
+                    vec![sql(
+                        "sql:insert into t values (1)?datasource=pg&transactionMode=Managed",
+                    )],
                 ),
             ],
         )];
@@ -599,8 +654,10 @@ mod tests {
         let steps = vec![block(
             "pg",
             vec![
-                sql("sql:select 1?datasource=pg"),
-                multicast(vec![sql("sql:insert into t values (1)?datasource=pg")]),
+                sql("sql:select 1?datasource=pg&transactionMode=Managed"),
+                multicast(vec![sql(
+                    "sql:insert into t values (1)?datasource=pg&transactionMode=Managed",
+                )]),
             ],
         )];
 
@@ -618,9 +675,10 @@ mod tests {
         let steps = vec![block(
             "pg",
             vec![
-                sql("sql:select 1?datasource=pg"),
+                sql("sql:select 1?datasource=pg&transactionMode=Managed"),
                 DeclarativeStep::WireTap(WireTapStepDef {
-                    uri: "sql:insert into audit values (1)?datasource=pg".to_string(),
+                    uri: "sql:insert into audit values (1)?datasource=pg&transactionMode=Managed"
+                        .to_string(),
                 }),
             ],
         )];
@@ -628,7 +686,8 @@ mod tests {
         assert_eq!(
             transaction_error(&steps),
             TransactionError::WireTapInBlock {
-                step: "sql:insert into audit values (1)?datasource=pg".to_string(),
+                step: "sql:insert into audit values (1)?datasource=pg&transactionMode=Managed"
+                    .to_string(),
                 datasource: "pg".to_string(),
             }
         );
@@ -638,7 +697,10 @@ mod tests {
     fn validation_rejects_async_producer_handoff() {
         let steps = vec![block(
             "pg",
-            vec![sql("sql:select 1?datasource=pg"), sql("kafka:orders")],
+            vec![
+                sql("sql:select 1?datasource=pg&transactionMode=Managed"),
+                sql("kafka:orders"),
+            ],
         )];
 
         assert_eq!(
@@ -654,7 +716,10 @@ mod tests {
     fn validation_rejects_seda_handoff() {
         let steps = vec![block(
             "pg",
-            vec![sql("sql:select 1?datasource=pg"), sql("seda:orders")],
+            vec![
+                sql("sql:select 1?datasource=pg&transactionMode=Managed"),
+                sql("seda:orders"),
+            ],
         )];
 
         assert_eq!(
@@ -808,7 +873,9 @@ mod tests {
                 "pg",
                 vec![split(
                     true,
-                    vec![sql("sql:insert into t values (1)?datasource=pg")],
+                    vec![sql(
+                        "sql:insert into t values (1)?datasource=pg&transactionMode=Managed",
+                    )],
                 )],
             )],
         })];

@@ -738,10 +738,18 @@ fn compile_canonical_steps_at(
     stream_cache_threshold: usize,
     block_depth: usize,
 ) -> Result<Vec<BuilderStep>, CamelError> {
-    steps
+    let compiled: Vec<BuilderStep> = steps
         .into_iter()
         .map(|step| compile_canonical_step_at(step, stream_cache_threshold, block_depth))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    // Route-level Managed scan (sql-managed-join task 4.1): a blockless
+    // canonical route with a `transactionMode=Managed` endpoint fails
+    // exactly like the declarative entry. Depth 0 only — block subtrees are
+    // owned by the block walk, and the scan skips `BuilderStep::Transacted`.
+    if block_depth == 0 {
+        camel_core::transacted_walk::walk_managed_steps_outside_blocks(&compiled)?;
+    }
+    Ok(compiled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8121,6 +8129,29 @@ routes:
         assert!(
             prod.contains("walk_transacted_block_deferred_unresolved(&built)"),
             "camel-dsl canonical lowering arm must reach the shared transacted walk"
+        );
+
+        // Task 4.1 (sql-managed-join): the SAME route-level Managed scan must
+        // be wired on all three entries. Declarative side: the route gate in
+        // `transacted_validation.rs` reuses the camel-core predicate and
+        // raises the typed rejection.
+        assert!(
+            include_str!("transacted_validation.rs")
+                .contains("camel_core::transacted_walk::is_managed_sql_uri")
+                && include_str!("transacted_validation.rs")
+                    .contains("TransactionError::ManagedOutsideBlock"),
+            "declarative route gate must run the camel-core Managed scan"
+        );
+        // Canonical side: the lowering entry runs the one outside-block walk.
+        assert!(
+            prod.contains("walk_managed_steps_outside_blocks(&compiled)"),
+            "camel-dsl canonical lowering must run the outside-block Managed scan"
+        );
+        // Seam: the predicate and the scan are one implementation in camel-core.
+        assert!(
+            include_str!("../../camel-core/src/transacted_walk.rs")
+                .contains("pub fn walk_managed_steps_outside_blocks"),
+            "camel-core owns the one outside-block Managed scan"
         );
 
         // Behavioural half: a dynamic target inside a declarative block is

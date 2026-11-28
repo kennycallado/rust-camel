@@ -37,7 +37,13 @@
 //! `outputType=StreamList` (unconditional), foreign datasource, unnamed
 //! datasource, nested block.
 //!
-//! Per-arm set (req-5, every in-block sql step): static-SQL-only — a
+//! Membership of the sql rules is Managed-keyed (sql-managed-join): a step
+//! JOINS a block's transaction only when its URI is `sql:` on the block
+//! datasource with `transactionMode=Managed` (exact case-sensitive token —
+//! [`joins_block`]). An in-block `Auto` step is not joined: the structural
+//! set still applies, but the joined-step statement guards do not.
+//!
+//! Per-arm set (req-5, every JOINED in-block sql step): static-SQL-only — a
 //! statement resolved at runtime (URI path `file:` source or
 //! `allowDynamicQuery=true`, the header/body opt-in the producer honors) is
 //! [`TransactionError::RuntimeSqlInJoinedStep`]; transaction-control and
@@ -50,6 +56,12 @@
 //! strips leading SQL comments per `;`-separated statement, so
 //! `/* c */ COMMIT` and `-- x\nCOMMIT` are caught (comment obfuscation must
 //! not bypass a fail-closed scan).
+//!
+//! A `transactionMode=Managed` endpoint outside any transacted block would
+//! silently auto-commit, so the route-level seam walk
+//! ([`walk_managed_steps_outside_blocks`]) fails it at load with
+//! [`TransactionError::ManagedOutsideBlock`] — block subtrees are skipped
+//! (the block walk owns them), every other container is recursed.
 //!
 //! Dialect rules (probe R2-3): PostgreSQL (`postgres`/`postgresql` scheme) is
 //! the only supported join dialect in v1; `mysql`/`sqlite` resolve to
@@ -165,7 +177,11 @@ pub fn walk_transacted_block_deferred_unresolved(step: &BuilderStep) -> Result<(
 /// Entry point for `handle_register_internal`: the route body and the
 /// circuit-breaker fallback are each scanned in document order, entering only
 /// outermost blocks — [`walk_transacted_block`] owns each block subtree, so
-/// nesting is rejected inside the visitor, never by this scan. The first
+/// nesting is rejected inside the visitor, never by this scan. After the
+/// block walks, the OUT-OF-BLOCK scan ([`walk_managed_steps_outside_blocks`])
+/// runs over the same two sequences: a `transactionMode=Managed` endpoint
+/// outside any block fails [`TransactionError::ManagedOutsideBlock`]. Error
+/// precedence: block offences first, then the out-of-block scan; the first
 /// error wins.
 pub(crate) fn walk_route_definition_transacted_blocks(
     definition: &RouteDefinition,
@@ -177,7 +193,9 @@ pub(crate) fn walk_route_definition_transacted_blocks(
         definition.circuit_breaker_fallback(),
         resolve_manager,
         resolve_url,
-    )
+    )?;
+    walk_managed_steps_outside_blocks(definition.steps())?;
+    walk_managed_steps_outside_blocks(definition.circuit_breaker_fallback())
 }
 
 /// Scan one step sequence, entering each outermost [`BuilderStep::Transacted`]
@@ -257,7 +275,7 @@ fn walk_nodes(
 ) -> Result<(), CamelError> {
     for step in steps {
         check_structural(step, datasource, joined_sql_in_block)?;
-        check_per_arm(step)?;
+        check_per_arm(step, datasource)?;
         for child in child_steps(step) {
             walk_nodes(child, datasource, joined_sql_in_block)?;
         }
@@ -392,10 +410,12 @@ fn check_structural(
 }
 
 /// Per-arm checks (req-5) for one node: dynamic-routing targets and the
-/// joined-sql statement guards. Only reached after the node's structural
-/// checks passed, so an in-block sql step here always names the block
-/// datasource.
-fn check_per_arm(step: &BuilderStep) -> Result<(), CamelError> {
+/// joined-sql statement guards. The statement guards fire only for JOINED
+/// steps ([`joins_block`]: `transactionMode=Managed` on the block
+/// datasource) — an in-block `Auto` step is not joined and is exempt. Only
+/// reached after the node's structural checks passed, so an in-block sql
+/// step here always names the block datasource.
+fn check_per_arm(step: &BuilderStep, datasource: &str) -> Result<(), CamelError> {
     match step {
         BuilderStep::DeclarativeDynamicRouter { .. } | BuilderStep::DynamicRouter { .. } => {
             return Err(dynamic_target_unprovable("dynamic-router"));
@@ -410,6 +430,7 @@ fn check_per_arm(step: &BuilderStep) -> Result<(), CamelError> {
     }
 
     if let Some(uri) = static_step_uri(step)
+        && joins_block(uri, datasource)
         && let Some(facts) = sql_uri_facts(uri)
     {
         // Runtime statement sources first (R2 precedence chain): `file:` and
@@ -456,6 +477,9 @@ struct SqlUriFacts {
     /// the percent-DECODED path, component parity) or the
     /// `allowDynamicQuery=true` header/body opt-in.
     runtime_source: bool,
+    /// Whether `transactionMode` is exactly the case-sensitive token
+    /// `Managed` (the component's declared managed mode).
+    managed: bool,
     /// The statement text (decoded when the endpoint parser accepts the URI).
     query: String,
 }
@@ -476,6 +500,7 @@ fn sql_uri_facts(uri: &str) -> Option<SqlUriFacts> {
         datasource: None,
         stream_list: false,
         runtime_source: raw_path.starts_with("file:"),
+        managed: false,
         query: raw_path.to_string(),
     };
 
@@ -496,6 +521,10 @@ fn sql_uri_facts(uri: &str) -> Option<SqlUriFacts> {
                 .params
                 .get("outputType")
                 .is_some_and(|value| value == "StreamList");
+            facts.managed = parts
+                .params
+                .get("transactionMode")
+                .is_some_and(|value| value == "Managed");
         }
         Err(_) => {
             // Literal scan, no decoding: the keys these rules read hold
@@ -513,6 +542,7 @@ fn sql_uri_facts(uri: &str) -> Option<SqlUriFacts> {
                     "allowDynamicQuery" if value.eq_ignore_ascii_case("true") => {
                         facts.runtime_source = true;
                     }
+                    "transactionMode" if value == "Managed" => facts.managed = true,
                     _ => {}
                 }
             }
@@ -556,10 +586,72 @@ fn is_joined_sql_step(step: &BuilderStep, datasource: &str) -> bool {
 }
 
 fn is_joined_sql_uri(uri: &str, datasource: &str) -> bool {
+    joins_block(uri, datasource)
+}
+
+/// Whether `uri` targets a sql step joined to `datasource`'s block-owned
+/// transaction (sql-managed-join task 3.1).
+///
+/// Membership: scheme `sql:` (case-insensitive), the URI's `datasource`
+/// parameter equal to `datasource`, and `transactionMode` equal to the
+/// exact case-sensitive token `Managed`. An `Auto` (or untagged) step never
+/// joins — the joined-step statement guards do not apply to it. A URI the
+/// endpoint parser rejects is not a hard `false`: `sql_uri_facts` falls
+/// back to the fail-closed literal `&`/`=` scan, so this returns `false`
+/// only when `datasource`/`transactionMode` are not literally present on
+/// the malformed URI — a malformed query must never hide a sql step from
+/// the join guards.
+#[must_use]
+pub fn joins_block(uri: &str, datasource: &str) -> bool {
     match sql_uri_facts(uri) {
-        Some(facts) => facts.datasource.as_deref() == Some(datasource),
+        Some(facts) => facts.datasource.as_deref() == Some(datasource) && facts.managed,
         None => false,
     }
+}
+
+/// Whether `uri` is a sql endpoint with `transactionMode=Managed` — the
+/// outside-block scan's membership leg (and the DSL-side source scan's).
+///
+/// The datasource parameter is deliberately not consulted here: a managed
+/// endpoint only ever joins a block on ITS OWN datasource, and a datasource
+/// mismatch inside a block is reported by the block walk separately. Like
+/// [`joins_block`], this falls back to the fail-closed literal `&`/`=` scan
+/// when the endpoint parse fails, returning `false` only when
+/// `transactionMode=Managed` is not literally present.
+#[must_use]
+pub fn is_managed_sql_uri(uri: &str) -> bool {
+    sql_uri_facts(uri).is_some_and(|facts| facts.managed)
+}
+
+/// Scan a lowered route for `transactionMode=Managed` sql endpoints outside
+/// any `transacted` block (sql-managed-join task 3.1).
+///
+/// Document order: the first out-of-block managed endpoint wins.
+/// [`BuilderStep::Transacted`] subtrees are SKIPPED (the block walk owns
+/// them — a managed step inside its block is the acceptance path), and every
+/// other container is recursed through via the same `child_steps`
+/// mechanism `walk_outermost_blocks` uses. A managed endpoint outside a
+/// block would silently auto-commit, so the scan fails closed with
+/// [`TransactionError::ManagedOutsideBlock`], the endpoint URI redacted.
+pub fn walk_managed_steps_outside_blocks(steps: &[BuilderStep]) -> Result<(), CamelError> {
+    for step in steps {
+        if matches!(step, BuilderStep::Transacted { .. }) {
+            continue;
+        }
+        if let Some(uri) = static_step_uri(step)
+            && is_managed_sql_uri(uri)
+        {
+            return Err(CamelError::Transaction(
+                TransactionError::ManagedOutsideBlock {
+                    uri: camel_api::redact::redact_url(uri),
+                },
+            ));
+        }
+        for child in child_steps(step) {
+            walk_managed_steps_outside_blocks(child)?;
+        }
+    }
+    Ok(())
 }
 
 /// Transaction-control and implicit-commit statement text.
@@ -1052,12 +1144,16 @@ mod tests {
     fn walk_rejects_transaction_control_sql() {
         let step = block(
             "registered_ds",
-            vec![sql("sql:update t set a=1; COMMIT?datasource=registered_ds")],
+            vec![sql(
+                "sql:update t set a=1; COMMIT?datasource=registered_ds&transactionMode=Managed",
+            )],
         );
         assert_eq!(
             transaction_error(&step),
             TransactionError::TransactionControlSql {
-                step: "sql:update t set a=1; COMMIT?datasource=registered_ds".to_string(),
+                step:
+                    "sql:update t set a=1; COMMIT?datasource=registered_ds&transactionMode=Managed"
+                        .to_string(),
                 statement: "COMMIT".to_string(),
             }
         );
@@ -1065,7 +1161,9 @@ mod tests {
 
     #[test]
     fn walk_rejects_transaction_control_sql_nested() {
-        for container in nested_containers(sql("sql:select 1; begin?datasource=registered_ds")) {
+        for container in nested_containers(sql(
+            "sql:select 1; begin?datasource=registered_ds&transactionMode=Managed",
+        )) {
             let nested = block("registered_ds", vec![container]);
             match transaction_error(&nested) {
                 TransactionError::TransactionControlSql { step, statement } => {
@@ -1084,7 +1182,7 @@ mod tests {
         let step = block(
             "registered_ds",
             vec![sql(
-                "sql:select * from commits where v = 'begin'?datasource=registered_ds",
+                "sql:select * from commits where v = 'begin'?datasource=registered_ds&transactionMode=Managed",
             )],
         );
         assert!(
@@ -1105,8 +1203,14 @@ mod tests {
         // PostgreSQL equivalents of COMMIT/ROLLBACK: END commits, ABORT rolls
         // back — both are transaction control for a joined step.
         for (query, statement) in [
-            ("sql:end?datasource=registered_ds", "end"),
-            ("sql:ABORT?datasource=registered_ds", "ABORT"),
+            (
+                "sql:end?datasource=registered_ds&transactionMode=Managed",
+                "end",
+            ),
+            (
+                "sql:ABORT?datasource=registered_ds&transactionMode=Managed",
+                "ABORT",
+            ),
         ] {
             let step = block("registered_ds", vec![sql(query)]);
             match transaction_error(&step) {
@@ -1127,9 +1231,9 @@ mod tests {
         // Leading comment tokens are stripped before keyword matching, so
         // obfuscation cannot bypass the fail-closed scan.
         for query in [
-            "sql:/* c */ COMMIT?datasource=registered_ds",
-            "sql:-- x\nCOMMIT?datasource=registered_ds",
-            "sql:/* a */ -- b\n ROLLBACK?datasource=registered_ds",
+            "sql:/* c */ COMMIT?datasource=registered_ds&transactionMode=Managed",
+            "sql:-- x\nCOMMIT?datasource=registered_ds&transactionMode=Managed",
+            "sql:/* a */ -- b\n ROLLBACK?datasource=registered_ds&transactionMode=Managed",
         ] {
             let step = block("registered_ds", vec![sql(query)]);
             match transaction_error(&step) {
@@ -1155,9 +1259,9 @@ mod tests {
         // token into a miss: `BEGIN--x` is a line-commented BEGIN,
         // `COMMIT/*y*/` a block-commented COMMIT.
         for query in [
-            "sql:BEGIN--x?datasource=registered_ds",
-            "sql:COMMIT/*y*/?datasource=registered_ds",
-            "sql:rollback--note\nselect 1?datasource=registered_ds",
+            "sql:BEGIN--x?datasource=registered_ds&transactionMode=Managed",
+            "sql:COMMIT/*y*/?datasource=registered_ds&transactionMode=Managed",
+            "sql:rollback--note\nselect 1?datasource=registered_ds&transactionMode=Managed",
         ] {
             let step = block("registered_ds", vec![sql(query)]);
             assert!(
@@ -1178,7 +1282,7 @@ mod tests {
         let step = block(
             "registered_ds",
             vec![sql(
-                "sql:PREPARE TRANSACTION 'tx1'?datasource=registered_ds",
+                "sql:PREPARE TRANSACTION 'tx1'?datasource=registered_ds&transactionMode=Managed",
             )],
         );
         match transaction_error(&step) {
@@ -1197,7 +1301,7 @@ mod tests {
         let plain = block(
             "registered_ds",
             vec![sql(
-                "sql:PREPARE pstmt AS SELECT 1?datasource=registered_ds",
+                "sql:PREPARE pstmt AS SELECT 1?datasource=registered_ds&transactionMode=Managed",
             )],
         );
         assert!(
@@ -1213,11 +1317,11 @@ mod tests {
         // between or glued to the words, and a line comment in between
         // cannot bypass the fail-closed scan.
         for query in [
-            "sql:PREPARE\t TRANSACTION?datasource=registered_ds",
-            "sql:PREPARE /*c*/ TRANSACTION?datasource=registered_ds",
-            "sql:PREPARE/*g*/TRANSACTION?datasource=registered_ds",
-            "sql:PREPARE\n-- note\nTRANSACTION?datasource=registered_ds",
-            "sql:SET AUTOCOMMIT=0?datasource=registered_ds",
+            "sql:PREPARE\t TRANSACTION?datasource=registered_ds&transactionMode=Managed",
+            "sql:PREPARE /*c*/ TRANSACTION?datasource=registered_ds&transactionMode=Managed",
+            "sql:PREPARE/*g*/TRANSACTION?datasource=registered_ds&transactionMode=Managed",
+            "sql:PREPARE\n-- note\nTRANSACTION?datasource=registered_ds&transactionMode=Managed",
+            "sql:SET AUTOCOMMIT=0?datasource=registered_ds&transactionMode=Managed",
         ] {
             let step = block("registered_ds", vec![sql(query)]);
             assert!(
@@ -1237,8 +1341,8 @@ mod tests {
         // `transaction`); token-exact matching never false-positives, and a
         // plain plan name still loads.
         for query in [
-            "sql:PREPARE transaction_stmt AS SELECT 1?datasource=registered_ds",
-            "sql:PREPARE plan AS SELECT 1?datasource=registered_ds",
+            "sql:PREPARE transaction_stmt AS SELECT 1?datasource=registered_ds&transactionMode=Managed",
+            "sql:PREPARE plan AS SELECT 1?datasource=registered_ds&transactionMode=Managed",
         ] {
             let step = block("registered_ds", vec![sql(query)]);
             assert!(
@@ -1256,12 +1360,15 @@ mod tests {
         // rejection.
         let step = block(
             "registered_ds",
-            vec![sql("sql:file%3A/queries/q.sql?datasource=registered_ds")],
+            vec![sql(
+                "sql:file%3A/queries/q.sql?datasource=registered_ds&transactionMode=Managed",
+            )],
         );
         assert_eq!(
             transaction_error(&step),
             TransactionError::RuntimeSqlInJoinedStep {
-                step: "sql:file%3A/queries/q.sql?datasource=registered_ds".to_string(),
+                step: "sql:file%3A/queries/q.sql?datasource=registered_ds&transactionMode=Managed"
+                    .to_string(),
             }
         );
     }
@@ -1273,7 +1380,7 @@ mod tests {
         let step = block(
             "registered_ds",
             vec![sql(
-                "sql:/* load-time check */ select 1?datasource=registered_ds",
+                "sql:/* load-time check */ select 1?datasource=registered_ds&transactionMode=Managed",
             )],
         );
         assert!(transaction_error_free(&step));
@@ -1293,7 +1400,9 @@ mod tests {
                 parallel_limit: None,
                 trace_item_threshold: None,
                 stop_on_exception: false,
-                steps: vec![sql("sql:update t set a=1; COMMIT?datasource=registered_ds")],
+                steps: vec![sql(
+                    "sql:update t set a=1; COMMIT?datasource=registered_ds&transactionMode=Managed",
+                )],
             }],
         );
         assert_eq!(
@@ -1310,12 +1419,15 @@ mod tests {
         // `file:` source twin.
         let file_step = block(
             "registered_ds",
-            vec![sql("sql:file:/queries/q.sql?datasource=registered_ds")],
+            vec![sql(
+                "sql:file:/queries/q.sql?datasource=registered_ds&transactionMode=Managed",
+            )],
         );
         assert_eq!(
             transaction_error(&file_step),
             TransactionError::RuntimeSqlInJoinedStep {
-                step: "sql:file:/queries/q.sql?datasource=registered_ds".to_string(),
+                step: "sql:file:/queries/q.sql?datasource=registered_ds&transactionMode=Managed"
+                    .to_string(),
             }
         );
 
@@ -1323,26 +1435,31 @@ mod tests {
         let dynamic_step = block(
             "registered_ds",
             vec![sql(
-                "sql:select 1?datasource=registered_ds&allowDynamicQuery=true",
+                "sql:select 1?datasource=registered_ds&transactionMode=Managed&allowDynamicQuery=true",
             )],
         );
         assert_eq!(
             transaction_error(&dynamic_step),
             TransactionError::RuntimeSqlInJoinedStep {
-                step: "sql:select 1?datasource=registered_ds&allowDynamicQuery=true".to_string(),
+                step:
+                    "sql:select 1?datasource=registered_ds&transactionMode=Managed&allowDynamicQuery=true"
+                        .to_string(),
             }
         );
     }
 
     #[test]
     fn walk_rejects_runtime_sql_in_joined_step_nested() {
-        for container in nested_containers(sql("sql:file:/queries/q.sql?datasource=registered_ds"))
-        {
+        for container in nested_containers(sql(
+            "sql:file:/queries/q.sql?datasource=registered_ds&transactionMode=Managed",
+        )) {
             let nested = block("registered_ds", vec![container]);
             assert_eq!(
                 transaction_error(&nested),
                 TransactionError::RuntimeSqlInJoinedStep {
-                    step: "sql:file:/queries/q.sql?datasource=registered_ds".to_string(),
+                    step:
+                        "sql:file:/queries/q.sql?datasource=registered_ds&transactionMode=Managed"
+                            .to_string(),
                 }
             );
         }
@@ -1505,10 +1622,14 @@ mod tests {
     #[test]
     fn walk_rejects_per_arm_before_manager_resolution() {
         // Precedence: per-arm checks run before manager resolution, so a
-        // control-SQL violation is typed even when no manager is registered.
+        // control-SQL violation on a JOINED step is typed even when no
+        // manager is registered (sql-managed-join: per-arm beats manager
+        // for a joined step).
         let step = block(
             "unregistered",
-            vec![sql("sql:commit?datasource=unregistered")],
+            vec![sql(
+                "sql:commit?datasource=unregistered&transactionMode=Managed",
+            )],
         );
         let error = match walk_transacted_block(&step, &|_datasource| None, &|_datasource| None) {
             Err(CamelError::Transaction(error)) => error,
@@ -1545,7 +1666,9 @@ mod tests {
                 parallel_limit: None,
                 trace_item_threshold: None,
                 stop_on_exception: false,
-                steps: vec![sql("sql:insert into t values (1)?datasource=registered_ds")],
+                steps: vec![sql(
+                    "sql:insert into t values (1)?datasource=registered_ds&transactionMode=Managed",
+                )],
             }],
         );
         assert_eq!(
@@ -1562,7 +1685,9 @@ mod tests {
         let multicast = block(
             "registered_ds",
             vec![BuilderStep::Multicast {
-                steps: vec![sql("sql:insert into t values (1)?datasource=registered_ds")],
+                steps: vec![sql(
+                    "sql:insert into t values (1)?datasource=registered_ds&transactionMode=Managed",
+                )],
                 config: camel_api::multicast::MulticastConfig::default(),
             }],
         );
@@ -1577,13 +1702,15 @@ mod tests {
         let wiretap = block(
             "registered_ds",
             vec![BuilderStep::WireTap {
-                uri: "sql:insert into audit values (1)?datasource=registered_ds".to_string(),
+                uri: "sql:insert into audit values (1)?datasource=registered_ds&transactionMode=Managed"
+                    .to_string(),
             }],
         );
         assert_eq!(
             transaction_error(&wiretap),
             TransactionError::WireTapInBlock {
-                step: "sql:insert into audit values (1)?datasource=registered_ds".to_string(),
+                step: "sql:insert into audit values (1)?datasource=registered_ds&transactionMode=Managed"
+                    .to_string(),
                 datasource: "registered_ds".to_string(),
             }
         );
@@ -1594,7 +1721,7 @@ mod tests {
         let async_step = block(
             "registered_ds",
             vec![
-                sql("sql:select 1?datasource=registered_ds"),
+                sql("sql:select 1?datasource=registered_ds&transactionMode=Managed"),
                 sql("kafka:orders"),
             ],
         );
@@ -1609,7 +1736,7 @@ mod tests {
         let seda = block(
             "registered_ds",
             vec![
-                sql("sql:select 1?datasource=registered_ds"),
+                sql("sql:select 1?datasource=registered_ds&transactionMode=Managed"),
                 sql("seda:orders"),
             ],
         );
@@ -1684,7 +1811,9 @@ mod tests {
 
         let commit_text = block(
             "pg",
-            vec![sql("sql:update t set a=1; COMMIT?datasource=pg")],
+            vec![sql(
+                "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed",
+            )],
         );
         assert!(
             matches!(
@@ -1699,7 +1828,12 @@ mod tests {
         // Percent-encoded `file%3A` DECODES to a runtime source in the
         // component (`parse_uri` percent-decodes the path) — the walk's
         // decoded-path scan must see it too.
-        let encoded_file = block("pg", vec![sql("sql:file%3A/queries/q.sql?datasource=pg")]);
+        let encoded_file = block(
+            "pg",
+            vec![sql(
+                "sql:file%3A/queries/q.sql?datasource=pg&transactionMode=Managed",
+            )],
+        );
         assert!(
             matches!(
                 walk_transacted_block_deferred(&encoded_file, absent),

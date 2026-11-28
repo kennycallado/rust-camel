@@ -762,7 +762,9 @@ async fn route_definition_block_rejects_parallel_split() {
                 parallel_limit: None,
                 trace_item_threshold: None,
                 stop_on_exception: false,
-                steps: vec![BuilderStep::To("sql:select 1?datasource=pg".into())],
+                steps: vec![BuilderStep::To(
+                    "sql:select 1?datasource=pg&transactionMode=Managed".into(),
+                )],
             }],
         }],
     )

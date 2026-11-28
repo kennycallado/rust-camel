@@ -1,0 +1,36 @@
+{
+  "change": "sql-managed-join",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_dde682f3dffejzQ40hSEViL2dk",
+  "date": "2026-11-28",
+  "head_at_review": "eeba5e5c5fc643e6a60e13e075e600b7bb6ddadd",
+  "impl_hash": "sha256:c4e34f18b2b45b001734fc451a021199666faf601c826a8c57a142a00e9bdb65",
+  "base": "d92c2d10c55ffce0efb8b9822513b0b868846dbe",
+  "hash_note": "impl_hash is the bless-hash over the change dir AFTER implementation: tasks.md checkbox ticks (commit dc3930f47) alter tasks.md bytes. Spec content is byte-identical to the plan-bless state (hash_after_plan_fixes sha256:84e85b63...) — git shows zero openspec spec/proposal/design edits after 715fe9ee0 except .bless.json/tasks.md bookkeeping.",
+  "findings": [
+    {
+      "class": "MINOR-discarded-absurd",
+      "finding": "Commit ef4e37ef9 subject 97 chars (> 72 cap). Convention only; changelog lint tolerates. Not fixed retroactively.",
+      "reason": "no real defect; recorded for future subjects"
+    },
+    {
+      "class": "MINOR-discarded-absurd",
+      "finding": "Commit c04752b31 renders Bd reference as a bullet (- Bd:) instead of bare trailer.",
+      "reason": "cosmetic; every other commit uses the bare form"
+    },
+    {
+      "class": "MINOR-discarded-absurd",
+      "finding": "producer.rs:236 / consumer.rs:541 render empty offender URI when endpoint_uri was never set (direct programmatic new() bypassing endpoint constructors). Typed variant + no-write + no-warning still hold; redaction discipline verified at every construction site.",
+      "reason": "diagnostic-only edge; unreachable via endpoint construction; all crate tests set the URI"
+    }
+  ],
+  "coverage": "Every delta scenario maps to a passing test (verified live against PostgreSQL for the three PG scenarios). No test asserts beyond the delta. Canonical/seam from-URI load gap (consumer caught at start, not load, on those entries) is a recorded, blessed plan note — not drift.",
+  "gates_snapshot": {
+    "gates_local_registry": "SWEEP_RC=0 (transient unit gates-sql-managed-join)",
+    "doc_build": "PASS after eeba5e5c5 (private intra-doc links fixed)",
+    "component_lanes": "9 passed, 0 failed, 3 docker-opt-in skipped (CI owns)",
+    "workspace_lib": "PASS 14029/0 (first run had 1 flake in camel-component-http — crate untouched by this change; immediate rerun green)",
+    "pg_lane": "PASS 43/0 sql_transacted_test (explicit SQLTRANS_PG_URL run)"
+  }
+}

@@ -47,7 +47,7 @@ routes:
                 expression: body_lines
                 parallel: true
                 steps:
-                  - to: "sql:select 1?datasource=pg"
+                  - to: "sql:select 1?datasource=pg&transactionMode=Managed"
 "#;
 
     let error = compile_error(yaml);
@@ -73,7 +73,7 @@ routes:
           steps:
             - multicast:
                 steps:
-                  - to: "sql:select 1?datasource=pg"
+                  - to: "sql:select 1?datasource=pg&transactionMode=Managed"
 "#;
 
     let error = compile_error(yaml);
@@ -97,7 +97,7 @@ routes:
       - transacted:
           datasource: pg
           steps:
-            - wire_tap: "sql:insert into audit values (1)?datasource=pg"
+            - wire_tap: "sql:insert into audit values (1)?datasource=pg&transactionMode=Managed"
 "#;
 
     let error = compile_error(yaml);
@@ -105,7 +105,7 @@ routes:
         matches!(
             &error,
             TransactionError::WireTapInBlock { step, datasource }
-                if step == "sql:insert into audit values (1)?datasource=pg"
+                if step == "sql:insert into audit values (1)?datasource=pg&transactionMode=Managed"
                     && datasource == "pg"
         ),
         "expected WireTapInBlock naming the tap URI on 'pg', got {error:?}"
@@ -122,7 +122,7 @@ routes:
       - transacted:
           datasource: pg
           steps:
-            - to: "sql:select 1?datasource=pg"
+            - to: "sql:select 1?datasource=pg&transactionMode=Managed"
             - to: "kafka:topic"
 "#;
 
@@ -147,7 +147,7 @@ routes:
       - transacted:
           datasource: pg
           steps:
-            - to: "sql:select 1?datasource=pg"
+            - to: "sql:select 1?datasource=pg&transactionMode=Managed"
             - to: "seda:q"
 "#;
 
@@ -359,7 +359,7 @@ routes:
       - transacted:
           datasource: pg
           steps:
-            - enrich: "sql:select 1?datasource=audit"
+            - enrich: "sql:select 1?datasource=audit&transactionMode=Managed"
 "#;
 
     let error = compile_error(yaml);
@@ -370,7 +370,7 @@ routes:
                 step,
                 block_datasource,
                 step_datasource,
-            } if step == "sql:select 1?datasource=audit"
+            } if step == "sql:select 1?datasource=audit&transactionMode=Managed"
                 && block_datasource == "pg"
                 && step_datasource == "audit"
         ),
@@ -390,7 +390,7 @@ routes:
       - transacted:
           datasource: pg
           steps:
-            - poll_enrich: "sql:select 1?datasource=pg&outputType=StreamList"
+            - poll_enrich: "sql:select 1?datasource=pg&outputType=StreamList&transactionMode=Managed"
 "#;
 
     let error = compile_error(yaml);
@@ -398,7 +398,7 @@ routes:
         matches!(
             &error,
             TransactionError::StreamListInBlock { step, datasource }
-                if step == "sql:select 1?datasource=pg&outputType=StreamList"
+                if step == "sql:select 1?datasource=pg&outputType=StreamList&transactionMode=Managed"
                     && datasource == "pg"
         ),
         "expected StreamListInBlock naming the poll_enrich step, got {error:?}"
@@ -478,7 +478,7 @@ routes:
       - transacted:
           datasource: pg
           steps:
-            - to: "sql:update t set a=1; COMMIT?datasource=pg"
+            - to: "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed"
 "#;
 
     let error = compile_error(yaml);
@@ -625,13 +625,17 @@ fn walk_rejects_transaction_control_sql_nested() {
     // A joined sql step issuing COMMIT inside the block, with the block
     // nested inside choice / split / fallback / loop: the walk reaches it
     // through every container and names the step and the statement.
-    for yaml in nested_yaml("- to: \"sql:update t set a=1; COMMIT?datasource=pg\"").iter() {
+    for yaml in
+        nested_yaml("- to: \"sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed\"")
+            .iter()
+    {
         let error = seam_compile_error(yaml);
         assert!(
             matches!(
                 &error,
                 TransactionError::TransactionControlSql { step, statement }
-                    if step == "sql:update t set a=1; COMMIT?datasource=pg"
+                    if step
+                        == "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed"
                         && statement == "COMMIT"
             ),
             "expected TransactionControlSql naming step + statement, got {error:?}"
@@ -643,27 +647,30 @@ fn walk_rejects_transaction_control_sql_nested() {
 fn walk_rejects_runtime_sql_in_joined_step_nested() {
     // Header/body-provided statement twin (`allowDynamicQuery=true`), block
     // nested in a choice arm.
-    let header_yaml =
-        &nested_yaml("- to: \"sql:select 1?datasource=pg&allowDynamicQuery=true\"")[0];
+    let header_yaml = &nested_yaml(
+        "- to: \"sql:select 1?datasource=pg&allowDynamicQuery=true&transactionMode=Managed\"",
+    )[0];
     let error = seam_compile_error(header_yaml);
     assert!(
         matches!(
             &error,
             TransactionError::RuntimeSqlInJoinedStep { step }
-                if step == "sql:select 1?datasource=pg&allowDynamicQuery=true"
+                if step
+                    == "sql:select 1?datasource=pg&allowDynamicQuery=true&transactionMode=Managed"
         ),
         "expected RuntimeSqlInJoinedStep naming the step, got {error:?}"
     );
 
     // `file:` source twin, block nested in a loop body: an edit after load
     // must never be able to change what executes.
-    let file_yaml = &nested_yaml("- to: \"sql:file:/queries/q.sql?datasource=pg\"")[3];
+    let file_yaml =
+        &nested_yaml("- to: \"sql:file:/queries/q.sql?datasource=pg&transactionMode=Managed\"")[3];
     let error = seam_compile_error(file_yaml);
     assert!(
         matches!(
             &error,
             TransactionError::RuntimeSqlInJoinedStep { step }
-                if step == "sql:file:/queries/q.sql?datasource=pg"
+                if step == "sql:file:/queries/q.sql?datasource=pg&transactionMode=Managed"
         ),
         "expected RuntimeSqlInJoinedStep for the file: source, got {error:?}"
     );
@@ -759,7 +766,8 @@ fn canonical_fan_in_rejects_transaction_control_sql_at_parse() {
             camel_api::runtime::CanonicalTransactedSpec {
                 datasource: "pg".into(),
                 steps: vec![camel_api::runtime::CanonicalStepSpec::To {
-                    uri: "sql:update t set a=1; COMMIT?datasource=pg".into(),
+                    uri: "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed"
+                        .into(),
                 }],
             },
         )],
@@ -778,9 +786,155 @@ fn canonical_fan_in_rejects_transaction_control_sql_at_parse() {
             step,
             statement,
         })) => {
-            assert_eq!(step, "sql:update t set a=1; COMMIT?datasource=pg");
+            assert_eq!(
+                step,
+                "sql:update t set a=1; COMMIT?datasource=pg&transactionMode=Managed"
+            );
             assert_eq!(statement, "COMMIT");
         }
         Err(other) => panic!("expected TransactionControlSql, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sql-managed-join task 4.1: route-level Managed scan on the load entries.
+//
+// A `transactionMode=Managed` sql endpoint outside every transacted block
+// would silently auto-commit, so it fails at load on both route-level entries;
+// a managed sql CONSUMER has no block to join and fails too. An in-block
+// Managed step is the acceptance path and must never be intercepted by the
+// outside scan.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dsl_rejects_managed_outside_a_block_at_load() {
+    let yaml = r#"
+routes:
+  - id: tx-managed-outside
+    from: "direct:start"
+    steps:
+      - to: "sql:select 1?db_url=postgres://u:p@h/db&transactionMode=Managed"
+"#;
+
+    let error = compile_error(yaml);
+    let TransactionError::ManagedOutsideBlock { uri } = &error else {
+        panic!("expected ManagedOutsideBlock at load, got {error:?}");
+    };
+    assert_eq!(uri, "sql:select 1?[redacted]");
+    assert!(
+        !uri.contains("u:p@h"),
+        "the redacted uri must not leak credentials: {uri}"
+    );
+    let rendered = format!("{error}");
+    assert!(
+        rendered.contains("requires an enclosing transacted"),
+        "message must point at the missing block: {rendered}"
+    );
+    assert!(
+        !rendered.contains("u:p@h"),
+        "message must not leak credentials: {rendered}"
+    );
+}
+
+#[test]
+fn dsl_rejects_managed_consumer_from_uri_at_load() {
+    // A transacted block wraps pipeline steps, never route sources: a managed
+    // sql consumer endpoint fails instead of starting a blockless auto-commit.
+    let yaml = r#"
+routes:
+  - id: tx-managed-consumer
+    from: "sql:select 1?datasource=pg&transactionMode=Managed"
+    steps:
+      - to: "log:info"
+"#;
+
+    let error = compile_error(yaml);
+    let TransactionError::ManagedUnsupportedOnConsumer { uri } = &error else {
+        panic!("expected ManagedUnsupportedOnConsumer at load, got {error:?}");
+    };
+    assert_eq!(uri, "sql:select 1?[redacted]");
+    let rendered = format!("{error}");
+    assert!(
+        rendered.contains("transacted block"),
+        "message must name the transacted-block rule: {rendered}"
+    );
+}
+
+#[test]
+fn dsl_allows_managed_inside_a_block_at_load() {
+    // Regression guard for the acceptance path: the outside scan must skip
+    // block subtrees, so the in-block Managed step reaches the manager tail
+    // (always-absent in production) instead of being reported as outside.
+    let yaml = r#"
+routes:
+  - id: tx-managed-inside
+    from: "direct:start"
+    steps:
+      - transacted:
+          datasource: pg
+          steps:
+            - to: "sql:select 1?datasource=pg&transactionMode=Managed"
+"#;
+
+    let error = compile_error(yaml);
+    assert!(
+        matches!(
+            &error,
+            TransactionError::ManagerMissing { datasource } if datasource == "pg"
+        ),
+        "expected ManagerMissing from the manager tail, got {error:?}"
+    );
+}
+
+#[test]
+fn dsl_rejects_managed_in_on_exception_clause() {
+    // The clause body is walked by the same route-level scan: a managed step
+    // there is outside every block too.
+    let yaml = r#"
+routes:
+  - id: tx-managed-on-exception
+    from: "direct:start"
+    error_handler:
+      on_exceptions:
+        - message_contains: "boom"
+          steps:
+            - to: "sql:select 1?datasource=pg&transactionMode=Managed"
+"#;
+
+    let error = compile_error(yaml);
+    assert!(
+        matches!(
+            &error,
+            TransactionError::ManagedOutsideBlock { uri } if uri == "sql:select 1?[redacted]"
+        ),
+        "expected ManagedOutsideBlock from the clause step, got {error:?}"
+    );
+}
+
+#[test]
+fn canonical_fan_in_rejects_managed_outside_block_at_parse() {
+    // The canonical/unresolved parse seam runs the same outside-block scan on
+    // the lowered BuilderStep list: a blockless managed step fails at parse.
+    let spec = camel_api::runtime::CanonicalRouteSpec {
+        route_id: "canonical-managed-outside".into(),
+        from: "timer:tick".into(),
+        steps: vec![camel_api::runtime::CanonicalStepSpec::To {
+            uri: "sql:select 1?db_url=postgres://u:p@h/db&transactionMode=Managed".into(),
+        }],
+        circuit_breaker: None,
+        auto_startup: None,
+        startup_order: None,
+        concurrency: None,
+        version: camel_api::runtime::CANONICAL_CONTRACT_VERSION,
+    };
+    let json = serde_json::to_string(&serde_json::json!({ "routes": [spec] }))
+        .expect("canonical spec must serialize");
+
+    match parse_canonical_json(&json) {
+        Ok(_) => panic!("expected the canonical fan-in to reject the managed step, got Ok"),
+        Err(CamelError::Transaction(TransactionError::ManagedOutsideBlock { uri })) => {
+            assert_eq!(uri, "sql:select 1?[redacted]");
+        }
+        Err(other) => panic!("expected ManagedOutsideBlock, got {other:?}"),
     }
 }

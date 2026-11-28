@@ -31,8 +31,10 @@
 //! [`bake_join_scope`] wraps when the compilation context sits inside a
 //! transacted block (`CompilationContext::transacted_block` is `Some`) AND
 //! the step's effective URI passes [`joined_sql_uri`]: scheme `sql:` with a
-//! `datasource` parameter equal to the block datasource. Unwrapped steps
-//! keep the pool path, unchanged.
+//! `datasource` parameter equal to the block datasource AND
+//! `transactionMode=Managed` (sql-managed-join) — only a Managed endpoint
+//! joins the block-owned transaction and needs the scope baked. Unwrapped
+//! steps keep the pool path, unchanged.
 //!
 //! # Intercept semantics
 //!
@@ -59,7 +61,6 @@ use std::task::{Context, Poll};
 
 use camel_api::transaction::join::JoinScope;
 use camel_api::{BoxProcessor, CamelError, Exchange};
-use camel_endpoint::parse_uri;
 use tower::Service;
 
 use super::step_compilers::CompilationContext;
@@ -105,19 +106,20 @@ impl Service<Exchange> for JoinScopeBaked {
 
 /// Whether `uri` targets a joined sql step on `datasource`.
 ///
-/// Membership test of the wrap condition: the scheme must be `sql:` and the
-/// URI's `datasource` parameter must name the block datasource. A URI that
-/// does not parse returns `false` — the send resolution reports the real
-/// error, and the wrap never fires on an unparseable step.
+/// Membership test of the wrap condition, delegated to
+/// [`crate::transacted_walk::joins_block`] (ONE predicate for every
+/// membership consumer, sql-managed-join task 3.1): scheme `sql:`, the
+/// `datasource` parameter naming the block datasource, and
+/// `transactionMode=Managed`. An unparseable URI is not a hard `false`:
+/// the delegated predicate falls back to the fail-closed literal `&`/`=`
+/// scan, so this returns `false` only when `datasource` and
+/// `transactionMode=Managed` are not literally present — the send
+/// resolution still reports the real error, while a malformed query can
+/// never hide a sql step from the wrap guard. Bake-gate membership is
+/// deliberately identical to the walk's membership by construction: both
+/// consumers call this one predicate.
 pub(crate) fn joined_sql_uri(uri: &str, datasource: &str) -> bool {
-    let Ok(parsed) = parse_uri(uri) else {
-        return false;
-    };
-    parsed.scheme.eq_ignore_ascii_case("sql")
-        && parsed
-            .params
-            .get("datasource")
-            .is_some_and(|step_datasource| step_datasource == datasource)
+    crate::transacted_walk::joins_block(uri, datasource)
 }
 
 /// Wrap `producer` with the block scope when the effective send URI targets
@@ -410,7 +412,7 @@ mod tests {
             Some(("pg".into(), JoinScope::new(5))),
             InterceptRules::default(),
         );
-        let processor = compile_to(&ctx, "sql:select 1?datasource=pg");
+        let processor = compile_to(&ctx, "sql:select 1?datasource=pg&transactionMode=Managed");
 
         let session = BlockSession::new("pg", JoinScope::new(5), Arc::new(StubTxSession));
         session
@@ -443,7 +445,7 @@ mod tests {
             Some(("pg".into(), JoinScope::new(5))),
             InterceptRules::default(),
         );
-        let processor = compile_to(&ctx, "sql:select 1?datasource=pg");
+        let processor = compile_to(&ctx, "sql:select 1?datasource=pg&transactionMode=Managed");
 
         // Buffer hands the call to its worker task: the spy future is
         // polled there, so the recorded scope proves the wrapper crossed
@@ -506,7 +508,8 @@ mod tests {
         let intercept = InterceptRules::unvalidated(vec![InterceptRule {
             uri: "test:in".into(),
             action: InterceptAction::SkipTo {
-                uri: "sql:insert into t626 (v) values (1)?datasource=pg".into(),
+                uri: "sql:insert into t626 (v) values (1)?datasource=pg&transactionMode=Managed"
+                    .into(),
             },
         }]);
         let ctx = fixture.ctx(Some(("pg".into(), JoinScope::new(5))), intercept);
@@ -526,14 +529,30 @@ mod tests {
         );
     }
 
-    /// The wrap condition is a scheme + datasource-equality check on the
-    /// final URI: only a parsing `sql:` URI whose `datasource` parameter
-    /// names the block datasource joins.
+    /// The wrap condition is Managed-keyed (sql-managed-join): only a
+    /// `sql:` URI whose params literally carry the block datasource and
+    /// `transactionMode=Managed` joins. Unparseable URIs are not a hard
+    /// `false` — the delegated predicate falls back to the fail-closed
+    /// literal scan, so membership never depends on `parse_uri` succeeding.
     #[test]
     fn joined_sql_uri_matches_scheme_and_datasource() {
-        assert!(joined_sql_uri("sql:select 1?datasource=pg", "pg"));
+        assert!(joined_sql_uri(
+            "sql:select 1?datasource=pg&transactionMode=Managed",
+            "pg"
+        ));
         assert!(
-            !joined_sql_uri("sql:select 1?datasource=audit", "pg"),
+            !joined_sql_uri("sql:select 1?datasource=pg", "pg"),
+            "an Auto/untagged endpoint does not join"
+        );
+        assert!(
+            !joined_sql_uri("sql:select 1?datasource=pg&transactionMode=managed", "pg"),
+            "the Managed token is case-sensitive"
+        );
+        assert!(
+            !joined_sql_uri(
+                "sql:select 1?datasource=audit&transactionMode=Managed",
+                "pg"
+            ),
             "a foreign datasource is not a joined step"
         );
         assert!(
@@ -541,12 +560,12 @@ mod tests {
             "an unnamed datasource is not a joined step"
         );
         assert!(
-            !joined_sql_uri("direct:x?datasource=pg", "pg"),
+            !joined_sql_uri("direct:x?datasource=pg&transactionMode=Managed", "pg"),
             "only the sql scheme joins"
         );
         assert!(
             !joined_sql_uri("no-scheme", "pg"),
-            "an unparseable URI is never a joined step"
+            "an unparseable URI is not joined unless the params are literally present"
         );
     }
 }

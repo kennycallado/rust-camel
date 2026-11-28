@@ -1,0 +1,36 @@
+{
+  "kind": "plan",
+  "change": "sql-managed-join",
+  "verdict": "BLESS-WITH-FIXES",
+  "expert": "experts/e_opus",
+  "session": "ses_ddf3bd489ffeIKLNpxR2rHALqF",
+  "date": "2026-11-28",
+  "hash_at_verdict": "sha256:dca3411e3c04dc1a8944f9b53875bb0721703ee9fe4e5561c5f6e3f45acf2ec6",
+  "hash_after_fixes": "sha256:4c73fa0efb2d2efbaa354f4f20997d2b529bdca9e316dd077e8e729f94e05e0b",
+  "dispatch_budget": "1 spec dispatch (mission order); no re-bless \u2014 fixes applied without another dispatch",
+  "fixes_applied": [
+    "Join-semantics: definitional sentence for 'joined sql step' (predicate-matching, fixtures carry transactionMode=Managed); maxconn=1 clause re-attached to the join clause; Auto competes for the pool (autonomy fixtures pin max_connections>=2)",
+    "MODIFIED 'Registration-seam walk for pre-lowered route definitions' added: scan covers body steps outside blocks + circuit-breaker fallback + on_exceptions; 'no transacted block and no Managed sql step SHALL register exactly as before'; scenarios verbatim",
+    "Glossary sentence fixed: block enclosure = one walk's traversal; join membership = one shared predicate",
+    "Single predicate: one pub fn in camel_core::transacted_walk; three copies delegate (join_scope_baked joined_sql_uri, transacted_walk is_joined_sql_uri, camel-dsl transacted_validation is_joined_sql_uri); case-sensitive 'Managed' on both parse branches",
+    "Route-level call sites named: declarative route compile (beside first-stage transacted_validation), canonical route lowering (top-level step list), registration seam commands.rs:288; per-block arms stay per-block; 3-vs-4 entries settled; source assertion extends to the scan; scan reuses static_step_uri",
+    "Consumer at load: route from-URI with Managed fails at load (ManagedUnsupportedOnConsumer); start-time check becomes programmatic backstop; scenario added",
+    "Producer branch order: mode check first \u2014 Auto always pool path even with scope present; redacted URI from the endpoint's stored URI",
+    "Inventory completed: transacted_validation.rs + tests, transacted_{authoring,dark,load_wiring}_test.rs, transacted_walk/commands_tests unit tests, compile.rs wiring assertions, camel-sql producer/session JoinScope unit tests, canonical_spec_test, camel-bundles, camel-integration-test tier.rs, sql_deadline_ordering.rs",
+    "Docs must state plainly: default Auto does NOT join; a block with no Managed step commits nothing as one unit; optional bd follow-up filed for a camel-lint rule"
+  ],
+  "expert_confirmations": [
+    "Mission requirement 5 (Auto stays autonomous inside a block) overrides the stale docs/src/sql-transactions.md:128 roadmap draft",
+    "No tag contains cc744de79 \u2014 slice-2 implicit join never shipped in a release; no migration beyond this slice"
+  ],
+  "plan_verdict": {
+    "verdict": "BLESS-WITH-FIXES",
+    "expert": "experts/e_glm",
+    "session": "ses_ddf24d70effe7LgMtctlciia06",
+    "date": "2026-11-28",
+    "hash_at_verdict": "sha256:80a688cd490684e1b4c0c13d51dbb10bd4a5b6115b1f764f30369f693d077086",
+    "fixes_applied": "F3.1-F3.6, F4.1-F4.6, F5.1-F5.5, F6.1-F6.6, F7.1-F7.5 (all); dispatch 1 of 2 used",
+    "notes": "Managed from-URI load check is declarative-entry-only (canonical+seam rely on start backstop); Managed handled_by outside a block fails typed at producer call; Task 3.1 to be dispatched to w_high/w_balanced"
+  },
+  "hash_after_plan_fixes": "sha256:84e85b6375c2d8fbecd3647754eca11217c94f3a81397f5450ff1d4ee493fa61"
+}

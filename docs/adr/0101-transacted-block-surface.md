@@ -7,6 +7,7 @@
 - Amends: none. Slices 2 (`sqltrans-runtime`, `rc-qv2iz.6`) and 3
   (`sqltrans-modes`, `rc-qv2iz.7`) AMEND this ADR; they do not introduce new
   ones for the transaction surface.
+- Amended: 2026-11-28 — slice 3 (`sqltrans-modes`) landed in place.
 - Cross-refs: [ADR-0011](0011-canonical-route-spec-minimal-contract.md)
   (canonical route contract), [ADR-0017](0017-dsl-yaml-snake-case-naming-convention.md)
   (YAML key naming), [ADR-0025](0025-outcome-aware-structural-eips.md)
@@ -32,8 +33,8 @@ mode semantics. Slice 2's runtime landed dark on 2026-11-22; the executor
 slice (bd `rc-ggo3d`) later lowered the block onto it, so the block executes.
 
 The prior `txnreject` work (`9f5c0bc33`) already removed per-endpoint
-transaction handling: `transactionMode=Managed` is rejected at endpoint
-creation today, because an endpoint cannot own a boundary it cannot see.
+transaction handling: `transactionMode=Managed` was rejected at endpoint
+creation then, because an endpoint cannot own a boundary it cannot see.
 `sqlbinds` (`e49494534`) landed a single bind path. This ADR fixes the surface
 those two decisions left open.
 
@@ -47,8 +48,8 @@ A route composes steps; the block is one more composite step:
 - transacted:
     datasource: pg
     steps:
-      - to: "sql:update account set balance = balance - 10 where id = 1?datasource=pg"
-      - to: "sql:insert into outbox (id, payload) values (#, #)?datasource=pg"
+      - to: "sql:update account set balance = balance - 10 where id = 1?datasource=pg&transactionMode=Managed"
+      - to: "sql:insert into outbox (id, payload) values (#, #)?datasource=pg&transactionMode=Managed"
 ```
 
 - Authorship is identical through the fluent builder
@@ -65,10 +66,18 @@ A route composes steps; the block is one more composite step:
   ADR-0025), and rolls back on `Err`, cancellation or timeout. A `direct:`
   callee's SQL steps do NOT inherit the session: the scope is the block, not
   the call stack.
-- Every `sql:` step on the block's datasource inside the block joins the same
-  transaction. Membership is the lexically baked scope, not per-step opt-in.
-  This is what makes `max_connections=1` safe: a joined step reuses the block's
-  connection instead of checking out a second one and deadlocking.
+- Membership is join-keyed (slice 3 amendment): a `sql:` step joins the
+  transaction only when it carries `transactionMode=Managed` and names the
+  block's datasource. An in-block `Auto` step stays autonomous — it never
+  joins, checks out its own pooled connection and auto-commits each statement,
+  so a block whose sql steps are all `Auto` commits nothing as one unit.
+  `Managed` outside every block is the typed load error
+  `ManagedOutsideBlock`, and a managed sql `from` URI is
+  `ManagedUnsupportedOnConsumer`; there is no endpoint-creation rejection.
+  A block whose steps are all `Managed` is what makes `max_connections=1`
+  safe: a joined step reuses the block's connection instead of checking out a
+  second one and deadlocking. An in-block `Auto` step competes for the
+  remaining pool connections and starves on a one-connection pool.
 - Fail-closed authoring: a block that contains a step the loader cannot prove
   is joined — StreamList production, a parallel split, multicast, wiretap, an
   async broker handoff (`kafka`, `jms`, `activemq`, `artemis`, `mqtt`) or a
@@ -124,8 +133,11 @@ transaction" without a route-level composition concept — which is surface (b).
   concurrent exchanges through the same route use two connections and two
   PostgreSQL backends; connection sharing between blocks never happens.
 - Joined steps never check out from the pool; they borrow the block's guarded
-  connection. `max_connections=1` therefore does not self-deadlock when a
-  block has several SQL steps.
+  connection. `max_connections=1` therefore does not self-deadlock for the
+  joined steps of a block: a block whose steps are all `Managed` reuses one
+  connection however many SQL steps it has. An all-`Auto` block holds no
+  session at all, and a mixed `Managed`+`Auto` block on a one-connection pool
+  starves the `Auto` step with `PoolExhausted`.
 - `begin` and connection acquisition are bounded by the datasource
   `acquire_timeout` (sqlx default 30 s). Expiry surfaces the typed
   `PoolExhausted` error naming the datasource, `max_connections` and time
@@ -208,7 +220,8 @@ Slices are separate changes with separate bd issues; each amends this ADR.
   datasource now lowers to a running segment at route compile, so runtime
   behavior CHANGES with that slice — the block executes. Bundle boot registers
   one manager per catalog datasource, so a block on a catalog datasource passes
-  load; `Managed` keeps the current endpoint-creation rejection.
+  load; `Managed` kept the then-current endpoint-creation rejection; slice 3
+  removed it.
 - **S2 — `sqltrans-runtime` (`rc-qv2iz.6`)**: execution, finalization, join
   semantics, hygiene, detach, timeout, pool-exhaustion surface, camel-sql
   manager implementation over sqlx, and the docker suite. The registry seam
@@ -216,11 +229,14 @@ Slices are separate changes with separate bd issues; each amends this ADR.
   resolution is already the choke point, so S2 supplies managers, not a new
   path. The runtime landed dark on 2026-11-22; the executor slice (bd
   `rc-ggo3d`) is the compile seam that turns it on.
-- **S3 — `sqltrans-modes` (`rc-qv2iz.7`)**: `transactionMode` semantics
-  rework. `Managed` becomes join-required (a `Managed` step outside a block is
-  a typed load error), `Auto` inside a block joins, and the endpoint-creation
-  rejection is removed in favor of route-level validation. `txnreject` tests
-  are rewritten to the new contract, not deleted; URI-secret redaction stays.
+- **S3 — `sqltrans-modes` (`rc-qv2iz.7`), landed**: `transactionMode`
+  semantics. `Managed` is join-required (a `Managed` step outside a block is
+  a typed load error, `ManagedOutsideBlock`; a managed `from` URI is
+  `ManagedUnsupportedOnConsumer`), `Auto` stays autonomous even inside a block
+  (it never joins, so a block whose sql steps are all `Auto` commits nothing as
+  one unit), and the endpoint-creation rejection is removed in favor of
+  route-level validation. `txnreject` tests were rewritten to the new contract,
+  not deleted; URI-secret redaction stays.
 
 ### Recorded decision: the async-handoff classifier is the telemetry table
 

@@ -59,7 +59,9 @@ use tracing::{debug, error, info, warn};
 use crate::bind_kinds::{
     BatchPlan, BindMode, BindPlan, bind_batch_item, bind_single_item, plan_batch_binds, plan_binds,
 };
-use crate::config::{SqlEndpointConfig, SqlOutputType, enrich_db_url_with_ssl, redact_db_url};
+use crate::config::{
+    SqlEndpointConfig, SqlOutputType, TransactionMode, enrich_db_url_with_ssl, redact_db_url,
+};
 use crate::headers;
 use crate::query::{PreparedQuery, is_select_query, parse_query_template, resolve_params};
 use crate::session::SqlTxSession;
@@ -78,6 +80,10 @@ pub struct SqlProducer {
     pub(crate) runtime: Arc<dyn RuntimeObservability>,
     /// Route identifier for ADR-0012 (g) health/observability calls.
     pub(crate) route_id: String,
+    /// The endpoint's URI as written, for typed errors (`ManagedOutsideBlock`).
+    /// Set by the endpoint constructors; programmatic `new` callers may leave
+    /// it unset.
+    endpoint_uri: Option<String>,
 }
 
 impl SqlProducer {
@@ -95,7 +101,13 @@ impl SqlProducer {
             stopped: Arc::new(AtomicBool::new(false)),
             runtime,
             route_id: route_id.into(),
+            endpoint_uri: None,
         }
+    }
+
+    /// Records the endpoint URI used in typed error messages.
+    pub(crate) fn set_endpoint_uri(&mut self, uri: impl Into<String>) {
+        self.endpoint_uri = Some(uri.into());
     }
 
     pub fn stop(&self) {
@@ -202,20 +214,38 @@ impl Service<Exchange> for SqlProducer {
         let catalog = self.catalog.clone();
         let runtime = Arc::clone(&self.runtime);
         let route_id = self.route_id.clone();
+        let endpoint_uri = self.endpoint_uri.clone();
 
         Box::pin(async move {
             // SQL-014: resolve file-based query before pool init, regardless of pool source
             config.resolve_defaults();
             config.resolve_file_query().await?;
 
-            // sqltrans-exec 1.4: a baked scope makes this a joined step of a
-            // transacted block — join through the block session instead of
-            // initializing a pool. The branch returns BEFORE pool init, so a
-            // joined step can never allocate or touch the endpoint pool (a
-            // missing/mismatched join is a typed TransactionError, never a
-            // silent autocommit).
-            if let Some(baked_scope) = JoinScope::current() {
-                return run_joined_statement(config, exchange, baked_scope).await;
+            // The mode gates the join. `Managed` joins only through a block's
+            // baked scope: with one it is a joined step (below), without one it
+            // fails typed instead of silently auto-committing. `Auto` is
+            // autonomous everywhere — it always takes the pool path, even
+            // inside a block, and never joins.
+            match (config.transaction_mode.clone(), JoinScope::current()) {
+                (TransactionMode::Managed, Some(baked_scope)) => {
+                    // A baked scope makes this a joined step of a transacted
+                    // block — join through the block session instead of
+                    // initializing a pool. The branch returns BEFORE pool init,
+                    // so a joined step can never allocate or touch the endpoint
+                    // pool (a missing/mismatched join is a typed
+                    // TransactionError, never a silent autocommit).
+                    return run_joined_statement(config, exchange, baked_scope).await;
+                }
+                (TransactionMode::Managed, None) => {
+                    return Err(CamelError::Transaction(
+                        TransactionError::ManagedOutsideBlock {
+                            uri: camel_api::redact::redact_url(
+                                endpoint_uri.as_deref().unwrap_or_default(),
+                            ),
+                        },
+                    ));
+                }
+                (TransactionMode::Auto, _) => {}
             }
 
             // Get or initialize the connection pool
@@ -291,14 +321,6 @@ impl Service<Exchange> for SqlProducer {
 
             // Resolve query string
             let query_str = Self::resolve_query_source(&exchange, &config);
-
-            // SQL-002: unreachable through the URI surface — `create_endpoint` rejects
-            // `transactionMode=Managed` first (`validate_transaction_mode`). Kept as a
-            // safety net for programmatic construction via `SqlEndpoint::new*`, which
-            // bypasses validation.
-            if config.transaction_mode == crate::config::TransactionMode::Managed {
-                warn!("transactionManager not yet implemented; using Auto mode");
-            }
 
             debug!(
                 query = %query_str,
@@ -2334,6 +2356,56 @@ mod tests {
             .expect("roll back the planning transaction");
     }
 
+    /// sql-managed-join 5.1: `Managed` on a producer outside any transacted
+    /// block fails typed `ManagedOutsideBlock` and never reaches the pool path
+    /// — no silent auto-commit, no fallback warning. (Reproduction 1.1
+    /// flipped: this used to run and auto-commit.)
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn managed_producer_outside_a_block_fails_typed() {
+        use camel_component_api::Endpoint as _;
+
+        let pool = sqlite_pool().await;
+        seed_items_table(&pool).await;
+
+        let uri =
+            "sql:insert into items (id, name, done) values (3, 'c', 0)?db_url=sqlite::memory:";
+        let mut config = SqlEndpointConfig::from_uri(uri).expect("sqlite insert URI parses");
+        config.resolve_defaults();
+        config.transaction_mode = TransactionMode::Managed;
+        let endpoint = crate::endpoint::SqlEndpoint::new(uri.to_string(), config);
+        endpoint
+            .pool
+            .set(Arc::new(pool.clone()))
+            .expect("fresh endpoint pool cell accepts the fixture pool");
+
+        let mut producer = endpoint
+            .create_producer(test_rt(), &camel_component_api::ProducerContext::new())
+            .expect("endpoint builds the producer");
+        let exchange = Exchange::new(Message::default());
+
+        let result = producer.call(exchange).await;
+        match result {
+            Err(CamelError::Transaction(TransactionError::ManagedOutsideBlock { uri })) => {
+                assert_eq!(
+                    uri, "sql:insert into items (id, name, done) values (3, 'c', 0)?[redacted]",
+                    "the typed error names the endpoint URI, redacted"
+                );
+            }
+            other => panic!("expected typed ManagedOutsideBlock, got: {other:?}"),
+        }
+        assert!(
+            !logs_contain("transactionManager"),
+            "the deleted warn-and-continue fallback must not resurface"
+        );
+
+        let rows: i64 = sqlx::query_scalar("select count(*) from items where id = 3")
+            .fetch_one(&pool)
+            .await
+            .expect("count the fixture rows");
+        assert_eq!(rows, 0, "the statement must not run outside a block");
+    }
+
     // ── sqltrans-exec 1.4: joined-step producer fixtures ──────────────────
 
     use crate::session::ExecFuture;
@@ -2387,6 +2459,8 @@ mod tests {
                 .expect("joined step URI parses");
         config.resolve_defaults();
         assert_eq!(config.datasource_name.as_deref(), Some("pg"));
+        // Join-path intent: the joined branch is gated on Managed.
+        config.transaction_mode = TransactionMode::Managed;
         SqlProducer::new(config, Arc::new(OnceCell::new()), None, test_rt(), route)
     }
 

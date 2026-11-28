@@ -404,6 +404,32 @@ pub enum TransactionError {
         /// The dynamic-routing step inside the block.
         step: String,
     },
+
+    /// A `transactionMode=Managed` endpoint sits outside any `transacted` block.
+    ///
+    /// Serves the requirement "Managed mode fails closed outside a block": a
+    /// managed endpoint only joins a block-owned transaction, so using it
+    /// outside one fails instead of silently auto-committing.
+    #[error(
+        "transactionMode=Managed on endpoint '{uri}' requires an enclosing transacted {{ datasource }} block; wrap the step in a transacted block or use transactionMode=Auto"
+    )]
+    ManagedOutsideBlock {
+        /// Redacted endpoint URI — constructors MUST pass `camel_api::redact::redact_url(uri)`.
+        uri: String,
+    },
+
+    /// A `transactionMode=Managed` sql endpoint is used as a route source.
+    ///
+    /// Serves the requirement "Managed mode fails closed outside a block": a
+    /// transacted block wraps pipeline steps, never route sources, so a
+    /// managed sql consumer has nothing to join.
+    #[error(
+        "transactionMode=Managed is not supported on a sql consumer endpoint '{uri}': a transacted block wraps pipeline steps, not route sources; use transactionMode=Auto"
+    )]
+    ManagedUnsupportedOnConsumer {
+        /// Redacted endpoint URI — constructors MUST pass `camel_api::redact::redact_url(uri)`.
+        uri: String,
+    },
 }
 
 /// Boxed future resolving to a new [`TransactionSession`].
@@ -706,6 +732,46 @@ mod tests {
         assert!(
             rendered.contains("s2") && rendered.contains("pg"),
             "stream-list display must name the step and the datasource: {rendered}"
+        );
+    }
+
+    #[test]
+    fn managed_outside_block_message_points_at_the_block() {
+        let e = TransactionError::ManagedOutsideBlock {
+            uri: "sql:select 1?[redacted]".into(),
+        };
+        let rendered = format!("{e}");
+        assert!(
+            rendered.contains("requires an enclosing transacted"),
+            "managed-outside-block display must point at the missing block: {rendered}"
+        );
+        assert!(
+            rendered.contains("transactionMode=Auto"),
+            "managed-outside-block display must name the Auto escape hatch: {rendered}"
+        );
+        assert!(
+            rendered.contains("sql:select 1?[redacted]"),
+            "managed-outside-block display must name the offending uri: {rendered}"
+        );
+    }
+
+    #[test]
+    fn managed_unsupported_on_consumer_message_names_the_rule() {
+        let e = TransactionError::ManagedUnsupportedOnConsumer {
+            uri: "sql:insert?[redacted]".into(),
+        };
+        let rendered = format!("{e}");
+        assert!(
+            rendered.contains("not supported on a sql consumer"),
+            "managed-on-consumer display must name the rule: {rendered}"
+        );
+        assert!(
+            rendered.contains("transacted block"),
+            "managed-on-consumer display must explain what a block wraps: {rendered}"
+        );
+        assert!(
+            rendered.contains("transactionMode=Auto"),
+            "managed-on-consumer display must name the Auto escape hatch: {rendered}"
         );
     }
 

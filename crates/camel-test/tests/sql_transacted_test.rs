@@ -67,6 +67,14 @@
 //! [`route_transacted_block_borrows_producer_session`] (all joined steps ride
 //! the session's one connection on a `max_connections=1` pool).
 //!
+//! Join membership is explicit: only `transactionMode=Managed` `sql:` steps
+//! (`joins_block`) join a block, so every route fixture here names the mode on
+//! its in-block URIs while the out-of-block `direct:` callee uses the default
+//! `Auto`. [`managed_inside_transacted_block_joins_the_transaction`],
+//! [`auto_inside_a_block_stays_autonomous`], and
+//! [`managed_producer_uses_the_joined_handle`] pin the membership contract at
+//! the route tier.
+//!
 //! [`pg_p1_deferred_fk_violation_at_commit`] and
 //! [`pg_p2_backend_killed_mid_commit_is_uncertain`] are the route-tier
 //! realizations of probes P1/P2: the typed finalization error surfaces
@@ -1080,12 +1088,12 @@ async fn route_transacted_block_commits() {
             [
                 BuilderStep::To(
                     "sql:update t626_outbox_orders set status = 'committed' \
-                     where id = 1?datasource=pg"
+                     where id = 1?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 ),
                 BuilderStep::To(
                     "sql:insert into t626_outbox_messages (order_id, note) \
-                     values (1, 'committed')?datasource=pg"
+                     values (1, 'committed')?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 ),
             ],
@@ -1182,7 +1190,9 @@ async fn pg_p1_deferred_fk_violation_at_commit() {
         .transacted(
             DS,
             [BuilderStep::To(
-                "sql:insert into t626_fk_child (pid) values (999)?datasource=pg".to_string(),
+                "sql:insert into t626_fk_child (pid) values (999)\
+                 ?datasource=pg&transactionMode=Managed"
+                    .to_string(),
             )],
         )
         .build()
@@ -1280,14 +1290,16 @@ async fn pg_p2_backend_killed_mid_commit_is_uncertain() {
             DS,
             [
                 BuilderStep::To(
-                    "sql:insert into t626_kill (note) values ('p2')?datasource=pg".to_string(),
+                    "sql:insert into t626_kill (note) values ('p2')\
+                     ?datasource=pg&transactionMode=Managed"
+                        .to_string(),
                 ),
                 // Held briefly so the observer can name the baked backend pid
                 // before the deferred trigger kills it at COMMIT; last so the
                 // successful run's body carries the pid.
                 BuilderStep::To(
                     "sql:select pg_backend_pid() as pid from pg_sleep(0.5) \
-                     /* t626_p2_marker */?datasource=pg&outputType=SelectOne"
+                     /* t626_p2_marker */?datasource=pg&transactionMode=Managed&outputType=SelectOne"
                         .to_string(),
                 ),
             ],
@@ -1612,14 +1624,15 @@ async fn pg_p4_rollback_hygiene_and_poisoning() {
             DS,
             [
                 BuilderStep::To(
-                    "sql:insert into t626_p4_rows (note) values ('block')?datasource=pg"
+                    "sql:insert into t626_p4_rows (note) values ('block')\
+                     ?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 ),
                 // The block's OWN joined statement names the backend it runs
                 // on, so the same-backend assertion does not rest on the pool.
                 BuilderStep::To(
                     "sql:select pg_backend_pid() as pid from pg_sleep(0.01) \
-                     /* t626_p4_marker */?datasource=pg&outputType=SelectOne"
+                     /* t626_p4_marker */?datasource=pg&transactionMode=Managed&outputType=SelectOne"
                         .to_string(),
                 ),
             ],
@@ -1721,7 +1734,7 @@ async fn pg_p5_acquire_timeout_bounded() {
             DS,
             [BuilderStep::To(format!(
                 "sql:select pg_backend_pid() as pid from pg_sleep({}) \
-                 /* t626_p5_hold */?datasource=pg&outputType=SelectOne",
+                 /* t626_p5_hold */?datasource=pg&transactionMode=Managed&outputType=SelectOne",
                 HOLD.as_secs_f64()
             ))],
         )
@@ -1732,7 +1745,9 @@ async fn pg_p5_acquire_timeout_bounded() {
         .transacted(
             DS,
             [BuilderStep::To(
-                "sql:insert into t626_p5_rows (note) values ('victim')?datasource=pg".to_string(),
+                "sql:insert into t626_p5_rows (note) values ('victim')\
+                 ?datasource=pg&transactionMode=Managed"
+                    .to_string(),
             )],
         )
         .build()
@@ -1845,7 +1860,11 @@ async fn pg_p6_try_lock_fails_fast() {
     const SCOPE: u64 = 626;
 
     let (h, pool) = boot_transacted_harness().await;
-    let producer = joined_producer(&h, "sql:select 1 as one?datasource=pg").await;
+    let producer = joined_producer(
+        &h,
+        "sql:select 1 as one?datasource=pg&transactionMode=Managed",
+    )
+    .await;
 
     let session = Arc::new(
         SqlTxSession::open_on_pool(
@@ -2005,14 +2024,16 @@ async fn pg_lend_dropped_mid_statement_marks_rollback_only() {
 
     let insert = joined_producer(
         &h,
-        "sql:insert into t626_lend_rows (note) values ('dropped')?datasource=pg",
+        "sql:insert into t626_lend_rows (note) values ('dropped')\
+         ?datasource=pg&transactionMode=Managed",
     )
     .await;
     // Longer than the lend bound, so the future is provably dropped while the
     // statement is still running on the server.
     let sleep = joined_producer(
         &h,
-        "sql:select pg_sleep(0.3) /* t626_lend_dropped */?datasource=pg",
+        "sql:select pg_sleep(0.3) /* t626_lend_dropped */\
+         ?datasource=pg&transactionMode=Managed",
     )
     .await;
 
@@ -2113,14 +2134,14 @@ async fn route_transacted_block_rolls_back_all_steps() {
             [
                 BuilderStep::To(
                     "sql:update t626_rb_orders set status = 'committed' \
-                     where id = 1?datasource=pg"
+                     where id = 1?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 ),
                 // Duplicate primary key: this joined step fails inside the
                 // block AFTER the UPDATE already ran on the same session.
                 BuilderStep::To(
                     "sql:insert into t626_rb_messages (id, order_id, note) \
-                     values (1, 1, 'duplicate')?datasource=pg"
+                     values (1, 1, 'duplicate')?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 ),
             ],
@@ -2209,7 +2230,8 @@ async fn route_transacted_block_commit_uncertain_is_fatal() {
         .transacted(
             DS,
             [BuilderStep::To(
-                "sql:insert into t626_uncertain_rows (note) values ('uncertain')?datasource=pg"
+                "sql:insert into t626_uncertain_rows (note) values ('uncertain')\
+                 ?datasource=pg&transactionMode=Managed"
                     .to_string(),
             )],
         )
@@ -2324,7 +2346,9 @@ async fn route_transacted_block_bakes_join_scope() {
     let block_steps = |fail: bool| {
         let mut steps = vec![
             BuilderStep::To(
-                "sql:insert into t626_bake_main (note) values ('block')?datasource=pg".to_string(),
+                "sql:insert into t626_bake_main (note) values ('block')\
+                 ?datasource=pg&transactionMode=Managed"
+                    .to_string(),
             ),
             // The fragment step joins the block: its INSERT ... SELECT can
             // only produce a row by seeing the block's UNCOMMITTED INSERT.
@@ -2332,7 +2356,8 @@ async fn route_transacted_block_bakes_join_scope() {
                 config: SplitterConfig::new(one_fragment()),
                 steps: vec![BuilderStep::To(
                     "sql:insert into t626_bake_fragment (note) \
-                     select note from t626_bake_main where note = 'block'?datasource=pg"
+                     select note from t626_bake_main where note = 'block'\
+                     ?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 )],
             },
@@ -2343,7 +2368,9 @@ async fn route_transacted_block_bakes_join_scope() {
         if fail {
             // Joined step violating a pre-seeded UNIQUE key.
             steps.push(BuilderStep::To(
-                "sql:insert into t626_bake_guard (id) values (1)?datasource=pg".to_string(),
+                "sql:insert into t626_bake_guard (id) values (1)\
+                 ?datasource=pg&transactionMode=Managed"
+                    .to_string(),
             ));
         }
         steps
@@ -2445,12 +2472,13 @@ async fn route_transacted_block_bakes_join_scope() {
 /// step persists the marker and all three batch rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn route_transacted_block_joined_batch_atomic() {
-    const BATCH_URI: &str =
-        "sql:insert into t626_batch_rows (v) values (#)?datasource=pg&batch=true";
+    const BATCH_URI: &str = "sql:insert into t626_batch_rows (v) values (#)\
+                             ?datasource=pg&transactionMode=Managed&batch=true";
     // `noop=true` keeps the batch body intact across the marker INSERT.
-    const MARKER_URI: &str =
-        "sql:insert into t626_batch_marker (note) values ('marker')?datasource=pg&noop=true";
-    const GUARD_URI: &str = "sql:insert into t626_batch_guard (id) values (1)?datasource=pg";
+    const MARKER_URI: &str = "sql:insert into t626_batch_marker (note) values ('marker')\
+                              ?datasource=pg&transactionMode=Managed&noop=true";
+    const GUARD_URI: &str = "sql:insert into t626_batch_guard (id) values (1)\
+                             ?datasource=pg&transactionMode=Managed";
 
     let (h, pool) = boot_transacted_harness().await;
 
@@ -2595,20 +2623,21 @@ async fn route_transacted_block_borrows_producer_session() {
             DS,
             [
                 BuilderStep::To(
-                    "sql:insert into t626_borrow_rows (note) values ('first')?datasource=pg"
+                    "sql:insert into t626_borrow_rows (note) values ('first')\
+                     ?datasource=pg&transactionMode=Managed"
                         .to_string(),
                 ),
                 // Holds the block's one connection open long enough for the
                 // observer to count the backends serving the block.
                 BuilderStep::To(
                     "sql:select pg_backend_pid() as pid from pg_sleep(0.5) \
-                     /* t626_borrow_marker */?datasource=pg&outputType=SelectOne"
+                     /* t626_borrow_marker */?datasource=pg&transactionMode=Managed&outputType=SelectOne"
                         .to_string(),
                 ),
                 // Reads the FIRST step's uncommitted write.
                 BuilderStep::To(
                     "sql:select count(*) as c from t626_borrow_rows \
-                     where note = 'first'?datasource=pg&outputType=SelectOne"
+                     where note = 'first'?datasource=pg&transactionMode=Managed&outputType=SelectOne"
                         .to_string(),
                 ),
             ],
@@ -2704,6 +2733,366 @@ async fn route_transacted_block_borrows_producer_session() {
         table_count(&pool, "t626_borrow_rows").await,
         1,
         "both joined steps ride the block's one connection and commit"
+    );
+
+    if let Some(error_ep) = h.mock().get_endpoint("error") {
+        assert!(
+            error_ep.get_received_exchanges().await.is_empty(),
+            "the block commits, so nothing is dead-lettered"
+        );
+    }
+
+    h.stop().await;
+}
+
+// ── Managed join integration (sql-managed-join task 6.1) ─────────────────
+
+/// `managed_inside_transacted_block_joins_the_transaction`: the join
+/// membership proof — `transactionMode=Managed` is what makes a step join,
+/// so both writers of the outbox shape share the block's transaction.
+///
+/// Clean twin: the joined UPDATE and the joined outbox INSERT both commit.
+/// Failing twin (same shape over its own tables): the outbox INSERT collides
+/// with a pre-seeded primary key, so NEITHER write persists — the UPDATE is
+/// reverted with the joined INSERT that failed after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_inside_transacted_block_joins_the_transaction() {
+    let (h, pool) = boot_transacted_harness().await;
+
+    run_ddl(
+        &pool,
+        &[
+            "DROP TABLE IF EXISTS t626_join_outbox CASCADE",
+            "DROP TABLE IF EXISTS t626_join_orders CASCADE",
+            "DROP TABLE IF EXISTS t626_join_rb_outbox CASCADE",
+            "DROP TABLE IF EXISTS t626_join_rb_orders CASCADE",
+            "CREATE TABLE t626_join_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL)",
+            "CREATE TABLE t626_join_outbox (\
+                 id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, note TEXT)",
+            "CREATE TABLE t626_join_rb_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL)",
+            "CREATE TABLE t626_join_rb_outbox (\
+                 id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, note TEXT)",
+            "INSERT INTO t626_join_orders (id, status) VALUES (1, 'pending')",
+            "INSERT INTO t626_join_rb_orders (id, status) VALUES (1, 'pending')",
+            // The pre-seeded row the failing twin's joined INSERT collides with.
+            "INSERT INTO t626_join_rb_outbox (id, order_id, note) \
+             VALUES (1, 1, 'seeded')",
+        ],
+    )
+    .await;
+
+    let clean = RouteBuilder::from("direct:join-ok")
+        .route_id("t626-join-ok")
+        .transacted(
+            DS,
+            [
+                BuilderStep::To(
+                    "sql:update t626_join_orders set status = 'committed' \
+                     where id = 1?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+                BuilderStep::To(
+                    "sql:insert into t626_join_outbox (id, order_id, note) \
+                     values (1, 1, 'committed')?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+            ],
+        )
+        .build()
+        .expect("clean route builds");
+    let failing = RouteBuilder::from("direct:join-fail")
+        .route_id("t626-join-fail")
+        .transacted(
+            DS,
+            [
+                BuilderStep::To(
+                    "sql:update t626_join_rb_orders set status = 'committed' \
+                     where id = 1?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+                BuilderStep::To(
+                    "sql:insert into t626_join_rb_outbox (id, order_id, note) \
+                     values (1, 1, 'duplicate')?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+            ],
+        )
+        .build()
+        .expect("failing route builds");
+
+    h.add_route(clean)
+        .await
+        .expect("the clean joined block must lower to a running segment");
+    h.add_route(failing)
+        .await
+        .expect("the failing joined block must lower to a running segment");
+    h.start().await;
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        support::send_to_direct(&h, "direct:join-ok", exchange()),
+    )
+    .await
+    .expect("the clean joined block must not deadlock")
+    .expect("the clean joined block commits");
+
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT COUNT(*) FROM t626_join_orders WHERE status = 'committed'",
+        )
+        .await,
+        1,
+        "the clean twin commits the joined UPDATE"
+    );
+    assert_eq!(
+        table_count(&pool, "t626_join_outbox").await,
+        1,
+        "the clean twin commits the joined outbox INSERT"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        support::send_to_direct(&h, "direct:join-fail", exchange()),
+    )
+    .await
+    .expect("the failing joined block must not deadlock")
+    .expect("a failed block is dead-lettered by the harness error handler");
+
+    let letters = dead_letter_exchanges(&h).await;
+    assert_eq!(
+        letters.len(),
+        1,
+        "the failing joined step must produce exactly one dead letter"
+    );
+    let error = letters[0]
+        .error
+        .as_ref()
+        .expect("the dead letter must carry the joined step's error");
+    let text = format!("{error}");
+    assert!(
+        text.contains("duplicate key"),
+        "the dead letter carries the rejected INSERT's reason: {text}"
+    );
+
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT COUNT(*) FROM t626_join_rb_orders WHERE status = 'committed'",
+        )
+        .await,
+        0,
+        "the failing twin rolls the joined UPDATE back with the block"
+    );
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT COUNT(*) FROM t626_join_rb_outbox WHERE note = 'duplicate'",
+        )
+        .await,
+        0,
+        "the joined INSERT that violated the key persists nothing"
+    );
+    assert_eq!(
+        table_count(&pool, "t626_join_rb_outbox").await,
+        1,
+        "only the pre-seeded outbox row survives the failing twin"
+    );
+
+    h.stop().await;
+}
+
+/// `auto_inside_a_block_stays_autonomous`: `Auto` is autonomous everywhere —
+/// inside a block it keeps the pool path and auto-commits on its own
+/// connection, so its row survives the block's rollback while the joined
+/// rows vanish.
+///
+/// Ordering matters: the `Auto` INSERT commits first, the first `Managed`
+/// INSERT joins the block, and the second `Managed` INSERT violates the
+/// seeded primary key. The `max_connections=2` pool leaves the block one
+/// connection and the autonomous step the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_inside_a_block_stays_autonomous() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 2,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    run_ddl(
+        &pool,
+        &[
+            "DROP TABLE IF EXISTS t626_autonomy_rows CASCADE",
+            "CREATE TABLE t626_autonomy_rows (id BIGINT PRIMARY KEY, note TEXT NOT NULL)",
+            "INSERT INTO t626_autonomy_rows (id, note) VALUES (1, 'seeded')",
+        ],
+    )
+    .await;
+
+    let route = RouteBuilder::from("direct:start")
+        .route_id("t626-autonomy-route")
+        .transacted(
+            DS,
+            [
+                // Auto: no membership, so this runs on its own pool
+                // connection and persists regardless of the block's fate.
+                BuilderStep::To(
+                    "sql:insert into t626_autonomy_rows (id, note) \
+                     values (2, 'auto')?datasource=pg"
+                        .to_string(),
+                ),
+                BuilderStep::To(
+                    "sql:insert into t626_autonomy_rows (id, note) \
+                     values (3, 'joined')?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+                // Duplicate primary key: fails AFTER both earlier inserts.
+                BuilderStep::To(
+                    "sql:insert into t626_autonomy_rows (id, note) \
+                     values (1, 'duplicate')?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+            ],
+        )
+        .build()
+        .expect("route builds");
+    h.add_route(route)
+        .await
+        .expect("the transacted block must lower to a running segment");
+    h.start().await;
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        support::send_to_direct(&h, "direct:start", exchange()),
+    )
+    .await
+    .expect("the autonomous block must not deadlock")
+    .expect("a failed block is dead-lettered by the harness error handler");
+
+    let letters = dead_letter_exchanges(&h).await;
+    assert_eq!(
+        letters.len(),
+        1,
+        "the forced PK violation must produce exactly one dead letter"
+    );
+    let error = letters[0]
+        .error
+        .as_ref()
+        .expect("the dead letter must carry the forced failure");
+    let text = format!("{error}");
+    assert!(
+        text.contains("duplicate key"),
+        "the forced failure is the duplicate key: {text}"
+    );
+
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT COUNT(*) FROM t626_autonomy_rows WHERE note = 'duplicate'",
+        )
+        .await,
+        0,
+        "the failing joined INSERT persists nothing"
+    );
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT COUNT(*) FROM t626_autonomy_rows WHERE note = 'joined'",
+        )
+        .await,
+        0,
+        "the first joined INSERT is rolled back with the block"
+    );
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT COUNT(*) FROM t626_autonomy_rows WHERE note = 'auto'",
+        )
+        .await,
+        1,
+        "the Auto INSERT never joined: its own connection auto-committed it"
+    );
+    assert_eq!(
+        table_count(&pool, "t626_autonomy_rows").await,
+        2,
+        "only the seeded and autonomous rows survive the block rollback"
+    );
+
+    h.stop().await;
+}
+
+/// `managed_producer_uses_the_joined_handle`: on a `max_connections=1`
+/// datasource the block's `Managed` INSERT and the following `Managed` SELECT
+/// both ride the session's ONE connection — bounded completion is the
+/// no-deadlock proof, and the SELECT observing the INSERT's UNCOMMITTED row
+/// is the same-transaction proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_producer_uses_the_joined_handle() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    run_ddl(
+        &pool,
+        &[
+            "DROP TABLE IF EXISTS t626_handle_rows CASCADE",
+            "CREATE TABLE t626_handle_rows (id SERIAL PRIMARY KEY, note TEXT NOT NULL)",
+        ],
+    )
+    .await;
+
+    let route = RouteBuilder::from("direct:start")
+        .route_id("t626-handle-route")
+        .transacted(
+            DS,
+            [
+                BuilderStep::To(
+                    "sql:insert into t626_handle_rows (note) values ('joined')\
+                     ?datasource=pg&transactionMode=Managed"
+                        .to_string(),
+                ),
+                // Reads the INSERT's uncommitted row: only the block's own
+                // connection can see it.
+                BuilderStep::To(
+                    "sql:select count(*) as c from t626_handle_rows \
+                     where note = 'joined'?datasource=pg&transactionMode=Managed&outputType=SelectOne"
+                        .to_string(),
+                ),
+            ],
+        )
+        .build()
+        .expect("route builds");
+    h.add_route(route)
+        .await
+        .expect("the transacted block must lower to a running segment");
+    h.start().await;
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(20),
+        support::send_to_direct(&h, "direct:start", exchange()),
+    )
+    .await
+    .expect("the block must not deadlock on the max_connections=1 pool")
+    .expect("the block's COMMIT is acknowledged");
+
+    let Body::Json(json) = &completed.input.body else {
+        panic!(
+            "the committed block must return the count select's row, got {:?}",
+            completed.input.body
+        );
+    };
+    assert_eq!(
+        json.get("c").and_then(serde_json::Value::as_i64),
+        Some(1),
+        "the joined SELECT must observe the joined INSERT's UNCOMMITTED row: {json}"
+    );
+
+    assert_eq!(
+        table_count(&pool, "t626_handle_rows").await,
+        1,
+        "the joined INSERT commits with the block"
     );
 
     if let Some(error_ep) = h.mock().get_endpoint("error") {

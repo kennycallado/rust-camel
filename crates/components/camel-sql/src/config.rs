@@ -73,19 +73,19 @@ impl FromStr for SqlOutputType {
 
 /// Transaction mode for SQL operations.
 ///
-/// - `Auto`: Each statement auto-commits (default, current behavior).
-/// - `Managed`: Explicit transaction boundaries (not implemented).
-///   `SqlComponent::create_endpoint` rejects this value with a `CamelError::Config`
-///   naming bd `rc-qv2iz`; direct `SqlEndpoint::new*` construction bypasses that
-///   validation, so the producer/consumer safety-net warn still applies there.
+/// - `Auto`: each statement auto-commits. Autonomous everywhere — on the pool
+///   path it never joins an enclosing transacted block, even from inside one.
+/// - `Managed`: the statement joins the enclosing `transacted` block's
+///   transaction. Loading a managed endpoint outside a block fails typed with
+///   [`TransactionError::ManagedOutsideBlock`].
 ///
-// TODO(SQL-002): managed transaction mode — implement explicit transaction boundaries
+/// [`TransactionError::ManagedOutsideBlock`]: camel_api::transaction::TransactionError::ManagedOutsideBlock
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum TransactionMode {
-    /// Auto-commit each statement (default).
+    /// Auto-commit each statement (default); never joins a block.
     #[default]
     Auto,
-    /// Managed transactions — not yet implemented.
+    /// Join the enclosing transacted block's transaction.
     Managed,
 }
 
@@ -565,7 +565,7 @@ struct SqlUriConfig {
         name = "transactionMode",
         kind = "enum:Auto,Managed",
         default = "Auto",
-        desc = "Transaction mode for SQL operations"
+        desc = "Auto: auto-commit each statement. Managed: join the enclosing transacted block's transaction (fails at load outside a block)"
     )]
     pub transaction_mode: Option<String>,
 
@@ -727,29 +727,6 @@ impl SqlEndpointConfig {
     pub fn resolve_defaults(&mut self) {
         let defaults = SqlGlobalConfig::default();
         self.apply_defaults(&defaults);
-    }
-
-    /// Reject `transactionMode=Managed`, which is parsed but not implemented.
-    ///
-    /// `from_uri` accepts `"Managed"` so that the failure reads as a
-    /// deliberate reject with guidance instead of an unknown-value parse
-    /// error. Endpoint creation calls this before any catalog lookup or
-    /// health-check registration, so a Managed route fails at load with no
-    /// side effects.
-    ///
-    /// `uri` names the rejected endpoint in the error and is rendered through
-    /// [`camel_api::redact::redact_url`] — SQL URIs carry credentials in
-    /// `db_url`, and endpoint-creation errors can reach logs.
-    ///
-    /// Direct `SqlEndpoint::new*` construction bypasses this check.
-    pub fn validate_transaction_mode(&self, uri: &str) -> Result<(), CamelError> {
-        match self.transaction_mode {
-            TransactionMode::Auto => Ok(()),
-            TransactionMode::Managed => Err(CamelError::Config(format!(
-                "transactionMode=Managed is not implemented (bd rc-qv2iz); rejected endpoint '{}'. Use transactionMode=Auto with a single multi-statement sql: step: on statement failure the call is rolled back and the connection is reused; the connection is discarded only if the rollback itself fails or cleanup is cancelled.",
-                camel_api::redact::redact_url(uri)
-            ))),
-        }
     }
 
     /// Asynchronously read the SQL query from the file referenced by `source_path`.
@@ -2446,41 +2423,6 @@ mod tests {
             "sql:select 1?db_url=postgres://localhost/test&transactionMode=Invalid",
         );
         assert!(result.is_err());
-    }
-
-    /// sqltrans-exec step 3 regression: `Managed` stays REJECTED at load. The
-    /// load walk landing at both fan-ins must not open S3's path — endpoint
-    /// creation still refuses `transactionMode=Managed` before any catalog
-    /// lookup, with the exact rc-qv2iz guidance message, and `Auto` stays
-    /// accepted.
-    #[test]
-    fn managed_stays_rejected_at_load() {
-        let managed = SqlEndpointConfig::from_uri(
-            "sql:select 1?db_url=postgres://localhost/test&transactionMode=Managed",
-        )
-        .expect("Managed parses; the rejection happens at validate_transaction_mode");
-        let uri = "sql:select 1?db_url=postgres://localhost/test&transactionMode=Managed";
-        let err = managed
-            .validate_transaction_mode(uri)
-            .expect_err("Managed must stay rejected at load");
-        let rendered = err.to_string();
-        // The URI renders through redact_url (S1 behavior): the db_url query
-        // is masked, the statement prefix and the rc-qv2iz guidance stay.
-        assert!(
-            rendered.contains("transactionMode=Managed is not implemented")
-                && rendered.contains("bd rc-qv2iz")
-                && rendered.contains("rejected endpoint 'sql:select 1?[redacted]'"),
-            "the exact S1 rejection must be unchanged, got: {rendered}"
-        );
-
-        let auto = SqlEndpointConfig::from_uri(
-            "sql:select 1?db_url=postgres://localhost/test&transactionMode=Auto",
-        )
-        .expect("Auto parses");
-        assert!(
-            auto.validate_transaction_mode(uri).is_ok(),
-            "Auto must stay accepted"
-        );
     }
 
     // SQL-015: repeatCount
