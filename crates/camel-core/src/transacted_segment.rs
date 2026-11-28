@@ -45,11 +45,19 @@
 //!   segment's cancellation primary is [`CamelError::ConsumerStopping`] —
 //!   the established convention — never `Timeout` (a deadline is not a
 //!   cancellation).
-//! - **Cleanup context.** [`CamelError`] has no `with_cleanup` field, so the
-//!   604d `(Some(p), Err(u))` row logs the cleanup uncertainty (`warn!`) and
-//!   returns the primary — the frozen spec: "the body error is primary and
-//!   finalization uncertainty is carried in the outcome, not substituted for
-//!   it". The `(None, Err(u))` row reports `u` itself (there is no primary to
+//! - **Cleanup context.** The 604d `(Some(p), Err(u))` row reports
+//!   `p.with_cleanup(u, TransactionOutcome::Detached)`: the primary stays the
+//!   carry's `#[source]` and classification (`classify`, `variant_name`)
+//!   delegates to it, so the body error is primary and the finalization
+//!   uncertainty is carried in the outcome, not substituted for it. The
+//!   `warn!` on that row is observability only — it no longer carries the
+//!   context. The `Detached` claim assumes the join contract that a body
+//!   does not finalize the block session through the public
+//!   `BlockSession::session()` handle (`camel-api`'s `join` module says the
+//!   caller "must not finalize it"); a body that breaks that contract can
+//!   make the defensive `Finalizing`/`Done` rollback row reachable, where the
+//!   session reports `RollbackUncertain` without detaching. The
+//!   `(None, Err(u))` row reports `u` itself (there is no primary to
 //!   protect).
 //! - **Scope id.** The id is allocated at COMPILE time — one per compiled
 //!   block by `next_join_scope()` — and baked via `with_baked_scope`, so
@@ -381,9 +389,8 @@ impl TransactedSegment {
             (None, Err(u)) => PipelineOutcome::Failed(CamelError::from(u)),
             // (Some(p), Ok(_)) => Err(p)
             (Some(p), Ok(_)) => PipelineOutcome::Failed(p),
-            // (Some(p), Err(u)) => Err(p).with_cleanup(u) — CamelError carries
-            // no cleanup-context field, so the uncertainty is logged and the
-            // primary returned (frozen spec: never substituted).
+            // (Some(p), Err(u)) => Err(p).with_cleanup(u) — the typed carry is
+            // the outcome; the warn below is observability only.
             (Some(p), Err(u)) => {
                 tracing::warn!(
                     datasource = %datasource,
@@ -391,7 +398,7 @@ impl TransactedSegment {
                     primary = %p,
                     "transacted block cleanup was not acknowledged; the primary error stands"
                 );
-                PipelineOutcome::Failed(p)
+                PipelineOutcome::Failed(p.with_cleanup(u, TransactionOutcome::Detached))
             }
         }
     }
@@ -529,29 +536,11 @@ mod tests {
 
     use camel_api::Message;
     use camel_api::transaction::join::current_block_session;
-    use camel_component_api::test_support::log_capture;
     use tokio::sync::watch;
 
     use super::*;
 
     const DS: &str = "pg";
-
-    /// Install a bare registry as the process-global tracing default, once
-    /// per test binary. Guards the `capture_logs_async` test against
-    /// callsite-interest poisoning: `tracing` caches each callsite's
-    /// `Interest` process-wide from its FIRST macro execution, evaluated
-    /// against the executing thread's dispatcher. Subscriber-less sibling
-    /// tests in this binary reach the segment's cleanup `warn!` callsite
-    /// first and cache `Interest::never`, so a later thread-local
-    /// `set_default` capture silently drops the event. The global registry
-    /// heals prior poison and floors future interest evaluations at
-    /// `sometimes` (fix pattern: c3853198; bd rc-img5).
-    fn ensure_global_tracing_default() {
-        static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        if INIT.set(()).is_ok() {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        }
-    }
 
     // ── Fake session ────────────────────────────────────────────────────
 
@@ -844,17 +833,27 @@ mod tests {
     }
 
     fn tx_err(e: &CamelError) -> &TransactionError {
-        match e {
+        match e.primary() {
             CamelError::Transaction(tx) => tx,
             other => panic!("expected a Transaction error, got {other:?}"),
         }
     }
 
-    fn assert_failed_timeout(outcome: PipelineOutcome, min_elapsed_ms: u64) {
+    fn rollback_uncertain() -> TransactionError {
+        TransactionError::RollbackUncertain {
+            datasource: DS.to_owned(),
+        }
+    }
+
+    fn failed(outcome: PipelineOutcome) -> CamelError {
         let PipelineOutcome::Failed(e) = outcome else {
             panic!("expected Failed, got {outcome:?}");
         };
-        match tx_err(&e) {
+        e
+    }
+
+    fn expect_timeout(e: &CamelError, min_elapsed_ms: u64) {
+        match tx_err(e) {
             TransactionError::Timeout {
                 datasource,
                 elapsed_ms,
@@ -869,18 +868,46 @@ mod tests {
         }
     }
 
+    fn expect_processor(e: &CamelError) {
+        match e.primary() {
+            CamelError::ProcessorError(message) => {
+                assert_eq!(message, "body failed", "the body error must stay primary");
+            }
+            other => panic!("expected ProcessorError, got {other:?}"),
+        }
+    }
+
+    fn assert_cleanup(e: &CamelError, expected: &TransactionError) {
+        assert_eq!(
+            e.cleanup(),
+            Some((expected, TransactionOutcome::Detached)),
+            "the (Some(p), Err(u)) row must carry the cleanup pair"
+        );
+    }
+
+    fn assert_no_cleanup(e: &CamelError) {
+        assert!(
+            e.cleanup().is_none(),
+            "a bare primary must not carry cleanup context: {e:?}"
+        );
+    }
+
+    fn assert_failed_timeout(outcome: PipelineOutcome, min_elapsed_ms: u64) {
+        let e = failed(outcome);
+        expect_timeout(&e, min_elapsed_ms);
+        assert_no_cleanup(&e);
+    }
+
     fn assert_failed_tx(outcome: PipelineOutcome, expected: &TransactionError) {
-        let PipelineOutcome::Failed(e) = outcome else {
-            panic!("expected Failed, got {outcome:?}");
-        };
+        let e = failed(outcome);
         assert_eq!(tx_err(&e), expected, "typed primary mismatch");
+        assert_no_cleanup(&e);
     }
 
     fn assert_failed_processor(outcome: PipelineOutcome) {
-        let PipelineOutcome::Failed(CamelError::ProcessorError(message)) = outcome else {
-            panic!("expected Failed(ProcessorError), got {outcome:?}");
-        };
-        assert_eq!(message, "body failed", "the body error must stay primary");
+        let e = failed(outcome);
+        expect_processor(&e);
+        assert_no_cleanup(&e);
     }
 
     fn assert_completed_text(outcome: PipelineOutcome, text: &str) {
@@ -906,9 +933,7 @@ mod tests {
     }
 
     fn uncertain() -> Result<TransactionOutcome, TransactionError> {
-        Err(TransactionError::RollbackUncertain {
-            datasource: DS.to_owned(),
-        })
+        Err(rollback_uncertain())
     }
 
     /// Assert target for the R7 loop in `transacted_r7_commits_active_body`.
@@ -951,7 +976,9 @@ mod tests {
             Duration::from_millis(30),
         );
         let outcome = seg.run(Exchange::new(Message::new("m"))).await;
-        assert_failed_timeout(outcome, 30);
+        let e = failed(outcome);
+        expect_timeout(&e, 30);
+        assert_cleanup(&e, &rollback_uncertain());
         assert_eq!(session.calls(), vec!["rollback"]);
 
         // (Some(p), Ok(_)) — body Err is primary, cleanup acknowledged.
@@ -969,7 +996,7 @@ mod tests {
             "commit is never consulted on an Err body"
         );
 
-        // (Some(p), Err(u)) — body Err primary, cleanup carried in the log.
+        // (Some(p), Err(u)) — body Err primary, cleanup carried in the outcome.
         let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
         let mut seg = segment(
             session_manager(session.clone()),
@@ -977,7 +1004,9 @@ mod tests {
             Duration::from_secs(1),
         );
         let outcome = seg.run(Exchange::new(Message::new("m"))).await;
-        assert_failed_processor(outcome);
+        let e = failed(outcome);
+        expect_processor(&e);
+        assert_cleanup(&e, &rollback_uncertain());
         assert_eq!(session.calls(), vec!["rollback"]);
 
         // (None, Err(u)) — THE no-primary row: body Ok, flag clear, state()
@@ -1029,6 +1058,162 @@ mod tests {
     }
 
     // ── Table pins ──────────────────────────────────────────────────────
+
+    /// Loss guard for the 604d `(primary, r)` table: EVERY rollback row
+    /// reports its cleanup — the typed carry on a primary, or the cleanup
+    /// error itself when there is none — and never silently drops the
+    /// finalization result. Covers the two `Err(u)` shapes that do not come
+    /// from `BodyEnd` alone (the flag-only row and the post-body R6 cutoff)
+    /// and the `Ok(_)` cleanup rows, which must stay bare.
+    #[tokio::test]
+    async fn every_precedence_cell_keeps_or_carries_its_cleanup() {
+        // (Some(Timeout deadline), Err(u)) — the deadline primary rides with
+        // the unacknowledged rollback.
+        let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Hang,
+            Duration::from_millis(30),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        expect_timeout(&e, 30);
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (Some(ProcessorError), Err(u)) — the body error stays primary.
+        let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Fail,
+            Duration::from_secs(1),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        expect_processor(&e);
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (Some(ConsumerStopping), Err(u)) — pre-cancelled body race: the
+        // cancellation primary carries the uncertainty.
+        let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
+        let token = CancellationToken::new();
+        token.cancel(); // pre-cancelled: the race branch is ready on first poll
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Hang,
+            Duration::from_secs(1),
+        );
+        let outcome = CANCEL_TOKEN
+            .scope(token, async move {
+                seg.run(Exchange::new(Message::new("m"))).await
+            })
+            .await;
+        let e = failed(outcome);
+        assert!(
+            matches!(e.primary(), CamelError::ConsumerStopping),
+            "the pre-cancelled body race must report ConsumerStopping, got {e:?}"
+        );
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (Some(AbortedByHandledError), Err(u)) — the flag-only row: body Ok
+        // with rollback_only set.
+        let session =
+            FakeSession::new(TransactionState::Active, committed(), uncertain()).with_flag();
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Complete("ok"),
+            Duration::from_secs(1),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        assert_eq!(
+            tx_err(&e),
+            &TransactionError::AbortedByHandledError {
+                datasource: DS.to_owned(),
+            }
+        );
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (Some(ConsumerStopping), Err(u)) — R6 cutoff after the body race
+        // resolved Ok. FRESH token: cell 3's token is already cancelled and
+        // would resolve the body race instead of the post-body cutoff.
+        let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
+        let token = CancellationToken::new();
+        assert!(
+            !token.is_cancelled(),
+            "the R6 cutoff cell needs a clean token"
+        );
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::CancelThenComplete("ok", token.clone()),
+            Duration::from_secs(1),
+        );
+        let outcome = CANCEL_TOKEN
+            .scope(token, async move {
+                seg.run(Exchange::new(Message::new("m"))).await
+            })
+            .await;
+        let e = failed(outcome);
+        assert!(
+            matches!(e.primary(), CamelError::ConsumerStopping),
+            "the R6 cutoff must report ConsumerStopping, got {e:?}"
+        );
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (None, Err(u)) — no primary: the cleanup error IS the outcome.
+        let session = FakeSession::new(TransactionState::Fresh, committed(), uncertain());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Complete("ok"),
+            Duration::from_secs(1),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        assert_eq!(tx_err(&e), &rollback_uncertain());
+        assert_no_cleanup(&e);
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (Some(ProcessorError), Ok(_)) — acknowledged cleanup: bare primary.
+        let session = FakeSession::new(TransactionState::Active, committed(), rolled_back());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Fail,
+            Duration::from_secs(1),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        expect_processor(&e);
+        assert_no_cleanup(&e);
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (Some(Timeout deadline), Ok(_)) — acknowledged cleanup: bare primary.
+        let session = FakeSession::new(TransactionState::Active, committed(), rolled_back());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Hang,
+            Duration::from_millis(30),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        expect_timeout(&e, 30);
+        assert_no_cleanup(&e);
+        assert_eq!(session.calls(), vec!["rollback"]);
+
+        // (None, Ok(_)) — R2 clean: the body outcome is unchanged.
+        let session = FakeSession::new(TransactionState::Fresh, committed(), rolled_back());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Complete("ok"),
+            Duration::from_secs(1),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        assert_completed_text(outcome, "ok");
+        assert_eq!(session.calls(), vec!["rollback"]);
+    }
 
     /// R7 commit path: body Ok, state Active, flag clear, cutoff passed ⇒
     /// commit called once, rollback never, the body outcome unchanged; a
@@ -1171,37 +1356,91 @@ mod tests {
         );
     }
 
-    /// Frozen fixture `transacted_stalled_rollback`, segment tier (spec "Block
-    /// timeout"): the body deadline fires (primary `Timeout`) and the cleanup
-    /// `rollback()` is unacknowledged — the segment reports the Timeout
-    /// primary (never substitutes the cleanup error) and carries the cleanup
-    /// uncertainty in the `warn!`, per bd rc-ngk4e (log-carried context;
-    /// `CamelError` has no `with_cleanup` field).
+    /// `(Some(p), Err(u))` on the body-error row: the typed carry is the
+    /// outcome, so the body's `ProcessorError` stays primary while the
+    /// unacknowledged rollback rides along as cleanup context — never a
+    /// substitute for the primary.
     #[tokio::test]
-    async fn transacted_stalled_rollback_logs_cleanup_context() {
-        ensure_global_tracing_default();
+    async fn stalled_block_reports_with_cleanup_carry() {
+        let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Fail,
+            Duration::from_secs(1),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        assert!(
+            matches!(
+                &outcome,
+                PipelineOutcome::Failed(CamelError::WithCleanup { .. })
+            ),
+            "the (Some(p), Err(u)) row reports the typed carry, got {outcome:?}"
+        );
+        let e = failed(outcome);
+        expect_processor(&e);
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(session.calls(), vec!["rollback"]);
+    }
+
+    /// `(Some(p), Err(u))` on the deadline row: the Timeout primary is
+    /// carried unchanged (`variant_name`/`classify` delegate to it) and the
+    /// rollback uncertainty is additive diagnostics.
+    #[tokio::test]
+    async fn with_cleanup_carries_timeout_primary_and_rollback_uncertain() {
         let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
         let mut seg = segment(
             session_manager(session.clone()),
             BodyScript::Hang,
             Duration::from_millis(30),
         );
-        let (outcome, captured) =
-            log_capture::capture_logs_async(seg.run(Exchange::new(Message::new("m")))).await;
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
+        expect_timeout(&e, 30);
+        assert_cleanup(&e, &rollback_uncertain());
+        assert_eq!(e.variant_name(), "Transaction");
+        assert_eq!(e.classify(), e.primary().classify());
+        assert_eq!(session.calls(), vec!["rollback"]);
+    }
 
-        assert_failed_timeout(outcome, 30);
-        assert_eq!(
-            session.calls(),
-            vec!["rollback"],
-            "commit is never consulted on a Deadline body"
+    /// `(None, Err(u))`: with no primary to protect, the cleanup error IS the
+    /// reported error — and no carry is ever constructed around it.
+    #[tokio::test]
+    async fn cleanup_without_primary_reports_the_error_itself() {
+        let session = FakeSession::new(TransactionState::Fresh, committed(), uncertain());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Complete("ok"),
+            Duration::from_secs(1),
         );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let e = failed(outcome);
         assert!(
-            captured.contains("transacted block cleanup was not acknowledged"),
-            "the (Some(p), Err(u)) row carries the cleanup uncertainty in the log: {captured}"
+            matches!(e, CamelError::Transaction(_)),
+            "the no-primary row reports the cleanup error directly, got {e:?}"
         );
+        assert_eq!(tx_err(&e), &rollback_uncertain());
+        assert_no_cleanup(&e);
+        assert_eq!(session.calls(), vec!["rollback"]);
+    }
+
+    /// Finalization uncertainty is carried in the outcome, not only logged:
+    /// the assertion reads the typed carry with no tracing subscriber
+    /// installed.
+    #[tokio::test]
+    async fn no_finalization_uncertainty_is_log_only() {
+        let session = FakeSession::new(TransactionState::Active, committed(), uncertain());
+        let mut seg = segment(
+            session_manager(session.clone()),
+            BodyScript::Hang,
+            Duration::from_millis(30),
+        );
+        let outcome = seg.run(Exchange::new(Message::new("m"))).await;
+        let PipelineOutcome::Failed(e) = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
         assert!(
-            captured.contains("primary error stands"),
-            "the log states the primary error is not substituted: {captured}"
+            e.cleanup().is_some(),
+            "the uncertainty is carried in the outcome, not only logged: {e:?}"
         );
     }
 

@@ -1,0 +1,45 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "session": "ses_ddc9f53b5ffe30yaYC0GchTYlt",
+  "date": "2026-11-28",
+  "impl_base": "049ffd882d6e04ad08f0c11416080353ab3f8524",
+  "impl_head_reviewed": "8b8cb67f03920a1d9fc70edf25dd39a4d723d627 + uncommitted working tree",
+  "impl_diff_sha256": "sha256:c5ee13752b847d892bade55fd62f2898d4d7b997e7e6b6b44e88a898c54461cd",
+  "verdict_history": [
+    "APPROVE-WITH-FINDINGS (ses_ddca4e204ffeETDX5QlCbCuFSr) — 5 Minor, no Critical/Important: (1) async-lifecycle-correctness canonical spec still calls the cleanup uncertainty log-carried — out of scope, filed in bd; (2) assert_failed_timeout/assert_failed_processor did not require the absence of a carry; (3) redundant primary() in expect_timeout; (4) three bare assert!(matches!(..)) lacked ADR-0091 context strings; (5) module doc omitted the join-contract limit on the Detached claim",
+    "APPROVE (ses_ddc9f53b5ffe30yaYC0GchTYlt) — fixes 2-5 applied (assert_no_cleanup in both bare-only helpers, redundant call removed, context strings added, module doc states the join-contract limit); finding 1 confirmed as correctly deferred to bd (incomplete, not wrong; different capability's canonical spec)"
+  ],
+  "substitution": {
+    "ordered": "reviewers/r_glm",
+    "attempted": "none dispatched — GLM weekly quota exhausted until 2026-11-30T22:29Z; reviewers/r_gpt usage-limited per the mission order",
+    "used": "experts/e_opus",
+    "separation_note": "No reviewer family is reachable. e_opus is also the ruling author and both blessing expert, so separation of duties is NOT claimed; the mission order pre-authorizes e_opus review under exactly this condition."
+  },
+  "gates": {
+    "fmt": 0,
+    "build_workspace": 0,
+    "clippy_workspace_all_features_exclusions": 0,
+    "clippy_kafka": 0,
+    "clippy_cli": 0,
+    "clippy_cli_nodefault_flavor_regular_exec": 0,
+    "test_camel_component_sql": 0,
+    "test_camel_core_lib": 0,
+    "test_workspace_lib": 0,
+    "test_hexagonal_architecture_boundaries": 0,
+    "test_camel_test_sql_transacted_test_with_SQLTRANS_PG_URL": 0,
+    "gates_local": 0,
+    "gates_local_registry": "passed 30 / failed 0 / skipped 4 (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit)",
+    "gates_local_lanes": "passed 2 / failed 0 / skipped 0 / no-lane 0 (camel-core hexagonal + camel-core sql_deadline_ordering rows)",
+    "openspec_validate": "valid"
+  },
+  "spec_note": "The delta MODIFIED 'Block timeout' preserves the canonical requirement text and its existing scenario verbatim; it adds the cleanup-carry mechanism paragraph and one scenario. No archive was run (forbidden by the mission order).",
+  "deferred_to_ci": [
+    "Integration-verification-deferred-to-CI: all docker/container component lanes (declared in AGENTS.md, skipped by gates-local by design); the PG transacted suite was run locally against SQLTRANS_PG_URL and passed (49 tests).",
+    "lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit are gates-local default skips (network/docs toolchain), CI owns them."
+  ],
+  "followups": [
+    "bd: openspec/specs/async-lifecycle-correctness/spec.md:197 says the unacknowledged-rollback cleanup uncertainty is logged; it is now typed at the segment outcome too. Incomplete wording in another capability's canonical spec — outside this change's sql-transactions delta."
+  ]
+}

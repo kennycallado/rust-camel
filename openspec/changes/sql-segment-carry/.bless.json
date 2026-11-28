@@ -1,0 +1,35 @@
+{
+  "kind": "plan",
+  "change": "sql-segment-carry",
+  "verdict": "BLESS",
+  "expert": "experts/e_opus",
+  "session": "ses_ddce04acdffeSCZJNxK99o9n12",
+  "blessed_hash": "sha256:a0d94c8f7c88646a75e0ad7be7f7c0f89851facde250cecb10159131a632355c",
+  "date": "2026-11-28",
+  "hash_method": "scripts/bless-hash.sh (xtask hash-artifacts) over the change dir; recomputed before the plan dispatch; `.bless.json` is outside the hashed artifact set.",
+  "substitution": {
+    "ordered_gate_owner": "experts/e_opus (mission order, GLM weekly exhausted until 2026-11-30T22:29Z)",
+    "used": "experts/e_opus",
+    "separation_note": "Plan review and plan blessing by e_opus are the order's directive under provider exhaustion; no other expert family is reachable. This is not claimed separation of duties."
+  },
+  "history": {
+    "spec": [
+      "BLESS-WITH-FIXES (hash 28ab9305) — B1 scope the cleanup-error SHALL to the segment rollback row + CommitFailed carve-out; N1 join-contract limit; N2 RollbackUncertain-only; N3 extra primary cells; N4 out-of-crate audit",
+      "BLESS-WITH-FIXES (hash b7b782ed) — F1 replace the unbuildable R6-cutoff Timeout cell; F2 proposal delta wording",
+      "BLESS (hash 79eb9472)"
+    ],
+    "plan_review": [
+      "APPROVE-WITH-FINDINGS (e_opus, no reviewer family reachable) — Important: outcome-consuming helpers leave no error for the carry assertions, prescribe failed/expect_timeout/expect_processor; Minor: fresh token for the R6 cell, concrete variant_name, assert_no_cleanup in assert_failed_tx, missing gates"
+    ],
+    "plan": [
+      "BLESS-WITH-FIXES (hash ba918ded) — F1 name the camel-test sql_deadline_ordering and camel-component-sql session-tier acceptance commands; F2 move the primary() helper routing into Task 1.1 so it leaves a green module; F3 inline Failed(e) pattern in the visibility fixture",
+      "BLESS (hash a0d94c8f)"
+    ]
+  },
+  "budget_deviation": "Mission order: 1 spec dispatch, at most 2 plan. Spec used 3 (1 + 2 re-blesses, well under the 3-re-bless cap). Plan used exactly 2 (1 + 1 re-bless). Reviews: plan review used 1 e_opus dispatch because r_glm (GLM quota) and r_gpt (usage-limited) are unreachable.",
+  "non_binding_implementer_guidance": [
+    "Task 1.2 acceptance says 'mutation proof in step 4' and the precedence entry says 'see step 2'; after the F2 restructure the proof is step 3 and the cell edits are step 1. Follow the symbols, not the stale step numbers (left unedited to preserve the blessed hash).",
+    "In stalled_block_reports_with_cleanup_carry, assert the variant with `matches!(&outcome, PipelineOutcome::Failed(CamelError::WithCleanup { .. }))` BEFORE `failed(outcome)` consumes the outcome.",
+    "Line ranges in the task text can be a few lines off; fixture and symbol names are the durable handles."
+  ]
+}
