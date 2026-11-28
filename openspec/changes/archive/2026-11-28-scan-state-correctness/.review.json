@@ -1,0 +1,25 @@
+{
+  "kind": "holistic-review",
+  "change": "scan-state-correctness",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_gpt",
+  "reviewer_session_rounds": [
+    "ses_dddebfb4affewHCFCVSeJmWdlY (round 1: APPROVE-WITH-FINDINGS, 3 Legitimate-minor)",
+    "ses_ddde58d30ffeEKHdxgTaQX9Yow (round 2: APPROVE-WITH-FINDINGS, 1 doc minor)",
+    "ses_ddde45ec9ffeQLJgwuUulxoBoO (round 3: APPROVE)"
+  ],
+  "date": "2026-11-28",
+  "impl_head": "607c2a52ba174a47ac02ced874a4e1c172cc27a5",
+  "impl_diff_sha256": "3420f9c16ecb3682815fa892bc03c1cb6522382d04b608b42d5bf36c4b9e07d9",
+  "merge_base": "9161e955afe444a76e31551ad3aa8018038dbf2a",
+  "not_the_blesser": "blesser family was glm (e_glm plan) + opus (e_opus spec); reviewer is gpt family per mission order rule",
+  "findings_resolved": [
+    "quadratic event-column recount -> incremental char_col cursor (607c2a52b, differential-verified byte-identical events)",
+    "nesting example wording in proposal.md/design.md (/* /* inner */ still comment */ form)",
+    "lifetime rule wording in delta spec (both lookahead conjuncts stated, near-superset caveat, escape vs predicate-failure cases separated)"
+  ],
+  "task_reviews": {
+    "task_1_1": "r_glm ses_dde226b76ffe5pCEpRe4h6Fgf0 APPROVE-WITH-FINDINGS (1 Important plan-text --bin xtask fix applied commit 36fb4e0d5, 1 Absurd-minor discarded)",
+    "task_1_2": "r_glm ses_dde18e184ffecP9ZetpWes61U0 APPROVE, zero findings"
+  }
+}

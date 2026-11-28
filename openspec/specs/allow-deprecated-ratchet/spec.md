@@ -42,6 +42,19 @@ line comment `// allow-deprecated: <reason>`
 in code context, in one of two positions: on the first source line of the
 attribute, or on the line directly above that line as a comment-only line.
 Marker text inside a string literal or inside a block comment is not a marker.
+A block comment follows Rust's nesting rule: it closes only when the nesting
+depth returns to zero, so text after the inner close of a nested block
+comment is still comment context until the outer terminator. A lifetime
+apostrophe is not a char-literal opener: an apostrophe whose next character
+is Unicode-alphabetic, or `_` for the anonymous lifetime, and whose
+character after that is neither an apostrophe nor a backslash, keeps the
+scanner in code context, whatever the character's script, and a string
+literal later on that line stays string context. The predicate is a
+practical near-superset of the identifier-start property the Rust reference
+defines and differs from it on a few exotic code points. An apostrophe
+followed by a backslash opens an escape and is a char-literal opener; an
+apostrophe whose next character fails the lifetime predicate opens a char
+literal, as before.
 A suppression spelled inside a macro body follows the same marker rule: the
 marker sits on the attribute's first source line or on the comment-only line
 directly above it, at its position in the macro body. A marked macro-body
@@ -249,6 +262,36 @@ format.
 - **GIVEN** the lines `/*`, `// allow-deprecated: fake`, `*/`, `#[allow(deprecated)]`
 - **WHEN** the lint scans the file
 - **THEN** it reports one violation, on the fourth line
+
+#### Scenario: Marker text in a nested block comment is not a marker
+
+- **GIVEN** the lines `/* /* inner */`, `// allow-deprecated: fake */`, `#[allow(deprecated)]`
+- **WHEN** the lint scans the file
+- **THEN** it reports one violation, on the third line — the second line starts inside the outer block comment, which closes only at that line's `*/`, so its marker-shaped text is not a marker
+
+#### Scenario: Text after an inner block-comment close stays in comment context
+
+- **GIVEN** the lines `/* outer /* inner */ // allow-deprecated: fake */` and `#[allow(deprecated)]`
+- **WHEN** the lint scans the file
+- **THEN** it reports one violation, on the second line — the marker-shaped text sits after the inner `*/` but inside the outer comment, which closes only at the final `*/` of the first line
+
+#### Scenario: A marker directly after a nested block comment is a marker
+
+- **GIVEN** a source file with the line `#[allow(deprecated)] /* /*x*/ */ // allow-deprecated: real`
+- **WHEN** the lint scans the file
+- **THEN** it reports no violation, and the suppression counts as one marked suppression — the nested comment's depth returns to zero mid-line and the following line comment is code context again
+
+#### Scenario: Marker-shaped text after a non-ASCII lifetime stays inside the string literal
+
+- **GIVEN** a source file with the line `#[allow(deprecated)] fn f<'αβ>() { let _ = "'// allow-deprecated: fake"; }`
+- **WHEN** the lint scans the file
+- **THEN** it reports one violation, on line 1 — the apostrophe of `'αβ` opens a lifetime, not a char literal, so the string literal that follows stays string context and its marker-shaped content is not a marker
+
+#### Scenario: A suppression after a non-ASCII lifetime still takes a marker
+
+- **GIVEN** the lines `// allow-deprecated: legacy Greek lifetime test` and `#[allow(deprecated)] fn g<'α>() {}`
+- **WHEN** the lint scans the file
+- **THEN** it reports no violation, and the suppression counts as one marked suppression
 
 #### Scenario: The walk covers the workspace
 

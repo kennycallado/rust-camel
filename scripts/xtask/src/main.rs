@@ -2706,29 +2706,6 @@ fn is_raw_ident(chars: &[char], start: usize) -> bool {
     start >= 2 && chars[start - 1] == '#' && chars[start - 2].is_ascii_alphabetic()
 }
 
-/// Detect a raw-string opener at `i` (`r"..."`, `r#"..."#`, and the byte/C
-/// forms `br"..."` / `cr"..."`). Returns `(hash_count, index_after_quote)`.
-fn raw_string_opener(chars: &[char], i: usize) -> Option<(usize, usize)> {
-    let mut j = i;
-    if matches!(chars.get(j), Some(&'b' | &'c')) {
-        j += 1;
-    }
-    if chars.get(j) != Some(&'r') {
-        return None;
-    }
-    j += 1;
-    let mut hashes = 0usize;
-    while chars.get(j) == Some(&'#') {
-        hashes += 1;
-        j += 1;
-    }
-    if chars.get(j) == Some(&'"') {
-        Some((hashes, j + 1))
-    } else {
-        None
-    }
-}
-
 /// Advance past whitespace and comments (`//` to end of line, nested `/* */`)
 /// starting at `j`. Newlines are significant only as whitespace.
 fn skip_unsafe_trivia(flat: &[char], mut j: usize) -> usize {
@@ -2813,8 +2790,9 @@ fn classify_unsafe(flat: &[char], mut j: usize) -> Option<UnsafeKind> {
 ///
 /// Records the `unsafe` keywords in normal code context, the trailing `//`
 /// comment (for SAFETY association), and updates `depth` with the braces seen
-/// in normal code context. `state` persists across lines exactly like
-/// [`scan_state::scan_line`].
+/// in normal code context. Consumes [`scan_state::scan_line_events`], so the
+/// literal/comment machine is shared with the brace-counting lints; `state`
+/// persists across lines exactly like [`scan_state::scan_line`].
 ///
 /// `flat` is the whole file's characters joined by `\n`; `line_offset` is the
 /// flat index where this trimmed line starts, so classification can look past
@@ -2826,129 +2804,33 @@ fn analyze_unsafe_line(
     state: &mut scan_state::ScanState,
     depth: &mut i32,
 ) -> (Vec<UnsafeSite>, Option<LineComment>) {
-    use scan_state::ScanState;
+    use scan_state::ScanEvent;
 
     let chars: Vec<char> = line.chars().collect();
     let mut raw: Vec<(usize, UnsafeKind, i32)> = Vec::new();
     let mut line_comment = None;
-    let mut i = 0usize;
 
-    while i < chars.len() {
-        match *state {
-            ScanState::Normal => match chars[i] {
-                '{' => {
-                    *depth += 1;
-                    i += 1;
-                }
-                '}' => {
-                    *depth -= 1;
-                    i += 1;
-                }
-                '/' if chars.get(i + 1) == Some(&'/') => {
-                    let text: String = chars[i + 2..].iter().collect();
-                    line_comment = Some(LineComment {
-                        col: i,
-                        text,
-                        is_doc: is_doc_comment(line.trim_start()),
-                    });
-                    *state = ScanState::LineComment;
-                    i = chars.len();
-                }
-                '/' if chars.get(i + 1) == Some(&'*') => {
-                    *state = ScanState::BlockComment;
-                    i += 2;
-                }
-                '"' => {
-                    *state = ScanState::StringLit;
-                    i += 1;
-                }
-                '\'' => {
-                    let next = chars.get(i + 1).copied();
-                    let after = chars.get(i + 2).copied();
-                    let is_lifetime = next
-                        .map(|c| c.is_ascii_alphanumeric() || c == '_')
-                        .unwrap_or(false)
-                        && !matches!(after, Some('\'') | Some('\\'));
-                    if !is_lifetime {
-                        *state = ScanState::CharLit;
-                    }
-                    i += 1;
-                }
-                c if c.is_ascii_alphabetic() || c == '_' => {
-                    if let Some((hashes, after)) = raw_string_opener(&chars, i) {
-                        *state = ScanState::RawStr(hashes);
-                        i = after;
-                        continue;
-                    }
-                    let start = i;
-                    let mut j = i + 1;
-                    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                        j += 1;
-                    }
-                    let word: String = chars[start..j].iter().collect();
-                    if word == "unsafe"
-                        && !is_raw_ident(&chars, start)
-                        && let Some(kind) = classify_unsafe(flat, line_offset + j)
-                    {
-                        raw.push((start, kind, *depth));
-                    }
-                    i = j;
-                }
-                _ => i += 1,
-            },
-            ScanState::StringLit => {
-                if chars[i] == '\\' {
-                    i += 2;
-                } else {
-                    if chars[i] == '"' {
-                        *state = ScanState::Normal;
-                    }
-                    i += 1;
-                }
-            }
-            ScanState::CharLit => {
-                if chars[i] == '\\' {
-                    i += 2;
-                } else {
-                    if chars[i] == '\'' {
-                        *state = ScanState::Normal;
-                    }
-                    i += 1;
-                }
-            }
-            ScanState::LineComment => i = chars.len(),
-            ScanState::BlockComment => {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    *state = ScanState::Normal;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            ScanState::RawStr(n) => {
-                if chars[i] == '"' {
-                    let mut count = 0usize;
-                    let mut j = i + 1;
-                    while chars.get(j) == Some(&'#') {
-                        count += 1;
-                        j += 1;
-                    }
-                    if count >= n {
-                        *state = ScanState::Normal;
-                        i = j;
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
+    scan_state::scan_line_events(line, state, &mut |event| match event {
+        ScanEvent::Brace(brace, _) => match brace {
+            scan_state::Brace::Open => *depth += 1,
+            scan_state::Brace::Close => *depth -= 1,
+        },
+        ScanEvent::Ident(word, col) => {
+            if word == "unsafe"
+                && !is_raw_ident(&chars, col)
+                && let Some(kind) = classify_unsafe(flat, line_offset + col + word.chars().count())
+            {
+                raw.push((col, kind, *depth));
             }
         }
-    }
-
-    if *state == ScanState::LineComment {
-        *state = ScanState::Normal;
-    }
+        ScanEvent::LineComment(col, text) => {
+            line_comment = Some(LineComment {
+                col,
+                text: text.to_string(),
+                is_doc: is_doc_comment(line.trim_start()),
+            });
+        }
+    });
 
     let final_depth = *depth;
     let sites = raw
@@ -6890,6 +6772,85 @@ mod tests {
 
         fn violations(src: &str) -> Vec<Violation> {
             lint_unsafe_safety_src(src, FILE)
+        }
+
+        #[test]
+        fn shared_and_inline_scanners_agree_on_the_same_source() {
+            use scan_state::{Brace, ScanState, scan_line};
+
+            const SRC: &str = "fn f<'a>(x: &'a str) {\n    unsafe { /* /* nested */ \"}\" */ *p }\n    let s = \"'x\"; let r = r#\"{\"#; // } tail\n}\nfn g<'αβ>() { let _ = \"'// y\"; unsafe { *(&1u8 as *const u8) } }\n";
+
+            let lines: Vec<&str> = SRC.lines().map(str::trim).collect();
+            let mut line_offsets: Vec<usize> = Vec::with_capacity(lines.len());
+            let mut flat: Vec<char> = Vec::new();
+            for line in &lines {
+                line_offsets.push(flat.len());
+                flat.extend(line.chars());
+                flat.push('\n');
+            }
+
+            let mut shared_state = ScanState::Normal;
+            let mut inline_state = ScanState::Normal;
+            let mut depth = 0i32;
+            let mut shared_total = 0i32;
+            let mut inline_total = 0i32;
+            let mut sites: Vec<UnsafeSite> = Vec::new();
+
+            for (line_idx, line) in lines.iter().enumerate() {
+                let mut opens = 0usize;
+                let mut closes = 0usize;
+                scan_line(line, &mut shared_state, &mut |brace| match brace {
+                    Brace::Open => opens += 1,
+                    Brace::Close => closes += 1,
+                });
+
+                let depth_before = depth;
+                let (mut line_sites, _comment) = analyze_unsafe_line(
+                    line,
+                    line_offsets[line_idx],
+                    &flat,
+                    &mut inline_state,
+                    &mut depth,
+                );
+                for site in &mut line_sites {
+                    site.line = line_idx;
+                }
+
+                // Signed, so a lone `}` line cannot underflow a `usize`.
+                let shared_delta = opens as i32 - closes as i32;
+                let inline_delta = depth - depth_before;
+                assert_eq!(
+                    shared_delta, inline_delta,
+                    "line {line_idx} brace delta disagrees: {line:?}"
+                );
+                shared_total += shared_delta;
+                inline_total += inline_delta;
+                sites.append(&mut line_sites);
+            }
+
+            assert_eq!(shared_total, 0, "brace deltas must cancel over the fixture");
+            assert_eq!(
+                inline_total, 0,
+                "inline deltas must cancel over the fixture"
+            );
+            assert_eq!(
+                shared_state,
+                ScanState::Normal,
+                "shared scanner ends normal"
+            );
+            assert_eq!(
+                inline_state,
+                ScanState::Normal,
+                "inline scanner ends normal"
+            );
+            assert_eq!(depth, 0, "inline depth ends balanced");
+            assert_eq!(
+                sites.len(),
+                2,
+                "only the two real `unsafe` keywords are sites: {sites:?}"
+            );
+            assert_eq!(sites[0].line, 1, "got: {sites:?}");
+            assert_eq!(sites[1].line, 4, "got: {sites:?}");
         }
 
         #[test]

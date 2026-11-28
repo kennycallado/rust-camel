@@ -11,7 +11,10 @@
 //! The state persists ACROSS lines and is owned by the caller: pass the
 //! same `&mut ScanState` for every line of the file. `StringLit`,
 //! `CharLit`, `BlockComment`, and `RawStr` can span lines; `LineComment`
-//! ends at the newline (reset inside [`scan_line`]).
+//! ends at the newline (reset inside [`scan_line_events`]).
+//!
+//! [`scan_line_events`] is the token-level API (braces, identifiers, line
+//! comments); [`scan_line`] forwards it and keeps only the brace events.
 
 /// Character-level scan state. Persists across the lines of one file.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,7 +23,8 @@ pub enum ScanState {
     StringLit,
     CharLit,
     LineComment,
-    BlockComment,
+    /// Inside a block comment, with the nesting depth still open.
+    BlockComment(usize),
     RawStr(usize),
 }
 
@@ -31,102 +35,232 @@ pub enum Brace {
     Close,
 }
 
-/// Advance `state` over one line, invoking `on_brace` for every `{` / `}`
-/// in normal code context. Callers pass their trimmed line, matching the
-/// original inline scanners.
-pub fn scan_line(line: &str, state: &mut ScanState, on_brace: &mut impl FnMut(Brace)) {
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match state {
+/// Token-level event emitted for characters in normal code context.
+/// Columns are CHAR indices (matching `UnsafeSite.col` and
+/// `LineComment.col` consumers); slicing uses byte offsets internally.
+pub enum ScanEvent<'a> {
+    /// `{` / `}` at char column `usize`.
+    ///
+    /// The column keeps the event shape uniform with [`ScanEvent::Ident`] and
+    /// [`ScanEvent::LineComment`]; brace consumers only count open/close, so
+    /// it is intentionally unread today.
+    #[allow(dead_code)]
+    Brace(Brace, usize),
+    /// An ASCII identifier run (`[A-Za-z_][A-Za-z0-9_]*`) with its start char column.
+    Ident(&'a str, usize),
+    /// A `//` line comment: char column of the first `/` and the text after `//`.
+    LineComment(usize, &'a str),
+}
+
+/// Raw-string opener at byte offset `start`: `r` followed by `#`* and `"`.
+/// Returns `(hash_count, byte offset after the opening quote)`.
+fn raw_opener_at(line: &str, start: usize) -> Option<(usize, usize)> {
+    let mut rest = line.get(start..)?.chars();
+    if rest.next() != Some('r') {
+        return None;
+    }
+    let mut hashes = 0usize;
+    let mut consumed = 1usize;
+    loop {
+        match rest.next() {
+            Some('#') => {
+                hashes += 1;
+                consumed += 1;
+            }
+            Some('"') => return Some((hashes, start + consumed + 1)),
+            _ => return None,
+        }
+    }
+}
+
+/// Advance `state` over one line, invoking `on_event` for every token in
+/// normal code context: `{` / `}` braces, ASCII identifier runs, and `//`
+/// line comments. Literal and comment interiors emit nothing. Callers pass
+/// their trimmed line, matching the original inline scanners.
+///
+/// Iteration is by BYTE offset so slices stay on char boundaries, while
+/// every emitted column is a CHAR index maintained incrementally alongside
+/// the byte cursor: each advance site adds the number of CHARS it consumed
+/// (a multi-byte char still counts as ONE char), so a token-dense line stays
+/// linear instead of recounting the prefix per event.
+pub fn scan_line_events<'a>(
+    line: &'a str,
+    state: &mut ScanState,
+    on_event: &mut impl FnMut(ScanEvent<'a>),
+) {
+    let mut byte = 0usize;
+    // Char column of `byte`. Byte lengths never enter this counter.
+    let mut char_col = 0usize;
+    while byte < line.len() {
+        let Some(ch) = line[byte..].chars().next() else {
+            break;
+        };
+        let next_byte = byte + ch.len_utf8();
+        let rest = &line[next_byte..];
+        let next = rest.chars().next();
+
+        match *state {
             ScanState::Normal => match ch {
-                '{' => on_brace(Brace::Open),
-                '}' => on_brace(Brace::Close),
-                '/' if chars.peek() == Some(&'/') => {
-                    *state = ScanState::LineComment;
-                    chars.next();
+                '{' => {
+                    on_event(ScanEvent::Brace(Brace::Open, char_col));
+                    byte = next_byte;
+                    char_col += 1;
                 }
-                '/' if chars.peek() == Some(&'*') => {
-                    *state = ScanState::BlockComment;
-                    chars.next();
+                '}' => {
+                    on_event(ScanEvent::Brace(Brace::Close, char_col));
+                    byte = next_byte;
+                    char_col += 1;
+                }
+                '/' if next == Some('/') => {
+                    on_event(ScanEvent::LineComment(char_col, &line[next_byte + 1..]));
+                    *state = ScanState::LineComment;
+                    byte = line.len();
+                }
+                '/' if next == Some('*') => {
+                    *state = ScanState::BlockComment(1);
+                    byte = next_byte + 1;
+                    char_col += 2;
                 }
                 '"' => {
                     *state = ScanState::StringLit;
+                    byte = next_byte;
+                    char_col += 1;
                 }
                 '\'' => {
                     // Distinguish char literal ('a', '\n') from lifetime
-                    // ('a, 'static, '_).
-                    let next = chars.peek().copied();
-                    let is_lifetime = next
-                        .map(|c| c.is_ascii_alphanumeric() || c == '_')
-                        .unwrap_or(false)
-                        && {
-                            let mut tmp = chars.clone();
-                            tmp.next();
-                            !matches!(tmp.peek(), Some('\'') | Some('\\'))
-                        };
+                    // ('a, 'static, '_). The identifier test is
+                    // Unicode-alphabetic (a near-superset of `XID_Start`;
+                    // `char::is_xid_start` is not on stable rustc), not ASCII.
+                    let after_next = next.and_then(|c| rest[c.len_utf8()..].chars().next());
+                    let is_lifetime = next.map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
+                        && !matches!(after_next, Some('\'') | Some('\\'));
                     if !is_lifetime {
                         *state = ScanState::CharLit;
                     }
+                    byte = next_byte;
+                    char_col += 1;
                 }
-                'r' => {
-                    // Potential raw string: r"..." or r#"..."# etc.
-                    let mut hash_count: usize = 0;
-                    let mut lookahead = chars.clone();
-                    while lookahead.peek() == Some(&'#') {
-                        hash_count += 1;
-                        lookahead.next();
-                    }
-                    if lookahead.peek() == Some(&'"') {
-                        *state = ScanState::RawStr(hash_count);
-                        for _ in 0..hash_count {
-                            chars.next();
+                c if c.is_ascii_alphabetic() || c == '_' => {
+                    // Identifier run. A raw-string opener inside the run ends
+                    // it: `br"..."` / `cr"..."` stay raw strings and emit no
+                    // identifier for the run prefix, while `r#unsafe` emits
+                    // `r` and `unsafe` so the caller can see the raw ident.
+                    let start = byte;
+                    let mut end = byte;
+                    let mut opener = None;
+                    while let Some(run_ch) = line[end..].chars().next() {
+                        if run_ch == 'r'
+                            && let Some(found) = raw_opener_at(line, end)
+                        {
+                            opener = Some(found);
+                            break;
                         }
-                        chars.next();
+                        if end > start
+                            && !(run_ch.is_ascii_alphabetic()
+                                || run_ch.is_ascii_digit()
+                                || run_ch == '_')
+                        {
+                            break;
+                        }
+                        end += run_ch.len_utf8();
+                    }
+                    match opener {
+                        Some((hashes, after_quote)) => {
+                            *state = ScanState::RawStr(hashes);
+                            // `r`, the `#`s and `"` are one-byte chars, so
+                            // the byte span is also the char span.
+                            char_col += after_quote - byte;
+                            byte = after_quote;
+                        }
+                        None => {
+                            on_event(ScanEvent::Ident(&line[start..end], char_col));
+                            // The run is ASCII, so bytes consumed == chars.
+                            char_col += end - start;
+                            byte = end;
+                        }
                     }
                 }
-                _ => {}
+                _ => {
+                    byte = next_byte;
+                    char_col += 1;
+                }
             },
-            ScanState::StringLit => match ch {
-                '\\' => {
-                    chars.next();
+            ScanState::StringLit => {
+                if ch == '\\' {
+                    let escaped = rest.chars().next();
+                    byte = escaped.map_or(line.len(), |escaped| next_byte + escaped.len_utf8());
+                    // `\` plus one escaped char (any byte length) is 2 chars.
+                    char_col += if escaped.is_some() { 2 } else { 1 };
+                } else {
+                    if ch == '"' {
+                        *state = ScanState::Normal;
+                    }
+                    byte = next_byte;
+                    char_col += 1;
                 }
-                '"' => {
-                    *state = ScanState::Normal;
-                }
-                _ => {}
-            },
-            ScanState::CharLit => match ch {
-                '\\' => {
-                    chars.next();
-                }
-                '\'' => {
-                    *state = ScanState::Normal;
-                }
-                _ => {}
-            },
-            ScanState::LineComment => {
-                // Consume remaining chars; state resets at EOL below.
             }
-            ScanState::BlockComment => {
-                if ch == '*' && chars.peek() == Some(&'/') {
-                    *state = ScanState::Normal;
-                    chars.next();
+            ScanState::CharLit => {
+                if ch == '\\' {
+                    let escaped = rest.chars().next();
+                    byte = escaped.map_or(line.len(), |escaped| next_byte + escaped.len_utf8());
+                    // `\` plus one escaped char (any byte length) is 2 chars.
+                    char_col += if escaped.is_some() { 2 } else { 1 };
+                } else {
+                    if ch == '\'' {
+                        *state = ScanState::Normal;
+                    }
+                    byte = next_byte;
+                    char_col += 1;
+                }
+            }
+            ScanState::LineComment => {
+                // Consume remaining chars; state resets at EOL below. No
+                // further events, so the char column is not read again.
+                byte = line.len();
+            }
+            ScanState::BlockComment(depth) => {
+                if ch == '/' && next == Some('*') {
+                    *state = ScanState::BlockComment(depth + 1);
+                    byte = next_byte + 1;
+                    char_col += 2;
+                } else if ch == '*' && next == Some('/') {
+                    let remaining = depth - 1;
+                    *state = if remaining == 0 {
+                        ScanState::Normal
+                    } else {
+                        ScanState::BlockComment(remaining)
+                    };
+                    byte = next_byte + 1;
+                    char_col += 2;
+                } else {
+                    byte = next_byte;
+                    char_col += 1;
                 }
             }
             ScanState::RawStr(n) => {
                 if ch == '"' {
-                    let mut count = 0;
-                    let mut lookahead = chars.clone();
-                    while lookahead.peek() == Some(&'#') {
-                        count += 1;
-                        lookahead.next();
-                    }
-                    if count >= *n {
-                        *state = ScanState::Normal;
-                        for _ in 0..count {
-                            chars.next();
+                    let mut count = 0usize;
+                    let mut after_hashes = next_byte;
+                    for hash in rest.chars() {
+                        if hash == '#' {
+                            count += 1;
+                            after_hashes += hash.len_utf8();
+                        } else {
+                            break;
                         }
                     }
+                    if count >= n {
+                        *state = ScanState::Normal;
+                        byte = after_hashes;
+                        // The closing `"` plus the `count` `#`s, all ASCII.
+                        char_col += 1 + count;
+                    } else {
+                        byte = next_byte;
+                        char_col += 1;
+                    }
+                } else {
+                    byte = next_byte;
+                    char_col += 1;
                 }
             }
         }
@@ -136,6 +270,18 @@ pub fn scan_line(line: &str, state: &mut ScanState, on_brace: &mut impl FnMut(Br
     if *state == ScanState::LineComment {
         *state = ScanState::Normal;
     }
+}
+
+/// Advance `state` over one line, invoking `on_brace` for every `{` / `}`
+/// in normal code context. Forwards [`scan_line_events`] and keeps only the
+/// brace events. Callers pass their trimmed line, matching the original
+/// inline scanners.
+pub fn scan_line(line: &str, state: &mut ScanState, on_brace: &mut impl FnMut(Brace)) {
+    scan_line_events(line, state, &mut |event| {
+        if let ScanEvent::Brace(brace, _) = event {
+            on_brace(brace);
+        }
+    });
 }
 
 /// True for attribute lines that open a test scope: `#[cfg(test)]`,
@@ -374,6 +520,17 @@ mod tests {
         ev
     }
 
+    /// Run `scan_line` over every line of `src`, returning the brace events
+    /// and the state left after the last line.
+    fn events_and_final_state(src: &str) -> (Vec<Brace>, ScanState) {
+        let mut state = ScanState::Normal;
+        let mut ev = Vec::new();
+        for line in src.lines() {
+            scan_line(line, &mut state, &mut |b| ev.push(b));
+        }
+        (ev, state)
+    }
+
     #[test]
     fn code_braces_reported_in_order() {
         assert_eq!(
@@ -429,6 +586,68 @@ mod tests {
             events("fn a() { /* { }\n still comment */ }\n"),
             vec![Brace::Open, Brace::Close]
         );
+    }
+
+    #[test]
+    fn nested_block_comment_closes_only_at_the_outer_terminator() {
+        // The outer `*/` really closes the comment.
+        let (ev1, state1) = events_and_final_state("/* /* inner */ still comment */ {");
+        assert_eq!(ev1, vec![Brace::Open], "outer close resumes code: {ev1:?}");
+        assert_eq!(state1, ScanState::Normal, "outer close ends comment");
+
+        // The brace after the INNER `*/` is still comment content.
+        let (ev2, state2) = events_and_final_state("/* /* inner */ { still comment");
+        assert_eq!(ev2, vec![], "brace inside outer comment emits nothing");
+        assert!(
+            !matches!(state2, ScanState::Normal),
+            "outer comment is still open: {state2:?}"
+        );
+    }
+
+    #[test]
+    fn token_after_an_inner_terminator_stays_in_comment_context() {
+        let (_ev, line_state) = events_and_final_state("/* outer /* inner */ } // not code");
+        assert!(
+            !matches!(line_state, ScanState::Normal),
+            "inner close does not end the outer comment: {line_state:?}"
+        );
+
+        let (ev, state) =
+            events_and_final_state("/* outer /* inner */ } // not code\n*/\nfn a() { }");
+        assert_eq!(
+            ev,
+            vec![Brace::Open, Brace::Close],
+            "the brace after the inner close is not counted"
+        );
+        assert_eq!(state, ScanState::Normal, "line-2 close ends the comment");
+    }
+
+    #[test]
+    fn non_ascii_lifetime_is_not_a_char_literal() {
+        // `'αβ` is a lifetime: the following string stays string context and
+        // its apostrophe never flips the machine into CharLit.
+        let (ev, state) = events_and_final_state("fn f<'αβ>(s: &str) { let s = \"'x';\"; }");
+        assert_eq!(ev, vec![Brace::Open, Brace::Close], "no brace swallowed");
+        assert_eq!(state, ScanState::Normal);
+    }
+
+    #[test]
+    fn char_literal_forms_are_still_char_literals() {
+        // All five forms keep literal classification, so no brace event is
+        // emitted anywhere on the line.
+        assert_eq!(
+            events("let a = '\\n'; let b = 'x'; let c = '\\u{1F600}'; let d = '\\''; let e = '{';"),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn ascii_lifetime_and_static_are_still_detected() {
+        assert_eq!(
+            events("fn a<'a, 'b>(x: &'a str, y: &'static str, z: &'_ str) { }"),
+            vec![Brace::Open, Brace::Close]
+        );
+        assert_eq!(events("let s = 'x';"), vec![]);
     }
 
     #[test]

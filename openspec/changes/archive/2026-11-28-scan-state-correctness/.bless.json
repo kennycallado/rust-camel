@@ -1,0 +1,26 @@
+{
+  "kind": "plan",
+  "change": "scan-state-correctness",
+  "verdict": "APPROVE",
+  "expert": "experts/e_glm",
+  "session_first_dispatch": "ses_dde480a01ffen6Ko4mxIza32bM",
+  "session_re_bless": "ses_dde2e5d80ffeZrODjevGXj7HGZ",
+  "date": "2026-11-28",
+  "hash_dispatched_1": "sha256:ac8779a70bb81f7b8b1b42b72c29bd47a1f0a3923cbae580bf624e6e701e12f9",
+  "verdict_1": "APPROVE-WITH-FIXES",
+  "hash_blessed": "sha256:33558fcda55cecbe2bcb75e0c6e1ff54e76b42b9136889ab95f1064ddf2a6060",
+  "fixes_applied_between": [
+    "Task 1.1 lists main.rs + interim compile-fix step (BlockComment(1) / BlockComment(_)) for E0308/E0532 while the tuple variant lands",
+    "Task 1.2 step 2 spells ident-run start/continue tests (is_ascii_alphabetic-based); Notes gained whole-file-literal rg bullet; stale-comment anchor corrected to ~300-302",
+    "agreement test trims lines, assigns site.line = line_idx, expects line==1/line==4, step 6 names mod lint_unsafe_safety_tests (~6886)"
+  ],
+  "reviewer_loop": [
+    "round 1 r_glm ses_dde5604ecffeMYssOqY8E9toro: APPROVE-WITH-FINDINGS (6 Important + 4 minor) - all fixed",
+    "round 2 r_glm ses_dde4d2be1ffeF18dwQDEZxhsfZ: APPROVE-WITH-FINDINGS (2 Important + 1 minor) - all fixed",
+    "round 3 r_glm ses_dde48a4ffffeNXz5eHC2mtfqGf: APPROVE (scoped)"
+  ],
+  "post_bless_corrections": [
+    "tasks.md: all `cargo test -p xtask --lib` commands corrected to `--bin xtask` (task-1.1 r_glm review, ses_dde226b76ffe5pCEpRe4h6Fgf0, finding 1 Important: scan_state/lint_no_deprecated are mods of the bin target; --lib compiles none of the new tests and a non-matching filter exits 0 vacuously). Mechanical command correction, no behavioral change; plan-dispatch budget (2/2) exhausted, recorded here instead of a re-bless."
+  ],
+  "expert_note_non_blocking": "Task 1.2 'iterate by byte offset' must not turn the apostrophe arm's char-index .get(i+2) into byte indexing (panics on char boundary for 'αβ); Task 1.1's non-ASCII test catches it. Conductor passed this warning to the Task 1.2 worker."
+}

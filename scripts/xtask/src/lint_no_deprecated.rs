@@ -297,9 +297,6 @@ fn line_start_states(lines: &[&str], shebang: bool) -> Vec<ScanState> {
 /// context, given the scanner state at the start of the line. `None` when
 /// the line opens no line comment: it is code only, or it lies inside a
 /// block comment or a string literal.
-/// Limitation: the shared scanner does not track nested block comments
-/// (bd rc-1vwdr). A line comment after the inner close of a nested block
-/// comment counts as code context.
 fn line_comment_start(text: &str, start: ScanState) -> Option<usize> {
     let mut from = 0;
     while let Some(offset) = text[from..].find("//") {
@@ -1134,6 +1131,79 @@ fn current() {
         assert_eq!(
             marked, 1,
             "the marker after a block comment counts: marked {marked}"
+        );
+    }
+
+    /// Marker text inside a nested block comment is not a marker: the
+    /// outer comment closes only at its own terminator.
+    #[test]
+    fn marker_text_in_a_nested_block_comment_is_not_a_marker() {
+        let src =
+            "/* /* inner */\n// allow-deprecated: fake */\n#[allow(deprecated)]\npub fn a() {}\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "marker text inside a nested block comment is not a marker: {v:?}"
+        );
+        assert_eq!(v[0].line, 3, "suppression is on line 3: {v:?}");
+    }
+
+    /// Text after an inner close stays in comment context, so it is no
+    /// marker even when it is shaped like one.
+    #[test]
+    fn text_after_an_inner_block_comment_close_stays_in_comment_context() {
+        let src = "/* outer /* inner */ // allow-deprecated: fake */\n#[allow(deprecated)]\npub fn a() {}\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(v.len(), 1, "text after an inner close is no marker: {v:?}");
+        assert_eq!(v[0].line, 2, "suppression is on line 2: {v:?}");
+    }
+
+    /// A marker directly after a nested block comment returns to code
+    /// context and is a marker.
+    #[test]
+    fn marker_directly_after_a_nested_block_comment_is_a_marker() {
+        let src =
+            "#[allow(deprecated)] /* /*x*/ */ // allow-deprecated: real nested\npub fn a() {}\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a marker after a nested block comment is a marker: {v:?}"
+        );
+        assert_eq!(
+            marked, 1,
+            "the marker after a nested block comment counts: marked {marked}"
+        );
+    }
+
+    /// Marker-shaped text after a non-ASCII lifetime stays in the string
+    /// literal, so it is not a marker.
+    #[test]
+    fn marker_shaped_text_after_a_non_ascii_lifetime_stays_in_the_string() {
+        let src = "#[allow(deprecated)] fn f<'αβ>() { let _ = \"'// allow-deprecated: fake\"; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "marker-shaped string content is not a marker: {v:?}"
+        );
+        assert_eq!(v[0].line, 1, "suppression is on line 1: {v:?}");
+    }
+
+    /// A suppression after a line whose only non-ASCII feature is a
+    /// lifetime still takes a normal above-line marker.
+    #[test]
+    fn suppression_after_a_non_ascii_lifetime_still_takes_a_marker() {
+        let src =
+            "// allow-deprecated: legacy Greek lifetime test\n#[allow(deprecated)] fn g<'α>() {}\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a marked suppression after a non-ASCII lifetime passes: {v:?}"
+        );
+        assert_eq!(
+            marked, 1,
+            "the marked suppression after a non-ASCII lifetime counts: marked {marked}"
         );
     }
 
