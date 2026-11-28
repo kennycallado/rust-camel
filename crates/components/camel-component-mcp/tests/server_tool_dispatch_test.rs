@@ -36,7 +36,9 @@ use camel_component_mcp::config::{
     McpGlobalConfig, McpRemoteConfig, McpServerConfig, McpTransport,
 };
 use camel_component_mcp::registry::McpListenerHandle;
-use camel_component_mcp::types::{McpToolInvocation, McpToolResult};
+use camel_component_mcp::types::{
+    McpToolAnnotationsSpec, McpToolInvocation, McpToolResult, ToolMetadata,
+};
 use rmcp::ClientLifecycleMode;
 use rmcp::model::{CallToolRequestParams, ProtocolVersion};
 use rmcp::service::ClientServiceExt;
@@ -581,6 +583,206 @@ async fn list_tools_policy_less_bind_lists_everything() {
 }
 
 #[tokio::test]
+async fn tool_description_appears_in_list_tools() {
+    let (addr, handle) = spawn_server("127.0.0.33:0").await;
+    let owner = Arc::new(());
+    let (tx, _rx) = mpsc::channel::<McpToolInvocation>(8);
+    handle
+        .tool_registry
+        .register_with_plan(
+            "lookup".to_string(),
+            "lookup-route".to_string(),
+            tx,
+            id_schema(),
+            Arc::downgrade(&owner),
+            None,
+            ToolMetadata {
+                description: Some("Lookup a customer".to_string()),
+                annotations: None,
+            },
+        )
+        .expect("tool must register");
+    handle.tool_registry.mark_ready("lookup");
+
+    let listed = rmcp_client(addr)
+        .await
+        .peer()
+        .list_tools(None)
+        .await
+        .expect("tools/list must succeed");
+    let tool = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "lookup")
+        .expect("the ready tool must be listed");
+    assert_eq!(
+        tool.description.as_deref(),
+        Some("Lookup a customer"),
+        "tools/list must advertise the metadata description"
+    );
+}
+
+#[tokio::test]
+async fn tool_annotations_appear_in_list_tools() {
+    let (addr, handle) = spawn_server("127.0.0.34:0").await;
+    let owner = Arc::new(());
+    let (tx, _rx) = mpsc::channel::<McpToolInvocation>(8);
+    handle
+        .tool_registry
+        .register_with_plan(
+            "lookup".to_string(),
+            "lookup-route".to_string(),
+            tx,
+            id_schema(),
+            Arc::downgrade(&owner),
+            None,
+            ToolMetadata {
+                description: None,
+                annotations: Some(McpToolAnnotationsSpec {
+                    read_only_hint: Some(true),
+                    ..McpToolAnnotationsSpec::default()
+                }),
+            },
+        )
+        .expect("tool must register");
+    handle.tool_registry.mark_ready("lookup");
+
+    let listed = rmcp_client(addr)
+        .await
+        .peer()
+        .list_tools(None)
+        .await
+        .expect("tools/list must succeed");
+    let tool = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "lookup")
+        .expect("the ready tool must be listed");
+    let wire = serde_json::to_value(tool).expect("the listed tool must serialize");
+    assert_eq!(
+        wire["annotations"]["readOnlyHint"],
+        serde_json::Value::Bool(true),
+        "tools/list must advertise the registered readOnlyHint, got {wire}"
+    );
+}
+
+#[tokio::test]
+async fn tool_without_metadata_keeps_the_default_shape() {
+    let (addr, handle) = spawn_server("127.0.0.35:0").await;
+    let owner = Arc::new(());
+    let (tx, _rx) = mpsc::channel::<McpToolInvocation>(8);
+    handle
+        .tool_registry
+        .register_with_plan(
+            "lookup".to_string(),
+            "lookup-route".to_string(),
+            tx,
+            id_schema(),
+            Arc::downgrade(&owner),
+            None,
+            ToolMetadata::default(),
+        )
+        .expect("tool must register");
+    handle.tool_registry.mark_ready("lookup");
+
+    let listed = rmcp_client(addr)
+        .await
+        .peer()
+        .list_tools(None)
+        .await
+        .expect("tools/list must succeed");
+    let tool = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "lookup")
+        .expect("the ready tool must be listed");
+    let wire = serde_json::to_value(tool).expect("the listed tool must serialize");
+    let mut keys: Vec<String> = wire
+        .as_object()
+        .expect("a listed tool must serialize as an object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["inputSchema", "name"],
+        "metadata-less tools must keep the pre-metadata wire shape, got {wire}"
+    );
+}
+
+#[tokio::test]
+async fn annotations_are_honoured_only_for_listed_keys() {
+    let (addr, handle) = spawn_server("127.0.0.36:0").await;
+    let owner = Arc::new(());
+    let (tx, _rx) = mpsc::channel::<McpToolInvocation>(8);
+    handle
+        .tool_registry
+        .register_with_plan(
+            "lookup".to_string(),
+            "lookup-route".to_string(),
+            tx,
+            id_schema(),
+            Arc::downgrade(&owner),
+            None,
+            ToolMetadata {
+                description: None,
+                annotations: Some(McpToolAnnotationsSpec {
+                    title: Some("Lookup".to_string()),
+                    read_only_hint: Some(false),
+                    destructive_hint: Some(true),
+                    idempotent_hint: Some(true),
+                    open_world_hint: Some(false),
+                }),
+            },
+        )
+        .expect("tool must register");
+    handle.tool_registry.mark_ready("lookup");
+
+    let listed = rmcp_client(addr)
+        .await
+        .peer()
+        .list_tools(None)
+        .await
+        .expect("tools/list must succeed");
+    let tool = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "lookup")
+        .expect("the ready tool must be listed");
+    let wire = serde_json::to_value(tool).expect("the listed tool must serialize");
+    let annotations = wire
+        .get("annotations")
+        .expect("the registered annotations must be advertised");
+    let mut keys: Vec<String> = annotations
+        .as_object()
+        .expect("annotations must serialize as an object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+            "readOnlyHint",
+            "title"
+        ],
+        "only the five declared annotation keys may reach the wire, got {annotations}"
+    );
+    assert_eq!(annotations["title"], "Lookup");
+    assert_eq!(annotations["readOnlyHint"], serde_json::Value::Bool(false));
+    assert_eq!(
+        annotations["destructiveHint"],
+        serde_json::Value::Bool(true)
+    );
+    assert_eq!(annotations["idempotentHint"], serde_json::Value::Bool(true));
+    assert_eq!(annotations["openWorldHint"], serde_json::Value::Bool(false));
+}
+
+#[tokio::test]
 async fn list_tools_omission_does_not_weaken_call_denial() {
     let (addr, handle) = spawn_server("127.0.0.74:0").await;
     let owner = Arc::new(());
@@ -884,6 +1086,7 @@ fn register_tool(
             id_schema(),
             Arc::downgrade(owner),
             plan.clone(),
+            ToolMetadata::default(),
         )
         .expect("tool must register");
     handle.tool_registry.mark_ready(name);

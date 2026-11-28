@@ -59,7 +59,7 @@ use rmcp::model::{
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
     ResourceContents, ResourcesCapability, SKILLS_EXTENSION_ID, ServerCapabilities, ServerConfig,
     Skill, SkillFrontmatter, SkillResource, SkillResources, SubscribeRequestParams, Tool,
-    ToolsCapability,
+    ToolAnnotations, ToolsCapability,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -183,6 +183,9 @@ impl rmcp::ServerHandler for McpServerAdapter {
         // Per-entry visibility (Task 2.2): each entry is classified by its
         // captured plan against the caller's credentials, so a tool whose
         // route the caller cannot authenticate against stays hidden.
+        // Operator-declared metadata (Task 2.3) rides along when present: the
+        // metadata-less shape stays exactly the pre-metadata one (`Tool`'s
+        // `skip_serializing_if` keeps absent fields off the wire).
         // (`Tool` is non-exhaustive, so it is built from its `Default`.)
         let headers = normalized_headers(&context);
         let mut tools = Vec::new();
@@ -196,6 +199,20 @@ impl rmcp::ServerHandler for McpServerAdapter {
             let mut tool = Tool::default();
             tool.name = Cow::Owned(entry.name);
             tool.input_schema = Arc::new(input_schema_object(&entry.input_schema));
+            if let Some(description) = entry.metadata.description {
+                tool.description = Some(Cow::Owned(description));
+            }
+            // `ToolAnnotations` is `#[non_exhaustive]`, so the field set is
+            // built through `from_raw` (exactly the five MCP hint fields).
+            if let Some(annotations) = entry.metadata.annotations {
+                tool.annotations = Some(ToolAnnotations::from_raw(
+                    annotations.title,
+                    annotations.read_only_hint,
+                    annotations.destructive_hint,
+                    annotations.idempotent_hint,
+                    annotations.open_world_hint,
+                ));
+            }
             tools.push(tool);
         }
         Ok(ListToolsResult::with_all_items(tools)

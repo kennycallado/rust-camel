@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "change": "mcp-tool-metadata",
+  "verdict": "BLESS",
+  "verdict_note": "Round 1 (dispatch 1/2): BLESS-WITH-FIXES with amendments A1-A8 — all applied. Round 2 (dispatch 2/2): verdict line REJECTED only because the conductor's confirmation menu offered no BLESS-WITH-FIXES option; the operative directive in the same message was 'No redesign needed. Apply the two fixes, re-hash, re-confirm.' — the two fixes (flat schemas/ts paths; Default derive) and three nits were applied verbatim. Round 3 (dispatch 3/3, master-authorized cap override): fresh session (no round-2 memory) re-verified everything from artifacts and code — hash matches FINAL, A1-A8 + three nits + both round-2 fixes present and correct, all plan claims hold against code (non_exhaustive from_raw ordering, 15 literal anchors, unique loopback binds, [redacted] sentinel, scope, 7 scenarios -> named tests) — explicit VERDICT: BLESS, no substantive new findings. Cap waiver authorized by the master conductor (2026-11-28 forced resume). Expert directive for archive: record that a reviewer-prescribed custom Deserialize visitor (mcp.rs) replaced Task 1.1 step 1's derive(Deserialize)+deny_unknown_fields during holistic hardening; unknown-key rejection and schema additionalProperties:false preserved.",
+  "hash": "sha256:f2cc8e3e4085229cb407756790b649daf6735d5c22415dcf225846d4fc41cc12",
+  "expert": "@experts/e_glm",
+  "dispatches": 3,
+  "round": 3,
+  "cap": "mission order capped 2; master conductor authorized the 3rd confirmation dispatch (forced resume 2026-11-28)",
+  "sessions": ["ses_ddff09b42ffelwdrKhG57p8YZE", "ses_ddfde1d3affe1OZ83cJpCGAXZr", "ses_ddf59322fffeFdmkXZ7JFFmN24"],
+  "date": "2026-11-28"
+}

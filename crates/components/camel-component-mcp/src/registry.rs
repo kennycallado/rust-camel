@@ -18,7 +18,7 @@ use camel_auth::ProviderRegistry;
 use crate::config::McpServerConfig;
 use crate::error::McpError;
 use crate::skills::McpSkillCatalog;
-use crate::types::{McpResourceRead, McpToolInvocation};
+use crate::types::{McpResourceRead, McpToolInvocation, ToolMetadata};
 
 /// Process-global registry mapping a bind string to the one shared listener
 /// for that bind. Mirrors `ServerRegistry` in `camel-component-http`
@@ -963,6 +963,9 @@ pub struct ToolEntry {
     /// catalog classification input (`None` = public pass-through
     /// registration, listed to every caller).
     pub plan: Option<RouteSecurityPlan>,
+    /// Operator-declared metadata (description/annotations) captured at
+    /// registration and advertised by `tools/list`.
+    pub metadata: ToolMetadata,
     /// Readiness flag — tools not yet ready are hidden from `tools/list`.
     pub ready: AtomicBool,
     /// Owner liveness token: the registering consumer holds the strong
@@ -981,6 +984,7 @@ impl Clone for ToolEntry {
             input_schema: self.input_schema.clone(),
             route_id: self.route_id.clone(),
             plan: self.plan.clone(),
+            metadata: self.metadata.clone(),
             ready: AtomicBool::new(self.ready.load(Ordering::SeqCst)),
             // Liveness is registry-internal (ADR-0068): the dispatch snapshot
             // carries an inert token, never the registering owner.
@@ -1014,6 +1018,8 @@ pub(crate) struct ReadyTool {
     /// The compiled plan captured at registration; `None` = public
     /// pass-through registration (listed to every caller).
     pub plan: Option<RouteSecurityPlan>,
+    /// Operator-declared metadata advertised by `tools/list`.
+    pub metadata: ToolMetadata,
 }
 
 impl McpToolRegistry {
@@ -1026,9 +1032,10 @@ impl McpToolRegistry {
     }
 
     /// Registers `name` → (`sender`, `input_schema`) for `route_id` under
-    /// the liveness token `owner`, carrying no plan.
+    /// the liveness token `owner`, carrying no plan or metadata.
     ///
-    /// Delegates to [`Self::register_with_plan`] with `plan = None`.
+    /// Delegates to [`Self::register_with_plan`] with `plan = None` and
+    /// `ToolMetadata::default()`.
     ///
     /// A duplicate `name` whose entry is still owned by a live token is
     /// rejected with an [`McpError::Endpoint`] — closing the
@@ -1058,7 +1065,15 @@ impl McpToolRegistry {
         input_schema: serde_json::Value,
         owner: Weak<()>,
     ) -> Result<(), McpError> {
-        self.register_with_plan(name, route_id, sender, input_schema, owner, None)
+        self.register_with_plan(
+            name,
+            route_id,
+            sender,
+            input_schema,
+            owner,
+            None,
+            ToolMetadata::default(),
+        )
     }
 
     /// Registers `name` → (`sender`, `input_schema`) for `route_id` under
@@ -1073,6 +1088,11 @@ impl McpToolRegistry {
     ///
     /// Duplicate rejection, dead-owner replacement, lazy pruning, and the
     /// `max` cap are identical to [`Self::register`].
+    ///
+    /// `metadata` is the operator-declared tool metadata (description and
+    /// behaviour annotations) lowered from the endpoint URI; it is stored
+    /// verbatim and projected into the ready snapshot for `tools/list`.
+    #[allow(clippy::too_many_arguments)] // flat registration surface mirrors the tool entry
     pub fn register_with_plan(
         &self,
         name: String,
@@ -1081,6 +1101,7 @@ impl McpToolRegistry {
         input_schema: serde_json::Value,
         owner: Weak<()>,
         plan: Option<RouteSecurityPlan>,
+        metadata: ToolMetadata,
     ) -> Result<(), McpError> {
         let mut entries = self
             .entries
@@ -1105,6 +1126,7 @@ impl McpToolRegistry {
                     input_schema,
                     route_id,
                     plan,
+                    metadata,
                     ready: AtomicBool::new(false),
                     owner,
                 },
@@ -1128,6 +1150,7 @@ impl McpToolRegistry {
                 input_schema,
                 route_id,
                 plan,
+                metadata,
                 ready: AtomicBool::new(false),
                 owner,
             },
@@ -1204,6 +1227,7 @@ impl McpToolRegistry {
                 input_schema: entry.input_schema.clone(),
                 route_id: entry.route_id.clone(),
                 plan: entry.plan.clone(),
+                metadata: entry.metadata.clone(),
             })
             .collect()
     }
@@ -1524,6 +1548,8 @@ mod tests {
 
     use camel_api::security_policy::{AccessMode, TransportId};
 
+    use crate::types::{McpToolAnnotationsSpec, ToolMetadata};
+
     /// A Public plan — the pass-through shape catalog discovery lists to
     /// every caller. Used to prove the plan captured at registration rides
     /// the ready snapshot.
@@ -1732,6 +1758,7 @@ mod tests {
                 serde_json::json!({}),
                 Arc::downgrade(&owner),
                 Some(public_plan()),
+                ToolMetadata::default(),
             )
             .expect("registration must succeed");
         registry.mark_ready("t");
@@ -1800,6 +1827,120 @@ mod tests {
         assert!(
             matches!(&plan.access_mode, AccessMode::Public),
             "the snapshot must carry the registered plan's access mode"
+        );
+    }
+
+    /// D5 re-registration probe: a dead owner's entry is replaced by the
+    /// newcomer, and the replacement's metadata — not the stale one — is what
+    /// `ready_tools` advertises.
+    #[test]
+    fn reregistration_replaces_tool_metadata() {
+        let registry = McpToolRegistry::new(8);
+        let first_owner = Arc::new(());
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(1);
+        registry
+            .register_with_plan(
+                "t".to_string(),
+                "route-t".to_string(),
+                tx1,
+                serde_json::json!({}),
+                Arc::downgrade(&first_owner),
+                None,
+                ToolMetadata {
+                    description: Some("v1".to_string()),
+                    annotations: None,
+                },
+            )
+            .expect("first registration must succeed");
+        drop(first_owner);
+
+        let second_owner = Arc::new(());
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
+        registry
+            .register_with_plan(
+                "t".to_string(),
+                "route-t".to_string(),
+                tx2,
+                serde_json::json!({}),
+                Arc::downgrade(&second_owner),
+                None,
+                ToolMetadata {
+                    description: Some("v2".to_string()),
+                    annotations: None,
+                },
+            )
+            .expect("re-registration over a dead owner must succeed");
+        registry.mark_ready("t");
+
+        let ready = registry.ready_tools();
+        assert_eq!(ready.len(), 1, "the replacement entry is the only one left");
+        assert_eq!(
+            ready[0].metadata.description.as_deref(),
+            Some("v2"),
+            "the live replacement's metadata must replace the dead entry's"
+        );
+    }
+
+    /// The ready snapshot projects the metadata captured at registration, and
+    /// a metadata-less registration yields `ToolMetadata::default()`.
+    #[test]
+    fn ready_tools_project_metadata() {
+        let registry = McpToolRegistry::new(8);
+        let owner = Arc::new(());
+        let metadata = ToolMetadata {
+            description: Some("Lookup a customer".to_string()),
+            annotations: Some(McpToolAnnotationsSpec {
+                title: Some("Customer lookup".to_string()),
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            }),
+        };
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(1);
+        registry
+            .register_with_plan(
+                "with-meta".to_string(),
+                "route-with-meta".to_string(),
+                tx1,
+                serde_json::json!({}),
+                Arc::downgrade(&owner),
+                None,
+                metadata.clone(),
+            )
+            .expect("registration must succeed");
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
+        registry
+            .register_with_plan(
+                "without-meta".to_string(),
+                "route-without-meta".to_string(),
+                tx2,
+                serde_json::json!({}),
+                Arc::downgrade(&owner),
+                None,
+                ToolMetadata::default(),
+            )
+            .expect("registration must succeed");
+        registry.mark_ready("with-meta");
+        registry.mark_ready("without-meta");
+
+        let ready = registry.ready_tools();
+        let with_meta = ready
+            .iter()
+            .find(|tool| tool.name == "with-meta")
+            .expect("the metadata-carrying tool is ready");
+        assert_eq!(
+            with_meta.metadata, metadata,
+            "the snapshot must carry exactly what was registered"
+        );
+        let without_meta = ready
+            .iter()
+            .find(|tool| tool.name == "without-meta")
+            .expect("the metadata-less tool is ready");
+        assert_eq!(
+            without_meta.metadata,
+            ToolMetadata::default(),
+            "a metadata-less registration yields the default (None/None) shape"
         );
     }
 

@@ -3,10 +3,11 @@
 //!
 //! [`McpMetadataDescriptor`] mirrors the component's documented configuration
 //! surface: the URI parameters recognized by [`crate::endpoint::McpEndpointUri::parse`]
-//! (`server`, `tool`, `uri`, `schema`) plus the config-carried keys surfaced as
-//! URI options by the previous hand-written list (`bind`, `security_policy`,
-//! `transport`). The `#[uri_param]` annotations below MUST stay synchronized
-//! with that surface — the parity test pins the recognized set.
+//! (`server`, `tool`, `uri`, `schema`, `description`, `annotations`) plus the
+//! config-carried keys surfaced as URI options by the previous hand-written
+//! list (`bind`, `security_policy`, `transport`). The `#[uri_param]`
+//! annotations below MUST stay synchronized with that surface — the parity
+//! test pins the recognized set.
 
 use camel_component_api::UriConfig;
 
@@ -49,6 +50,18 @@ pub(super) struct McpMetadataDescriptor {
     pub _schema: Option<String>,
 
     #[uri_param(
+        name = "description",
+        desc = "Tool description emitted in tools/list (DSL lowering channel)"
+    )]
+    pub _description: Option<String>,
+
+    #[uri_param(
+        name = "annotations",
+        desc = "URL-encoded tool annotation hints emitted in tools/list (DSL lowering channel)"
+    )]
+    pub _annotations: Option<String>,
+
+    #[uri_param(
         name = "bind",
         desc = "Streamable-HTTP listen address for the shared server listener"
     )]
@@ -76,7 +89,9 @@ mod tests {
         names.sort_unstable();
 
         let mut expected = vec![
+            "annotations",
             "bind",
+            "description",
             "schema",
             "security_policy",
             "server",

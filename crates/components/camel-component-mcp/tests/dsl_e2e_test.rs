@@ -73,6 +73,44 @@ mcp:
     )
 }
 
+/// The YAML route document for the metadata test: one `mcp:` block declaring
+/// server `crm` with a `lookup` tool carrying a `description` (reserved
+/// characters and non-ASCII included — they exercise the consumer's own
+/// percent-decode path) and `annotations`, plus an `empty_meta` tool that
+/// explicitly declares the empty values (`description: ""`, `annotations: {}`).
+/// The empty declarations must reach `tools/list` verbatim — an empty string,
+/// not an absent description, and an empty JSON object, not an absent or null
+/// annotation set.
+fn mcp_yaml_with_metadata(bind: &str) -> String {
+    format!(
+        r#"
+mcp:
+  - server:
+      name: crm
+      bind: {bind}
+      security_policy:
+        roles: [mcp-client]
+    tools:
+      - name: lookup
+        description: "Lookup a customer & = + # % é"
+        annotations:
+          title: Lookup
+          readOnlyHint: true
+        input_schema:
+          type: object
+          properties:
+            id:
+              type: string
+          required: [id]
+      - name: empty_meta
+        description: ""
+        annotations: {{}}
+        input_schema:
+          type: object
+"#
+    )
+}
+
 fn rt() -> Arc<dyn RuntimeObservability> {
     Arc::new(NoopRuntimeObservability)
 }
@@ -318,6 +356,102 @@ async fn dsl_injected_schema_is_enforced() {
     assert_no_invocations(&mut tool_rx, "the tool route");
 
     tool_consumer.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn dsl_declared_metadata_reaches_list_tools() {
+    let bind = "127.0.0.43:0";
+    let cfg = server_cfg(bind);
+
+    // Declare → lower: the `mcp:` block lowers to consumer routes carrying
+    // the tool's declared `description` and `annotations` as URI parameters.
+    let routes = camel_dsl::parse_yaml_to_declarative(&mcp_yaml_with_metadata(bind))
+        .expect("the mcp block must parse and lower");
+    let tool_route = routes
+        .iter()
+        .find(|r| r.route_id == "mcp-crm-tool-lookup")
+        .expect("the tool consumer route must be lowered");
+    let empty_route = routes
+        .iter()
+        .find(|r| r.route_id == "mcp-crm-tool-empty_meta")
+        .expect("the empty_meta tool consumer route must be lowered");
+
+    // Start: the consumer registers the tool (metadata included) on the
+    // shared listener.
+    let component = component_with_server("crm", &cfg);
+    let mut tool_consumer = consumer_for(&component, &tool_route.from);
+    let (tool_ctx, _tool_rx) = test_context();
+    tool_consumer
+        .start(tool_ctx)
+        .await
+        .expect("tool consumer must start");
+
+    let mut empty_consumer = consumer_for(&component, &empty_route.from);
+    let (empty_ctx, _empty_rx) = test_context();
+    empty_consumer
+        .start(empty_ctx)
+        .await
+        .expect("empty_meta consumer must start");
+
+    let addr = McpServerRegistry::global()
+        .get_or_spawn(bind, &cfg)
+        .await
+        .expect("shared listener")
+        .local_addr;
+
+    let client = raw_rmcp_client(addr).await;
+    let listed = client
+        .peer()
+        .list_tools(None)
+        .await
+        .expect("tools/list must succeed");
+    let tool = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "lookup")
+        .expect("the lookup tool must be listed");
+
+    assert_eq!(
+        tool.description.as_deref(),
+        Some("Lookup a customer & = + # % é"),
+        "the listed tool must carry the DSL-declared description with every \
+         reserved and non-ASCII character intact"
+    );
+
+    let tool_json = serde_json::to_value(tool).expect("the listed tool serializes");
+    assert_eq!(
+        tool_json["annotations"]["readOnlyHint"],
+        serde_json::json!(true),
+        "the listed tool must carry the DSL-declared annotations"
+    );
+    assert_eq!(
+        tool_json["annotations"]["title"],
+        serde_json::json!("Lookup"),
+        "the listed tool must carry the declared annotation title"
+    );
+
+    // Declared-empty metadata passes through verbatim: an empty description
+    // stays a present empty string (never dropped to absent) and an empty
+    // annotation mapping stays an empty JSON object (never absent or null).
+    let empty_tool = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "empty_meta")
+        .expect("the empty_meta tool must be listed");
+    assert_eq!(
+        empty_tool.description.as_deref(),
+        Some(""),
+        "a declared-empty description must reach tools/list as Some(\"\")"
+    );
+    let empty_json = serde_json::to_value(empty_tool).expect("the listed tool serializes");
+    assert_eq!(
+        empty_json["annotations"],
+        serde_json::json!({}),
+        "a declared-empty annotations mapping must reach tools/list as an empty JSON object"
+    );
+
+    tool_consumer.stop().await.expect("clean stop");
+    empty_consumer.stop().await.expect("clean stop");
 }
 
 #[tokio::test]

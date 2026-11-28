@@ -36,6 +36,7 @@ use crate::config::{McpDeclaredServer, McpRemoteConfig, McpServerConfig};
 use crate::consumer::McpConsumer;
 use crate::error::McpError;
 use crate::producer::{McpProducer, McpProducerLifecycle};
+use crate::types::McpToolAnnotationsSpec;
 
 /// Render an endpoint URI for an error message through the string-layer
 /// canonical redactor (audit 2026-08-31 F5-4 / rc-a67at). Raw URI bytes
@@ -61,6 +62,12 @@ pub enum McpEndpointUri {
         /// Declared JSON Schema for the tool's arguments (the DSL lowering
         /// channel — carried URL-encoded on the URI, decoded by parsing).
         input_schema: serde_json::Value,
+        /// Free-form human-readable description advertised by `tools/list`
+        /// (DSL lowering channel; `None` when the route declares none).
+        description: Option<String>,
+        /// Optional behaviour hints advertised by `tools/list` (DSL lowering
+        /// channel; `None` when the route declares none).
+        annotations: Option<McpToolAnnotationsSpec>,
         /// DSL-declared listener values (`mcp.declared.*` parameters; the
         /// DSL lowering channel for `bind`/`tls`/caps). `None` on a
         /// TOML-only route.
@@ -175,10 +182,62 @@ impl McpEndpointUri {
                         masked(uri)
                     )));
                 }
+                // Optional tool metadata (DSL lowering channel): both arrive
+                // percent-decoded, so `description` is used verbatim and
+                // `annotations` is strict JSON — an unknown key is a parse
+                // error naming that key, never a silently dropped hint.
+                //
+                // The raw value is gated on being a JSON object BEFORE the
+                // struct deserialize: serde's derived struct impl also
+                // accepts a JSON sequence (positional field order), so a
+                // hand-written URI could otherwise smuggle
+                // `[null,true,null,null,null]` past the DSL's object-only
+                // contract.
+                let description = params.get("description").cloned();
+                let annotations = params
+                    .get("annotations")
+                    .map(|raw| {
+                        let value: serde_json::Value =
+                            serde_json::from_str(raw).map_err(|error| {
+                                McpError::Endpoint(format!(
+                                    "MCP endpoint URI '{}' carries an invalid 'annotations' \
+                                     parameter: {error}",
+                                    masked(uri)
+                                ))
+                            })?;
+                        // The typed parse deliberately runs on the ORIGINAL
+                        // raw string, not on the Value: `serde_json::Value`
+                        // silently keeps the LAST occurrence of a duplicate
+                        // key, so a Value-mediated parse would never see an
+                        // invalid earlier value (`{"readOnlyHint":"x",
+                        // "readOnlyHint":true}` collapsed to `true` and
+                        // parsed clean). `from_str` streams tokens, so the
+                        // invalid string-for-bool errors before the duplicate
+                        // is reached. The Value remains only for the kind
+                        // check and its error message.
+                        if !value.is_object() {
+                            return Err(McpError::Endpoint(format!(
+                                "MCP endpoint URI '{}' carries an 'annotations' parameter \
+                                 that must be a JSON object, got a JSON {}",
+                                masked(uri),
+                                json_kind(&value)
+                            )));
+                        }
+                        serde_json::from_str::<McpToolAnnotationsSpec>(raw).map_err(|error| {
+                            McpError::Endpoint(format!(
+                                "MCP endpoint URI '{}' carries an invalid 'annotations' \
+                                 parameter: {error}",
+                                masked(uri)
+                            ))
+                        })
+                    })
+                    .transpose()?;
                 Ok(McpEndpointUri::Tool {
                     server: server.to_string(),
                     name: name.to_string(),
                     input_schema,
+                    description,
+                    annotations,
                     declared,
                 })
             }
@@ -216,6 +275,19 @@ impl McpEndpointUri {
             }
             McpEndpointUri::Call { .. } | McpEndpointUri::Read { .. } => None,
         }
+    }
+}
+
+/// Name the JSON kind of a value for an error message, mirroring the DSL
+/// lowering's `input_schema` verdict.
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Object(_) => "object",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Null => "null",
     }
 }
 
@@ -386,5 +458,166 @@ mod tests {
             "userinfo leaked: {rendered}"
         );
         assert_eq!(rendered, "[redacted]");
+    }
+
+    // ── Tool description/annotations metadata (Task 2.1) ──
+
+    /// Percent-encode a query value exactly like the DSL lowering does.
+    fn encode(value: &str) -> String {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    }
+
+    fn tool_uri(extra: &str) -> String {
+        let base = format!(
+            "mcp:crm/tool/lookup?schema={}",
+            encode(r#"{"type":"object"}"#)
+        );
+        if extra.is_empty() {
+            base
+        } else {
+            format!("{base}&{extra}")
+        }
+    }
+
+    #[test]
+    fn endpoint_parses_declared_description_and_annotations() {
+        let uri = tool_uri(&format!(
+            "description={}&annotations={}",
+            encode("Lookup a customer"),
+            encode(r#"{"title":"Lookup","readOnlyHint":true}"#)
+        ));
+
+        let McpEndpointUri::Tool {
+            description,
+            annotations,
+            ..
+        } = McpEndpointUri::parse(&uri).expect("declared metadata must parse")
+        else {
+            panic!("expected a tool endpoint");
+        };
+
+        assert_eq!(description.as_deref(), Some("Lookup a customer"));
+        assert_eq!(
+            annotations,
+            Some(McpToolAnnotationsSpec {
+                title: Some("Lookup".to_string()),
+                read_only_hint: Some(true),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_unknown_annotation_key_in_uri() {
+        let uri = tool_uri(&format!(
+            "annotations={}",
+            encode(r#"{"retriableHint":true}"#)
+        ));
+
+        let err = McpEndpointUri::parse(&uri)
+            .expect_err("an unknown annotation key must fail the parse")
+            .to_string();
+
+        assert!(
+            err.contains("retriableHint"),
+            "error must name the offending key: {err}"
+        );
+        assert!(
+            err.contains("mcp:crm/tool/lookup?[redacted]"),
+            "error must carry the masked URI: {err}"
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_non_object_annotations_value() {
+        // Serde's derived struct impl ALSO accepts a JSON sequence
+        // (positional field order), so a hand-written URI could smuggle
+        // `[null,true,null,null,null]` past the DSL's object-only contract.
+        // The consumer must reject every non-object shape before the strict
+        // struct deserialize runs.
+        for (raw, kind) in [("[null,true,null,null,null]", "array"), ("\"x\"", "string")] {
+            let uri = tool_uri(&format!("annotations={}", encode(raw)));
+
+            let err = McpEndpointUri::parse(&uri)
+                .expect_err("a non-object annotations value must fail the parse")
+                .to_string();
+
+            assert!(
+                err.contains("annotations"),
+                "error must name the annotations parameter: {err}"
+            );
+            assert!(
+                err.contains("JSON object"),
+                "error must state the object requirement: {err}"
+            );
+            assert!(
+                err.contains(kind),
+                "error must name the actual JSON kind ('{kind}'): {err}"
+            );
+            assert!(
+                err.contains("mcp:crm/tool/lookup?[redacted]"),
+                "error must carry the masked URI: {err}"
+            );
+            assert!(
+                !err.contains("readOnlyHint"),
+                "a positional array must never deserialize into a spec: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_rejects_duplicate_annotation_keys() {
+        // `serde_json::Value` keeps only the LAST occurrence of a duplicate
+        // key, so a Value-mediated typed parse never sees the earlier
+        // invalid value: `{"readOnlyHint":"x","readOnlyHint":true}` collapsed
+        // to `{"readOnlyHint":true}` and parsed clean. The typed deserialize
+        // must stream the ORIGINAL raw string so the invalid string-for-bool
+        // fails before the duplicate is reached.
+        let uri = tool_uri(&format!(
+            "annotations={}",
+            encode(r#"{"readOnlyHint":"x","readOnlyHint":true}"#)
+        ));
+
+        let err = McpEndpointUri::parse(&uri)
+            .expect_err("a duplicate-key annotations object with an invalid first value must fail")
+            .to_string();
+
+        assert!(
+            err.contains("annotations"),
+            "error must name the annotations parameter: {err}"
+        );
+        assert!(
+            err.contains("mcp:crm/tool/lookup?[redacted]"),
+            "error must carry the masked URI: {err}"
+        );
+
+        // No over-rejection: the same single-key value still parses.
+        let good = tool_uri(&format!(
+            "annotations={}",
+            encode(r#"{"readOnlyHint":true}"#)
+        ));
+        let McpEndpointUri::Tool { annotations, .. } =
+            McpEndpointUri::parse(&good).expect("a valid single-key annotations object must parse")
+        else {
+            panic!("expected a tool endpoint");
+        };
+        assert_eq!(annotations.and_then(|a| a.read_only_hint), Some(true));
+    }
+
+    #[test]
+    fn endpoint_treats_absent_metadata_as_none() {
+        let uri = tool_uri("");
+
+        let McpEndpointUri::Tool {
+            description,
+            annotations,
+            ..
+        } = McpEndpointUri::parse(&uri).expect("metadata-less URI must parse")
+        else {
+            panic!("expected a tool endpoint");
+        };
+
+        assert_eq!(description, None);
+        assert_eq!(annotations, None);
     }
 }

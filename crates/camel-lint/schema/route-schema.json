@@ -1847,6 +1847,26 @@
       "additionalProperties": false,
       "description": "A single MCP tool declaration, carrying its input JSON Schema.",
       "properties": {
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteDslMcpToolAnnotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional MCP behaviour hints advertised by `tools/list`\n(operator-facing tool metadata; absent means no annotation object is\nemitted at all)."
+        },
+        "description": {
+          "default": null,
+          "description": "Free-form human-readable description advertised by `tools/list`\n(operator-facing tool metadata; absent means no description is\nemitted — never an empty string fabricated here).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "input_schema": {
           "description": "Input JSON Schema for the tool's arguments."
         },
@@ -1875,6 +1895,48 @@
         "name",
         "input_schema"
       ],
+      "type": "object"
+    },
+    "RouteDslMcpToolAnnotations": {
+      "additionalProperties": false,
+      "description": "Optional behaviour hints for an MCP tool, mirroring the MCP\n`ToolAnnotations` set 1:1.\n\nThe honoured keys are exactly `title`, `readOnlyHint`,\n`destructiveHint`, `idempotentHint` and `openWorldHint`; any other key is\na load error via `deny_unknown_fields` (never dropped or forwarded).\nEvery hint is optional: an undeclared hint stays `None` and is skipped on\nserialization, so a declared-empty `annotations: {}` lowers to `{}` while\nan absent `annotations` emits no parameter at all.",
+      "properties": {
+        "destructiveHint": {
+          "description": "Whether the tool may perform destructive updates; meaningful only\nwhen `read_only_hint` is `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "idempotentHint": {
+          "description": "Whether repeated calls with the same arguments have no additional\neffect; meaningful only when `read_only_hint` is `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "openWorldHint": {
+          "description": "Whether the tool interacts with an open world of external entities;\ndefaults to `true` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "readOnlyHint": {
+          "description": "Whether the tool does not modify its environment; defaults to\n`false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Human-readable title for the tool, intended for UI display.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "RouteDslOnException": {

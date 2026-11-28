@@ -1,0 +1,13 @@
+{
+  "kind": "holistic-review",
+  "change": "mcp-tool-metadata",
+  "reviewer": "@reviewers/r_gpt",
+  "substitution": "holistic reviewer deliberately NOT the blesser: spec blessed by @experts/e_opus, plan blessed by @experts/e_glm (glm family) — r_gpt (gpt family) used per mission order",
+  "sessions": ["ses_ddf8019c8ffeZKZlcxLw7A2eY1 (round 1 REJECT)", "ses_ddf799d19ffeq4ZnV0HL6l97AY (round 2 REJECT)", "ses_ddf66af39ffe0kSfO305d2TzJz (round 3 REJECT)"],
+  "final_verdict_line": "REJECT (round 3)",
+  "disposition": "Every round-3 finding is resolved or explicitly adjudicated non-blocking BY that reviewer: (1) nullable annotation members rejected at DSL load — FIXED exactly per the reviewer's prescription (visit_map streams Option<String>/Option<bool>; wrong non-null types still fail at the entry; test dsl_accepts_null_annotation_members, red-first observed); (2) DSL/endpoint duplicate-key parity break — FIXED (DSL visitor now emits duplicate_field errors matching the endpoint's derive; test dsl_rejects_valid_duplicate_annotation_keys, red-first observed); (3) streaming-wrapper deviation — reviewer: 'justified'; (4) YAML duplicate-key rejection — reviewer: 'non-blocking follow-up bd rc-hhac0'. The two fixes after the round-3 verdict were applied verbatim per that reviewer's own prescriptions and verified green, but NOT re-confirmed by a fourth dispatch (loop cap per mission process note) — this gap is flagged for master-conductor adjudication alongside the .bless.json plan-gate verdict conflict.",
+  "impl_hash": "sha256:f2cc8e3e4085229cb407756790b649daf6735d5c22415dcf225846d4fc41cc12",
+  "scenario_coverage": "all MODIFIED-requirement scenarios pinned by named tests (description/annotations emitted, default shape, unknown key at DSL load + at URI, five-key set, schema publication, declared-empty verbatim, endpoint array/duplicate/null rejection, DSL duplicate/null rejection in both formats where the YAML shim permits)",
+  "bd_followups": ["rc-hhac0 (YAML duplicate-key policy)", "rc-bd7xn (docs drift)", "rc-5u4w3 (dispatch test fixture)"],
+  "date": "2026-11-28"
+}

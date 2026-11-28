@@ -2296,6 +2296,10 @@ fn export_ts_types(ts_config: &ts_rs::Config) -> Result<(), String> {
     ts_export!(ts_config, camel_dsl::mcp::RouteDslMcpServer);
     ts_export!(ts_config, camel_dsl::mcp::RouteDslMcpTlsConfig);
     ts_export!(ts_config, camel_dsl::mcp::RouteDslMcpTool);
+    // ts-rs 12.0.1 `TS::export` writes no dependencies: without this line
+    // RouteDslMcpTool.ts imports a module that is never generated while
+    // `xtask schema --check` stays green.
+    ts_export!(ts_config, camel_dsl::mcp::RouteDslMcpToolAnnotations);
     ts_export!(ts_config, camel_dsl::mcp::RouteDslMcpResource);
     ts_export!(ts_config, camel_dsl::route_ast::CredentialSourceDsl);
     ts_export!(ts_config, camel_dsl::route_ast::RouteDslPermissionPolicy);

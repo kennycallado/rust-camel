@@ -48,7 +48,7 @@ use crate::config::{McpDeclaredServer, McpServerConfig, validate_server_policy};
 use crate::endpoint::McpEndpointUri;
 use crate::error::McpError;
 use crate::registry::{McpListenerHandle, McpServerRegistry};
-use crate::types::{McpResource, McpResourceRead, McpToolInvocation, McpToolResult};
+use crate::types::{McpResource, McpResourceRead, McpToolInvocation, McpToolResult, ToolMetadata};
 
 /// Buffer for registry → bridge invocations (feeds the request-reply
 /// `send_and_wait` bridge that `MqttConsumer` / `KafkaConsumer` /
@@ -301,7 +301,11 @@ impl Consumer for McpConsumer {
         // remove a live incumbent's plan.
         let (registration, bridge) = match self.operation.clone() {
             McpEndpointUri::Tool {
-                name, input_schema, ..
+                name,
+                input_schema,
+                description,
+                annotations,
+                ..
             } => {
                 if handle.tool_registry.name_taken_by_live_owner(&name) {
                     security.unregister_plan_owned(&route_id, &Arc::downgrade(&owner));
@@ -319,6 +323,10 @@ impl Consumer for McpConsumer {
                     input_schema,
                     Arc::downgrade(&owner),
                     Some(plan.clone()),
+                    ToolMetadata {
+                        description,
+                        annotations,
+                    },
                 ) {
                     security.unregister_plan_owned(&route_id, &Arc::downgrade(&owner));
                     return Err(e.into());

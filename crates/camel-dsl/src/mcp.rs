@@ -19,6 +19,7 @@
 use camel_api::CamelError;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 use crate::route_ast::{RouteDslRoute, RouteDslSecurityPolicy, RouteDslStep, ToStep};
@@ -202,6 +203,287 @@ pub struct RouteDslMcpTool {
     /// Child sub-pipeline steps.
     #[serde(default)]
     pub steps: Vec<RouteDslStep>,
+    /// Free-form human-readable description advertised by `tools/list`
+    /// (operator-facing tool metadata; absent means no description is
+    /// emitted — never an empty string fabricated here).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional MCP behaviour hints advertised by `tools/list`
+    /// (operator-facing tool metadata; absent means no annotation object is
+    /// emitted at all).
+    #[serde(default, deserialize_with = "deserialize_tool_annotations")]
+    pub annotations: Option<RouteDslMcpToolAnnotations>,
+}
+
+/// Deserialize a tool's `annotations` value as a mapping only.
+///
+/// Serde's derived struct impl ALSO accepts a JSON/YAML sequence (positional
+/// field order), so the JSON authoring path would otherwise accept
+/// `annotations: [null, true, null, null, null]` with `read_only_hint =
+/// true`. Both formats must behave identically and fail closed, so only a
+/// mapping is forwarded to the strict, typed map deserialize.
+///
+/// The value is NOT materialized through `serde_json::Value` first: that hop
+/// is last-wins for duplicate keys, so `{"readOnlyHint": "x", "readOnlyHint":
+/// true}` would reach typed validation already collapsed and load
+/// successfully. Streaming the map keeps every entry visible (bd rc-9vdsr
+/// holistic round 3).
+///
+/// An explicit null is accepted as absent: the published DSL JSON schema
+/// renders this `Option` field as `anyOf [$ref, null]`, so `annotations:
+/// null` is schema-valid and deserializes to `None` (indistinguishable from
+/// an omitted key), matching `Option` semantics.
+fn deserialize_tool_annotations<'de, D>(
+    deserializer: D,
+) -> Result<Option<RouteDslMcpToolAnnotations>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct AnnotationsFieldVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for AnnotationsFieldVisitor {
+        type Value = Option<RouteDslMcpToolAnnotations>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a mapping of MCP tool annotation hints or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            RouteDslMcpToolAnnotations::deserialize(serde::de::value::MapAccessDeserializer::new(
+                map,
+            ))
+            .map(Some)
+        }
+
+        fn visit_seq<A>(self, _seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON array",
+            ))
+        }
+
+        fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON boolean",
+            ))
+        }
+
+        fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON number",
+            ))
+        }
+
+        fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON number",
+            ))
+        }
+
+        fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON number",
+            ))
+        }
+
+        fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON string",
+            ))
+        }
+
+        fn visit_string<E>(self, _value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(serde::de::Error::custom(
+                "annotations must be a JSON object/mapping, got a JSON string",
+            ))
+        }
+    }
+
+    deserializer.deserialize_any(AnnotationsFieldVisitor)
+}
+
+/// Optional behaviour hints for an MCP tool, mirroring the MCP
+/// `ToolAnnotations` set 1:1.
+///
+/// The honoured keys are exactly `title`, `readOnlyHint`,
+/// `destructiveHint`, `idempotentHint` and `openWorldHint`; any other key is
+/// a load error via `deny_unknown_fields` (never dropped or forwarded).
+/// Every hint is optional: an undeclared hint stays `None` and is skipped on
+/// serialization, so a declared-empty `annotations: {}` lowers to `{}` while
+/// an absent `annotations` emits no parameter at all.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[derive(Serialize, Default, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteDslMcpToolAnnotations {
+    /// Human-readable title for the tool, intended for UI display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether the tool does not modify its environment; defaults to
+    /// `false` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    /// Whether the tool may perform destructive updates; meaningful only
+    /// when `read_only_hint` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    /// Whether repeated calls with the same arguments have no additional
+    /// effect; meaningful only when `read_only_hint` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    /// Whether the tool interacts with an open world of external entities;
+    /// defaults to `true` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// Hand-written `Deserialize` for the annotation map (bd rc-9vdsr holistic
+/// round 3).
+///
+/// The derived struct impl accepts maps AND positional sequences, and it
+/// cannot fail closed on duplicate keys once the value has been materialized
+/// into a `serde_json::Value` (last-wins): an invalid entry would be silently
+/// overwritten by a later valid duplicate before typed validation ever sees
+/// it. Reading every entry through its concrete type refuses the first
+/// invalid entry, which matches what the endpoint path already does (it
+/// streams the original raw `annotations=` string). Only a mapping is
+/// accepted here; `null` is resolved by the field wrapper
+/// `deserialize_tool_annotations`.
+///
+/// Every member is streamed as `Option<_>`, so a member-level `null`
+/// (`{"readOnlyHint": null}`) deserializes as absent (`None`), matching the
+/// published schema's `anyOf [<type>, null]` for each member and the
+/// whole-field null handling in `deserialize_tool_annotations`. Invalid
+/// values fail at the first read (no later duplicate can launder them), and
+/// a repeated key is itself an error (`duplicate field \`readOnlyHint\``),
+/// matching the endpoint's derive-based parse rather than silently
+/// overwriting the earlier value (last-wins).
+impl<'de> Deserialize<'de> for RouteDslMcpToolAnnotations {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AnnotationsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for AnnotationsVisitor {
+            type Value = RouteDslMcpToolAnnotations;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a mapping of MCP tool annotation hints")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                // The honoured annotation set is closed: every other key is
+                // a load error naming the key.
+                const FIELDS: &[&str] = &[
+                    "title",
+                    "readOnlyHint",
+                    "destructiveHint",
+                    "idempotentHint",
+                    "openWorldHint",
+                ];
+                // Which of the five closed keys have already been consumed:
+                // a repeated key is an error, mirroring the endpoint's
+                // derive-based parse (`duplicate field \`readOnlyHint\``)
+                // instead of silently overwriting the earlier value.
+                let mut seen_title = false;
+                let mut seen_read_only_hint = false;
+                let mut seen_destructive_hint = false;
+                let mut seen_idempotent_hint = false;
+                let mut seen_open_world_hint = false;
+                let mut annotations = RouteDslMcpToolAnnotations::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    // Each member streams as `Option<_>` so a member-level
+                    // `null` deserializes as absent (`None`), mirroring the
+                    // whole-field null handling in
+                    // `deserialize_tool_annotations` and the published
+                    // schema's `anyOf [<type>, null]`. A wrong non-null type
+                    // still fails at that entry.
+                    match key.as_str() {
+                        "title" => {
+                            if seen_title {
+                                return Err(serde::de::Error::duplicate_field("title"));
+                            }
+                            seen_title = true;
+                            annotations.title = map.next_value::<Option<String>>()?;
+                        }
+                        "readOnlyHint" => {
+                            if seen_read_only_hint {
+                                return Err(serde::de::Error::duplicate_field("readOnlyHint"));
+                            }
+                            seen_read_only_hint = true;
+                            annotations.read_only_hint = map.next_value::<Option<bool>>()?;
+                        }
+                        "destructiveHint" => {
+                            if seen_destructive_hint {
+                                return Err(serde::de::Error::duplicate_field("destructiveHint"));
+                            }
+                            seen_destructive_hint = true;
+                            annotations.destructive_hint = map.next_value::<Option<bool>>()?;
+                        }
+                        "idempotentHint" => {
+                            if seen_idempotent_hint {
+                                return Err(serde::de::Error::duplicate_field("idempotentHint"));
+                            }
+                            seen_idempotent_hint = true;
+                            annotations.idempotent_hint = map.next_value::<Option<bool>>()?;
+                        }
+                        "openWorldHint" => {
+                            if seen_open_world_hint {
+                                return Err(serde::de::Error::duplicate_field("openWorldHint"));
+                            }
+                            seen_open_world_hint = true;
+                            annotations.open_world_hint = map.next_value::<Option<bool>>()?;
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+                Ok(annotations)
+            }
+        }
+
+        deserializer.deserialize_map(AnnotationsVisitor)
+    }
 }
 
 /// A single MCP resource declaration, carrying its MCP resource URI.
@@ -323,6 +605,35 @@ fn declared_params(server: &RouteDslMcpServer) -> String {
     out
 }
 
+/// Build the presence-based tool-metadata suffix (`description`,
+/// `annotations`) for a lowered tool route. A parameter is emitted ONLY when
+/// the tool declares the field, so metadata-less tools keep the exact
+/// pre-change URI shape. Values are percent-encoded like every other lowered
+/// parameter; an undeclared hint inside `annotations` never serializes as
+/// `null`, while a declared-empty `annotations: {}` rides as `{}`.
+fn tool_metadata_params(tool: &RouteDslMcpTool) -> Result<String, CamelError> {
+    let mut out = String::new();
+    if let Some(description) = &tool.description {
+        out.push_str(&format!(
+            "&description={}",
+            utf8_percent_encode(description, NON_ALPHANUMERIC),
+        ));
+    }
+    if let Some(annotations) = &tool.annotations {
+        let json = serde_json::to_string(annotations).map_err(|err| {
+            CamelError::RouteError(format!(
+                "mcp tool '{}' annotations could not be serialized: {err}",
+                tool.name
+            ))
+        })?;
+        out.push_str(&format!(
+            "&annotations={}",
+            utf8_percent_encode(&json, NON_ALPHANUMERIC),
+        ));
+    }
+    Ok(out)
+}
+
 /// Lower ALL MCP blocks in a document into consumer route entries.
 ///
 /// Each tool becomes a `mcp:<server>/tool/<name>?schema=<URL-encoded schema>`
@@ -346,8 +657,9 @@ pub fn lower_all_mcp_to_routes(blocks: &[RouteDslMcp]) -> Result<Vec<RouteDslRou
             validate_tool_input_schema(&tool.name, &tool.input_schema)?;
             let schema =
                 utf8_percent_encode(&tool.input_schema.to_string(), NON_ALPHANUMERIC).to_string();
+            let metadata = tool_metadata_params(tool)?;
             let from = format!(
-                "mcp:{}/tool/{}?schema={schema}{declared}",
+                "mcp:{}/tool/{}?schema={schema}{metadata}{declared}",
                 block.server.name, tool.name
             );
             routes.push(consumer_route(
@@ -630,6 +942,8 @@ mcp:
             input_schema: schema.clone(),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
 
         let routes = lower_all_mcp_to_routes(&[block]).unwrap();
@@ -675,6 +989,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
 
         let routes = lower_all_mcp_to_routes(&[block]).unwrap();
@@ -766,6 +1082,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         let err = lower_all_mcp_to_routes(&[block])
             .err()
@@ -790,6 +1108,8 @@ mcp:
             input_schema: schema.clone(),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
 
         let routes = lower_all_mcp_to_routes(&[block]).unwrap();
@@ -815,6 +1135,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         block.resources = vec![RouteDslMcpResource {
             name: "customers".to_string(),
@@ -870,6 +1192,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         block.resources = vec![RouteDslMcpResource {
             name: "customers".to_string(),
@@ -1071,6 +1395,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         let err = lower_all_mcp_to_routes(&[block])
             .err()
@@ -1104,6 +1430,8 @@ mcp:
                 input_schema: schema,
                 to: None,
                 steps: Vec::new(),
+                description: None,
+                annotations: None,
             }];
             let err = lower_all_mcp_to_routes(&[block])
                 .err()
@@ -1159,6 +1487,8 @@ mcp:
             input_schema: serde_json::json!({}),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         let routes = lower_all_mcp_to_routes(&[block]).expect("empty object schema must lower");
         assert_eq!(routes.len(), 1);
@@ -1184,6 +1514,8 @@ mcp:
                 input_schema: serde_json::json!({ "type": "object" }),
                 to: None,
                 steps: Vec::new(),
+                description: None,
+                annotations: None,
             }];
             let err = lower_all_mcp_to_routes(&[block])
                 .err()
@@ -1208,6 +1540,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         let err = lower_all_mcp_to_routes(&[block])
             .err()
@@ -1248,6 +1582,8 @@ mcp:
                 to: "log:audit".into(),
                 parameters: BTreeMap::new(),
             })],
+            description: None,
+            annotations: None,
         }];
 
         let routes = lower_all_mcp_to_routes(&[block]).unwrap();
@@ -1273,6 +1609,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: Some("direct:out".into()),
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
 
         let routes = lower_all_mcp_to_routes(&[block]).unwrap();
@@ -1354,6 +1692,8 @@ mcp:
             input_schema: serde_json::json!({ "type": "object" }),
             to: None,
             steps: Vec::new(),
+            description: None,
+            annotations: None,
         }];
         block.resources = vec![RouteDslMcpResource {
             name: "customers".to_string(),
@@ -1391,6 +1731,8 @@ mcp:
                 to: "log:audit".into(),
                 parameters: BTreeMap::new(),
             })],
+            description: None,
+            annotations: None,
         }];
         let err = lower_all_mcp_to_routes(&[block])
             .err()
@@ -1448,5 +1790,545 @@ mcp:
             result.is_err(),
             "a step shape with no RouteDslStep variant must be rejected at load"
         );
+    }
+
+    // ── Tool description/annotations metadata (Task 1.1) ──
+
+    /// Parse a fixture document, expand its MCP blocks onto a fresh route
+    /// list, and return the `from` URI of the lowered `mcp:crm/tool/lookup`
+    /// route.
+    fn lowered_lookup_from(yaml: &str) -> String {
+        let parsed: RouteDslRoutes = serde_yml::from_str(yaml).expect("fixture must parse");
+        let mut routes = Vec::new();
+        expand_mcp_into(&mut routes, &parsed.mcp).expect("fixture must lower");
+        routes
+            .into_iter()
+            .find(|route| route.from.starts_with("mcp:crm/tool/lookup?"))
+            .expect("lowered tool route must be present")
+            .from
+    }
+
+    /// Extract and percent-decode one query parameter from a lowered URI.
+    fn decoded_param(from: &str, name: &str) -> Option<String> {
+        from.split_once('?')
+            .map(|(_, query)| query)
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))
+            .map(|value| {
+                percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .expect("query param value must decode as UTF-8")
+                    .into_owned()
+            })
+    }
+
+    #[test]
+    fn unknown_annotation_key_is_rejected_at_load() {
+        // The honoured annotation set is exactly the five MCP keys; anything
+        // else is a load error naming the offending key, never a silent
+        // drop or pass-through (spec: no invented annotation keys).
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+          readOnlyHint: true
+          retriableHint: true
+"#;
+        let err = serde_yml::from_str::<RouteDslRoutes>(yaml)
+            .err()
+            .expect("an unknown annotation key must fail the load");
+        assert!(
+            err.to_string().contains("retriableHint"),
+            "error must name the unknown annotation key, got: {err}"
+        );
+    }
+
+    #[test]
+    fn json_dsl_rejects_positional_annotation_arrays() {
+        // Serde's derived struct impl ALSO accepts a JSON/YAML sequence
+        // (positional field order), so the JSON authoring path used to
+        // accept `annotations: [null, true, null, null, null]` with
+        // `read_only_hint = true`. Both formats must fail closed at load.
+        let json = r#"{
+            "mcp": [
+                {
+                    "server": { "name": "crm", "bind": "127.0.0.1:9100" },
+                    "tools": [
+                        {
+                            "name": "lookup",
+                            "input_schema": { "type": "object" },
+                            "annotations": [null, true, null, null, null]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let err = serde_json::from_str::<RouteDslRoutes>(json)
+            .err()
+            .expect("a positional annotation array must fail the JSON load");
+        assert!(
+            err.to_string().contains("annotations"),
+            "error must name the annotations field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn yaml_dsl_rejects_positional_annotation_arrays() {
+        // Pins the previously-accidental YAML rejection: the custom
+        // deserializer keeps both load paths failing identically.
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations: [null, true, null, null, null]
+"#;
+        let err = serde_yml::from_str::<RouteDslRoutes>(yaml)
+            .err()
+            .expect("a positional annotation array must fail the YAML load");
+        assert!(
+            err.to_string().contains("annotations"),
+            "error must name the annotations field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn json_dsl_rejects_invalid_duplicate_annotation_keys() {
+        // A duplicate annotation key must not launder an invalid value: the
+        // entry is typed as it is read, so `"readOnlyHint": "x"` fails at
+        // load even though a later `"readOnlyHint": true` would overwrite it
+        // in any last-wins materialized map (bd rc-9vdsr holistic round 3).
+        let json = r#"{
+            "mcp": [
+                {
+                    "server": { "name": "crm", "bind": "127.0.0.1:9100" },
+                    "tools": [
+                        {
+                            "name": "lookup",
+                            "input_schema": { "type": "object" },
+                            "annotations": {
+                                "readOnlyHint": "x",
+                                "readOnlyHint": true
+                            }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let err = serde_json::from_str::<RouteDslRoutes>(json)
+            .err()
+            .expect("an invalid duplicate annotation key must fail the JSON load");
+        let message = err.to_string();
+        assert!(
+            message.contains("annotations") || message.contains("boolean"),
+            "error must pin the invalid annotation entry, got: {message}"
+        );
+    }
+
+    #[test]
+    fn dsl_rejects_valid_duplicate_annotation_keys() {
+        // Parity with the component endpoint: its derive-based parse rejects
+        // ANY repeated annotation key (`duplicate field \`readOnlyHint\``),
+        // even when both occurrences carry individually valid values. The
+        // DSL's hand-written visitor used to accept valid duplicates
+        // last-wins, so `{true, false}` silently became `false`.
+        let json = r#"{
+            "mcp": [
+                {
+                    "server": { "name": "crm", "bind": "127.0.0.1:9100" },
+                    "tools": [
+                        {
+                            "name": "lookup",
+                            "input_schema": { "type": "object" },
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "readOnlyHint": false
+                            }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let err = serde_json::from_str::<RouteDslRoutes>(json)
+            .err()
+            .expect("a repeated annotation key must fail the JSON load, both values valid");
+        let message = err.to_string();
+        assert!(
+            message.contains("duplicate field") && message.contains("readOnlyHint"),
+            "error must name the repeated key with serde's derive wording, got: {message}"
+        );
+    }
+
+    #[test]
+    #[ignore = "blocked: noyalib's serde_yaml compat shim parses YAML to a deduping \
+                IndexMap AST (policy Last) before serde runs, so mcp.rs cannot observe \
+                this duplicate; needs a document-level DuplicateKeyPolicy::Error in \
+                crates/camel-dsl/src/yaml.rs (out of this change's boundary)"]
+    fn yaml_dsl_rejects_valid_duplicate_annotation_keys() {
+        // Same contract on the YAML load path.
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+          readOnlyHint: true
+          readOnlyHint: false
+"#;
+        let err = serde_yml::from_str::<RouteDslRoutes>(yaml)
+            .err()
+            .expect("a repeated annotation key must fail the YAML load, both values valid");
+        let message = err.to_string();
+        assert!(
+            message.contains("duplicate field") && message.contains("readOnlyHint"),
+            "error must name the repeated key with serde's derive wording, got: {message}"
+        );
+    }
+
+    #[test]
+    #[ignore = "blocked: noyalib's serde_yaml compat shim parses YAML to a deduping \
+                IndexMap AST (policy Last) before serde runs, so mcp.rs cannot observe \
+                this duplicate; needs a document-level DuplicateKeyPolicy::Error in \
+                crates/camel-dsl/src/yaml.rs (out of this change's boundary)"]
+    fn yaml_dsl_rejects_invalid_duplicate_annotation_keys() {
+        // Same fail-closed contract on the YAML load path: the duplicate
+        // must not collapse through a last-wins map before typing.
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+          readOnlyHint: "x"
+          readOnlyHint: true
+"#;
+        let err = serde_yml::from_str::<RouteDslRoutes>(yaml)
+            .err()
+            .expect("an invalid duplicate annotation key must fail the YAML load");
+        let message = err.to_string();
+        assert!(
+            message.contains("annotations") || message.contains("boolean"),
+            "error must pin the invalid annotation entry, got: {message}"
+        );
+    }
+
+    #[test]
+    fn dsl_still_accepts_valid_single_annotation_keys() {
+        // No over-rejection: the typed visitor must accept each of the five
+        // honoured keys exactly once with their declared types.
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+          title: "Lookup"
+          readOnlyHint: true
+          destructiveHint: false
+          idempotentHint: true
+          openWorldHint: false
+"#;
+        let parsed: RouteDslRoutes =
+            serde_yml::from_str(yaml).expect("valid annotations must load");
+        let annotations = parsed.mcp[0].tools[0]
+            .annotations
+            .as_ref()
+            .expect("annotations must deserialize to Some");
+        assert_eq!(annotations.title.as_deref(), Some("Lookup"));
+        assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.idempotent_hint, Some(true));
+        assert_eq!(annotations.open_world_hint, Some(false));
+    }
+
+    #[test]
+    fn explicit_null_annotations_deserialize_to_none() {
+        // The published DSL JSON schema renders the `Option` field as
+        // `anyOf [$ref, null]`, so an explicit null is schema-valid and must
+        // deserialize to "absent" (`None`) on BOTH load paths — a YAML
+        // fixture with a valueless `annotations:` key and a JSON document
+        // carrying `"annotations": null`.
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+"#;
+        let parsed: RouteDslRoutes =
+            serde_yml::from_str(yaml).expect("explicit null annotations must load as absent");
+        assert_eq!(
+            parsed.mcp[0].tools[0].annotations, None,
+            "YAML explicit null annotations must deserialize to None"
+        );
+
+        let json = r#"{
+            "mcp": [
+                {
+                    "server": { "name": "crm", "bind": "127.0.0.1:9100" },
+                    "tools": [
+                        {
+                            "name": "lookup",
+                            "input_schema": { "type": "object" },
+                            "annotations": null
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed: RouteDslRoutes =
+            serde_json::from_str(json).expect("explicit null annotations must load as absent");
+        assert_eq!(
+            parsed.mcp[0].tools[0].annotations, None,
+            "JSON explicit null annotations must deserialize to None"
+        );
+    }
+
+    #[test]
+    fn dsl_accepts_null_annotation_members() {
+        // The published annotation object renders every member as
+        // `anyOf [<type>, null]` (schemars `Option`), and the component's URI
+        // parser reads a `null` member as absent, so a schema-valid config
+        // with member-level nulls must load on BOTH DSL paths (bd rc-9vdsr
+        // holistic round 4).
+        let json = r#"{
+            "mcp": [
+                {
+                    "server": { "name": "crm", "bind": "127.0.0.1:9100" },
+                    "tools": [
+                        {
+                            "name": "lookup",
+                            "input_schema": { "type": "object" },
+                            "annotations": { "readOnlyHint": null, "title": null }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed: RouteDslRoutes = serde_json::from_str(json)
+            .expect("member-level null annotations must load as absent members");
+        let annotations = parsed.mcp[0].tools[0]
+            .annotations
+            .as_ref()
+            .expect("a mapping with null members must still deserialize to Some");
+        assert_eq!(
+            annotations.read_only_hint, None,
+            "JSON null readOnlyHint must deserialize to None"
+        );
+        assert_eq!(
+            annotations.title, None,
+            "JSON null title must deserialize to None"
+        );
+
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+          readOnlyHint: null
+          title: null
+"#;
+        let parsed: RouteDslRoutes = serde_yml::from_str(yaml)
+            .expect("member-level null annotations must load as absent members");
+        let annotations = parsed.mcp[0].tools[0]
+            .annotations
+            .as_ref()
+            .expect("a mapping with null members must still deserialize to Some");
+        assert_eq!(
+            annotations.read_only_hint, None,
+            "YAML null readOnlyHint must deserialize to None"
+        );
+        assert_eq!(
+            annotations.title, None,
+            "YAML null title must deserialize to None"
+        );
+    }
+
+    #[test]
+    fn lowering_emits_declared_description_and_annotations() {
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        description: "Lookup a customer"
+        annotations:
+          title: "Lookup"
+          readOnlyHint: true
+"#;
+        let from = lowered_lookup_from(yaml);
+
+        let description =
+            decoded_param(&from, "description").expect("description param must ride the URI");
+        assert_eq!(description, "Lookup a customer");
+
+        let annotations =
+            decoded_param(&from, "annotations").expect("annotations param must ride the URI");
+        let annotations: serde_json::Value =
+            serde_json::from_str(&annotations).expect("annotations param must be JSON");
+        assert_eq!(
+            annotations,
+            serde_json::json!({ "title": "Lookup", "readOnlyHint": true }),
+            "annotations param must carry exactly the declared keys"
+        );
+    }
+
+    #[test]
+    fn lowering_omits_params_when_metadata_absent() {
+        // Metadata-less tools keep the exact pre-change URI shape: no
+        // `description=`, no `annotations=` substrings.
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+"#;
+        let from = lowered_lookup_from(yaml);
+        assert!(
+            !from.contains("description="),
+            "absent description must emit no param, got: {from}"
+        );
+        assert!(
+            !from.contains("annotations="),
+            "absent annotations must emit no param, got: {from}"
+        );
+    }
+
+    #[test]
+    fn lowered_metadata_survives_the_percent_encoding_round_trip() {
+        // D5 encoding probe: every URI-significant byte must survive the
+        // encode/decode round trip byte-identically.
+        let value = "a&b = c+d #e %f\nline two é";
+        // The YAML scalar carries the escaped form (`\n`); the decoded value
+        // must come back with the real newline.
+        let yaml_value = value.replace('\n', "\\n");
+        let yaml = format!(
+            r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        description: "{yaml_value}"
+        annotations:
+          title: "{yaml_value}"
+"#
+        );
+        let from = lowered_lookup_from(&yaml);
+
+        let description =
+            decoded_param(&from, "description").expect("description param must ride the URI");
+        assert_eq!(description, value, "description must decode verbatim");
+
+        let annotations =
+            decoded_param(&from, "annotations").expect("annotations param must ride the URI");
+        let annotations: serde_json::Value =
+            serde_json::from_str(&annotations).expect("annotations param must be JSON");
+        assert_eq!(
+            annotations["title"],
+            serde_json::Value::String(value.to_string()),
+            "annotation values must decode verbatim"
+        );
+    }
+
+    #[test]
+    fn all_five_annotation_keys_serialize_to_the_lowered_param() {
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations:
+          title: "Lookup"
+          readOnlyHint: true
+          destructiveHint: false
+          idempotentHint: true
+          openWorldHint: false
+"#;
+        let from = lowered_lookup_from(yaml);
+        let annotations =
+            decoded_param(&from, "annotations").expect("annotations param must ride the URI");
+        let annotations: serde_json::Value =
+            serde_json::from_str(&annotations).expect("annotations param must be JSON");
+        assert_eq!(
+            annotations,
+            serde_json::json!({
+                "title": "Lookup",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+            "all five MCP annotation keys must serialize with their declared values"
+        );
+    }
+
+    #[test]
+    fn declared_empty_annotations_are_emitted_verbatim() {
+        // Declared-empty is verbatim: `{}` must ride the URI as `{}`, not
+        // vanish and not become `null` (design.md D4).
+        let yaml = r#"
+mcp:
+  - server:
+      name: crm
+      bind: 127.0.0.1:9100
+    tools:
+      - name: lookup
+        input_schema:
+          type: object
+        annotations: {}
+"#;
+        let from = lowered_lookup_from(yaml);
+        let annotations = decoded_param(&from, "annotations")
+            .expect("declared-empty annotations must be emitted");
+        assert_eq!(annotations, "{}");
     }
 }

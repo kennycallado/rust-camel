@@ -6,7 +6,53 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+
+/// Strict, rmcp-free form of the MCP `ToolAnnotations` set.
+///
+/// Mirrors the DSL's `RouteDslMcpToolAnnotations` 1:1 (same five camelCase
+/// keys). The JSON rides the lowered tool consumer URI's `annotations`
+/// parameter percent-encoded; [`crate::endpoint::McpEndpointUri::parse`]
+/// deserializes it with `deny_unknown_fields`, so any key outside the set is
+/// an endpoint parse error naming that key — never silently dropped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpToolAnnotationsSpec {
+    /// Human-readable title for the tool, intended for UI display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether the tool does not modify its environment; defaults to
+    /// `false` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    /// Whether the tool may perform destructive updates; meaningful only
+    /// when `read_only_hint` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    /// Whether repeated calls with the same arguments have no additional
+    /// effect; meaningful only when `read_only_hint` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    /// Whether the tool interacts with an open world of external entities;
+    /// defaults to `true` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// Operator-declared metadata for one tool, assembled from the lowered
+/// endpoint URI's optional `description`/`annotations` parameters.
+///
+/// Both fields are `None` when the route declares no metadata, which keeps
+/// the metadata-less `tools/list` shape byte-identical to the pre-metadata
+/// behaviour (no empty strings or empty annotation objects fabricated here).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToolMetadata {
+    /// Free-form human-readable description advertised by `tools/list`.
+    pub description: Option<String>,
+    /// Optional behaviour hints advertised by `tools/list`.
+    pub annotations: Option<McpToolAnnotationsSpec>,
+}
 
 /// Inbound HTTP request headers (name → value), lowercased names.
 ///

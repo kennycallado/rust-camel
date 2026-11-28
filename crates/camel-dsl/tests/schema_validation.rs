@@ -319,6 +319,90 @@ fn schema_accepts_valid_configs_both_verbs() {
 }
 
 #[test]
+fn dsl_schema_publishes_description_and_annotations() {
+    // The committed schema must publish the MCP tool metadata surface:
+    // `description` and `annotations` are optional properties of
+    // RouteDslMcpTool, `annotations` admits exactly the five honoured MCP
+    // hints (deny_unknown_fields => additionalProperties: false), and the
+    // flat ts_dir artifacts for both types exist on disk.
+    let schema = load_json(&schema_path());
+    let tool = &schema["$defs"]["RouteDslMcpTool"];
+    let properties = tool["properties"]
+        .as_object()
+        .expect("RouteDslMcpTool must publish a properties object");
+
+    assert!(
+        properties.contains_key("description"),
+        "RouteDslMcpTool.properties must define `description`, got keys: {:?}",
+        properties.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        properties.contains_key("annotations"),
+        "RouteDslMcpTool.properties must define `annotations`, got keys: {:?}",
+        properties.keys().collect::<Vec<_>>()
+    );
+
+    let required: Vec<&str> = tool["required"]
+        .as_array()
+        .expect("RouteDslMcpTool must have a required array")
+        .iter()
+        .map(|v| v.as_str().expect("required entries are strings"))
+        .collect();
+    assert!(
+        !required.contains(&"description"),
+        "`description` must be optional, required: {required:?}"
+    );
+    assert!(
+        !required.contains(&"annotations"),
+        "`annotations` must be optional, required: {required:?}"
+    );
+
+    // schemars hoists the nested struct to `$defs` and the property is an
+    // `anyOf` of `$ref` + null; resolve the reference before inspecting it.
+    let annotations = &properties["annotations"];
+    let annotations = annotations["$ref"]
+        .as_str()
+        .or_else(|| {
+            annotations["anyOf"]
+                .as_array()
+                .and_then(|variants| variants.iter().find_map(|v| v["$ref"].as_str()))
+        })
+        .and_then(|ref_path| ref_path.strip_prefix("#/$defs/"))
+        .map(|name| &schema["$defs"][name])
+        .expect("annotations must reference a $defs definition");
+    let annotation_properties = annotations["properties"]
+        .as_object()
+        .expect("annotations must publish a properties object");
+    let mut honoured: Vec<&str> = annotation_properties.keys().map(String::as_str).collect();
+    honoured.sort_unstable();
+    assert_eq!(
+        honoured,
+        vec![
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+            "readOnlyHint",
+            "title",
+        ],
+        "annotations must admit exactly the five honoured keys"
+    );
+    assert_eq!(
+        annotations["additionalProperties"],
+        serde_json::Value::Bool(false),
+        "annotations must reject unknown keys (deny_unknown_fields)"
+    );
+
+    for name in ["RouteDslMcpTool", "RouteDslMcpToolAnnotations"] {
+        let path = workspace_root().join(format!("schemas/ts/{name}.ts"));
+        assert!(
+            path.is_file(),
+            "flat ts_dir artifact {} must exist",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn cache_invalidate_both_key_and_key_prefix_rejected_at_compile() {
     let yaml = r#"
 routes:
