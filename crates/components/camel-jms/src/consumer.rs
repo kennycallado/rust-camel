@@ -22,6 +22,12 @@ use crate::diagnostics::{CapabilityGate, render_failure_message};
 use crate::headers::apply_jms_headers;
 use crate::proto::{CompletionOutcome, CompletionRequest, JmsMessage, SubscribeRequest};
 
+/// The pipeline handoff channel is dead when the route reports `ChannelClosed`
+/// (directly or under a cleanup carry): submitting another delivery is futile.
+fn is_pipeline_channel_closed(result: &Result<Exchange, CamelError>) -> bool {
+    matches!(result, Err(e) if matches!(e.primary(), CamelError::ChannelClosed))
+}
+
 pub struct JmsConsumer {
     pool: Arc<JmsBridgePool>,
     broker_name: String,
@@ -790,7 +796,7 @@ async fn consumer_loop(
                                 }
                             };
                             let pipeline_channel_closed =
-                                matches!(&pipeline_result, Err(CamelError::ChannelClosed));
+                                is_pipeline_channel_closed(&pipeline_result);
 
                             // Hand the one terminal decision to the owner thread,
                             // racing shutdown. The completion is never retried:
@@ -6211,5 +6217,33 @@ mod tests {
         assert_eq!(replacement_attempts(&pool), 0);
 
         fx.shutdown().await;
+    }
+
+    // Task 1.6: the stream drop reads the primary of a cleanup carry.
+
+    use camel_api::transaction::TransactionError;
+    use camel_api::transaction::TransactionOutcome;
+
+    fn carry(primary: CamelError) -> CamelError {
+        primary.with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        )
+    }
+
+    #[test]
+    fn channel_closed_under_a_carry_still_drops_the_jms_stream() {
+        let closed: Result<Exchange, CamelError> = Err(carry(CamelError::ChannelClosed));
+        assert!(
+            is_pipeline_channel_closed(&closed),
+            "a wrapped ChannelClosed must still drop the stream"
+        );
+        let io: Result<Exchange, CamelError> = Err(carry(CamelError::Io("disk".into())));
+        assert!(
+            !is_pipeline_channel_closed(&io),
+            "a wrapped Io must not drop the stream"
+        );
     }
 }

@@ -477,13 +477,19 @@ impl futures::Stream for GrpcItemStream {
 
 /// Map an authentication error onto the transport denial idiom (`tonic::Status`).
 fn auth_error_to_status(e: camel_api::CamelError) -> tonic::Status {
-    match e {
-        camel_api::CamelError::Unauthenticated(msg) => tonic::Status::unauthenticated(msg),
-        camel_api::CamelError::AuthProviderUnavailable(msg) => tonic::Status::unavailable(msg),
-        other => {
+    // A cleanup-context carry maps through the primary's typed arm; the
+    // fallback logs and formats the ORIGINAL `e`, so cleanup context is not
+    // dropped from the INTERNAL message.
+    let primary = e.primary();
+    match primary {
+        camel_api::CamelError::Unauthenticated(msg) => tonic::Status::unauthenticated(msg.clone()),
+        camel_api::CamelError::AuthProviderUnavailable(msg) => {
+            tonic::Status::unavailable(msg.clone())
+        }
+        _ => {
             // log-policy: system-broken
-            tracing::error!(error = %other, "gRPC authentication error");
-            tonic::Status::internal(other.to_string())
+            tracing::error!(error = %e, "gRPC authentication error");
+            tonic::Status::internal(e.to_string())
         }
     }
 }
@@ -2519,5 +2525,30 @@ mod tests {
         let err = camel_api::CamelError::Unauthenticated("bad".into());
         let status = auth_error_to_status(err);
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// A cleanup-context carry maps through the primary's typed arm; the
+    /// cleanup text never decides the gRPC status (Task 1.4).
+    #[test]
+    fn grpc_projection_of_a_carry_uses_the_primary_status_auth() {
+        let wrapped_unauthenticated = camel_api::CamelError::Unauthenticated("bad".into())
+            .with_cleanup(
+                camel_api::TransactionError::RollbackUncertain {
+                    datasource: "pg".into(),
+                },
+                camel_api::TransactionOutcome::Detached,
+            );
+        let status = auth_error_to_status(wrapped_unauthenticated);
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        let wrapped_unavailable = camel_api::CamelError::AuthProviderUnavailable("down".into())
+            .with_cleanup(
+                camel_api::TransactionError::RollbackUncertain {
+                    datasource: "pg".into(),
+                },
+                camel_api::TransactionOutcome::Detached,
+            );
+        let status = auth_error_to_status(wrapped_unavailable);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 }

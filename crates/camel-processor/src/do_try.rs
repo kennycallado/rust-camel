@@ -29,6 +29,7 @@ impl CatchMatcher {
     /// A failed predicate evaluation yields `Err` (language-value-boundary:
     /// the caller chains the original error and fails the scope).
     pub async fn matches(&self, err: &CamelError, ex: &Exchange) -> Result<bool, CamelError> {
+        let err = err.primary();
         match self {
             CatchMatcher::ByVariant(names) => {
                 if names.iter().any(|n| n == "*") {
@@ -77,4 +78,60 @@ pub(crate) fn chain_predicate_error(
         *cause = Some(Box::new(original));
     }
     predicate_err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use camel_api::{TransactionError, TransactionOutcome};
+
+    fn wrapped_business(code: &str, kind: &str) -> CamelError {
+        CamelError::Business {
+            code: code.into(),
+            kind: kind.into(),
+            message: "m".into(),
+            data: None,
+        }
+        .with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        )
+    }
+
+    #[tokio::test]
+    async fn business_matching_sees_the_primary_of_a_carry() {
+        let exchange = Exchange::default();
+        let wrapped = wrapped_business("ORDER_NOT_FOUND", "not-found");
+
+        assert!(
+            CatchMatcher::ByCode("ORDER_NOT_FOUND".into())
+                .matches(&wrapped, &exchange)
+                .await
+                .unwrap(),
+            "ByCode must match the primary business code"
+        );
+        assert!(
+            CatchMatcher::ByBusinessKind("not-found".into())
+                .matches(&wrapped, &exchange)
+                .await
+                .unwrap(),
+            "ByBusinessKind must match the primary business kind"
+        );
+        assert!(
+            !CatchMatcher::ByCode("OTHER".into())
+                .matches(&wrapped, &exchange)
+                .await
+                .unwrap(),
+            "a non-matching code must not match"
+        );
+        assert!(
+            !CatchMatcher::ByBusinessKind("other".into())
+                .matches(&wrapped, &exchange)
+                .await
+                .unwrap(),
+            "a non-matching kind must not match"
+        );
+    }
 }

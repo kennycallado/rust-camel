@@ -559,6 +559,12 @@ async fn run_queue_consumer(
     Ok(())
 }
 
+/// The dequeue target is gone when the route reports `ChannelClosed` (directly
+/// or under a cleanup carry); the entry cannot be handed off.
+fn is_channel_closed(error: &CamelError) -> bool {
+    matches!(error.primary(), CamelError::ChannelClosed)
+}
+
 /// Runs a Streams consumer loop using `XREADGROUP`.
 ///
 /// Drives the [`stream_session`] failover core: the session resolves the
@@ -615,7 +621,7 @@ async fn run_stream_consumer(
         async move {
             match ctx.send_and_wait(exchange).await {
                 Ok(_) => DeliveryOutcome::Completed,
-                Err(CamelError::ChannelClosed) => {
+                Err(e) if is_channel_closed(&e) => {
                     // b-prime: the dequeue succeeded but the handoff target is
                     // gone (mirrors `b-prime:redis:blpop-channel-closed`).
                     runtime

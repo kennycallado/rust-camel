@@ -329,6 +329,15 @@ pub(super) async fn publish_runtime_failure(
 
 // ── rc-e2r9: b′ signal emission on reply-drop ──
 
+/// Whether `error` is a graceful-stop signal.
+///
+/// Reads [`CamelError::primary`] so a cleanup-context carry
+/// ([`CamelError::WithCleanup`]) over `ConsumerStopping` is still a graceful
+/// stop: the carry is a transparent wrapper, not a different failure.
+pub(super) fn is_graceful_stop(error: &CamelError) -> bool {
+    matches!(error.primary(), CamelError::ConsumerStopping)
+}
+
 /// Deliver a pipeline result to the waiting producer through the reply
 /// oneshot, emitting the b′ error signal when the send fails.
 ///
@@ -369,7 +378,7 @@ pub(crate) fn send_reply_or_b_prime(
         && let Some(error) = real_error
     {
         // ConsumerStopping is graceful shutdown — not a failure signal.
-        if matches!(error, CamelError::ConsumerStopping) {
+        if is_graceful_stop(&error) {
             debug!(
                 route_id = %route_id,
                 site = %site,
@@ -393,6 +402,8 @@ pub(crate) fn send_reply_or_b_prime(
 mod resequence_tests {
     use super::*;
     use camel_api::aggregator::AggregatorConfig;
+    use camel_api::transaction::TransactionError;
+    use camel_api::transaction::TransactionOutcome;
 
     fn make_aggregate_with_timeout() -> BuilderStep {
         BuilderStep::Aggregate {
@@ -559,6 +570,31 @@ mod resequence_tests {
         assert!(
             post.is_empty(),
             "post should be empty when resequence is last"
+        );
+    }
+
+    #[test]
+    fn graceful_stop_sees_the_primary_of_a_carry() {
+        let wrapped_stop = CamelError::ConsumerStopping.with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        );
+        assert!(
+            is_graceful_stop(&wrapped_stop),
+            "a carry over ConsumerStopping is still a graceful stop"
+        );
+
+        let wrapped_io = CamelError::Io("disk".into()).with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        );
+        assert!(
+            !is_graceful_stop(&wrapped_io),
+            "a carry over a non-stop error is not a graceful stop"
         );
     }
 }

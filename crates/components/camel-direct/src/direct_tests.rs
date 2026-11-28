@@ -1497,3 +1497,31 @@ async fn sequential_consumer_keeps_fifo() {
         "admission must follow p0-p3 arrival order"
     );
 }
+
+// -----------------------------------------------------------------------
+// Task 1.6: stop classification reads the primary of a cleanup carry
+// -----------------------------------------------------------------------
+
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::TransactionOutcome;
+
+fn carry(primary: CamelError) -> CamelError {
+    primary.with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    )
+}
+
+#[test]
+fn graceful_stop_under_a_carry_is_still_suppressed() {
+    assert!(
+        is_graceful_stop(&carry(CamelError::ConsumerStopping)),
+        "a wrapped ConsumerStopping must stay a graceful stop"
+    );
+    assert!(
+        !is_graceful_stop(&carry(CamelError::Io("disk".into()))),
+        "a wrapped Io must not be suppressed as a graceful stop"
+    );
+}

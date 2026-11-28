@@ -1,0 +1,47 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "session": "ses_ddd105707ffedXkzUjzUTFJrkV",
+  "date": "2026-11-28",
+  "impl_base": "036e5f2b12468044f8f9ca6dabb597f7b388840a",
+  "impl_head_reviewed": "7c311433b",
+  "verdict_history": [
+    "APPROVE-WITH-FINDINGS — 1 Important (I1: post-invoke dispatch-cancelled check in route_compiler still matched only bare ConsumerStopping and rebuilt it, dropping a carry; contradicted the design's route_compiler audit row) + 4 Minor (retry_step replacement drop; projection typed arms log only the mapped class; MCP deferral bd link; helper duplication acceptable)",
+    "APPROVE — I1 fixed in 7c311433b (is_cancelled_failure + return the original outcome; test post_invoke_cancel_sees_the_primary_of_a_carry); accepted-limits wording narrowed; MCP deferral linked to bd rc-6vsyd; retry-path drop recorded for slice 2"
+  ],
+  "substitution": {
+    "ordered": "reviewers/r_glm",
+    "attempted": "reviewers/r_gpt (conductor model-policy substitute) — returned 'The usage limit has been reached'",
+    "used": "experts/e_opus",
+    "separation_note": "No reviewer family is reachable. e_opus reviewed its own blessed plan and the implementation. This is a substitution of necessity, NOT claimed separation of duties; the mission order pre-authorized e_opus review under exactly this condition."
+  },
+  "gates": {
+    "fmt": 0,
+    "build_workspace": 0,
+    "clippy_workspace_all_features_exclusions": 0,
+    "clippy_kafka": 0,
+    "clippy_cli": 0,
+    "clippy_cli_nodefault_flavor_regular_exec": 0,
+    "test_camel_api": 0,
+    "test_camel_dsl": 0,
+    "test_camel_core": 0,
+    "test_workspace_lib": 0,
+    "test_hexagonal_architecture_boundaries": 0,
+    "schema_check": 0,
+    "lint_metric_labels": 0,
+    "gates_local": 0,
+    "gates_local_registry": "passed 30 / failed 0 / skipped 4 (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit)",
+    "gates_local_lanes": "passed 13 / failed 0 / skipped 11 (docker opt-in) / no-lane 1 non-blocking (camel-component-direct, no tests/ surface)",
+    "openspec_validate": "valid"
+  },
+  "deferred_to_ci": [
+    "integration-verification-deferred-to-CI: docker lanes (redis/jms/http/mail/rabbitmq containers) are declared and skipped locally by design",
+    "lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit skipped by gates-local by design (network/docs toolchain)"
+  ],
+  "follow_ups": {
+    "rc-6vsyd": "camel-component-mcp project_failure primary delegation (owned by mission 639)",
+    "rc-bwvyt": "closed — post-invoke dispatch-cancel fix landed in 7c311433b",
+    "slice_2_rc_ngk4e": "retry_step replacement drops a carry on mid-redelivery dispatch cancel (recorded in tasks.md accepted limits)"
+  }
+}

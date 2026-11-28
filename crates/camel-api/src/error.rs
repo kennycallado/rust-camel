@@ -2,6 +2,8 @@ use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 
+use crate::transaction::{TransactionError, TransactionOutcome};
+
 /// Typed security-validation error for fail-closed config/startup checks (ADR-0033).
 ///
 /// Each variant corresponds to a specific Batch 1+ security validation that refuses
@@ -464,12 +466,42 @@ pub enum CamelError {
     /// operators can discriminate programmatically.
     #[error(transparent)]
     Transaction(#[from] crate::transaction::TransactionError),
+
+    /// Cleanup-context carry: a primary pipeline failure plus the typed
+    /// finalization uncertainty observed after it.
+    ///
+    /// The carry contract is:
+    ///
+    /// - `primary` is the failure that actually stopped the route; it is kept
+    ///   as the error's `#[source]`.
+    /// - Classification and matching delegate to it
+    ///   ([`CamelError::classify`], [`CamelError::variant_name`] and every
+    ///   primary-sensitive consumer), so a wrapped `Timeout` is still handled
+    ///   and projected as a `Timeout`.
+    /// - The cleanup context is additive diagnostics; it is never a substitute
+    ///   for the primary and never changes which handler runs.
+    /// - `std::error::Error::source()` exposes the boxed primary as
+    ///   `Box<CamelError>` (thiserror keeps the box), so a nested carry remains
+    ///   reachable through the source chain.
+    #[error("{primary} (cleanup: {cleanup})")]
+    WithCleanup {
+        /// The primary failure, boxed so the wrapper stays small; kept as the
+        /// error's `#[source]`.
+        #[source]
+        primary: Box<CamelError>,
+        /// Typed finalization uncertainty observed after the primary failed.
+        cleanup: TransactionError,
+        /// Finalization result that accompanied the cleanup uncertainty.
+        outcome: TransactionOutcome,
+    },
 }
 
 /// Manual `Clone` impl: every arm clones its fields normally, except
 /// `EndpointCreationFailedWithSource`, which duplicates the opaque source
 /// handle via the crate-private `OpaqueErrorSource::clone_handle` (the wrapper
-/// itself is deliberately not `Clone`). Exhaustive like `variant_name()` — a
+/// itself is deliberately not `Clone`). `WithCleanup` is cloned field by field
+/// on purpose; delegating to the primary would silently drop the cleanup
+/// context on clone/redelivery/DLQ paths. Exhaustive like `variant_name()` — a
 /// new variant without an arm fails compilation.
 impl Clone for CamelError {
     fn clone(&self) -> Self {
@@ -553,6 +585,15 @@ impl Clone for CamelError {
                 data: data.clone(),
             },
             Self::Transaction(e) => Self::Transaction(e.clone()),
+            Self::WithCleanup {
+                primary,
+                cleanup,
+                outcome,
+            } => Self::WithCleanup {
+                primary: primary.clone(),
+                cleanup: cleanup.clone(),
+                outcome: *outcome,
+            },
         }
     }
 }
@@ -594,6 +635,7 @@ impl CamelError {
             Self::NotAcceptable { .. } => "not_acceptable",
             Self::Business { .. } => "business",
             Self::Transaction(_) => "transaction",
+            Self::WithCleanup { .. } => self.primary().classify(),
             _ => "unknown",
         }
     }
@@ -640,6 +682,54 @@ impl CamelError {
             Self::ExpressionFailed { .. } => "ExpressionFailed",
             Self::Business { .. } => "Business",
             Self::Transaction(_) => "Transaction",
+            Self::WithCleanup { .. } => self.primary().variant_name(),
+        }
+    }
+
+    /// Attach typed cleanup context to this failure.
+    ///
+    /// Boxes `self` as the carry's primary and keeps `cleanup` / `outcome` as
+    /// additive diagnostics. Classification, matching and `std::error::Error::source`
+    /// all continue to resolve to the primary; see [`CamelError::WithCleanup`].
+    #[must_use]
+    pub fn with_cleanup(
+        self,
+        cleanup: TransactionError,
+        outcome: TransactionOutcome,
+    ) -> CamelError {
+        CamelError::WithCleanup {
+            primary: Box::new(self),
+            cleanup,
+            outcome,
+        }
+    }
+
+    /// The innermost non-[`CamelError::WithCleanup`] failure.
+    ///
+    /// A bare variant returns itself; every carry wrapper is skipped, so a
+    /// nested carry resolves to the underlying failure.
+    #[must_use]
+    pub fn primary(&self) -> &CamelError {
+        let mut current = self;
+        while let Self::WithCleanup { primary, .. } = current {
+            current = primary.as_ref();
+        }
+        current
+    }
+
+    /// The cleanup pair carried by this error, if it is a
+    /// [`CamelError::WithCleanup`].
+    ///
+    /// Returns `Some` for the carry's own (outermost) pair only; a bare variant
+    /// returns `None`. An inner carry of a nested construction is reachable
+    /// through `std::error::Error::source()`.
+    #[must_use]
+    pub fn cleanup(&self) -> Option<(&TransactionError, TransactionOutcome)> {
+        match self {
+            Self::WithCleanup {
+                cleanup, outcome, ..
+            } => Some((cleanup, *outcome)),
+            _ => None,
         }
     }
 }
@@ -1332,6 +1422,7 @@ mod variant_name_tests {
         CamelError, ConfigValidationError, EndpointUriError, ExpressionErrorClass,
         OpaqueErrorSource, RedactedJson,
     };
+    use crate::transaction::{TransactionError, TransactionOutcome};
     use std::sync::Arc;
 
     /// Representative value for each enum variant. This test fails to compile
@@ -1450,16 +1541,29 @@ mod variant_name_tests {
                 "Business",
             ),
             (
-                CamelError::Transaction(crate::transaction::TransactionError::ManagerMissing {
+                CamelError::Transaction(TransactionError::ManagerMissing {
                     datasource: "pg".into(),
                 }),
+                "Transaction",
+            ),
+            (
+                CamelError::Transaction(TransactionError::Timeout {
+                    datasource: "pg".into(),
+                    elapsed_ms: 30,
+                })
+                .with_cleanup(
+                    TransactionError::RollbackUncertain {
+                        datasource: "pg".into(),
+                    },
+                    TransactionOutcome::Detached,
+                ),
                 "Transaction",
             ),
         ];
 
         assert_eq!(
             cases.len(),
-            29,
+            30,
             "variant_name_covers_all_variants must cover every CamelError variant; \
              extend this table and the camel-dsl classification guard"
         );
@@ -1549,5 +1653,162 @@ mod variant_name_tests {
     fn auth_provider_unavailable_variant_name_aliases_processor_error() {
         let err = CamelError::AuthProviderUnavailable("jwks down".into());
         assert_eq!(err.variant_name(), "ProcessorError");
+    }
+}
+
+#[cfg(test)]
+mod cleanup_context_tests {
+    use super::CamelError;
+    use crate::transaction::{TransactionError, TransactionOutcome};
+
+    /// Primary failure used by every carry test: a transaction timeout.
+    fn timeout() -> CamelError {
+        CamelError::Transaction(TransactionError::Timeout {
+            datasource: "pg".into(),
+            elapsed_ms: 30,
+        })
+    }
+
+    /// Cleanup uncertainty used by every carry test.
+    fn rollback_uncertain() -> TransactionError {
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        }
+    }
+
+    #[test]
+    fn with_cleanup_delegates_classify_to_the_primary() {
+        let bare = timeout();
+        let expected = bare.classify();
+        let wrapped = bare.with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+
+        assert_eq!(wrapped.classify(), expected);
+        assert_eq!(wrapped.classify(), "transaction");
+        assert!(
+            matches!(
+                wrapped.primary(),
+                CamelError::Transaction(TransactionError::Timeout { .. })
+            ),
+            "primary must resolve to the wrapped Timeout, got {:?}",
+            wrapped.primary()
+        );
+    }
+
+    #[test]
+    fn with_cleanup_delegates_variant_name_to_the_primary() {
+        let bare = timeout();
+        let expected = bare.variant_name();
+        let wrapped = bare.with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+
+        assert_eq!(wrapped.variant_name(), expected);
+        assert_eq!(wrapped.variant_name(), "Transaction");
+    }
+
+    #[test]
+    fn with_cleanup_clone_is_field_by_field() {
+        let wrapped = timeout().with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+        let cloned = wrapped.clone();
+        let expected_cleanup = rollback_uncertain();
+
+        assert_eq!(
+            cloned.cleanup(),
+            Some((&expected_cleanup, TransactionOutcome::Detached)),
+            "clone must keep the cleanup pair, not delegate to the primary"
+        );
+        assert!(
+            matches!(
+                cloned.primary(),
+                CamelError::Transaction(TransactionError::Timeout { .. })
+            ),
+            "clone must keep the Timeout primary, got {:?}",
+            cloned.primary()
+        );
+        assert_eq!(cloned.to_string(), wrapped.to_string());
+    }
+
+    #[test]
+    fn with_cleanup_source_is_the_primary() {
+        let wrapped = timeout().with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+        let source =
+            std::error::Error::source(&wrapped).expect("the carry exposes the primary as source");
+        let boxed = source
+            .downcast_ref::<Box<CamelError>>()
+            .expect("thiserror keeps the boxed primary as Box<CamelError>");
+
+        assert!(
+            matches!(
+                **boxed,
+                CamelError::Transaction(TransactionError::Timeout { .. })
+            ),
+            "boxed source must be the Timeout primary, got {:?}",
+            **boxed
+        );
+    }
+
+    #[test]
+    fn cleanup_accessor_returns_payload_only_when_wrapped() {
+        let wrapped = timeout().with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+        let expected_cleanup = rollback_uncertain();
+
+        assert_eq!(
+            wrapped.cleanup(),
+            Some((&expected_cleanup, TransactionOutcome::Detached))
+        );
+        assert_eq!(timeout().cleanup(), None);
+    }
+
+    #[test]
+    fn with_cleanup_display_includes_both() {
+        let wrapped = timeout().with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+        let rendered = wrapped.to_string();
+
+        assert!(
+            rendered.contains("timed out after 30 ms"),
+            "Display must keep the primary text: {rendered}"
+        );
+        assert!(
+            rendered.contains("rollback on datasource 'pg' is uncertain"),
+            "Display must keep the cleanup text: {rendered}"
+        );
+    }
+
+    #[test]
+    fn nested_carry_primary_skips_wrappers() {
+        let inner = CamelError::ProcessorError("p".into())
+            .with_cleanup(rollback_uncertain(), TransactionOutcome::Detached);
+        let outer = inner.with_cleanup(
+            TransactionError::CommitUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        );
+
+        assert!(
+            matches!(outer.primary(), CamelError::ProcessorError(_)),
+            "primary must skip every wrapper, got {:?}",
+            outer.primary()
+        );
+        assert_eq!(outer.classify(), "processor");
+        assert_eq!(outer.variant_name(), "ProcessorError");
+
+        let expected_cleanup = TransactionError::CommitUncertain {
+            datasource: "pg".into(),
+        };
+        assert_eq!(
+            outer.cleanup(),
+            Some((&expected_cleanup, TransactionOutcome::Detached)),
+            "cleanup must report the outer pair only"
+        );
+
+        let source = std::error::Error::source(&outer)
+            .expect("the outer carry exposes its primary as source");
+        let boxed = source
+            .downcast_ref::<Box<CamelError>>()
+            .expect("the source is the boxed inner carry");
+        assert!(
+            matches!(**boxed, CamelError::WithCleanup { .. }),
+            "the inner carry must stay reachable through the source chain, got {:?}",
+            **boxed
+        );
     }
 }

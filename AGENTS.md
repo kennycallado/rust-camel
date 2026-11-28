@@ -172,6 +172,13 @@ camel-component-validator | local | cargo test -p camel-component-validator
 camel-component-mcp | local | cargo test -p camel-component-mcp
 camel-processor | local | cargo test -p camel-processor
 camel-json-schema | local | cargo test -p camel-json-schema
+# --- camel-error-cleanup-context (mission 641): crates whose error paths now
+#     read the cleanup primary; own tests/ suites
+camel-component-grpc | local | cargo test -p camel-component-grpc
+camel-component-ws | local | cargo test -p camel-component-ws
+camel-language-simple | local | cargo test -p camel-language-simple
+# the carry test (Task 1.6) lives in the lib; tests/ needs containers
+camel-component-rabbitmq | local | cargo test -p camel-component-rabbitmq --lib
 # --- camel-component-file: own tests/ + src cfg(test)
 camel-component-file | local | cargo test -p camel-component-file
 # --- camel-cli: declared deliberately (mission 601) — the lane sweep
@@ -259,6 +266,9 @@ camel-test | docker | cargo test -p camel-test --features integration-tests
 #     probes). Docker/mapped-port lane is the acceptance authority; the local
 #     host-network path is opt-in via SQLTRANS_PG_URL.
 camel-test | docker | cargo test -p camel-test --features integration-tests --test sql_transacted_test
+# --- camel-error-cleanup-context: camel-component-rabbitmq tests/ starts real
+#     rabbitmq:3.13-alpine containers; GATES_LANES=all only, no CI job today
+camel-component-rabbitmq | docker | cargo test -p camel-component-rabbitmq
 ```
 
 ## NEW-CODE-ONLY STYLE NORMS (ADR-0091)

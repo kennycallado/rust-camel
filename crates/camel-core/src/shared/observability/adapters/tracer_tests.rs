@@ -12,6 +12,8 @@
 
 use super::*;
 use crate::shared::observability::adapters::span_test_util::{finish, test_spans};
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::TransactionOutcome;
 use camel_api::{BoxProcessorExt, IdentityProcessor, Message, Value};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::trace::{Span, SpanId, TraceId};
@@ -872,6 +874,33 @@ fn record_language_eval_failure_skips_non_expression_errors() {
     assert!(
         recorder.counter_calls().is_empty(),
         "non-expression errors must not be counted"
+    );
+}
+
+#[test]
+fn record_language_eval_failure_sees_a_wrapped_expression_failure() {
+    let recorder = recording_metrics();
+    let wrapped = typed_expression_failure().with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    );
+    record_language_eval_failure(recorder.as_ref(), "r1", &wrapped);
+
+    assert_eq!(
+        recorder.counter_calls(),
+        vec![
+            "language_eval_failures_total:language=rhai:route=r1:verb=set_property:class=arithmetic"
+                .to_string()
+        ],
+        "exactly one counter call with the primary's typed labels"
+    );
+    assert!(
+        recorder
+            .snapshot()
+            .contains(&"record_counter_value:language_eval_failures_total=1".to_string()),
+        "counter value must be 1.0"
     );
 }
 

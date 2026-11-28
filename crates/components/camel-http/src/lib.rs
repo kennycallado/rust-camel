@@ -3754,7 +3754,11 @@ fn pipeline_error_to_reply(
     path: &str,
     mapping: Option<&HttpErrorMapping>,
 ) -> HttpReply {
-    match e {
+    // A cleanup-context carry projects the primary's typed arm; the fallback
+    // below still formats the ORIGINAL `e` so the cleanup text survives in the
+    // 500 record.
+    let primary = e.primary();
+    match primary {
         CamelError::Unauthenticated(msg) => {
             tracing::warn!(error = %msg, path = %path, "Authentication failed");
             HttpReply {
@@ -3775,11 +3779,11 @@ fn pipeline_error_to_reply(
         }
         CamelError::TypeConversionFailed(msg) => {
             tracing::warn!(error = %msg, path = %path, "Type conversion failed (internal server error)");
-            json_error_reply(500, "conversion_failed", msg)
+            json_error_reply(500, "conversion_failed", msg.clone())
         }
         CamelError::ValidationError(msg) => {
             tracing::warn!(error = %msg, path = %path, "Schema validation failed (bad request)");
-            json_error_reply(400, "validation_error", msg)
+            json_error_reply(400, "validation_error", msg.clone())
         }
         CamelError::ConsumerStopping => {
             tracing::debug!(path = %path, "Pipeline aborted during route shutdown");
@@ -3811,7 +3815,7 @@ fn pipeline_error_to_reply(
             // `message` is log-only by contract and `data` is redacted
             // diagnostics, so neither enters the record or the reply body
             // (ADR-0032).
-            let status = camel_api::http_error_mapping::business_status(mapping, &code, &kind);
+            let status = camel_api::http_error_mapping::business_status(mapping, code, kind);
             // The finalizer owns the single propagate record for the business
             // error it maps: info below 500, warn at 500 or above including the
             // built-in 500 closure (owner decision Q7). The level follows the
@@ -3835,10 +3839,12 @@ fn pipeline_error_to_reply(
                     "Business error propagated to HTTP reply (server error closure)"
                 );
             }
-            business_error_reply(status, &code, &kind)
+            business_error_reply(status, code, kind)
         }
-        e => {
+        _ => {
             // log-policy: handler-owned
+            // Format the ORIGINAL `e`, not the primary: the cleanup text must
+            // survive in the 500 record.
             tracing::warn!(error = %e, path = %path, "Pipeline error processing HTTP request");
             HttpReply {
                 status: 500,

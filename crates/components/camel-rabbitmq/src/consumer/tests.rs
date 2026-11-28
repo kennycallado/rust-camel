@@ -497,3 +497,36 @@ async fn no_reply_without_headers() {
         "zero publishes without a replyTo"
     );
 }
+
+// Task 1.6: the abandon decision reads the primary of a cleanup carry.
+
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::TransactionOutcome;
+
+fn carry(primary: CamelError) -> CamelError {
+    primary.with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    )
+}
+
+#[test]
+fn route_transport_loss_under_a_carry_is_still_abandoned() {
+    let closed: Result<Exchange, CamelError> = Err(carry(CamelError::ChannelClosed));
+    assert!(
+        is_route_transport_loss(&closed),
+        "a wrapped ChannelClosed must still abandon the delivery"
+    );
+    let business: Result<Exchange, CamelError> = Err(carry(CamelError::Business {
+        code: "ORDER_NOT_FOUND".into(),
+        kind: "not-found".into(),
+        message: "m".into(),
+        data: None,
+    }));
+    assert!(
+        !is_route_transport_loss(&business),
+        "a wrapped Business must not abandon the delivery"
+    );
+}

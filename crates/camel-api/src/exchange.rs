@@ -248,16 +248,17 @@ impl Exchange {
     /// - `CamelExceptionKind` — the error variant name (via `CamelError::classify()`)
     /// - `CamelExceptionCaught` — alias for Java Camel parity
     ///
-    /// For `HttpOperationFailed` it also sets the `CamelHttpResponseCode` and
-    /// `CamelHttpResponseText` headers, because a failing producer loses its
-    /// exchange with the `Err` and error-handling expressions would otherwise
-    /// have no way to read the status.
+    /// For `HttpOperationFailed` (including when wrapped in a cleanup carry) it
+    /// also sets the `CamelHttpResponseCode` and `CamelHttpResponseText`
+    /// headers, because a failing producer loses its exchange with the `Err`
+    /// and error-handling expressions would otherwise have no way to read the
+    /// status.
     pub fn set_error(&mut self, error: CamelError) {
         if let CamelError::HttpOperationFailed {
             status_code,
             status_text,
             ..
-        } = &error
+        } = error.primary()
         {
             self.input.set_header(
                 "CamelHttpResponseCode",
@@ -529,6 +530,35 @@ mod tests {
         assert_eq!(
             ex.input.header("CamelHttpResponseText"),
             Some(&Value::String("Not Found".to_string()))
+        );
+    }
+
+    #[test]
+    fn exchange_set_error_sets_http_status_headers_from_a_carry() {
+        let mut ex = Exchange::default();
+        ex.set_error(
+            CamelError::HttpOperationFailed {
+                method: "GET".into(),
+                url: "http://example.test/x".into(),
+                status_code: 418,
+                status_text: "I'm a teapot".into(),
+                response_body: None,
+            }
+            .with_cleanup(
+                crate::transaction::TransactionError::RollbackUncertain {
+                    datasource: "pg".into(),
+                },
+                crate::transaction::TransactionOutcome::Detached,
+            ),
+        );
+
+        assert_eq!(
+            ex.input.header("CamelHttpResponseCode"),
+            Some(&Value::Number(418.into()))
+        );
+        assert_eq!(
+            ex.input.header("CamelHttpResponseText"),
+            Some(&Value::String("I'm a teapot".to_string()))
         );
     }
 

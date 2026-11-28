@@ -9027,6 +9027,28 @@ fn unauthenticated_maps_to_401() {
     assert_eq!(reply.status, 401);
 }
 
+/// A cleanup-context carry projects the primary's typed arm; the cleanup
+/// text never decides the HTTP reply (Task 1.4).
+#[test]
+fn http_projection_of_a_carry_uses_the_primary_status() {
+    let wrapped = CamelError::Unauthenticated("no token".to_string()).with_cleanup(
+        camel_api::TransactionError::RollbackUncertain {
+            datasource: "pg".to_string(),
+        },
+        camel_api::TransactionOutcome::Detached,
+    );
+    let reply = pipeline_error_to_reply(wrapped, "/api/users", None);
+    assert_eq!(reply.status, 401);
+    assert!(
+        reply
+            .headers
+            .iter()
+            .any(|(name, value)| name == "WWW-Authenticate" && value == "Bearer"),
+        "401 must carry the Bearer challenge, got {:?}",
+        reply.headers
+    );
+}
+
 #[test]
 fn unauthorized_maps_to_403() {
     let reply = pipeline_error_to_reply(

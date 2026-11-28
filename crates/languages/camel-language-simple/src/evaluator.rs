@@ -272,18 +272,20 @@ fn body_field_value(exchange: &Exchange, segments: &[PathSegment]) -> Result<Val
 }
 
 /// Business `code` of the current error; `Null` for non-business variants and
-/// when no error is present. ADR-0097.
+/// when no error is present. Reads the primary so a cleanup carry still yields
+/// the business payload. ADR-0097.
 fn business_code_value(exchange: &Exchange) -> Value {
-    match &exchange.error {
+    match exchange.error.as_ref().map(CamelError::primary) {
         Some(CamelError::Business { code, .. }) => Value::String(code.clone()),
         _ => Value::Null,
     }
 }
 
 /// Business `kind` payload of the current error (not `classify()`); `Null` for
-/// non-business variants and when no error is present. ADR-0097.
+/// non-business variants and when no error is present. Reads the primary so a
+/// cleanup carry still yields the business payload. ADR-0097.
 fn business_kind_value(exchange: &Exchange) -> Value {
-    match &exchange.error {
+    match exchange.error.as_ref().map(CamelError::primary) {
         Some(CamelError::Business { kind, .. }) => Value::String(kind.clone()),
         _ => Value::Null,
     }
@@ -293,11 +295,12 @@ fn business_kind_value(exchange: &Exchange) -> Value {
 ///
 /// Missing keys, explicit nulls, and traversal into a scalar or array end as
 /// `Null`: the grammar admits key segments only. Leaves keep their JSON shape,
-/// mirroring body-field scalar rendering (ADR-0092). ADR-0097.
+/// mirroring body-field scalar rendering (ADR-0092). Reads the primary so a
+/// cleanup carry still yields the business payload. ADR-0097.
 fn business_data_value(exchange: &Exchange, segments: &[PathSegment]) -> Value {
     let Some(CamelError::Business {
         data: Some(data), ..
-    }) = &exchange.error
+    }) = exchange.error.as_ref().map(CamelError::primary)
     else {
         return Value::Null;
     };
@@ -900,6 +903,8 @@ pub(crate) fn value_type_name(v: &Value) -> &'static str {
 mod tests {
     use super::*;
     use camel_api::error::CamelError;
+    use camel_api::transaction::TransactionError;
+    use camel_api::transaction::TransactionOutcome;
     use camel_api::{RedactedJson, StreamBody, StreamMetadata};
     use camel_language_api::{Expression, Language, Message};
     use serde_json::json;
@@ -1354,6 +1359,46 @@ mod tests {
             evaluate(&Expr::ExceptionKind, &ex, &None).await.unwrap(),
             json!("io")
         );
+    }
+
+    #[test]
+    fn language_business_reads_see_the_primary_of_a_carry() {
+        let mut ex = Exchange::default();
+        ex.set_error(
+            CamelError::Business {
+                code: "ORDER_NOT_FOUND".to_string(),
+                kind: "not-found".to_string(),
+                message: "m".to_string(),
+                data: Some(RedactedJson::new(json!({"id": 7}))),
+            }
+            .with_cleanup(
+                TransactionError::RollbackUncertain {
+                    datasource: "pg".into(),
+                },
+                TransactionOutcome::Detached,
+            ),
+        );
+        let segments = [PathSegment::Key("id".to_string())];
+        assert_eq!(
+            business_code_value(&ex),
+            Value::String("ORDER_NOT_FOUND".to_string())
+        );
+        assert_eq!(
+            business_kind_value(&ex),
+            Value::String("not-found".to_string())
+        );
+        assert_eq!(business_data_value(&ex, &segments), Value::Number(7.into()));
+
+        let mut non_business = Exchange::default();
+        non_business.set_error(CamelError::Io("disk".to_string()).with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        ));
+        assert_eq!(business_code_value(&non_business), Value::Null);
+        assert_eq!(business_kind_value(&non_business), Value::Null);
+        assert_eq!(business_data_value(&non_business, &segments), Value::Null);
     }
 
     #[tokio::test]

@@ -200,8 +200,9 @@ fn record_step_metrics(
         let error_class = e.classify();
         // Business failures are breaker-neutral (they count as a success) and
         // skip the error family exactly like `CircuitOpen`; the exchange and
-        // duration families still count.
-        if error_class != CIRCUIT_OPEN && !matches!(e, CamelError::Business { .. }) {
+        // duration families still count. A cleanup carry is transparent: the
+        // primary decides business-neutrality.
+        if error_class != CIRCUIT_OPEN && !matches!(e.primary(), CamelError::Business { .. }) {
             // allow-open-label rc-otxh (classify() returns a closed &'static str set: exhaustive match in CamelError::classify)
             metrics.increment_errors(route_id, error_class);
         }
@@ -221,6 +222,10 @@ fn record_step_metrics(
 ///   `ExpressionFailed` values wrapped inside another error's cause chain
 ///   are out of scope: they never reach this helper.
 ///
+/// A cleanup carry ([`CamelError::WithCleanup`]) is a transparent wrapper,
+/// not a cause chain: its primary is the failure that occurred, so the label
+/// extraction reads `primary()`.
+///
 /// All label values are config-derived: the language name, the route id, the
 /// DSL verb and the closed `ExpressionErrorClass` name. Exchange data, cause
 /// text, conversion detail and position are never labels.
@@ -235,7 +240,7 @@ pub(crate) fn record_language_eval_failure(
         verb,
         class,
         ..
-    } = error
+    } = error.primary()
     else {
         return;
     };
@@ -449,9 +454,10 @@ impl Service<Exchange> for TracingProcessor {
                         tracing::Span::current().record("status", "error");
                         tracing::Span::current().record("error", e.to_string());
                         tracing::Span::current().record("error_type", error_class);
+                        let error = e.primary();
                         if let CamelError::ExpressionFailed {
                             class, position, ..
-                        } = &e
+                        } = error
                         {
                             tracing::Span::current().record("expression_class", class.as_str());
                             if let Some(position) = position {
@@ -540,9 +546,10 @@ pub(crate) fn record_exception(span: &SpanRef<'_>, e: &CamelError) {
             KeyValue::new("exception.message", e.to_string()),
         ],
     );
+    let error = e.primary();
     if let CamelError::ExpressionFailed {
         class, position, ..
-    } = e
+    } = error
     {
         span.set_attribute(KeyValue::new("camel.expression.class", class.as_str()));
         if let Some(position) = position {

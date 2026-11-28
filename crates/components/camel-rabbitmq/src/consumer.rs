@@ -293,6 +293,12 @@ fn build_exchange(delivery: InboundDelivery) -> (Exchange, Box<dyn DeliveryAcker
     (Exchange::new(message), acker)
 }
 
+/// Route transport/lifecycle loss: the route receiver or the reply oneshot is
+/// gone. A cleanup carry over `ChannelClosed` is still a transport loss.
+fn is_route_transport_loss(result: &Result<Exchange, CamelError>) -> bool {
+    matches!(result, Err(e) if matches!(e.primary(), CamelError::ChannelClosed))
+}
+
 /// The per-connection consume engine: dispatch each delivery into the route,
 /// then apply the ack/nack disposition after the route completes.
 ///
@@ -367,7 +373,7 @@ where
         // would drop the message. Abandon it with no disposition and leave the
         // loop; the caller closes this consumer's channel so the broker
         // requeues the still-unacked delivery (at-least-once).
-        if matches!(&route_result, Err(CamelError::ChannelClosed)) {
+        if is_route_transport_loss(&route_result) {
             return EngineExit::RouteTransportLoss;
         }
 

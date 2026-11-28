@@ -3,6 +3,8 @@ use camel_api::SpanKindHint;
 use camel_api::error_handler::{
     BoundaryKind, ExceptionDisposition, ExceptionPolicy, PolicyId, RetryOutcome, StepDisposition,
 };
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::TransactionOutcome;
 use camel_api::{
     Body, BoxProcessorExt, CircuitBreakerConfig, Message,
     ORIGINAL_CONTENT_TYPE_INHERITED_EXTENSION, OriginalContentTypeInherited, OutcomePipeline,
@@ -2143,4 +2145,41 @@ mod expression_error_tests {
             "filter body must not run when the predicate evaluation fails"
         );
     }
+}
+
+#[test]
+fn post_invoke_cancel_sees_the_primary_of_a_carry() {
+    let bare_stop = PipelineOutcome::Failed(CamelError::ConsumerStopping);
+    assert!(
+        super::is_cancelled_failure(&bare_stop),
+        "a bare ConsumerStopping is a cancelled failure"
+    );
+
+    let wrapped_stop = PipelineOutcome::Failed(CamelError::ConsumerStopping.with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    ));
+    assert!(
+        super::is_cancelled_failure(&wrapped_stop),
+        "a carry over ConsumerStopping is still a cancelled failure"
+    );
+
+    let wrapped_io = PipelineOutcome::Failed(CamelError::Io("disk".into()).with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    ));
+    assert!(
+        !super::is_cancelled_failure(&wrapped_io),
+        "a carry over a non-stop error is not a cancelled failure"
+    );
+
+    let completed = PipelineOutcome::Completed(Exchange::default());
+    assert!(
+        !super::is_cancelled_failure(&completed),
+        "a completed outcome is not a cancelled failure"
+    );
 }

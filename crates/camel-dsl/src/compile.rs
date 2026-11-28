@@ -968,15 +968,19 @@ fn compile_error_handler_with(
             }
 
             let mut builder = config.on_exception(move |e| {
+                // The policy predicate sees the bare primary: a
+                // cleanup-context carry is transparent to code/kind/message
+                // matching, exactly as if the primary had arrived unwrapped.
+                let primary = e.primary();
                 let code_ok = code.as_deref().is_none_or(
-                    |expected| matches!(e, CamelError::Business { code, .. } if code == expected),
+                    |expected| matches!(primary, CamelError::Business { code, .. } if code == expected),
                 );
                 let kind_ok = kind
                     .as_deref()
-                    .is_none_or(|expected| exception_kind_matches(expected, e));
+                    .is_none_or(|expected| exception_kind_matches(expected, primary));
                 let message_ok = message_contains
                     .as_ref()
-                    .is_none_or(|needle| e.to_string().contains(needle));
+                    .is_none_or(|needle| primary.to_string().contains(needle));
                 code_ok && kind_ok && message_ok
             });
 
@@ -1101,6 +1105,10 @@ fn ensure_known_exception_kind(kind: &str) -> Result<(), CamelError> {
 /// step 3: the kind value is decided (`CamelError::Transaction`, any
 /// `TransactionError` variant); its runtime raise path lands with the
 /// session runtime (S2b), which does not reopen the kind decision.
+///
+/// `WithCleanup` is a transparent wrapper, not a matchable kind: it carries
+/// cleanup context over a primary failure, and handlers always match the
+/// primary (`CamelError::primary()`), never the wrapper.
 fn supported_exception_kinds() -> Vec<&'static str> {
     vec![
         "ComponentNotFound",
@@ -1132,6 +1140,10 @@ fn supported_exception_kinds() -> Vec<&'static str> {
 }
 
 fn exception_kind_matches(kind: &str, err: &CamelError) -> bool {
+    // A cleanup-context carry is transparent to structural matching: handlers
+    // match the primary, never the wrapper. The `"*"` wildcard stays identical
+    // (it matches every error, carry or bare).
+    let err = err.primary();
     match kind {
         // Reserved wildcard token: matches every CamelError variant.
         "*" => true,
@@ -3055,6 +3067,7 @@ mod tests {
         "ValidationError",
         "Business",
         "Transaction",
+        "WithCleanup",
     ];
 
     /// Variants raised only at startup fail-fast: they abort route
@@ -3077,11 +3090,17 @@ mod tests {
     const GROUPED_UNDER_KIND: &[(&str, &str)] =
         &[("EndpointCreationFailedWithSource", "EndpointCreationFailed")];
 
+    /// Variants that are transparent wrappers over another failure: the
+    /// wrapper carries context (cleanup) but classification and structural
+    /// matching delegate to the inner primary, so it has no kind value of its
+    /// own and handlers never match it directly.
+    const TRANSPARENT_WRAPPER_VARIANTS: &[&str] = &["WithCleanup"];
+
     #[test]
     fn test_exception_kind_vocabulary_classification_guard() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            29,
+            30,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert_eq!(
@@ -3089,8 +3108,8 @@ mod tests {
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            29
-        ); // dupe+omission swap would keep len==29
+            30
+        ); // dupe+omission swap would keep len==30
 
         let vocab = supported_exception_kinds();
 
@@ -3104,19 +3123,20 @@ mod tests {
         }
 
         // Disjoint union: every variant is classified in exactly one of the
-        // vocabulary, the startup-unmatchable set, the deferred set, or the
-        // grouped-under-kind set, and no classification set contains a
-        // non-variant.
+        // vocabulary, the startup-unmatchable set, the deferred set, the
+        // grouped-under-kind set, or the transparent-wrapper set, and no
+        // classification set contains a non-variant.
         for variant in ALL_CAMEL_ERROR_VARIANTS {
             let hits = usize::from(vocab.contains(variant))
                 + usize::from(STARTUP_UNMATCHABLE_VARIANTS.contains(variant))
                 + usize::from(DEFERRED_VARIANTS.contains(variant))
-                + usize::from(GROUPED_UNDER_KIND.iter().any(|(name, _)| *name == *variant));
+                + usize::from(GROUPED_UNDER_KIND.iter().any(|(name, _)| *name == *variant))
+                + usize::from(TRANSPARENT_WRAPPER_VARIANTS.contains(variant));
             assert_eq!(
                 hits, 1,
                 "CamelError variant '{variant}' must be classified in exactly one \
                  of: the vocabulary, STARTUP_UNMATCHABLE_VARIANTS, DEFERRED_VARIANTS, \
-                 GROUPED_UNDER_KIND"
+                 GROUPED_UNDER_KIND, TRANSPARENT_WRAPPER_VARIANTS"
             );
         }
         // Every grouped variant and its target kind value must be real, and
@@ -3137,7 +3157,11 @@ mod tests {
                 "grouped kind value '{kind}' is not an accepted on_exceptions kind"
             );
         }
-        for entry in STARTUP_UNMATCHABLE_VARIANTS.iter().chain(DEFERRED_VARIANTS) {
+        for entry in STARTUP_UNMATCHABLE_VARIANTS
+            .iter()
+            .chain(DEFERRED_VARIANTS)
+            .chain(TRANSPARENT_WRAPPER_VARIANTS)
+        {
             assert!(
                 ALL_CAMEL_ERROR_VARIANTS.contains(entry),
                 "classification entry '{entry}' is not a CamelError variant"
@@ -3193,6 +3217,209 @@ mod tests {
                 datasource: "pg".into(),
             });
         assert!(exception_kind_matches("Transaction", &load_err));
+    }
+
+    #[test]
+    fn all_camel_error_variants_includes_with_cleanup() {
+        assert_eq!(
+            ALL_CAMEL_ERROR_VARIANTS.len(),
+            30,
+            "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
+        );
+        assert!(
+            ALL_CAMEL_ERROR_VARIANTS.contains(&"WithCleanup"),
+            "ALL_CAMEL_ERROR_VARIANTS must enumerate the WithCleanup carry"
+        );
+        assert_eq!(TRANSPARENT_WRAPPER_VARIANTS, &["WithCleanup"]);
+
+        // The carry is not a matchable kind: no vocabulary entry, and no
+        // other classification bucket claims it.
+        assert!(!supported_exception_kinds().contains(&"WithCleanup"));
+        assert!(!STARTUP_UNMATCHABLE_VARIANTS.contains(&"WithCleanup"));
+        assert!(!DEFERRED_VARIANTS.contains(&"WithCleanup"));
+        assert!(
+            !GROUPED_UNDER_KIND
+                .iter()
+                .any(|(variant, _)| *variant == "WithCleanup")
+        );
+    }
+
+    #[test]
+    fn on_exception_transaction_kind_matches_wrapped_timeout() {
+        use camel_api::transaction::{TransactionError, TransactionOutcome};
+
+        let cleanup = TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        };
+        let wrapped_timeout = CamelError::Transaction(TransactionError::Timeout {
+            datasource: "pg".into(),
+            elapsed_ms: 30,
+        })
+        .with_cleanup(cleanup, TransactionOutcome::Detached);
+
+        assert!(
+            exception_kind_matches("Transaction", &wrapped_timeout),
+            "a wrapped Transaction error must match the Transaction kind"
+        );
+        assert!(
+            !exception_kind_matches("Io", &wrapped_timeout),
+            "a wrapped Transaction error must not match an unrelated kind"
+        );
+
+        let wrapped_processor = CamelError::ProcessorError("boom".into()).with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        );
+        assert!(
+            exception_kind_matches("ProcessorError", &wrapped_processor),
+            "a wrapped ProcessorError must match the ProcessorError kind"
+        );
+
+        let wrapped_unauthenticated = CamelError::Unauthenticated("no token".into()).with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        );
+        assert!(
+            exception_kind_matches("Unauthenticated", &wrapped_unauthenticated),
+            "a wrapped Unauthenticated must match the Unauthenticated kind"
+        );
+    }
+
+    #[test]
+    fn on_exception_business_code_matches_wrapped_business() {
+        use camel_api::transaction::{TransactionError, TransactionOutcome};
+
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: None,
+                code: Some("ORDER_NOT_FOUND".into()),
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(config.policies.len(), 1);
+        let cleanup = || {
+            (
+                TransactionError::RollbackUncertain {
+                    datasource: "pg".into(),
+                },
+                TransactionOutcome::Detached,
+            )
+        };
+
+        let (cleanup_error, outcome) = cleanup();
+        let wrapped = CamelError::Business {
+            code: "ORDER_NOT_FOUND".into(),
+            kind: "not-found".into(),
+            message: "missing".into(),
+            data: None,
+        }
+        .with_cleanup(cleanup_error, outcome);
+        assert!(
+            (config.policies[0].matches)(&wrapped),
+            "a wrapped Business with the clause code must match"
+        );
+
+        let (cleanup_error, outcome) = cleanup();
+        let other = CamelError::Business {
+            code: "ORDER_ALREADY_SHIPPED".into(),
+            kind: "conflict".into(),
+            message: "already shipped".into(),
+            data: None,
+        }
+        .with_cleanup(cleanup_error, outcome);
+        assert!(
+            !(config.policies[0].matches)(&other),
+            "a wrapped Business with a different code must not match"
+        );
+    }
+
+    #[test]
+    fn on_exception_message_contains_sees_the_primary_message() {
+        use camel_api::transaction::{TransactionError, TransactionOutcome};
+
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: Some("timed out after 30 ms".into()),
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(config.policies.len(), 1);
+        let cleanup = || {
+            (
+                TransactionError::RollbackUncertain {
+                    datasource: "pg".into(),
+                },
+                TransactionOutcome::Detached,
+            )
+        };
+
+        let (cleanup_error, outcome) = cleanup();
+        let wrapped = CamelError::Transaction(TransactionError::Timeout {
+            datasource: "pg".into(),
+            elapsed_ms: 30,
+        })
+        .with_cleanup(cleanup_error, outcome);
+        assert!(
+            (config.policies[0].matches)(&wrapped),
+            "message_contains must see the primary's Display text"
+        );
+
+        let (cleanup_error, outcome) = cleanup();
+        let other = CamelError::ProcessorError("other".into()).with_cleanup(cleanup_error, outcome);
+        assert!(
+            !(config.policies[0].matches)(&other),
+            "message_contains must not match an unrelated wrapped primary"
+        );
+
+        // Primary-only rule: the cleanup text is not part of the matchable
+        // message, so a needle found only there must not match.
+        let cleanup_only = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: Some("rollback on datasource 'pg' is uncertain".into()),
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+        let (cleanup_error, outcome) = cleanup();
+        let hidden = CamelError::ProcessorError("boom".into()).with_cleanup(cleanup_error, outcome);
+        assert!(
+            !(cleanup_only.policies[0].matches)(&hidden),
+            "message_contains must not match cleanup-only text"
+        );
     }
 
     /// Representative [`CamelError`] for one supported exception kind, built

@@ -25,6 +25,12 @@ pub(crate) enum Polled {
     RouteClosed,
 }
 
+/// The route's channel is gone when it reports `ChannelClosed` (directly or
+/// under a cleanup carry); the consumer must stop.
+fn is_channel_closed(error: &CamelError) -> bool {
+    matches!(error.primary(), CamelError::ChannelClosed)
+}
+
 /// Run one poll pass on `session`.
 ///
 /// - `Err` with a retryable error means the session is broken and the
@@ -58,7 +64,7 @@ pub(crate) async fn poll_once(
                 uid,
                 ex.error.as_ref().map_or("unknown", |e| e.variant_name()),
             ),
-            Err(CamelError::ChannelClosed) => return Ok(Polled::RouteClosed),
+            Err(e) if is_channel_closed(&e) => return Ok(Polled::RouteClosed),
             Err(e) => cycle.warn_failed_attempt(uid, e.variant_name()),
         }
     }

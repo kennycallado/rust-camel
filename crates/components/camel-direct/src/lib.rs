@@ -414,6 +414,12 @@ fn dispatch_timeout_error(name: &str) -> CamelError {
     CamelError::ProcessorError(format!("direct:{name} call timed out"))
 }
 
+/// A graceful stop is a stop-time surrender, not an operator-visible failure.
+/// A cleanup carry over it is still a stop: classification reads the primary.
+fn is_graceful_stop(error: &CamelError) -> bool {
+    matches!(error.primary(), CamelError::ConsumerStopping)
+}
+
 impl Service<Exchange> for DirectProducer {
     type Response = Exchange;
     type Error = CamelError;
@@ -523,7 +529,7 @@ impl Service<Exchange> for DirectProducer {
                 };
 
                 if let Err(ref err) = result
-                    && !matches!(err, CamelError::ConsumerStopping)
+                    && !is_graceful_stop(err)
                 {
                     // (category b′: the dispatch invocation returned Err for a
                     // normal-data send — lookup failure, admission failure, or

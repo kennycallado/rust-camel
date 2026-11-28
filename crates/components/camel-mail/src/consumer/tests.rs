@@ -957,3 +957,29 @@ async fn oversize_run_larger_than_chunk_does_not_starve() {
     assert_eq!(h.received().len(), 1);
     assert_eq!(h.state.skipped.len(), 500 + 100);
 }
+
+// Task 1.6: the RouteClosed decision reads the primary of a cleanup carry.
+
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::TransactionOutcome;
+
+fn carry(primary: CamelError) -> CamelError {
+    primary.with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    )
+}
+
+#[test]
+fn channel_closed_under_a_carry_still_closes_the_mail_route() {
+    assert!(
+        super::is_channel_closed(&carry(CamelError::ChannelClosed)),
+        "a wrapped ChannelClosed must still close the route"
+    );
+    assert!(
+        !super::is_channel_closed(&carry(CamelError::Io("disk".into()))),
+        "a wrapped Io must not close the route"
+    );
+}

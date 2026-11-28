@@ -18,7 +18,7 @@ use camel_api::{
 /// `true` for the domain/client-fault variant owned by the business-error
 /// policy (no declarative redelivery, breaker-neutral, info/warn logging).
 fn is_business(error: &CamelError) -> bool {
-    matches!(error, CamelError::Business { .. })
+    matches!(error.primary(), CamelError::Business { .. })
 }
 
 /// Emit the business-error info record for an error handled in place, i.e.
@@ -28,7 +28,7 @@ fn is_business(error: &CamelError) -> bool {
 /// Only `code` and `kind` are structured; `message` and `data` are never
 /// serialized into the record.
 fn log_business_handled(error: &CamelError) {
-    if let CamelError::Business { code, kind, .. } = error {
+    if let CamelError::Business { code, kind, .. } = error.primary() {
         tracing::info!(code = %code, kind = %kind, "business error handled");
     }
 }
@@ -36,7 +36,7 @@ fn log_business_handled(error: &CamelError) {
 /// Emit the warn record for a business error propagating with no handler or
 /// dead-letter channel configured. `code`/`kind` only.
 fn log_business_propagated(error: &CamelError) {
-    if let CamelError::Business { code, kind, .. } = error {
+    if let CamelError::Business { code, kind, .. } = error.primary() {
         tracing::warn!(
             code = %code,
             kind = %kind,
@@ -75,7 +75,7 @@ fn log_business_disposition(
             log_business_handled(error);
         }
         ExceptionDisposition::Propagate if seam_business || reply_seam => {
-            if let CamelError::Business { code, kind, .. } = error {
+            if let CamelError::Business { code, kind, .. } = error.primary() {
                 tracing::debug!(
                     code = %code,
                     kind = %kind,
@@ -324,7 +324,7 @@ impl DefaultRouteErrorHandler {
 impl RouteErrorHandler for DefaultRouteErrorHandler {
     fn match_policy(&self, err: &CamelError) -> Option<PolicyId> {
         for (idx, (p, _)) in self.policies.iter().enumerate() {
-            if !(p.matches)(err) {
+            if !(p.matches)(err.primary()) {
                 continue;
             }
             // Seam bypass (business-error-model Task 2.2, review C1): the
@@ -813,7 +813,9 @@ where
             };
 
             // Find the first matching policy.
-            let matched = policies.into_iter().find(|(p, _)| (p.matches)(&err));
+            let matched = policies
+                .into_iter()
+                .find(|(p, _)| (p.matches)(err.primary()));
 
             if let Some((policy, policy_producer)) = matched {
                 // Retry if configured — never for business errors (the
@@ -954,7 +956,10 @@ async fn send_to_handler(
             // The terminal system-broken record is a non-business diagnostic:
             // business errors surface only via the debug/info/warn policy
             // sites (raise, handled, propagate), never as ERROR (task 1.6).
-            if !matches!(exchange.error, Some(CamelError::Business { .. })) {
+            if !matches!(
+                exchange.error.as_ref().map(CamelError::primary),
+                Some(CamelError::Business { .. })
+            ) {
                 // log-policy: system-broken
                 tracing::error!(
                     error = ?exchange.error,
@@ -968,7 +973,9 @@ async fn send_to_handler(
             // carve-out): `code`/`kind` only — `message`/`data` are never
             // serialized. The disposition path stays silent when a producer
             // is configured so this record is never duplicated.
-            if let Some(CamelError::Business { code, kind, .. }) = &exchange.error {
+            if let Some(CamelError::Business { code, kind, .. }) =
+                exchange.error.as_ref().map(CamelError::primary)
+            {
                 tracing::info!(code = %code, kind = %kind, "business error sent to handler");
             }
             match prod.ready().await {
@@ -1013,8 +1020,8 @@ mod tests {
     use super::*;
     use camel_api::{
         BoxProcessor, BoxProcessorExt, CamelError, Exchange, Message, OutcomePipeline,
-        OutcomeSegment, PipelineOutcome, RetryableStep, SyncBoxProcessor, Value,
-        error_handler::RedeliveryPolicy,
+        OutcomeSegment, PipelineOutcome, RetryableStep, SyncBoxProcessor, TransactionError,
+        TransactionOutcome, Value, error_handler::RedeliveryPolicy,
     };
     use std::future::Future;
     use std::pin::Pin;
@@ -2809,5 +2816,41 @@ mod tests {
     fn capture_debugs<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
         let (out, events, _span_records) = capture_debugs_with_span_records(f);
         (out, events)
+    }
+
+    fn cleanup() -> TransactionError {
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        }
+    }
+
+    #[test]
+    fn error_handler_matching_sees_the_primary_of_a_carry() {
+        let handler = DefaultRouteErrorHandler::new(
+            None,
+            vec![(
+                ExceptionPolicy::new(|e| matches!(e, CamelError::ProcessorError(_))),
+                None,
+            )],
+        );
+        let wrapped = CamelError::ProcessorError("p".into())
+            .with_cleanup(cleanup(), TransactionOutcome::Detached);
+        assert_eq!(handler.match_policy(&wrapped), Some(PolicyId(0)));
+    }
+
+    #[test]
+    fn is_business_sees_the_primary_of_a_carry() {
+        let business = CamelError::Business {
+            code: "ORDER_NOT_FOUND".into(),
+            kind: "not-found".into(),
+            message: "m".into(),
+            data: None,
+        }
+        .with_cleanup(cleanup(), TransactionOutcome::Detached);
+        assert!(is_business(&business));
+
+        let io =
+            CamelError::Io("boom".into()).with_cleanup(cleanup(), TransactionOutcome::Detached);
+        assert!(!is_business(&io));
     }
 }

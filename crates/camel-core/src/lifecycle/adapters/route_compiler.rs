@@ -27,6 +27,7 @@ use opentelemetry::{Context as OtelContext, InstrumentationScope, KeyValue, glob
 use tracing::Instrument;
 
 use crate::lifecycle::adapters::body_coercing::wrap_if_needed;
+use crate::lifecycle::adapters::route_helpers::is_graceful_stop;
 use crate::lifecycle::adapters::step_compilers::CompiledStep;
 use crate::shared::observability::adapters::TracingProcessor;
 use crate::shared::observability::adapters::tracer::{
@@ -544,6 +545,17 @@ impl Service<Exchange> for TracedPipeline {
     }
 }
 
+/// Whether `outcome` is a dispatch-cancelled failure: a `Failed` outcome whose
+/// primary is a graceful stop.
+///
+/// Reads [`CamelError::primary`](camel_api::CamelError::primary) so a
+/// cleanup-context carry over `ConsumerStopping` still short-circuits the
+/// retry/handler path; the caller returns the original outcome so the carry's
+/// cleanup context is preserved.
+fn is_cancelled_failure(outcome: &PipelineOutcome) -> bool {
+    matches!(outcome, PipelineOutcome::Failed(e) if is_graceful_stop(e))
+}
+
 /// Run a sequence of CompiledSteps with optional error recovery.
 ///
 /// Each step is unified under [`OwnedRetryable`] — Process and
@@ -631,14 +643,10 @@ async fn run_steps(
 
         // A dispatch-cancelled failure is final: not retried and not absorbed
         // by the error handler. Keyed on the dispatch marker only, never the
-        // route-stop token.
-        if dispatch_cancelled()
-            && matches!(
-                &outcome,
-                PipelineOutcome::Failed(CamelError::ConsumerStopping)
-            )
-        {
-            return PipelineOutcome::Failed(CamelError::ConsumerStopping);
+        // route-stop token. Returning the ORIGINAL outcome preserves a carry's
+        // cleanup context.
+        if dispatch_cancelled() && is_cancelled_failure(&outcome) {
+            return outcome;
         }
 
         match outcome {
@@ -690,8 +698,11 @@ async fn run_steps(
                     } => {
                         // A dispatch-cancelled exhaustion never reaches the
                         // disposition handler (dispatch-cancellation Task 4).
-                        if dispatch_cancelled() && matches!(&error, CamelError::ConsumerStopping) {
-                            return PipelineOutcome::Failed(CamelError::ConsumerStopping);
+                        // The ORIGINAL error is preserved: reconstructing a
+                        // fresh `ConsumerStopping` would drop a carry's
+                        // cleanup context.
+                        if dispatch_cancelled() && is_graceful_stop(&error) {
+                            return PipelineOutcome::Failed(error);
                         }
                         let disposition = if trace {
                             handler

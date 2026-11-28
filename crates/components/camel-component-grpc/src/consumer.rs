@@ -120,9 +120,13 @@ pub(crate) fn consumer_concurrency_limit(configured: usize) -> Result<usize, Cam
 /// request-borne contract violations. The HTTP consumer now agrees (500)
 /// after `fault-blame-mapping`.
 fn pipeline_error_to_status(e: CamelError) -> Status {
-    match e {
-        CamelError::Unauthorized(msg) => Status::permission_denied(msg),
-        other => Status::internal(format!("pipeline error: {other}")),
+    // A cleanup-context carry maps through the primary's typed arm; every
+    // other error still formats the ORIGINAL `e`, so cleanup context is not
+    // dropped from the INTERNAL message.
+    let primary = e.primary();
+    match primary {
+        CamelError::Unauthorized(msg) => Status::permission_denied(msg.clone()),
+        _ => Status::internal(format!("pipeline error: {e}")),
     }
 }
 
@@ -1397,6 +1401,39 @@ mod tests {
 
         let status = pipeline_error_to_status(CamelError::Unauthorized("x".into()));
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// A cleanup-context carry maps through the primary's typed arm; the
+    /// cleanup text never decides the gRPC status (Task 1.4).
+    #[test]
+    fn grpc_projection_of_a_carry_uses_the_primary_status_pipeline() {
+        let wrapped = CamelError::Unauthorized("x".into()).with_cleanup(
+            camel_api::TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            camel_api::TransactionOutcome::Detached,
+        );
+        let status = pipeline_error_to_status(wrapped);
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// The INTERNAL fallback formats the ORIGINAL error, not the primary, so
+    /// the cleanup text survives in the status message (Task 1.4).
+    #[test]
+    fn grpc_internal_fallback_keeps_the_cleanup_text() {
+        let wrapped = CamelError::Io("disk".into()).with_cleanup(
+            camel_api::TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            camel_api::TransactionOutcome::Detached,
+        );
+        let status = pipeline_error_to_status(wrapped);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            status.message().contains("(cleanup:"),
+            "INTERNAL status must keep the cleanup text, got: {}",
+            status.message()
+        );
     }
 
     #[test]

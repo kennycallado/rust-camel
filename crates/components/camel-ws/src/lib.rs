@@ -877,7 +877,10 @@ impl WsKernelAuth {
 /// ws denial idiom is refusing the HTTP upgrade, so the handshake never
 /// completes and no close frame is needed.
 fn ws_upgrade_auth_error(e: &CamelError) -> axum::response::Response {
-    let (status, body) = match e {
+    // A cleanup-context carry projects the primary's typed arm; the fallback
+    // stays a 500 response.
+    let primary = e.primary();
+    let (status, body) = match primary {
         CamelError::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, "Unauthorized"),
         CamelError::AuthProviderUnavailable(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
@@ -6721,6 +6724,29 @@ mod tests {
         let err = CamelError::Unauthenticated("bad".into());
         let resp = ws_upgrade_auth_error(&err).into_response();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A cleanup-context carry maps through the primary's typed arm; the
+    /// cleanup text never decides the upgrade response (Task 1.4).
+    #[test]
+    fn ws_upgrade_projection_of_a_carry_uses_the_primary_status() {
+        let wrapped_unauthenticated = CamelError::Unauthenticated("bad".into()).with_cleanup(
+            camel_api::TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            camel_api::TransactionOutcome::Detached,
+        );
+        let resp = ws_upgrade_auth_error(&wrapped_unauthenticated).into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let wrapped_unavailable = CamelError::AuthProviderUnavailable("down".into()).with_cleanup(
+            camel_api::TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            camel_api::TransactionOutcome::Detached,
+        );
+        let resp = ws_upgrade_auth_error(&wrapped_unavailable).into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     // -------------------------------------------------------------------

@@ -669,3 +669,29 @@ fn consumer_new_xreadgroup_zero_count_fails_closed() {
         "error must name count: {err}"
     );
 }
+
+// Task 1.6: the ChannelGone decision reads the primary of a cleanup carry.
+
+use camel_api::transaction::TransactionError;
+use camel_api::transaction::TransactionOutcome;
+
+fn carry(primary: CamelError) -> CamelError {
+    primary.with_cleanup(
+        TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        },
+        TransactionOutcome::Detached,
+    )
+}
+
+#[test]
+fn channel_closed_under_a_carry_is_still_channel_gone() {
+    assert!(
+        is_channel_closed(&carry(CamelError::ChannelClosed)),
+        "a wrapped ChannelClosed must still report ChannelGone"
+    );
+    assert!(
+        !is_channel_closed(&carry(CamelError::Io("disk".into()))),
+        "a wrapped Io must not report ChannelGone"
+    );
+}

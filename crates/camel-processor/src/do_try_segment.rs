@@ -19,7 +19,7 @@ use std::pin::Pin;
 /// Only `code`/`kind` are structured; `message` and `data` are never
 /// serialized into the record.
 fn log_catch_business(error: &CamelError) {
-    if let CamelError::Business { code, kind, .. } = error {
+    if let CamelError::Business { code, kind, .. } = error.primary() {
         tracing::info!(code = %code, kind = %kind, "business error handled by doTry catch");
     }
 }

@@ -1,0 +1,37 @@
+{
+  "kind": "plan",
+  "change": "camel-error-cleanup-context",
+  "verdict": "BLESS",
+  "expert": "experts/e_opus",
+  "session": "ses_ddd76cb0dffeH8ZY2K46HSpH1F",
+  "blessed_hash": "sha256:90be4e795faab160a82ecebb13eafe23171768eb17dd74e2525f0a624aad63dd",
+  "date": "2026-11-28",
+  "substitution": {
+    "ordered_gate_owners": ["experts/e_glm", "reviewers/r_glm"],
+    "used": ["experts/e_opus", "experts/e_opus"],
+    "reason": "GLM quota exhausted until 2026-11-30T22:29Z. `reviewers/r_gpt` (the conductor's model-policy substitute) returned 'The usage limit has been reached', so no reviewer family was reachable. e_opus ran both gates, as the mission order pre-authorized.",
+    "separation_note": "e_opus is the design ruler, the spec blesser, the plan reviewer, the plan blesser, and (by the same necessity) the holistic reviewer. This is NOT separation of duties; it is the only reachable family. Stated explicitly rather than claiming separation."
+  },
+  "history": {
+    "spec": [
+      "BLESS-WITH-FIXES (hash 881c09bb) — consumer-audit gaps (doTry matchers, breaker, direct/jms/rabbitmq stop checks, keep rows, nested-carry rule, distinctive projection scenario, lanes)",
+      "BLESS-WITH-FIXES (hash d43b4395) — exchange.rs set_error header projection, language-simple business reads, gRPC path, lanes, size-check/boundary wording",
+      "BLESS-WITH-FIXES (hash e04ef7b2) — redis ChannelClosed arm, mail RouteClosed arm, error_handler send_to_handler explicit, MCP row reworded",
+      "BLESS (hash 56c6aa6b) — no behavioural findings"
+    ],
+    "plan_review": [
+      "APPROVE-WITH-FINDINGS (6 Important + 9 Minor) — source Box downcast, second policy-match site, DSL code matcher, log_business_disposition, fallback logs keep original error, missing COMPONENT LANES rows, test compile/coverage fixes",
+      "APPROVE-WITH-FINDINGS (2 Minor) — CatchMatcher argument order, rabbitmq lane local/docker split",
+      "APPROVE (final)"
+    ],
+    "plan": [
+      "BLESS-WITH-FIXES (hash 245d5d43) — F1 dispatch-cancelled path must keep the original error (behaviour fix aligning the plan with the never-lost scenario); F2 message_ok through primary; F3 split gRPC test by module; F4 redis bool assertion; F5 lane wording",
+      "BLESS (hash 90be4e79) — final"
+    ]
+  },
+  "budget_deviation": "Mission order said 1 spec dispatch; the gate used 4 (1 initial + 3 re-blesses) because successive dispatches found cumulative consumer-audit completeness gaps. No dispatch raised a semantic finding; all were table/wording. The conductor's 3-re-bless cap and 25%-of-window rule were respected. Plan: 2 of 2 plan-bless dispatches used.",
+  "non_binding_implementer_guidance": [
+    "Task 1.7 acceptance opens with 'The four rows…' before clarifying five rows for four crates; the five-row clarification is the operative statement. Not edited after BLESS to preserve the hash.",
+    "Use package names in commands: camel-component-direct/grpc/ws/rabbitmq/redis/mail, camel-language-simple."
+  ]
+}
