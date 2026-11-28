@@ -1,0 +1,25 @@
+{
+  "kind": "plan",
+  "change": "transacted-docs-truth",
+  "verdict": "BLESS",
+  "expert": "experts/e_opus",
+  "session": "ses_ddbad2eafffeIK51w9D0fRezc9",
+  "blessed_hash": "sha256:481442d32c5c51b741b0ba831a54a57b21220366ea226ef83b09164df156a1ec",
+  "date": "2026-11-28",
+  "hash_method": "scripts/bless-hash.sh (xtask hash-artifacts) over the change dir, recomputed before each plan dispatch; `.bless.json` is outside the hashed artifact set. This hash covers proposal.md, design.md, tasks.md and .openspec.yaml.",
+  "substitution": {
+    "ordered_gate_owner": "experts/e_opus (mission 649 order: 'Blessings: @experts/e_opus only (GLM weekly exhausted until 2026-11-30 22:29Z; r_gpt usage-limited)')",
+    "used": "experts/e_opus",
+    "separation_note": "Plan blessing and the later reviews are all by e_opus because no other expert/reviewer family is reachable. This is not claimed separation of duties; the mission order directs it and requires it to be recorded."
+  },
+  "history": {
+    "spec": [
+      "SKIPPED by mission order: skip_specs: true, prose-only change, '1 plan dispatch' (no spec gate). openspec validate: valid, INFO skip_specs accepted."
+    ],
+    "plan": [
+      "BLESS-WITH-FIXES (hash e106d826) — Important: Task 1.1 rg check could not distinguish the pre-existing /// test comment from the new //! text; Minor: item-doc label/line citation, typed-set order, sentence placement, missing lint-context-citations, proposal gate wording.",
+      "BLESS (hash 481442d3) — all six findings fixed, no further findings."
+    ]
+  },
+  "budget_deviation": "Mission order says 1 plan dispatch; the gate used 2 dispatches (1 initial + 1 re-bless after BLESS-WITH-FIXES), still one blessing gate and within the conductor's 3-re-bless cap. No budget exhausted."
+}

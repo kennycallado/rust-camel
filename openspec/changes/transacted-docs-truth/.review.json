@@ -1,0 +1,56 @@
+{
+  "kind": "holistic",
+  "change": "transacted-docs-truth",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "experts/e_opus",
+  "session": "ses_ddb801ab4ffePk82Cdi2axmoNQ",
+  "date": "2026-11-29",
+  "diff_base": "9aa6c842916396bfadcfb10ffc7cd6af29bc464e",
+  "impl_commit": "a01d353214a87e61057a44cf264cb515896ea200",
+  "impl_hash": "sha256:17e6ea248652b159343902c6a2b74bd21bf5844cd9dabfd03f6678f469b57b49",
+  "hash_method": "sha256 of `git diff 9aa6c8429..HEAD` over the complete feature branch, recomputed after the review-fix commit.",
+  "findings": [
+    {
+      "severity": "Minor",
+      "status": "fixed",
+      "finding": "The opening module-doc sentence ('around every call') was looser than the mechanism; the synchronous inner call runs outside the scope.",
+      "fix": "Now says the scope is installed 'on the response future of every call', and the JoinScopeBaked item doc says 'on the response future of the inner call'."
+    },
+    {
+      "severity": "Minor",
+      "status": "fixed",
+      "finding": "The new docs sentence enumerated only structural, ManagerMissing and dialect rejections, but walk_route_definition_transacted_blocks also runs walk_managed_steps_outside_blocks, so ManagedOutsideBlock surfaces at the seam too.",
+      "fix": "Sentence now reads 'structural, `ManagerMissing`, dialect and `ManagedOutsideBlock` — surface there.' True against transacted_walk.rs:186-199."
+    },
+    {
+      "severity": "Minor",
+      "status": "fixed",
+      "finding": "A short reflow orphan line ('//! sql producer reads') was left behind.",
+      "fix": "Joined into one module-doc line; rustdoc rendering unchanged."
+    },
+    {
+      "severity": "Minor",
+      "status": "recorded-in-park",
+      "finding": "The opening-sentence tightening and the item-doc tightening go beyond Task 1.1's literal 'only lines beginning //! change' check (the item doc is ///), though the diff remains doc-comment only.",
+      "resolution": "Both are reviewed Step-2 sibling-sweep fixes within Finding A's scope ('sweep the module doc for any sibling claim'); recorded in the park. Task 1.1 acceptance 'the diff is doc-comment only' still holds."
+    },
+    {
+      "severity": "Minor",
+      "status": "recorded-in-park",
+      "finding": "The docs sentence now departs from the blessed design.md wording by adding ManagedOutsideBlock.",
+      "resolution": "Mission requirement 1 binds to today's code, and the seam really does reject ManagedOutsideBlock. Plan artifacts were not edited post-bless; the deviation is recorded in the park and here."
+    },
+    {
+      "severity": "Minor",
+      "status": "recorded-in-park",
+      "finding": "Bookkeeping: impl_hash changes after committing the working-tree review fixes.",
+      "resolution": "Recomputed after commit a01d35321; this file carries the final hash."
+    }
+  ],
+  "substitution": {
+    "ordered_reviewer_families": "r_glm (GLM weekly quota exhausted until 2026-11-30T22:29Z) and r_gpt (usage-limited)",
+    "used": "experts/e_opus",
+    "note": "The mission order explicitly allows e_opus to review only because no other family is reachable. e_opus also blessed the plan, so separation of duties is not claimed and this is not an independent review. Recorded per the mission order."
+  },
+  "no_behaviour_change": "The only .rs change is doc-comment lines (//! and ///) in join_scope_baked.rs; no code line, test, or public surface changed. docs/src/sql-transactions.md and CONTEXT-MAP.md are Markdown."
+}

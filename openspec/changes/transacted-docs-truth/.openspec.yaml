@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-11-28
+# skip_specs: documentation truth-fix only (bd rc-8hp2y + rc-7qbhe). The change
+# corrects a module doc comment and two Markdown passages to match the shipped
+# code and the canonical spec. No requirement, scenario, capability, public API
+# or runtime behaviour changes. See proposal.md "What Changes" and design.md.
+skip_specs: true

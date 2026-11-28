@@ -3,10 +3,10 @@
 //! A `transacted { datasource }` block bakes ONE compile-time
 //! [`JoinScope`] into its running segment (task 1.2). This module gives the
 //! block's joined sql steps the matching half: a tiny producer decorator,
-//! [`JoinScopeBaked`], that installs the block's scope around every call
-//! through [`JoinScope::set`] — the join module's scope-enter helper —
-//! before awaiting the inner producer. At runtime the sql producer reads
-//! both cells (its baked [`JoinScope`] here, the block's
+//! [`JoinScopeBaked`], that installs the block's scope on the response
+//! future of every call through [`JoinScope::set`] — the join module's
+//! scope-enter helper — before awaiting the inner producer. At runtime the
+//! sql producer reads both cells (its baked [`JoinScope`] here, the block's
 //! `camel_api::transaction::join::BlockSession` from the segment) and only
 //! joins on equality; this wrapper carries the load-time half of that
 //! handshake onto the task that actually polls the producer.
@@ -21,8 +21,10 @@
 //!   innermost node of the compiled process carries the scope;
 //! - `LayeredTo` — the producer is wrapped before the `LayerFactory`
 //!   composes its layer, so the decorator travels with the producer. A
-//!   `tower::buffer::Buffer` worker task calls the wrapper on its own task
-//!   and the task-local install happens there — the scope still lands;
+//!   `tower::buffer::Buffer` worker runs the wrapper's synchronous `call`
+//!   on its own task but returns the inner response future to the caller,
+//!   which polls it; [`JoinScope::set`] installs the scope while that
+//!   future is polled, so the scope lands on the caller task;
 //! - `Enrich` — the producer resolved for the enrichment strategy is
 //!   wrapped before `EnrichService` composes it.
 //!
@@ -65,8 +67,8 @@ use tower::Service;
 
 use super::step_compilers::CompilationContext;
 
-/// Producer decorator that installs a baked [`JoinScope`] around the inner
-/// call (sqltrans-exec 1.3).
+/// Producer decorator that installs a baked [`JoinScope`] on the response
+/// future of the inner call (sqltrans-exec 1.3).
 ///
 /// `Clone` is structural: a cloned wrapper carries the same baked scope, so
 /// clones of the compiled step (and handoffs to worker tasks) keep the

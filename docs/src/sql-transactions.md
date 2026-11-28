@@ -23,7 +23,11 @@ execution are live. Bundle boot registers one `SqlTransactionManager` per
 catalog datasource, so a `transacted` block on a catalog datasource passes the
 single load walk, lowers to a running segment at route compile and executes.
 Joined SQL steps borrow the block's lent session instead of checking out a
-pooled connection of their own.
+pooled connection of their own. A pre-lowered `RouteDefinition` registered
+through `CamelContext::add_route_definition` takes the same walk at the
+internal registration seam, before route-add, so its typed rejections —
+structural, `ManagerMissing`, dialect and `ManagedOutsideBlock` — surface
+there.
 
 Commit classes follow the 604d ruling. A definitive database rejection of
 `COMMIT` surfaces as the typed `CommitFailed` error carrying the driver
