@@ -12,12 +12,12 @@
 # line.
 #
 # The integer below is the only data line of this file. It is the number of
-# marked suppressions under crates/ and bridges/. The lint fails when the
-# count is ABOVE it: do not raise this value to admit a new suppression
-# without an approved bd issue that records why the deprecated call cannot
-# be removed. The lint also fails when the count is BELOW it (stale
-# ratchet): a removed suppression must not leave slack for a silent new
-# one. A second data line is an error.
+# marked suppressions under crates/, bridges/, scripts/, examples/,
+# benchmarks/, and fuzz/. The lint fails when the count is ABOVE it: do not
+# raise this value to admit a new suppression without an approved bd issue
+# that records why the deprecated call cannot be removed. The lint also
+# fails when the count is BELOW it (stale ratchet): a removed suppression
+# must not leave slack for a silent new one. A second data line is an error.
 #
 # To lower it: delete a suppression and its marker, edit the number down
 # to the new count, drop the entry below, then run

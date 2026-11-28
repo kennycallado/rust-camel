@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "change": "lint-deprecated-walk",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_de01f9e38ffeGKfGC1fa6Hfaf5",
+  "impl_hash": "sha256:1b30b932c (HEAD at review; 7 files, +623/-26 over merge-base with main)",
+  "blessers": "spec: experts/e_opus (96635e43); plan: experts/e_glm (a7f8015b) — reviewer family (r_glm) distinct from blesser family per mission 629",
+  "findings": [
+    {
+      "severity": "minor-absurd",
+      "file": "scripts/xtask/src/lint_no_deprecated.rs",
+      "note": "file grew 1297 -> 1466 lines; pre-existing >1k structure, ADR-0091 grandfathered, plan-prescribed placement; split mod tests if it grows again"
+    }
+  ],
+  "verification": "reviewer independently re-ran: module tests 49/49, real-tree lint-no-deprecated exit 0 (no violations), openspec validate, scenario verbatim diffs, archive-safety check (43-scenario canonical spec coherent)",
+  "gates": "sweep exit 0 (81 PASS, 4 CI-owned skips); build --workspace 0; test --workspace --lib 13998/0; hexagonal 33/0; cargo test -p xtask 0; lint-test-sleep 471=471",
+  "date": "2026-11-28"
+}

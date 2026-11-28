@@ -409,18 +409,29 @@ pub fn lint_no_deprecated_src(src: &str, file_path: &str) -> Result<Vec<Violatio
     scan_src(src, file_path).map(|(violations, _marked)| violations)
 }
 
-/// Walk `crates/` (always) and `bridges/` (when present) for `.rs` files and
-/// aggregate violations. Excluded directories: `target/`, `.worktrees/`,
-/// `node_modules/`, `archive/`.
+/// Member roots scanned by [`lint_no_deprecated`], relative to the workspace
+/// root.
+const MEMBER_ROOTS: &[&str] = &[
+    "crates",
+    "bridges",
+    "scripts",
+    "examples",
+    "benchmarks",
+    "fuzz",
+];
+
+/// Walk `crates/`, `bridges/`, `scripts/`, `examples/`, `benchmarks/`, and
+/// `fuzz/` for `.rs` files and aggregate violations. A root directory that does
+/// not exist is skipped and is not an error. Excluded directories: `target/`,
+/// `.worktrees/`, `node_modules/`, `archive/`.
 pub fn lint_no_deprecated(workspace_root: &Path) -> Result<Vec<Violation>, String> {
     let mut violations = Vec::new();
     let mut marked = 0usize;
-    let crates_dir = workspace_root.join("crates");
-    let bridges_dir = workspace_root.join("bridges");
-    let mut roots = vec![crates_dir];
-    if bridges_dir.is_dir() {
-        roots.push(bridges_dir);
-    }
+    let roots: Vec<_> = MEMBER_ROOTS
+        .iter()
+        .map(|name| workspace_root.join(name))
+        .filter(|root| root.is_dir())
+        .collect();
     for root in roots {
         for entry in WalkDir::new(&root)
             .follow_links(false)
@@ -701,17 +712,6 @@ fn current() {
         assert_eq!(v.len(), 1, "exactly one violation: {v:?}");
         assert_eq!(v[0].line, 3, "attribute is on line 3: {v:?}");
         assert_eq!(v[0].file, "synthetic.rs", "file must be reported: {v:?}");
-    }
-
-    #[test]
-    fn walk_error_is_error_not_ok() {
-        let root = tempfile::tempdir().expect("temporary dir");
-        let err = lint_no_deprecated(root.path())
-            .expect_err("missing crates dir must fail the walk, not scan clean");
-        assert!(
-            err.contains("cannot walk"),
-            "error must name the walk failure: {err}"
-        );
     }
 
     #[test]
@@ -1293,5 +1293,174 @@ fn current() {
             lint_no_deprecated(root.path()).expect("per-site violations come before the ratchet");
         assert_eq!(v.len(), 1, "the fifth suppression is reported: {v:?}");
         assert_eq!(v[0].line, 13, "the fifth suppression is on line 13: {v:?}");
+    }
+
+    /// The walk covers every integration root: `crates/`, `bridges/`,
+    /// `scripts/`, `examples/`, `benchmarks/`, and `fuzz/`. Reproduce-first:
+    /// an unmarked suppression under `examples/` must be reported.
+    #[test]
+    fn walk_covers_scripts_examples_benchmarks_and_fuzz() {
+        let root = tempfile::tempdir().expect("temporary dir");
+        seed_source(root.path(), "crates/x/src/lib.rs", "pub fn seed() {}\n");
+        seed_source(
+            root.path(),
+            "examples/a.rs",
+            "#[allow(deprecated)]\npub fn a() {}\n",
+        );
+        seed_ratchet(root.path(), 0);
+        let v = lint_no_deprecated(root.path()).expect("examples/ must be walked");
+        assert_eq!(
+            v.len(),
+            1,
+            "an unmarked suppression under examples/ is reported: {v:?}"
+        );
+        assert!(
+            v[0].file.contains("examples/"),
+            "the violation names examples/: {v:?}"
+        );
+
+        seed_source(
+            root.path(),
+            "examples/a.rs",
+            "// allow-deprecated: seeded site 0\n#[allow(deprecated)]\npub fn a() {}\n",
+        );
+        seed_source(root.path(), "crates/x/src/m.rs", &marked_suppressions(1));
+        seed_source(root.path(), "bridges/g/src/f.rs", &marked_suppressions(1));
+        seed_source(root.path(), "scripts/b.rs", &marked_suppressions(1));
+        seed_source(root.path(), "benchmarks/d.rs", &marked_suppressions(1));
+        seed_source(root.path(), "fuzz/e.rs", &marked_suppressions(1));
+        seed_ratchet(root.path(), 6);
+        let v = lint_no_deprecated(root.path())
+            .expect("six marked suppressions at ratchet 6 must pass");
+        assert!(
+            v.is_empty(),
+            "one marked suppression in each of the six roots: {v:?}"
+        );
+    }
+
+    /// An unmarked suppression under `scripts/` is flagged with the marker
+    /// remedy, even when `crates/` is absent.
+    #[test]
+    fn suppressed_deprecation_outside_crates_is_flagged() {
+        let root = tempfile::tempdir().expect("temporary dir");
+        seed_ratchet(root.path(), 0);
+        seed_source(
+            root.path(),
+            "scripts/tool.rs",
+            "#[allow(deprecated)]\npub fn t() {}\n",
+        );
+        let v = lint_no_deprecated(root.path()).expect("scripts/ must be walked");
+        assert_eq!(
+            v.len(),
+            1,
+            "the unmarked suppression under scripts/ is reported: {v:?}"
+        );
+        assert!(
+            v[0].file.contains("scripts/"),
+            "the violation names scripts/: {v:?}"
+        );
+        assert_eq!(v[0].line, 1, "the attribute is on line 1: {v:?}");
+        assert!(
+            v[0].snippet.contains("// allow-deprecated: <reason>"),
+            "the snippet shows the marker format: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// A `deprecated` declaration under `scripts/` is flagged without the
+    /// marker remedy, even when `crates/` is absent.
+    #[test]
+    fn declared_deprecation_outside_crates_is_flagged() {
+        let root = tempfile::tempdir().expect("temporary dir");
+        seed_ratchet(root.path(), 0);
+        seed_source(
+            root.path(),
+            "scripts/old.rs",
+            "#[deprecated]\npub fn o() {}\n",
+        );
+        let v = lint_no_deprecated(root.path()).expect("scripts/ must be walked");
+        assert_eq!(
+            v.len(),
+            1,
+            "the declaration under scripts/ is reported: {v:?}"
+        );
+        assert!(
+            v[0].file.contains("scripts/"),
+            "the violation names scripts/: {v:?}"
+        );
+        assert!(
+            !v[0].snippet.contains("needs //"),
+            "a declaration carries no remedy: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// This file's own fixtures must not trip the lint: attribute shapes in
+    /// string literals and `deprecated` prose in doc comments are not
+    /// attributes.
+    #[test]
+    fn lint_own_test_fixtures_do_not_self_flag() {
+        let src = include_str!("lint_no_deprecated.rs");
+        let v = lint_no_deprecated_src(src, "scripts/xtask/src/lint_no_deprecated.rs")
+            .expect("this file must parse");
+        assert!(v.is_empty(), "this file must not flag itself: {v:?}");
+    }
+
+    /// The ratchet counts marked suppressions across every integration root,
+    /// and the exact-count comparison names the across-roots total on both
+    /// the above-value and the stale side.
+    #[test]
+    fn ratchet_counts_suppressions_across_all_roots() {
+        let root = tempfile::tempdir().expect("temporary dir");
+        seed_source(root.path(), "crates/x/src/a.rs", &marked_suppressions(1));
+        seed_source(root.path(), "fuzz/e.rs", &marked_suppressions(1));
+        seed_ratchet(root.path(), 2);
+        let v = lint_no_deprecated(root.path())
+            .expect("two marked suppressions across two roots at ratchet 2 must pass");
+        assert!(v.is_empty(), "the count spans crates/ and fuzz/: {v:?}");
+
+        seed_ratchet(root.path(), 1);
+        let err = lint_no_deprecated(root.path())
+            .expect_err("two marked suppressions over ratchet 1 must fail");
+        assert!(
+            err.contains(RATCHET_FILE),
+            "error must name the ratchet file: {err}"
+        );
+        assert!(
+            err.contains("suppressions: 2; ratchet value: 1"),
+            "the count spans both roots: {err}"
+        );
+        assert!(
+            !err.contains("Stale ratchet"),
+            "above the value is not stale: {err}"
+        );
+
+        seed_ratchet(root.path(), 3);
+        let err = lint_no_deprecated(root.path())
+            .expect_err("two marked suppressions under ratchet 3 must fail as stale");
+        assert!(
+            err.contains(RATCHET_FILE),
+            "error must name the ratchet file: {err}"
+        );
+        assert!(
+            err.contains("suppressions: 2; ratchet value: 3"),
+            "the count spans both roots: {err}"
+        );
+        assert!(
+            err.contains("Stale ratchet"),
+            "under the value is stale: {err}"
+        );
+    }
+
+    /// A missing root directory is not an error: the walk skips roots that do
+    /// not exist instead of failing the whole lint.
+    #[test]
+    fn missing_root_directory_is_not_an_error() {
+        let root = tempfile::tempdir().expect("temporary dir");
+        seed_ratchet(root.path(), 0);
+        seed_source(root.path(), "crates/x/src/a.rs", "pub fn a() {}\n");
+        let v = lint_no_deprecated(root.path())
+            .expect("absent bridges/ and fuzz/ must not fail the walk");
+        assert!(v.is_empty(), "absent roots add no violation: {v:?}");
     }
 }
