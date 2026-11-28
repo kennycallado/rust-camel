@@ -671,11 +671,12 @@ compiles to the segment's outcome pipeline; a JOIN_SCOPE id is baked at load
 (one per compiled block, baked per LEXICALLY ENCLOSED joined sql step — a
 `direct:` callee is compiled outside the block context and is never baked,
 so its sql steps take the pool path, while sequential-split fragments are
-baked and join; a joined step behind a layer that hops to a worker task
-(e.g. `tower::buffer::Buffer` behind a `LayeredTo`) fails closed with
-`JoinSessionMissing` because the block session is task-local and never
-auto-commits — a fail-closed narrowing of the canonical join requirement
-for worker-task hops, pending bd `rc-jrs8u`); and the `camel-component-sql` producer branches on the
+baked and join; a joined step behind a `tower::buffer::Buffer` layer inside
+a `LayeredTo` also joins — the buffer's worker only runs the inner call and
+returns the response future to the caller, which polls it inside the block
+session, so the producer observes both the baked scope and the block session
+(`JoinSessionMissing` remains defence in depth for a layer that genuinely
+polls the inner future on another task); and the `camel-component-sql` producer branches on the
 baked JOIN_SCOPE before any pool initialization: a step with no baked scope
 runs the unchanged pool path; a baked step joins the block's lent session —
 session missing → typed `JoinSessionMissing` (never auto-commit); baked scope ≠ the block
@@ -729,6 +730,12 @@ PostgreSQL fixtures SHALL pin the paths: `pg_p1_deferred_fk_violation_at_commit`
 - **GIVEN** a compiled joined sql step (baked scope) executing with a block session whose scope id differs (named unit-tier fixture installing the mismatched task-local, DISTINCT from the missing-session fixture)
 - **WHEN** the step runs
 - **THEN** it fails with typed `JoinScopeMismatch` naming the datasource and both scope ids, no write occurs, and it never falls back to auto-commit
+
+#### Scenario: a buffered layer inside a block joins
+
+- **GIVEN** a joined sql step behind a `tower::buffer::Buffer` layer: at the compiled-route seam a `LayeredTo` step polled inside `BlockSession::enter` on a multi-thread runtime; at the producer seam the producer service called inside a matching block session (fixtures `buffered_layer_inside_a_block_joins_the_session` and `buffered_layer_join_does_not_emit_join_session_missing`)
+- **WHEN** the joined step runs buffered inside the block
+- **THEN** the producer is polled on the caller task, joins the block session, no `JoinSessionMissing` is produced, and no auto-commit occurs
 
 #### Scenario: deferred FK violation surfaces at commit as CommitFailed
 
