@@ -1,0 +1,24 @@
+{
+  "kind": "holistic-review",
+  "change": "deprecated-seed-audit",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:c7c1d43e58984aa70dfb197179f81acf506c60f51694663e0ad985e02c6b3745",
+  "artifact_hash": "sha256:a7c9ddbad3cd8d390ccf8b9a8d1ed3271e37bcfaee8f46d887556b049d2e0897",
+  "findings": "none",
+  "per_task_reviews": [
+    {"task": "1.1", "reviewer": "reviewers/r_glm", "verdict": "APPROVE"},
+    {"task": "1.2", "reviewer": "reviewers/r_glm", "verdict": "APPROVE"},
+    {"task": "1.3", "reviewer": "reviewers/r_glm", "verdict": "APPROVE"}
+  ],
+  "notes": "Holistic reviewer was read-only (concurrent gate sweep); cited verified evidence: probe transcripts 0 warnings (non-cached recompiles), lint OK at 1, xtask 853 passed, camel-processor 990 passed, tst006/tst007 2 passed, clippy legs clean, fmt clean. Confirmed all mission-order requirements: three sites deleted, dead rustfmt::skip removed same change, ratchet == marked count == 1, surviving marker names the rmcp subscribe method, no new dependency, mission-630 files untouched, delta scenarios verbatim.",
+  "gates": {
+    "sweep_exit": 0,
+    "build_workspace": 0,
+    "test_workspace_lib": 0,
+    "hexagonal_boundaries": "33 passed, exit 0",
+    "lint_no_deprecated": "exit 0, OK (no violations), ratchet 1",
+    "openspec_validate": "valid, no issues"
+  },
+  "date": "2026-11-28"
+}

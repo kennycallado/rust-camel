@@ -1,0 +1,16 @@
+{
+  "kind": "plan",
+  "change": "deprecated-seed-audit",
+  "verdict": "BLESS",
+  "expert": "experts/e_glm",
+  "hash": "sha256:a7c9ddbad3cd8d390ccf8b9a8d1ed3271e37bcfaee8f46d887556b049d2e0897",
+  "dispatches": 2,
+  "cap": "max 2 plan dispatches per mission order 631; round 1 BLESS-WITH-FIXES (4 mandatory + 3 recommended wording fixes, all applied), round 2 BLESS",
+  "notes": "Gate replayed every plan command green in the worktree (fmt, build 0 warnings, lint OK, xtask 853 passed, camel-processor 990 passed, tst006/tst007 2 passed, integration-tests --no-run 0 warnings) and verified spec-bless hash c541e77a reproduces over the dir without tasks.md. Four non-blocking residuals accepted: 1.2 lacks explicit stderr ^warning check (clippy -D warnings backstops), Tests-section commands omit CARGO_TARGET_DIR (steps are normative), camel-test's other local lane rows deferred to merge-gate sweep, no explicit new-dependency check (no manifest in Files).",
+  "spec_bless": {
+    "expert": "experts/e_opus",
+    "verdict": "BLESS",
+    "hash": "sha256:c541e77ae005ca7161a0236d5cdf83806dc22be9c4ac385234094b6aae55df8c"
+  },
+  "date": "2026-11-28"
+}

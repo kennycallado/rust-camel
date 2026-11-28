@@ -83,9 +83,6 @@ pub use dynamic_set_header::{DynamicSetHeader, DynamicSetHeaderIfAbsent, Dynamic
 pub use dynamic_set_property::{DynamicSetProperty, DynamicSetPropertyLayer};
 pub use endpoint_pipeline::EndpointPipelineService;
 pub use enrichment_strategy::{EnrichmentStrategy, ThrowOnNoPoll, UseEnrichedBody};
-#[rustfmt::skip]
-// allow-deprecated: pub use of error_handler items; seeded suppression, audit in rc-rgajy
-#[allow(deprecated)]
 pub use error_handler::{
     DefaultRouteErrorHandler, ErrorHandlerLayer, ErrorHandlerService, RouteErrorHandler,
     invoke_processor,

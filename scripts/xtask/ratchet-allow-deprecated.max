@@ -23,15 +23,10 @@
 # to the new count, drop the entry below, then run
 # `cargo xtask lint-no-deprecated` to confirm.
 #
-# Marked inventory at seed (2026-11-27). Documentation only: the lint
-# counts markers and does not read this list, so a moved site passes.
-# - crates/camel-processor/src/lib.rs: pub use of error_handler items
-#   (seeded suppression, audit in bd rc-rgajy)
-# - crates/camel-test/src/harness.rs: tst006_error_handler_invoked_on_failure
-#   (seeded suppression, audit in bd rc-rgajy)
-# - crates/camel-test/src/harness.rs: tst007_dead_letter_channel_receives_failed_exchange
-#   (seeded suppression, audit in bd rc-rgajy)
+# Marked inventory after the rc-rgajy audit (2026-11-28). Documentation
+# only: the lint counts markers and does not read this list, so a moved
+# site passes.
 # - crates/components/camel-component-mcp/tests/server_resource_dispatch_test.rs:
 #   resources_subscribe_declines calls the deprecated rmcp subscribe method
 #   on purpose to prove the decline
-4
+1
