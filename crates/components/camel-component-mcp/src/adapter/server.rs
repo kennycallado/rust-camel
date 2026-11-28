@@ -92,14 +92,6 @@ const LIST_RESULT_TTL_MS: u64 = 0;
 /// JSON-RPC code rmcp's inline guard answers unsupported versions with.
 const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
 
-/// Bound on one dispatch (`tools/call` or `resources/read`): sending the
-/// invocation to the route and awaiting its one-shot reply. Matches the
-/// repo's consumer-side await bound (`camel-mqtt`'s 10-second join timeout —
-/// the request-reply bridges there use the same order of magnitude); a route
-/// slower than this answers into a dropped reply channel, and the caller gets
-/// a clean error instead of hanging.
-const TOOL_DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Cap on a reply body inspected by the rejection warn layer (matches the
 /// test recorder's cap; JSON-RPC replies are small). A JSON reply at or above
 /// this size is never a `-32022` rejection, so the warn layer passes it
@@ -132,6 +124,11 @@ pub struct McpServerAdapter {
     /// `skills/list` and `skills/get`; its presence also drives the extension
     /// advertisement in [`capabilities`].
     pub(crate) skills: Option<Arc<McpSkillCatalog>>,
+    /// Per-bind bound applied by [`dispatch_bound`], from
+    /// `McpServerConfig::dispatch_timeout_secs`: one `tools/call` or
+    /// `resources/read` may wait this long for the route's one-shot reply
+    /// before the caller gets a timeout error.
+    dispatch_timeout: Duration,
     identity_name: String,
 }
 
@@ -255,6 +252,7 @@ impl rmcp::ServerHandler for McpServerAdapter {
             reply_rx,
             tool_unavailable(&name),
             &label,
+            self.dispatch_timeout,
         )
         .await?;
         // The bridge's structured flag (true only on a genuine route
@@ -378,6 +376,7 @@ impl rmcp::ServerHandler for McpServerAdapter {
             reply_rx,
             resource_unavailable(&uri),
             &label,
+            self.dispatch_timeout,
         )
         .await?;
         Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
@@ -789,21 +788,23 @@ fn denial_content(err: &CamelError) -> ContentBlock {
     ContentBlock::text(serde_json::json!({ "error": err.to_string() }).to_string())
 }
 
-/// One dispatch under the shared bound ([`TOOL_DISPATCH_TIMEOUT`]): send
+/// One dispatch under the bind's configured dispatch timeout: send
 /// `msg` to the route, await its one-shot reply, and map the three failure
 /// modes to clean errors — a closed route channel (all receivers dropped) is
 /// `unavailable`, a dropped reply names the route in `label`, and a route
-/// slower than the bound answers into a dropped reply channel so the caller
-/// gets a timeout error instead of hanging. A dead route is never awaited
-/// unbounded, never panics. Callers keep only their success projection.
+/// slower than the bound gets a timeout error; the consumer bridge then
+/// cancels the route exchange (rc-29t24 drop contract). A dead route is never
+/// awaited unbounded, never panics. Callers keep only their success
+/// projection.
 async fn dispatch_bound<T, R>(
     sender: &mpsc::Sender<T>,
     msg: T,
     reply_rx: oneshot::Receiver<R>,
     unavailable: ErrorData,
     label: &str,
+    timeout: Duration,
 ) -> Result<R, ErrorData> {
-    let outcome = tokio::time::timeout(TOOL_DISPATCH_TIMEOUT, async {
+    let outcome = tokio::time::timeout(timeout, async {
         if sender.send(msg).await.is_err() {
             return Err(unavailable);
         }
@@ -983,7 +984,11 @@ fn capabilities(skills: bool) -> ServerCapabilities {
 /// get `-32022` (`UnsupportedProtocolVersionError` naming the baseline), and
 /// the baseline gets the server info; there are no sessions,
 /// `Mcp-Session-Id`, or fallback-to-server-default path), plain-JSON replies,
-/// plus the rejection warn layer.
+/// plus the rejection warn layer. The registries, security book, skills
+/// catalog, bind identity, resolved local address, operator `allowed_hosts`,
+/// and the bind's dispatch timeout are the inputs the adapter and transport
+/// are built from.
+#[allow(clippy::too_many_arguments)] // flat parameter list mirrors the listener's config surface
 pub(crate) fn mcp_router(
     tools: Arc<McpToolRegistry>,
     resources: Arc<McpResourceRegistry>,
@@ -992,12 +997,14 @@ pub(crate) fn mcp_router(
     bind: &str,
     local_addr: SocketAddr,
     allowed_hosts: Option<Vec<String>>,
+    dispatch_timeout: Duration,
 ) -> axum::Router {
     let adapter = McpServerAdapter {
         tools,
         resources,
         security,
         skills,
+        dispatch_timeout,
         // The servers-map name is not visible at the shared-listener layer
         // (one bind may host many named servers), so the identity comes from
         // the config field that identifies the listener: its resolved bind
@@ -1345,6 +1352,7 @@ mod tests {
             resources: Arc::new(McpResourceRegistry::new(8)),
             security,
             skills: None,
+            dispatch_timeout: Duration::from_secs(crate::config::DEFAULT_DISPATCH_TIMEOUT_SECS),
             identity_name: "catalog-test".to_owned(),
         }
     }

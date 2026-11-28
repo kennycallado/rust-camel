@@ -104,7 +104,8 @@ async fn first_consumer_spawns_listener() {
 #[tokio::test]
 async fn second_consumer_reuses_listener() {
     let bind = "127.0.0.2:0";
-    let cfg = cfg(bind, None);
+    let mut cfg = cfg(bind, None);
+    cfg.dispatch_timeout_secs = 5;
 
     let first = McpServerRegistry::global()
         .get_or_spawn(bind, &cfg)
@@ -345,6 +346,31 @@ async fn conflicting_allowed_hosts_rejected() {
     assert!(
         matches!(err, McpError::Endpoint(ref message) if message.contains("allowed_hosts")),
         "expected Endpoint error naming allowed_hosts, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn conflicting_dispatch_timeout_on_a_shared_bind_is_rejected() {
+    let bind = "127.0.0.30:0";
+    let mut five = cfg(bind, None);
+    five.dispatch_timeout_secs = 5;
+
+    McpServerRegistry::global()
+        .get_or_spawn(bind, &five)
+        .await
+        .unwrap();
+
+    let mut ten = five.clone();
+    ten.dispatch_timeout_secs = 10;
+
+    let err = McpServerRegistry::global()
+        .get_or_spawn(bind, &ten)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, McpError::Endpoint(ref message) if message.contains("conflicting bind '") && message.contains("dispatch_timeout_secs differs from the existing shared listener")),
+        "expected Endpoint error naming dispatch_timeout_secs, got {err}"
     );
 }
 

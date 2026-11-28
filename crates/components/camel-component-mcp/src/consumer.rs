@@ -64,8 +64,8 @@ const MAX_STREAM_BODY_BYTES: usize = 10 << 20;
 /// The DSL `mcp:` block owns `bind`/`tls`/`max_tools`/`max_resources` when
 /// it declares them — they ARE the runtime values for listener
 /// construction/lookup. TOML `mcp.servers.<name>` remains the source for
-/// keys with no DSL counterpart (`allowed_hosts`, `security_policy`) and
-/// those still apply untouched.
+/// keys with no DSL counterpart (`allowed_hosts`, `security_policy`,
+/// `dispatch_timeout_secs`) and those still apply untouched.
 ///
 /// Conflict rule: a key DECLARED by both sides with different values fails
 /// start with [`McpError::ConfigConflict`] naming both sources and both
@@ -532,7 +532,7 @@ fn spawn_tool_bridge(
             tokio::select! {
                 _ = ctx.cancelled() => break,
                 invocation = rx.recv() => {
-                    let Some(invocation) = invocation else { break };
+                    let Some(mut invocation) = invocation else { break };
                     let ctx = ctx.clone();
                     tokio::spawn(async move {
                         // Do not inject into a shutting-down pipeline
@@ -560,7 +560,20 @@ fn spawn_tool_bridge(
                             if let Some(principal) = &invocation.principal {
                                 install_carrier(&mut exchange, principal);
                             }
-                            ctx.send_and_wait(exchange).await
+                            // The adapter stops waiting at the dispatch bound;
+                            // once its receiver is gone, drop the
+                            // `send_and_wait` future (the rc-29t24 contract
+                            // cancels the route exchange) and answer nothing.
+                            tokio::select! {
+                                result = ctx.send_and_wait(exchange) => result,
+                                _ = invocation.reply.closed() => {
+                                    tracing::warn!(
+                                        tool = %invocation.name,
+                                        "tool dispatch abandoned by the adapter"
+                                    );
+                                    return;
+                                }
+                            }
                         };
                         // The structured `is_error` flag is set ONLY on a
                         // genuine failure: a failed exchange, a propagated
@@ -621,7 +634,7 @@ fn spawn_resource_bridge(
             tokio::select! {
                 _ = ctx.cancelled() => break,
                 read = rx.recv() => {
-                    let Some(read) = read else { break };
+                    let Some(mut read) = read else { break };
                     let ctx = ctx.clone();
                     tokio::spawn(async move {
                         let result = if ctx.is_cancelled() {
@@ -644,7 +657,19 @@ fn spawn_resource_bridge(
                             if let Some(principal) = &read.principal {
                                 install_carrier(&mut exchange, principal);
                             }
-                            ctx.send_and_wait(exchange).await
+                            // Same abandonment shape as the tool bridge: the
+                            // dropped `send_and_wait` future cancels the route
+                            // exchange (rc-29t24 contract).
+                            tokio::select! {
+                                result = ctx.send_and_wait(exchange) => result,
+                                _ = read.reply.closed() => {
+                                    tracing::warn!(
+                                        uri = %camel_api::redact::redact_url_fail_closed(&read.uri),
+                                        "resource read abandoned by the adapter"
+                                    );
+                                    return;
+                                }
+                            }
                         };
                         let resource = match result {
                             Ok(mut out) => match out.error.take() {

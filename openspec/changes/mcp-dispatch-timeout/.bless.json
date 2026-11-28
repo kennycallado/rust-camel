@@ -1,0 +1,22 @@
+{
+  "kind": "plan",
+  "change": "mcp-dispatch-timeout",
+  "verdict": "APPROVED-WITH-FIXES",
+  "expert": "experts/e_glm",
+  "hash": "1764496a33f4cce77f04a62fcb40b8fc6e79cf3fe25c515b1bd9e868452d4bf9",
+  "date": "2026-11-27",
+  "session": "ses_de0ece607ffexk5672OogRU23r",
+  "notes": "Plan dispatch 1 of max 2; no re-dispatch needed. Expert verdict shipped a verified patch (git apply --check + openspec validate --strict green) with the post-fix hash declared as the blessed hash; conductor applied it and reproduced the hash exactly. 6 IMPORTANT + 12 MINOR findings folded into the plan (clippy too_many_arguments allow, client-disconnect trigger corrected to adapter-drop semantics, ADR-0043 shutdown carve-out restored, hand-owned false-pass trap closed, resource-bridge test added, user guide docs/src/components/mcp.md added, TOML-only wording fixed, TLS/plain labels swapped, defect-stated-as-behavior reworded, per-route timeout_ms alternative recorded as rejected, camel-test lane + lint-test-sleep/lint-unbounded-wait in acceptance, closed(&mut self) binding detail, second_consumer_reuses_listener extension, positive-path bound 5 s, merge_declared_server doc comment). Blessing substitutions per mission order: spec bless e_opus (e_gpt provider-dead), plan bless e_glm; reviewer r_glm; holistic reviewer r_glm (only reachable reviewer family; gpt provider dead).",
+  "pre_bless_review": {
+    "reviewer": "reviewers/r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "session": "ses_de0f1333dffe5CyYcJEwbrTjI4",
+    "findings_applied": 6
+  },
+  "spec_bless": {
+    "expert": "experts/e_opus",
+    "verdict": "APPROVED-WITH-FIXES",
+    "hash": "66162b010cc3d7525465c2abdf385bf78b1ec4b643f98ce38f72415dd1a56e38",
+    "session": "ses_de0f4b6b5ffemt7zk6b2aPxORE"
+  }
+}

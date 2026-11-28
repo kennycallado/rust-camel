@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "change": "mcp-dispatch-timeout",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_de0a93b02ffe55N5ppMJUdeTb8",
+  "date": "2026-11-28",
+  "head_at_review": "94c6f7d8f",
+  "resolution_commit": "d4e35215c",
+  "notes": "7/7 spec scenarios mapped to implementation+tests; cross-task interactions verified clean (no false-abandonment race; ADR-0043 shutdown carve-out honored; TOOL_DISPATCH_TIMEOUT fully removed). FINDINGS: 1 MINOR (legitimate, RESOLVED in d4e35215c: abandonment WARN claimed 'dispatch timeout expired' but the reply.closed() arm also fires on teardown drops; reworded cause-neutral per reviewer prescription, conductor verified the 2-line diff, fmt/clippy/lint-log-redaction re-run green) and 1 ABSURD-MINOR (accepted deviation: blessed spec spec.md:16 keeps the original camel-mqtt phrasing while docs carry the corrected wording; if archive syncs the delta, the stale sentence propagates verbatim from the blessed artifact — flagged for archive-time attention). Reviewer was read-only by design (gate sweep held the target lock); cargo evidence gathered separately by the orchestrator.",
+  "substitutions": "Holistic reviewer r_glm — same family as the plan blesser (e_glm) but a different agent/session; the only reachable reviewer family (gpt provider dead per mission order). Mission order mandates r_glm for reviews.",
+  "per_task_reviews": [
+    { "task": "1.1", "verdict": "APPROVE", "commit": "af95f3ba9" },
+    { "task": "1.2", "verdict": "APPROVE", "commit": "53efa677b" },
+    { "task": "1.3", "verdict": "APPROVE", "commit": "f73b51b86" },
+    { "task": "1.4", "verdict": "APPROVE-WITH-FINDINGS(bookkeeping only)", "commit": "d6387dc0c" },
+    { "task": "1.5", "verdict": "APPROVE-WITH-FINDINGS(resolved 5e18c9319)", "commit": "a0d0a925d" }
+  ]
+}

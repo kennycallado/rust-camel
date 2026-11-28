@@ -47,7 +47,8 @@ steps.
 Global TOML key: `mcp` (`McpBundle`).
 
 - `mcp.servers.<name>` (`McpServerConfig`): `bind`, `tls`, `security_policy`,
-  `max_tools`, `max_resources`, `allowed_hosts`, `skills_root`.
+  `max_tools`, `max_resources`, `allowed_hosts`, `skills_root`,
+  `dispatch_timeout_secs`.
 - `mcp.remotes.<name>` (`McpRemoteConfig`): `url`, `transport`,
   `request_timeout_secs`, `connect_timeout_secs`, `allow_internal`,
   `allow_cleartext`.
@@ -70,6 +71,20 @@ POST is un-cancellable; route start is bounded regardless — bd rc-s4xod).
 Cleartext `http://` remotes to public targets are rejected (IP literals
 at config load, hostnames at connect) unless
 `allow_cleartext = true` (ADR-0081).
+
+`dispatch_timeout_secs` (whole seconds, minimum 1, default 10) bounds one
+server dispatch: the send of a `tools/call` or `resources/read` to its route
+plus the await of that route's one-shot reply. Ten seconds matches the
+repository's consumer-side await-bound order of magnitude (the `camel-mqtt`
+consumer joins its event-loop task with a 10-second timeout at stop) and stays
+shorter than the `direct:` default dispatch timeout (30 seconds) on purpose: an
+MCP host polls a tool under its own client-side timeout and expects a prompt
+structured answer. On expiry the client gets the existing structured timeout
+error and the route exchange is cancelled at its next step boundary — the
+in-flight step finishes, later steps do not run — so the route never answers
+into a dropped reply channel (bd rc-29t24). Source:
+`McpServerConfig::dispatch_timeout_secs` in
+`crates/components/camel-component-mcp/src/config.rs`.
 
 Server config merges by ownership (ADR-0061 Rule 9): when a route
 originates from a DSL `mcp:` block, the block's `bind`/`tls`/`max_tools`/

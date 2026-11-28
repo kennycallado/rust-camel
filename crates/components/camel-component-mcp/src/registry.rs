@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -478,6 +479,11 @@ impl McpServerRegistry {
                 "conflicting bind '{bind}': skills_root differs from the existing shared listener"
             )));
         }
+        if existing.cfg.dispatch_timeout_secs != cfg.dispatch_timeout_secs {
+            return Err(McpError::Endpoint(format!(
+                "conflicting bind '{bind}': dispatch_timeout_secs differs from the existing shared listener"
+            )));
+        }
         Ok(())
     }
 
@@ -545,6 +551,7 @@ impl McpServerRegistry {
                 &bind,
                 local_addr,
                 cfg.allowed_hosts.clone(),
+                Duration::from_secs(cfg.dispatch_timeout_secs),
             );
             let server = axum_server::from_tcp_rustls(listener, tls_config).map_err(|e| {
                 McpError::Endpoint(format!("failed to construct TLS listener for {bind}: {e}"))
@@ -584,6 +591,7 @@ impl McpServerRegistry {
                 &bind,
                 local_addr,
                 cfg.allowed_hosts.clone(),
+                Duration::from_secs(cfg.dispatch_timeout_secs),
             );
             // Task 2.2: commit before the serve task can accept a request.
             security.commit_protection();

@@ -11,8 +11,20 @@ const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 
+/// Default server-side dispatch deadline: 10 s.
+///
+/// This is the consumer-side await-bound order of magnitude. It is shorter
+/// than the `direct:` 30 s default because MCP hosts poll with their own
+/// client-side timeout and a server that outlives the caller only burns
+/// route capacity.
+pub(crate) const DEFAULT_DISPATCH_TIMEOUT_SECS: u64 = 10;
+
 fn default_request_timeout_secs() -> u64 {
     DEFAULT_REQUEST_TIMEOUT_SECS
+}
+
+fn default_dispatch_timeout_secs() -> u64 {
+    DEFAULT_DISPATCH_TIMEOUT_SECS
 }
 
 fn default_connect_timeout_secs() -> u64 {
@@ -37,6 +49,28 @@ where
         return Err(serde::de::Error::custom(
             "request_timeout_secs must be at least 1 (got 0)",
         ));
+    }
+    Ok(value)
+}
+
+/// Deserialize `dispatch_timeout_secs` as whole seconds of at least 1.
+///
+/// A plain `u64` field cannot name itself in the rejection message, so a
+/// custom deserializer carries the option name for zero and non-numeric
+/// values alike (precedent: `non_empty_path`).
+fn deserialize_dispatch_timeout_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom(
+            "dispatch_timeout_secs must be an integer number of seconds of at least 1",
+        )
+    })?;
+    if value == 0 {
+        return Err(serde::de::Error::custom(format!(
+            "dispatch_timeout_secs must be at least 1 (got {value})"
+        )));
     }
     Ok(value)
 }
@@ -318,6 +352,16 @@ pub struct McpServerConfig {
     /// the extension off. A blank value is rejected at deserialization.
     #[serde(default, deserialize_with = "deserialize_skills_root")]
     pub skills_root: Option<String>,
+
+    /// Server-side dispatch deadline in whole seconds for one request routed
+    /// through the consumer. Bounds how long the server awaits the route
+    /// before failing the call. Defaults to [`DEFAULT_DISPATCH_TIMEOUT_SECS`]
+    /// (10 s); the minimum is 1.
+    #[serde(
+        default = "default_dispatch_timeout_secs",
+        deserialize_with = "deserialize_dispatch_timeout_secs"
+    )]
+    pub dispatch_timeout_secs: u64,
 }
 
 impl McpServerConfig {
@@ -705,6 +749,41 @@ mod tests {
         let result =
             serde_json::from_str::<McpServerConfig>(r#"{"bind": "127.0.0.1:0", "session": true}"#);
         assert!(result.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // dispatch_timeout_secs: server-side dispatch deadline (default 10 s)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dispatch_timeout_defaults_to_ten_seconds() {
+        let cfg: McpServerConfig = serde_json::from_str(r#"{"bind": "127.0.0.1:9100"}"#).unwrap();
+        assert_eq!(cfg.dispatch_timeout_secs, 10);
+    }
+
+    #[test]
+    fn dispatch_timeout_rejects_zero_and_negative() {
+        let err = serde_json::from_str::<McpServerConfig>(
+            r#"{"bind": "127.0.0.1:9100", "dispatch_timeout_secs": 0}"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("dispatch_timeout_secs must be at least 1 (got 0)"),
+            "{msg}"
+        );
+
+        let err = serde_json::from_str::<McpServerConfig>(
+            r#"{"bind": "127.0.0.1:9100", "dispatch_timeout_secs": -1}"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "dispatch_timeout_secs must be an integer number of seconds of at least 1"
+            ),
+            "{msg}"
+        );
     }
 
     // -----------------------------------------------------------------------
