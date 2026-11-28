@@ -1,0 +1,15 @@
+{
+  "verdict": "BLESSED",
+  "kind": "plan",
+  "expert": "@experts/e_glm",
+  "session": "ses_ddf03ff31ffeg7uLcBtICgaRZW",
+  "date": "2026-11-28",
+  "hash": "sha256:9bb6d33a679d8d372d57416dacdabb781e0218575862a4d7f6b0308ef8a7ebcc",
+  "rounds": 3,
+  "history": [
+    {"round": 0, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:4a9ab133390e1e43486410463f99354130c50c112b2566110260d1cef621a703", "session": "ses_ddf1bcfdaffebSjUoEOHZQRvxl"},
+    {"round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:7db145188f4af035d4088680b4701429a6358b7a843731b71543cb8ed701bff9", "session": "ses_ddf10c367ffebJ9rNhRMtTm25U"},
+    {"round": 2, "verdict": "BLESS", "hash": "sha256:9bb6d33a679d8d372d57416dacdabb781e0218575862a4d7f6b0308ef8a7ebcc", "session": "ses_ddf03ff31ffeg7uLcBtICgaRZW"}
+  ],
+  "notes": "Spec dispatch SKIPPED per mission order (skip-specs test-only change, zero deltas; order explicitly permits). Reviewer loop: @reviewers/r_glm APPROVE-WITH-FINDINGS (3 minors, applied). Bless substitution: expert finding 3 (rename helper to rejection_warns_for) OVERRIDDEN by mission-order mandate to keep warn_capture_scoped_to_listener private under that exact name. Two implementer cautions from round 2: decoys emitted before the warns snapshot; comments must not double-quote the fixture version literal (grep acceptance counts it)."
+}

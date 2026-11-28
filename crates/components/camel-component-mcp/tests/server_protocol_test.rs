@@ -163,6 +163,20 @@ fn tools_call_with_meta_version(version: &str) -> serde_json::Value {
     })
 }
 
+/// Warns captured through this test's listener exchange: the (peer,
+/// expected-version) pair identifies this test's single `-32022` rejection.
+fn warn_capture_scoped_to_listener(
+    captures: &common::WarnCapture,
+    peer: &str,
+    expected_version: &str,
+) -> Vec<String> {
+    captures
+        .warn_messages_containing(peer)
+        .into_iter()
+        .filter(|message| message.contains(expected_version))
+        .collect()
+}
+
 #[tokio::test]
 async fn discover_advertises_only_2026_07_28() {
     let addr = spawn_server("127.0.0.2:0").await;
@@ -217,8 +231,8 @@ async fn pre_2026_07_28_meta_rejected_with_32022() {
 
     let response = raw_json_rpc_post(
         addr,
-        &tools_call_with_meta_version("2025-11-25"),
-        &[("MCP-Protocol-Version", "2025-11-25")],
+        &tools_call_with_meta_version("2025-06-18"),
+        &[("MCP-Protocol-Version", "2025-06-18")],
     )
     .await;
     let value: serde_json::Value =
@@ -234,11 +248,23 @@ async fn pre_2026_07_28_meta_rejected_with_32022() {
         "error data must list the supported versions: {value}"
     );
 
-    // Peer-scoped: the peer address is unique to this test, so the exactly-one
-    // warn assertions are immune to sibling tests' -32022 traffic sharing the
-    // process-wide sink.
     let peer = response.peer.to_string();
-    let warns = captures.warn_messages_containing(&peer);
+    // Red-state probes (bd rc-abx6t): the first shares this test's peer with a
+    // different version, so a peer-only filter would count it; the second
+    // shares the fixture version with a peer that can never substring-match
+    // the real 127.0.0.1:<port> needle, so a version-only filter would count
+    // it. Together they prove both needles are load-bearing.
+    tracing::warn!("MCP request rejected: unsupported protocol version 2026-07-28 (peer {peer})");
+    tracing::warn!(
+        "MCP request rejected: unsupported protocol version {} (peer 127.0.0.9:1111)",
+        "2025-06-18"
+    );
+    // The warn sink is process-global and append-only, and a peer string is a
+    // reusable ephemeral source port, so peer alone cannot scope a warn to
+    // this test. The invariant (bd rc-abx6t): no other test in this binary
+    // sends 2025-06-18, so the (peer, expected-version) pair matches exactly
+    // this test's single rejection regardless of port reuse.
+    let warns = warn_capture_scoped_to_listener(&captures, &peer, "2025-06-18");
     assert_eq!(
         warns.len(),
         1,
@@ -250,7 +276,7 @@ async fn pre_2026_07_28_meta_rejected_with_32022() {
         warns[0]
     );
     assert!(
-        warns[0].contains("2025-11-25"),
+        warns[0].contains("2025-06-18"),
         "the warn must name the rejected version, got {:?}",
         warns[0]
     );

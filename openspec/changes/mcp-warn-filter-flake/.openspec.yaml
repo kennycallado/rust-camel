@@ -1,0 +1,5 @@
+schema: expert-gated
+created: 2026-11-28
+# skip_specs: test-only change (one integration test file); no requirement,
+# scenario, or capability surface changes — see proposal.md "Spec impact".
+skip_specs: true
