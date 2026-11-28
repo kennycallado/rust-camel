@@ -182,8 +182,14 @@ step is prevented; an exchange with no remaining step SHALL finish with its
 last step's outcome. The aggregate-split loop SHALL take (remove) the marker
 without observing it, because that loop scopes no route-stop cancellation
 either; its replies SHALL still carry no stale signal. A dispatch-cancelled
-`ConsumerStopping` SHALL NOT be retried or absorbed by the error handler. A
-non-transactional step that is already executing SHALL run to completion —
+`ConsumerStopping` SHALL NOT be retried or absorbed by the error handler. This
+SHALL hold when the stop arrives as a cleanup-context carry
+(`CamelError::WithCleanup`): the decision SHALL read the carry's primary, and
+the original error SHALL be returned with the carry intact — a freshly
+constructed `ConsumerStopping` SHALL NOT replace it, because that would drop
+the cleanup context. A carry whose primary is not a graceful stop SHALL NOT
+take this short-circuit; it SHALL follow the ordinary retry/error-handler path.
+A non-transactional step that is already executing SHALL run to completion —
 cancellation SHALL NOT abort a step mid-`.await`; it SHALL prevent the next
 step. Route stop SHALL keep its existing drain-grace semantics and SHALL remain
 an independent trigger.
@@ -256,4 +262,23 @@ published public struct.
 - **THEN** all steps run, the reply carries the unchanged exchange with no
   dispatch marker, the dispatch signal is disarmed, and no cancellation is
   observed
+
+#### Scenario: carried dispatch-cancelled stop short-circuits the handler
+
+- **GIVEN** a step that observes the dispatch cancellation while in flight and
+  reports `CamelError::WithCleanup` whose primary is `ConsumerStopping`, and an
+  active error handler that would retry a matching failure
+- **WHEN** the step returns `PipelineOutcome::Failed` with that carry
+- **THEN** the pipeline returns the original outcome, the carry's primary,
+  cleanup context and finalization outcome are unchanged, and the error handler
+  records no retry attempt
+
+#### Scenario: a carry over a non-stop error is not short-circuited
+
+- **GIVEN** a step that is in flight when the dispatch is cancelled and returns
+  `CamelError::WithCleanup` whose primary is not a graceful stop, and an active
+  error handler
+- **WHEN** the step returns `PipelineOutcome::Failed` with that carry
+- **THEN** the pipeline does not take the dispatch-cancel short-circuit, and the
+  carry is handed intact to the error handler's retry decision
 
