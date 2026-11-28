@@ -31,6 +31,21 @@ fn default_connect_timeout_secs() -> u64 {
     DEFAULT_CONNECT_TIMEOUT_SECS
 }
 
+/// Default live-task TTL: 5 minutes.
+fn default_tasks_ttl_ms() -> u64 {
+    300_000
+}
+
+/// Default live-task poll interval: 1 second.
+fn default_tasks_poll_interval_ms() -> u64 {
+    1_000
+}
+
+/// Default cap on concurrently live tasks: 64.
+fn default_max_live_tasks() -> usize {
+    64
+}
+
 /// Deserialize `request_timeout_secs` as whole seconds of at least 1.
 ///
 /// A plain `u64` field cannot name itself in the rejection message, so a
@@ -312,6 +327,37 @@ impl<'de> Deserialize<'de> for McpTransport {
     }
 }
 
+/// Tasks-extension block for one named MCP server.
+///
+/// Opt-in: a server without this block advertises no tasks extension and
+/// behaves exactly as before. Present, it turns the listed long-running tools
+/// into task-backed calls and bounds the task store.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpTasksConfig {
+    /// Tools eligible for task-backed dispatch. Required and must be
+    /// non-empty: an empty allowlist would advertise an extension that can
+    /// never serve a call.
+    pub tools: Vec<String>,
+
+    /// Task TTL in milliseconds, used twice: it bounds a running task's
+    /// execution deadline and retains a terminal task for one further TTL,
+    /// so lowering it can cut running work off. Defaults to 300_000
+    /// (5 minutes); zero is rejected.
+    #[serde(default = "default_tasks_ttl_ms")]
+    pub ttl_ms: u64,
+
+    /// Poll interval advertised to clients for task status, in
+    /// milliseconds. Defaults to 1_000 (1 second); zero is rejected.
+    #[serde(default = "default_tasks_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+
+    /// Maximum number of concurrently live tasks per server. Defaults to
+    /// 64; zero is rejected.
+    #[serde(default = "default_max_live_tasks")]
+    pub max_live_tasks: usize,
+}
+
 /// Server-role (Consumer) configuration for one named MCP server.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -362,6 +408,11 @@ pub struct McpServerConfig {
         deserialize_with = "deserialize_dispatch_timeout_secs"
     )]
     pub dispatch_timeout_secs: u64,
+
+    /// Optional tasks-extension block. `None` (default) leaves the extension
+    /// off, so configs without the block deserialize exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<McpTasksConfig>,
 }
 
 impl McpServerConfig {
@@ -395,6 +446,10 @@ pub enum BindPolicyWarning {
 ///    `max_resources` of 0 is rejected; an undeclared cap defaults to
 ///    [`DEFAULT_CAP`], never 0); the offending field is named in the
 ///    `Endpoint` error.
+/// 3. When the optional `tasks` block is present, its allowlist must be
+///    non-empty and `ttl_ms`, `poll_interval_ms` and `max_live_tasks` must
+///    all be at least 1; the offending option is named in the `Endpoint`
+///    error together with the server name.
 ///
 /// The ADR-0060 Rule 8 `security_policy` presence gate was removed in
 /// `unify-transport-auth` Task 2.9 (ADR-0061 Rule 9): public exposure is the
@@ -425,6 +480,29 @@ pub fn validate_server_policy(
         return Err(McpError::Endpoint(format!(
             "max_resources must be at least 1 (got 0) for server '{name}'"
         )));
+    }
+
+    if let Some(tasks) = &cfg.tasks {
+        if tasks.tools.is_empty() {
+            return Err(McpError::Endpoint(format!(
+                "tasks.tools must list at least one tool (got none) for server '{name}'"
+            )));
+        }
+        if tasks.ttl_ms == 0 {
+            return Err(McpError::Endpoint(format!(
+                "tasks.ttl_ms must be at least 1 (got 0) for server '{name}'"
+            )));
+        }
+        if tasks.poll_interval_ms == 0 {
+            return Err(McpError::Endpoint(format!(
+                "tasks.poll_interval_ms must be at least 1 (got 0) for server '{name}'"
+            )));
+        }
+        if tasks.max_live_tasks == 0 {
+            return Err(McpError::Endpoint(format!(
+                "tasks.max_live_tasks must be at least 1 (got 0) for server '{name}'"
+            )));
+        }
     }
 
     if addr.ip().is_loopback() {
@@ -884,5 +962,66 @@ mod tests {
             r#"{"url": "http://127.0.0.1:0", "transport": "streamable-http", "session": true}"#,
         );
         assert!(result.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // tasks extension block: opt-in gate on `McpServerConfig`
+    // -----------------------------------------------------------------------
+
+    /// Deserialize a server config and run the bind-policy validation over it.
+    fn validate_tasks(json: &str) -> Result<(), McpError> {
+        let cfg: McpServerConfig = serde_json::from_str(json).expect("valid server config");
+        validate_server_policy("tasks-server", &cfg).map(|_| ())
+    }
+
+    #[test]
+    fn tasks_block_absent_is_none() {
+        let cfg: McpServerConfig =
+            serde_json::from_str(r#"{"bind": "127.0.0.1:9100"}"#).expect("valid server config");
+        assert!(cfg.tasks.is_none());
+    }
+
+    #[test]
+    fn tasks_block_parses_with_defaults() {
+        let cfg: McpServerConfig =
+            serde_json::from_str(r#"{"bind":"127.0.0.1:9100","tasks":{"tools":["slow-export"]}}"#)
+                .expect("valid tasks block");
+        let tasks = cfg.tasks.expect("tasks block present");
+        assert_eq!(tasks.tools, vec!["slow-export".to_string()]);
+        assert_eq!(tasks.ttl_ms, 300_000);
+        assert_eq!(tasks.poll_interval_ms, 1_000);
+        assert_eq!(tasks.max_live_tasks, 64);
+    }
+
+    #[test]
+    fn empty_tools_allowlist_rejected() {
+        let err = validate_tasks(r#"{"bind":"127.0.0.1:9100","tasks":{"tools":[]}}"#)
+            .expect_err("empty tools allowlist must be rejected");
+        assert!(err.to_string().contains("tools"), "{err}");
+    }
+
+    #[test]
+    fn zero_ttl_rejected() {
+        let err = validate_tasks(r#"{"bind":"127.0.0.1:9100","tasks":{"tools":["x"],"ttl_ms":0}}"#)
+            .expect_err("zero ttl_ms must be rejected");
+        assert!(err.to_string().contains("ttl_ms"), "{err}");
+    }
+
+    #[test]
+    fn zero_poll_interval_rejected() {
+        let err = validate_tasks(
+            r#"{"bind":"127.0.0.1:9100","tasks":{"tools":["x"],"poll_interval_ms":0}}"#,
+        )
+        .expect_err("zero poll_interval_ms must be rejected");
+        assert!(err.to_string().contains("poll_interval_ms"), "{err}");
+    }
+
+    #[test]
+    fn zero_max_live_tasks_rejected() {
+        let err = validate_tasks(
+            r#"{"bind":"127.0.0.1:9100","tasks":{"tools":["x"],"max_live_tasks":0}}"#,
+        )
+        .expect_err("zero max_live_tasks must be rejected");
+        assert!(err.to_string().contains("max_live_tasks"), "{err}");
     }
 }

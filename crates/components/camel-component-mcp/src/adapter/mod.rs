@@ -7,6 +7,7 @@
 pub mod client;
 pub(crate) mod dns_pin;
 pub mod server;
+pub(crate) mod tasks;
 
 pub use client::RmcpClient;
 pub use server::McpServerAdapter;

@@ -48,7 +48,7 @@ Global TOML key: `mcp` (`McpBundle`).
 
 - `mcp.servers.<name>` (`McpServerConfig`): `bind`, `tls`, `security_policy`,
   `max_tools`, `max_resources`, `allowed_hosts`, `skills_root`,
-  `dispatch_timeout_secs`.
+  `dispatch_timeout_secs`, `tasks`.
 - `mcp.remotes.<name>` (`McpRemoteConfig`): `url`, `transport`,
   `request_timeout_secs`, `connect_timeout_secs`, `allow_internal`,
   `allow_cleartext`.
@@ -152,6 +152,19 @@ a stopped protected route does not reopen the catalog. The latch keys on
 registered route plans and governs only this plan-less catalog. It is not the
 ADR-0061 Rule 8 bind-presence gate. Both methods and skill-file reads emit
 `ttlMs: 0` and `cacheScope: "private"`.
+
+## Tasks (server role)
+
+`tasks` is an optional `McpServerConfig` block. Absent, the listener advertises no extension and answers `tasks/*` with `-32601`. Present, it advertises `io.modelcontextprotocol/tasks` with an empty settings object.
+
+- `tools` — non-empty allowlist of long-running tools.
+- `ttl_ms` — task TTL in milliseconds, minimum 1, default 300_000. It bounds the running dispatch and is also the retention window.
+- `poll_interval_ms` — suggested poll interval in milliseconds, minimum 1, default 1_000.
+- `max_live_tasks` — live-task cap, minimum 1, default 64.
+
+A task is created only for a `tools/call` that names an allowlisted tool and whose caller declared the extension in the request's per-request capabilities. Every other call is served synchronously. A non-declaring caller gets `-32021` on `tasks/get`, `tasks/update`, and `tasks/cancel`. Kernel authentication and authorization run before task creation, so a denied call receives the synchronous denial and creates no task.
+
+Tasks are owner-scoped: a foreign or unauthenticated caller gets `-32602` exactly as for an unknown id. `tasks/get` reports `working`, then `completed` (the tool result, including `isError` true) or `cancelled`; `failed` is reserved for protocol faults and carries `-32603` with a generic message. Unknown or expired ids answer `-32602`, and revision `2026-07-28` defines no `tasks/list`. `tasks/update` answers an empty acknowledgement (`resultType: "complete"`), and no input requests exist on this surface. `tasks/cancel` releases the reply receiver: the tool bridge abandons its `send_and_wait`, the per-dispatch token cancels, and the route stops at its next step boundary (ADR-0043). At the TTL an unfinished task fails with `-32603`, stays readable for one further TTL, then is evicted. At the cap the call is served synchronously.
 
 ## Adapter confinement
 

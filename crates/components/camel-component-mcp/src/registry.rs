@@ -15,6 +15,7 @@ use tokio::sync::OnceCell;
 use camel_api::security_policy::{AccessMode, RouteSecurityPlan};
 use camel_auth::ProviderRegistry;
 
+use crate::adapter::tasks::TasksState;
 use crate::config::McpServerConfig;
 use crate::error::McpError;
 use crate::skills::McpSkillCatalog;
@@ -358,7 +359,9 @@ impl McpServerRegistry {
     /// Returns the shared listener handle for `bind`, spawning it on first use.
     ///
     /// A consumer whose config conflicts with an already-spawned bind (TLS
-    /// mode, or tool/resource caps) is rejected with `McpError::Endpoint`.
+    /// mode, tool/resource caps, dispatch timeout, or an opt-in extension
+    /// declaration such as `skills_root` / `tasks`) is rejected with
+    /// `McpError::Endpoint`.
     ///
     /// Caps are materialized to their EFFECTIVE values here (declared value
     /// or the 128 default): this is the single funnel below the consumer's
@@ -428,6 +431,13 @@ impl McpServerRegistry {
             None => None,
         };
 
+        // The tasks state is a pure projection of the validated `tasks` block:
+        // one store per listener, present exactly when the extension is on.
+        let tasks = cfg
+            .tasks
+            .as_ref()
+            .map(|config| Arc::new(TasksState::new(config)));
+
         let handle = slot
             .cell
             .get_or_try_init(|| {
@@ -437,6 +447,7 @@ impl McpServerRegistry {
                     slot.spawn_count.clone(),
                     slot.security.clone(),
                     skills.clone(),
+                    tasks.clone(),
                 )
             })
             .await?;
@@ -479,6 +490,11 @@ impl McpServerRegistry {
                 "conflicting bind '{bind}': skills_root differs from the existing shared listener"
             )));
         }
+        if existing.cfg.tasks != cfg.tasks {
+            return Err(McpError::Endpoint(format!(
+                "conflicting bind '{bind}': tasks differs from the existing shared listener"
+            )));
+        }
         if existing.cfg.dispatch_timeout_secs != cfg.dispatch_timeout_secs {
             return Err(McpError::Endpoint(format!(
                 "conflicting bind '{bind}': dispatch_timeout_secs differs from the existing shared listener"
@@ -503,6 +519,7 @@ impl McpServerRegistry {
         spawn_count: Arc<AtomicUsize>,
         security: Arc<McpBindSecurity>,
         skills: Option<Arc<McpSkillCatalog>>,
+        tasks: Option<Arc<TasksState>>,
     ) -> Result<Arc<McpListenerHandle>, McpError> {
         // The catalog was already loaded (slot-owned single-flight) by
         // `get_or_spawn`; `spawn` only mounts it. That keeps the load — and
@@ -548,6 +565,7 @@ impl McpServerRegistry {
                 resource_registry.clone(),
                 security.clone(),
                 skills.clone(),
+                tasks.clone(),
                 &bind,
                 local_addr,
                 cfg.allowed_hosts.clone(),
@@ -588,6 +606,7 @@ impl McpServerRegistry {
                 resource_registry.clone(),
                 security.clone(),
                 skills.clone(),
+                tasks.clone(),
                 &bind,
                 local_addr,
                 cfg.allowed_hosts.clone(),

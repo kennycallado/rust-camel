@@ -31,7 +31,7 @@ Consumer URIs come from DSL lowering. The `schema` and `uri` values travel on th
 
 ## Server (Consumer)
 
-One Streamable-HTTP listener serves each bind address. Every tool and resource route on that server shares it. The first consumer on a bind starts the listener. A later consumer with a conflicting config (`tls`, `allowed_hosts`, `skills_root`, `dispatch_timeout_secs`, catalog caps) is rejected. Registration of a name or URI held by a live owner is rejected; a dead owner's entry is replaced on restart (ADR-0068).
+One Streamable-HTTP listener serves each bind address. Every tool and resource route on that server shares it. The first consumer on a bind starts the listener. A later consumer with a conflicting config (`tls`, `allowed_hosts`, `skills_root`, `dispatch_timeout_secs`, `tasks`, catalog caps) is rejected. Registration of a name or URI held by a live owner is rejected; a dead owner's entry is replaced on restart (ADR-0068).
 
 Every server dispatch (`tools/call`, `resources/read`) runs under a dispatch deadline. `dispatch_timeout_secs` (whole seconds, minimum 1, default 10) bounds the send to the route plus the await of its one-shot reply. Ten seconds matches the repository's consumer-side await-bound order of magnitude (the `camel-mqtt` consumer joins its event-loop task with a 10-second timeout at stop) and is deliberately shorter than the `direct:` default dispatch timeout (30 seconds): an MCP host polls a tool with its own client-side timeout and expects a prompt structured answer. On expiry the client receives the existing structured timeout error, and the route exchange is cancelled at its next step boundary — the in-flight step finishes, later steps do not run — instead of answering into a dropped reply channel (bd rc-29t24).
 
@@ -84,6 +84,20 @@ The catalog follows the bind's `protected_seen` latch. Skills are public only un
 
 `skills/list`, `skills/get`, and skill-file reads emit `ttlMs: 0` and `cacheScope: "private"`. The manifest is fixed for one listener lifetime, but visibility depends on the caller and on the bind's plan history, so a reply is never shared across authorization contexts.
 
+## Tasks extension
+
+`tasks` is an optional TOML block on `[mcp.servers.<name>]`. Without the block, the listener advertises no extension and answers `tasks/get`, `tasks/update`, and `tasks/cancel` with method not found (`-32601`). With the block, `server/discover` advertises `io.modelcontextprotocol/tasks` with an empty settings object.
+
+The block holds the `tools` allowlist and three settings. `tools` must be non-empty. `ttl_ms` (milliseconds, minimum 1, default 300000) doubles as the running-task deadline and the retention window. `poll_interval_ms` (milliseconds, minimum 1, default 1000) is the suggested poll interval. `max_live_tasks` (default 64, minimum 1) caps live tasks.
+
+The server creates a task only for a `tools/call` that names an allowlisted tool and whose caller declared the extension in the request's per-request capabilities. Every other call returns the plain result. A caller that did not declare the extension gets `-32021` on `tasks/get`, `tasks/update`, and `tasks/cancel`. Kernel authentication and authorization gate the call before task creation, so a denied call receives the synchronous denial and creates no task.
+
+Tasks are owner-scoped: a foreign or unauthenticated caller reading, updating, or cancelling a task gets `-32602` exactly as for an unknown id. The caller polls `tasks/get`. The reply reports `working` until the route answers, then `completed` with the tool result in `result` (including a tool result with `isError` true), or `cancelled` after a cancel. `failed` is reserved for protocol faults and carries `-32603` with a generic message. An unknown or expired id answers `-32602`. `tasks/update` answers an empty acknowledgement (`resultType: "complete"`), and this surface defines no input requests. Revision `2026-07-28` defines no `tasks/list`, so no list surface exists.
+
+`tasks/cancel` drops the task's reply receiver. The tool bridge abandons its `send_and_wait` future, the dispatch's existing per-dispatch token cancels, and the route stops at its next step boundary (ADR-0043). Task mode replaces the dispatch deadline with the TTL. No second cancellation mechanism exists, and the server sends no task notifications.
+
+After the TTL, an unfinished task becomes `failed` with `-32603`, and the route's reply channel closes through the same seam. A terminal task stays readable for one further `ttl_ms` and is then evicted. At `max_live_tasks` the server serves the call synchronously and never fails task creation.
+
 ## Client (Producer)
 
 `mcp:call?server=crm-prod&tool=lookup` sends the Exchange body as tool arguments. The reply content goes to the Exchange body. The `CamelMcpResult` header carries `{"is_error": <bool>, "content": <content>}`. The producer does not act on the flag. The route author decides what to do with a failed call.
@@ -96,6 +110,6 @@ One limitation remains. On a wedged remote, dropping the discover future at the 
 
 ## Configuration
 
-Server runtime config lives in `Camel.toml` under `[mcp.servers.<name>]` (bind, tls, security_policy, max_tools, max_resources, allowed_hosts, skills_root, dispatch_timeout_secs). Remotes live under `[mcp.remotes.<name>]` (url, transport, request_timeout_secs, connect_timeout_secs). Startup phases are individually bounded — DNS resolution ≤ 5 s, TCP connect ≤ 5 s, discover handshake ≤ `connect_timeout_secs` (default 15 s) — so route start cannot hang. A DSL `mcp:` block names a server; that name must match a TOML key or the consumer start fails. When the block declares `bind`/`tls`/`max_tools`/`max_resources`, those values ARE the runtime listener values; TOML and the DSL declaring the same key with different values fails startup naming both sources (ADR-0061 Rule 9 — never silent TOML-wins). TOML-only keys (`allowed_hosts`, `skills_root`, `dispatch_timeout_secs`) still apply.
+Server runtime config lives in `Camel.toml` under `[mcp.servers.<name>]` (bind, tls, security_policy, max_tools, max_resources, allowed_hosts, skills_root, dispatch_timeout_secs, tasks). Remotes live under `[mcp.remotes.<name>]` (url, transport, request_timeout_secs, connect_timeout_secs). Startup phases are individually bounded — DNS resolution ≤ 5 s, TCP connect ≤ 5 s, discover handshake ≤ `connect_timeout_secs` (default 15 s) — so route start cannot hang. A DSL `mcp:` block names a server; that name must match a TOML key or the consumer start fails. When the block declares `bind`/`tls`/`max_tools`/`max_resources`, those values ARE the runtime listener values; TOML and the DSL declaring the same key with different values fails startup naming both sources (ADR-0061 Rule 9 — never silent TOML-wins). TOML-only keys (`allowed_hosts`, `skills_root`, `dispatch_timeout_secs`, `tasks`) still apply.
 
 **Reference**: [MCP crate CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-component-mcp/CONTEXT.md), [ADR-0060](https://github.com/kennycallado/rust-camel/blob/main/docs/adr/0060-mcp-first-class-component.md). Example source: [`examples/mcp-example`](https://github.com/kennycallado/rust-camel/tree/main/examples/mcp-example).

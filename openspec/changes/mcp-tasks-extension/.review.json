@@ -1,0 +1,18 @@
+{
+  "change": "mcp-tasks-extension",
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "family_caveat": "r_glm dead (GLM quota until 2026-11-30T22:29Z), r_gpt usage-limited: e_opus was the only reachable reviewer family. e_opus blessed the SPEC, not the plan (plan blesser: e_glm) and not the implementation.",
+  "review_session": "ses_ddd5c74a4ffe4Hsza5e3OHyu18",
+  "prior_session": "ses_ddd6c47b2ffe3JN8Rgbpa4wSAf",
+  "findings_resolved": [
+    "I1: authorization (Authorized policy) now evaluated before task creation; unauthorized caller falls through to the synchronous denial path; wire test task_not_created_for_unauthorized_caller",
+    "I2: owner drain amortized via drain_watermark (AtomicUsize, max(2*cap,2)); below-watermark zero manager lookups; unit test drain_is_amortized_by_watermark",
+    "M1: one deadline bounds send + cap-fallback wait (timeout_at); exact error messages preserved",
+    "nit: plan_for resolved only inside the task branch (sync path free of the lookup)"
+  ],
+  "impl_hash": "sha256:ce2f2c8b3de48134db988e21eebba864d556ee03d1fa6128ea85543cdeb806ca",
+  "head": "9345a594f1482d6628e61fd5d9088204ebbd9944",
+  "date": "2026-11-28"
+}

@@ -40,6 +40,75 @@ fn cfg_with_skills(bind: &str, skills_root: &std::path::Path) -> McpServerConfig
     .expect("valid server config with skills root")
 }
 
+fn cfg_with_tasks(bind: &str, tools: &[&str]) -> McpServerConfig {
+    serde_json::from_value(serde_json::json!({
+        "bind": bind,
+        "security_policy": {"require": "auth"},
+        "tasks": {"tools": tools},
+    }))
+    .expect("valid server config with tasks block")
+}
+
+/// Timeout for one raw HTTP probe step (connect, write, read).
+const RAW_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// POST `server/discover` to a listener's `/mcp` route and return the HTTP
+/// status plus the parsed JSON-RPC reply.
+///
+/// `Connection: close` makes the reply EOF-terminated, so no chunked/length
+/// framing is parsed; every socket step is deadline-bounded. Mirrors the raw
+/// probe in `tests/skills_extension_test.rs`.
+async fn raw_discover(addr: std::net::SocketAddr) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    })
+    .to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+         MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n\
+         Content-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+
+    let mut stream = tokio::time::timeout(RAW_PROBE_TIMEOUT, tokio::net::TcpStream::connect(addr))
+        .await
+        .expect("connect to first listener timed out")
+        .expect("first listener must accept connections");
+    tokio::time::timeout(RAW_PROBE_TIMEOUT, stream.write_all(request.as_bytes()))
+        .await
+        .expect("write server/discover timed out")
+        .expect("write server/discover");
+    let mut raw = Vec::new();
+    tokio::time::timeout(RAW_PROBE_TIMEOUT, stream.read_to_end(&mut raw))
+        .await
+        .expect("read server/discover reply timed out")
+        .expect("read server/discover reply");
+
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .expect("HTTP reply must separate head and body");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let reply = serde_json::from_str(body).expect("server/discover reply must be JSON");
+    (status, reply)
+}
+
 /// Temp directory owned by one test, removed on drop (no `tempfile` dev-dep
 /// in this crate; mirrors the in-module `TestDir` in `src/skills.rs`).
 struct TestDir {
@@ -371,6 +440,49 @@ async fn conflicting_dispatch_timeout_on_a_shared_bind_is_rejected() {
     assert!(
         matches!(err, McpError::Endpoint(ref message) if message.contains("conflicting bind '") && message.contains("dispatch_timeout_secs differs from the existing shared listener")),
         "expected Endpoint error naming dispatch_timeout_secs, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn tasks_conflict_rejected_on_shared_bind() {
+    let bind = "127.0.0.31:0";
+    let base = cfg_with_tasks(bind, &["slow-export"]);
+
+    let first = McpServerRegistry::global()
+        .get_or_spawn(bind, &base)
+        .await
+        .expect("first listener spawns with a tasks declaration");
+
+    // Same bind, same everything else — only the tasks allowlist differs.
+    let different = cfg_with_tasks(bind, &["slow-import"]);
+
+    let err = McpServerRegistry::global()
+        .get_or_spawn(bind, &different)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, McpError::Endpoint(ref message) if message.contains("conflicting bind '") && message.contains("tasks differs from the existing shared listener")),
+        "expected Endpoint error naming tasks, got {err}"
+    );
+    assert!(
+        first.serve_alive.load(Ordering::Acquire),
+        "the first listener must keep serving after a rejected conflict"
+    );
+
+    // `serve_alive` only flips when Tokio drops the serve future, so it can
+    // still read `true` for a listener that was aborted. Probe the FIRST
+    // listener over the wire: an aborted serve loop refuses the connection
+    // (or never answers), so a successful discover reply is the authoritative
+    // liveness proof.
+    let (status, reply) = raw_discover(first.local_addr).await;
+    assert_eq!(
+        status, 200,
+        "first listener must still serve server/discover: {reply}"
+    );
+    assert!(
+        reply["result"]["capabilities"].is_object(),
+        "discover reply must carry capabilities: {reply}"
     );
 }
 

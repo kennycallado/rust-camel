@@ -1,0 +1,39 @@
+{
+  "kind": "plan",
+  "change": "mcp-tasks-extension",
+  "verdict": "BLESS",
+  "expert": "experts/e_glm",
+  "hash_blessed": "sha256:e7e48fbbc78fc348ce9d49fa8c8bbbdff49e98dd86e8ed0278b289d1a85f9a99",
+  "dispatches": 2,
+  "sessions": [
+    "ses_dddc36e64ffeuc5JZlnMD7Hq16",
+    "ses_dddb37847ffeXtJAV6vQ4wcjq0"
+  ],
+  "prior_gate": {
+    "kind": "spec",
+    "verdict": "BLESS-WITH-FIXES (12 mechanical fixes applied)",
+    "expert": "experts/e_opus",
+    "hash_blessed": "sha256:c05dfeda400c23e09eb6e74a1cacfa0b4249c53b12926c2df9f363ec0e588e13",
+    "session": "ses_dddd18e49ffe6Db81dZgqwCWMT"
+  },
+  "reviewer_loop": [
+    "r_glm round 1: APPROVE-WITH-FINDINGS (6 important + 6 minor, all applied)",
+    "r_glm round 2: APPROVE-WITH-FINDINGS (14/14 fixes verified; 1 important + 2 minor, all applied)"
+  ],
+  "substitutions": [
+    {
+      "reason": "GLM provider quota exhausted 2026-11-28 (weekly/monthly, until 2026-11-30 22:29Z)",
+      "from": "experts/e_glm",
+      "to": "experts/e_opus",
+      "scope": "all expert-gate dispatches after the plan bless",
+      "recorded_by": "master forced-resume directive"
+    },
+    {
+      "reason": "GLM provider quota exhausted",
+      "from": "reviewers/r_glm",
+      "to": "reviewers/r_gpt",
+      "scope": "all reviewer dispatches after the plan bless"
+    }
+  ],
+  "date": "2026-11-28"
+}

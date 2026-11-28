@@ -52,24 +52,32 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::ErrorData;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    DiscoverResult, ErrorCode, ExtensionCapabilities, GetSkillRequestParams, GetSkillResult,
-    Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskMethod,
+    CancelTaskParams, ContentBlock, CreateTaskResult, DiscoverResult, ErrorCode,
+    ExtensionCapabilities, GetSkillRequestParams, GetSkillResult, GetTaskMethod, GetTaskParams,
+    GetTaskResult, Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
     ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
     ResourceContents, ResourcesCapability, SKILLS_EXTENSION_ID, ServerCapabilities, ServerConfig,
-    Skill, SkillFrontmatter, SkillResource, SkillResources, SubscribeRequestParams, Tool,
-    ToolAnnotations, ToolsCapability,
+    Skill, SkillFrontmatter, SkillResource, SkillResources, SubscribeRequestParams,
+    TASKS_EXTENSION_ID, Task, Tool, ToolAnnotations, ToolsCapability, UpdateTaskMethod,
+    UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
+use rmcp::task_manager::TaskOptions;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::sync::{mpsc, oneshot};
 
+use super::tasks::{
+    TaskOwner, TasksState, drain_owners, principal_tag, run_tool_task, verify_owner,
+};
 use crate::headers::normalize_repeated;
-use crate::registry::{McpBindSecurity, McpResourceRegistry, McpToolRegistry};
+use crate::registry::{McpBindSecurity, McpResourceRegistry, McpToolRegistry, ToolEntry};
 use crate::skills::{McpSkillCatalog, McpSkillEntry};
-use crate::types::{McpRequestHeaders, McpResource, McpResourceRead, McpToolInvocation};
+use crate::types::{
+    McpRequestHeaders, McpResource, McpResourceRead, McpToolInvocation, McpToolResult,
+};
 use camel_api::Body as CamelBody;
 use camel_api::security_policy::{
     AccessMode, AudienceBinding, AuthContext, AuthorizationDecision, CredentialSource,
@@ -124,6 +132,11 @@ pub struct McpServerAdapter {
     /// `skills/list` and `skills/get`; its presence also drives the extension
     /// advertisement in [`capabilities`].
     pub(crate) skills: Option<Arc<McpSkillCatalog>>,
+    /// The listener's tasks-extension state (`None` when the config declares
+    /// no `tasks` block — the extension stays off). Its presence drives the
+    /// tasks advertisement in [`capabilities`]; the task creation and
+    /// runner path reads the rest.
+    pub(crate) tasks: Option<Arc<TasksState>>,
     /// Per-bind bound applied by [`dispatch_bound`], from
     /// `McpServerConfig::dispatch_timeout_secs`: one `tools/call` or
     /// `resources/read` may wait this long for the route's one-shot reply
@@ -134,7 +147,7 @@ pub struct McpServerAdapter {
 
 impl rmcp::ServerHandler for McpServerAdapter {
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(capabilities(self.skills.is_some()));
+        let mut info = ServerConfig::new(capabilities(self.skills.is_some(), self.tasks.is_some()));
         info.protocol_version = ProtocolVersion::V_2026_07_28;
         info.server_info =
             Implementation::new(self.identity_name.clone(), env!("CARGO_PKG_VERSION"));
@@ -254,6 +267,52 @@ impl rmcp::ServerHandler for McpServerAdapter {
             }
         };
 
+        // Tasks extension (Task 1.3): a caller that declares SEP-2663 task
+        // support, on a tool the listener's `tasks` allowlist names, gets a
+        // task handle instead of a request held open. Every other caller —
+        // gate off, non-allowlisted tool, undeclaring caller — keeps the
+        // synchronous flow below byte-for-byte.
+        //
+        // Authorization runs BEFORE task creation (spec: authentication and
+        // authorization gates run before the handle is handed out). Kernel
+        // authentication above only mints the principal; an `Authorized`
+        // plan's policy is the
+        // second gate, evaluated here through the same request-independent
+        // catalog seam because a task handle is handed out before any route
+        // sees the invocation. A policy that does not grant — or one that
+        // reads request content, which that seam refuses — leaves the call on
+        // the synchronous path below, where the route renders its own denial.
+        if let Some(state) = self.tasks.as_deref()
+            && state.allowed_tools.contains(&name)
+            && context
+                .client_capabilities()
+                .is_some_and(|capabilities| capabilities.supports_tasks())
+        {
+            // The plan is resolved here, on the task branch only: the
+            // synchronous path below never needs it (the route renders its own
+            // denial), so it stays free of the registry lookup and prune.
+            let plan = self.security.plan_for(&entry.route_id);
+            let authorized = match (&plan, &principal) {
+                (Some(plan), Some(principal)) => match &plan.access_mode {
+                    AccessMode::Authorized(policy) => {
+                        catalog_policy_grants(policy.as_ref(), plan.transport, principal, &headers)
+                            .await
+                    }
+                    _ => true,
+                },
+                // An `Authorized` plan never authenticates as `Public`, and
+                // any other non-`Public` plan would have been denied above:
+                // only a `Public` plan may proceed without a principal.
+                (Some(plan), None) => matches!(plan.access_mode, AccessMode::Public),
+                (None, _) => true,
+            };
+            if authorized {
+                return self
+                    .call_tool_task(state, entry, name, arguments, headers, principal)
+                    .await;
+            }
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         let invocation = McpToolInvocation {
             name: name.clone(),
@@ -272,18 +331,7 @@ impl rmcp::ServerHandler for McpServerAdapter {
             self.dispatch_timeout,
         )
         .await?;
-        // The bridge's structured flag (true only on a genuine route
-        // failure) drives failure semantics: hosts see `isError` rather than
-        // a successful result. The flag is never derived by sniffing the
-        // content for an "error" key — a successful route reply shaped
-        // `{"error": null}` or as a JSON-RPC envelope stays success.
-        let blocks = vec![content_block(result.content)];
-        let tool_result = if result.is_error {
-            CallToolResult::error(blocks)
-        } else {
-            CallToolResult::success(blocks)
-        };
-        Ok(CallToolResponse::Complete(tool_result))
+        Ok(CallToolResponse::Complete(tool_result(result)))
     }
 
     async fn list_resources(
@@ -464,6 +512,35 @@ impl rmcp::ServerHandler for McpServerAdapter {
             .with_cache_scope(CacheScope::Private))
     }
 
+    // ── Tasks extension (Task 1.4) ────────────────────────────────────────
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        let headers = normalized_headers(&context);
+        handle_get_task(self, request, &headers).await
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let headers = normalized_headers(&context);
+        handle_update_task(self, request, &headers).await
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let headers = normalized_headers(&context);
+        handle_cancel_task(self, request, &headers).await
+    }
+
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -493,7 +570,95 @@ impl rmcp::ServerHandler for McpServerAdapter {
     }
 }
 
+// ── Tasks extension handlers (Task 1.4) ──────────────────────────────────
+//
+// The three `tasks/*` handlers are free functions so unit tests can drive the
+// adapter's own code path (owner drain, verification, manager call) without an
+// rmcp request context; the `ServerHandler` overrides above only normalize the
+// headers and delegate here.
+
+/// `tasks/get`: drain evicted owner bindings, verify the caller, and report
+/// the task's current state.
+pub(crate) async fn handle_get_task(
+    adapter: &McpServerAdapter,
+    request: GetTaskParams,
+    headers: &http::HeaderMap,
+) -> Result<GetTaskResult, ErrorData> {
+    // Defensive: rmcp answers `-32601` before dispatch when the extension
+    // is not declared, so `adapter.tasks` is always `Some` here.
+    let Some(state) = adapter.tasks.as_deref() else {
+        return Err(ErrorData::method_not_found::<GetTaskMethod>());
+    };
+    drain_owners(state);
+    verify_owner(state, &adapter.security, &request.task_id, headers).await?;
+    // `GetTaskResult::new` stamps `resultType: "complete"`: a status read,
+    // not a task handle.
+    Ok(GetTaskResult::new(
+        state.manager.get_task(&request.task_id)?,
+    ))
+}
+
+/// `tasks/update`: drain evicted owner bindings, verify the caller, and hand
+/// the input responses to the manager.
+pub(crate) async fn handle_update_task(
+    adapter: &McpServerAdapter,
+    request: UpdateTaskParams,
+    headers: &http::HeaderMap,
+) -> Result<(), ErrorData> {
+    // Defensive: see `handle_get_task`.
+    let Some(state) = adapter.tasks.as_deref() else {
+        return Err(ErrorData::method_not_found::<UpdateTaskMethod>());
+    };
+    drain_owners(state);
+    verify_owner(state, &adapter.security, &request.task_id, headers).await?;
+    // Unknown, already-answered, or superseded keys are ignored by the
+    // manager; the ack is empty and the new state is observed via
+    // `tasks/get`.
+    state
+        .manager
+        .update_task(&request.task_id, request.input_responses)?;
+    Ok(())
+}
+
+/// `tasks/cancel`: drain evicted owner bindings, verify the caller, and
+/// request cooperative cancellation.
+pub(crate) async fn handle_cancel_task(
+    adapter: &McpServerAdapter,
+    request: CancelTaskParams,
+    headers: &http::HeaderMap,
+) -> Result<(), ErrorData> {
+    // Defensive: see `handle_get_task`.
+    let Some(state) = adapter.tasks.as_deref() else {
+        return Err(ErrorData::method_not_found::<CancelTaskMethod>());
+    };
+    drain_owners(state);
+    verify_owner(state, &adapter.security, &request.task_id, headers).await?;
+    // Cooperative cancel: the ack is empty and the runner settles the
+    // task's status (possibly to a non-cancelled terminal state).
+    state.manager.cancel_task(&request.task_id)?;
+    Ok(())
+}
+
 impl McpServerAdapter {
+    /// Minimal adapter for unit tests in sibling adapter modules: empty
+    /// registries, no skills catalog, and the given bind security book and
+    /// tasks state.
+    #[cfg(test)]
+    pub(crate) fn test_fixture(
+        security: Arc<McpBindSecurity>,
+        tasks: Option<Arc<TasksState>>,
+    ) -> Self {
+        Self {
+            tools: Arc::new(McpToolRegistry::new(8)),
+            resources: Arc::new(McpResourceRegistry::new(8)),
+            security,
+            skills: None,
+            tasks,
+            dispatch_timeout: Duration::from_secs(crate::config::DEFAULT_DISPATCH_TIMEOUT_SECS),
+            identity_name: "adapter-test".to_owned(),
+        }
+    }
+
     /// Per-entry catalog visibility (Task 2.2): a tool or resource is listed
     /// only when the caller can authenticate against the plan captured at
     /// registration.
@@ -607,6 +772,99 @@ impl McpServerAdapter {
         }
         false
     }
+
+    /// Task-mode `tools/call` (Tasks extension, Task 1.3): dispatch the
+    /// validated invocation to its route and answer with a task handle instead
+    /// of holding the request open.
+    ///
+    /// The send happens BEFORE the task exists: a closed route channel keeps
+    /// today's `tool_unavailable` answer, and a send that blocks past the
+    /// dispatch deadline keeps [`dispatch_bound`]'s timeout error — neither
+    /// creates a task. Once the route owns the invocation, the live-task cap
+    /// decides: below the cap the call becomes a task; at the cap the call is
+    /// served synchronously on the already-sent invocation.
+    ///
+    /// One deadline, computed before the send, bounds the whole call: the
+    /// send and — at the cap — the fallback reply wait both ride it, so a
+    /// task-mode call never waits longer than the synchronous bound however
+    /// the two legs split it.
+    async fn call_tool_task(
+        &self,
+        state: &TasksState,
+        entry: ToolEntry,
+        name: String,
+        arguments: serde_json::Value,
+        headers: http::HeaderMap,
+        principal: Option<AuthenticatedPrincipal>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let label = format!("tool '{name}'");
+        // Owner binding is captured before the principal moves into the
+        // invocation: the provider-scoped tag the task methods re-authenticate
+        // against (`None` for a public route).
+        let principal_tag = principal.as_ref().map(principal_tag);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let invocation = McpToolInvocation {
+            name: name.clone(),
+            arguments,
+            headers: mcp_request_headers(&headers),
+            principal,
+            reply: reply_tx,
+        };
+        // Both legs of this call (hand-off and, at the cap, the reply wait)
+        // share one deadline, so the cap fallback cannot spend a second full
+        // dispatch bound after a slow send.
+        let deadline = tokio::time::Instant::now() + self.dispatch_timeout;
+        match tokio::time::timeout_at(deadline, entry.sender.send(invocation)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(tool_unavailable(&name)),
+            Err(_) => {
+                return Err(ErrorData::internal_error(
+                    format!("{label} route did not reply within the dispatch timeout"),
+                    None,
+                ));
+            }
+        }
+
+        // Sampled after the send, immediately before the spawn: the owner
+        // record must describe the plan state at task creation, not the state
+        // the bounded send could have outlived. A planned task whose plan
+        // later disappears fails closed (task 1.4's read side).
+        let owner = TaskOwner {
+            planned: self.security.plan_for(&entry.route_id).is_some(),
+            route_id: entry.route_id,
+            principal_tag,
+        };
+        // Drain evicted owner bindings on the creation path too: the
+        // `tasks/*` handlers only drain when a client polls, so a create-only
+        // workload would otherwise keep stale entries for the listener's
+        // lifetime. `drain_owners` retains every task the manager still
+        // holds, so live entries (including anything already spawned) are
+        // preserved.
+        drain_owners(state);
+        match spawn_task(state, owner, reply_rx, name) {
+            Ok(seed) => Ok(CallToolResponse::Task(CreateTaskResult::new(seed))),
+            Err(reply_rx) => {
+                // Cap saturated: no task exists, so serve the call inline
+                // under the same deadline the send already started from.
+                let reply = match tokio::time::timeout_at(deadline, reply_rx).await {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(_)) => {
+                        return Err(ErrorData::internal_error(
+                            format!("{label} route dropped its reply"),
+                            None,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(ErrorData::internal_error(
+                            format!("{label} route did not reply within the dispatch timeout"),
+                            None,
+                        ));
+                    }
+                };
+                Ok(CallToolResponse::Complete(tool_result(reply)))
+            }
+        }
+    }
 }
 
 /// Clean method-level error for a tool the listener will not dispatch:
@@ -686,7 +944,7 @@ fn mcp_request_headers(headers: &http::HeaderMap) -> McpRequestHeaders {
 }
 
 /// Outcome of per-invocation kernel authentication (Task 2.6).
-enum KernelAuthn {
+pub(super) enum KernelAuthn {
     /// Public plan (or no registered plan — pre-2.6 direct-drive route):
     /// no extraction, pass-through.
     Public,
@@ -704,7 +962,7 @@ enum KernelAuthn {
 /// registered plan (pre-2.6 direct-drive route) passes through as `Public`.
 /// The plan itself is evaluated by [`kernel_authn_for`], which the catalog
 /// filter calls directly with the plan captured on the entry.
-async fn kernel_authn(
+pub(super) async fn kernel_authn(
     security: &McpBindSecurity,
     route_id: &str,
     headers: &http::HeaderMap,
@@ -725,7 +983,11 @@ async fn kernel_authn(
 /// compilation rejects them for the MCP transport (Task 1.8 capability
 /// check), and the adapter has no URI to read one from anyway (the empty URI
 /// keeps `extract_token_multi` honest).
-async fn kernel_authn_for(
+///
+/// The owner-verification path ([`super::tasks::verify_owner`]) calls this
+/// with the plan it resolved, so the record check and the authentication
+/// share one snapshot.
+pub(super) async fn kernel_authn_for(
     security: &McpBindSecurity,
     route_id: &str,
     plan: &RouteSecurityPlan,
@@ -840,6 +1102,53 @@ async fn dispatch_bound<T, R>(
     }
 }
 
+/// Cap-checked task creation under [`TasksState::creation_gate`], so the
+/// live-task cap is atomic across concurrent `tools/call` requests.
+///
+/// Returns the seed [`Task`] (durably observable before this returns, per
+/// rmcp's spawn contract) on success, or hands the untouched reply receiver
+/// back when the cap is saturated — the design serves such a call
+/// synchronously, never failing it. The std `MutexGuard` lives only inside
+/// this synchronous function, so it is never held across an await.
+///
+/// The spawned runner owns `reply_rx`: dropping it (cancel, TTL, or the end of
+/// the reply arm) is the dispatch-release seam the bridge observes.
+fn spawn_task(
+    state: &TasksState,
+    owner: TaskOwner,
+    reply_rx: oneshot::Receiver<McpToolResult>,
+    name: String,
+) -> Result<Task, oneshot::Receiver<McpToolResult>> {
+    let gate = state
+        .creation_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.manager.running_task_count() >= state.max_live_tasks {
+        return Err(reply_rx);
+    }
+    let ttl = state.ttl;
+    let seed = state.manager.spawn(
+        TaskOptions::new()
+            .with_ttl_ms(millis(ttl))
+            .with_poll_interval_ms(millis(state.poll_interval)),
+        move |ctx| Box::pin(run_tool_task(ctx, reply_rx, ttl, name)),
+    );
+    state
+        .owners
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(seed.task_id.clone(), owner);
+    drop(gate);
+    Ok(seed)
+}
+
+/// A [`Duration`] as integer milliseconds for rmcp's `TaskOptions`: config
+/// validation keeps the values far below the `u64` ceiling, so the clamp only
+/// keeps the conversion total.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Validate `tools/call` arguments against the tool's registered input
 /// schema (spec: Tool argument JSON Schema validation).
 ///
@@ -896,6 +1205,24 @@ fn input_schema_object(
     input_schema: &serde_json::Value,
 ) -> serde_json::Map<String, serde_json::Value> {
     input_schema.as_object().cloned().unwrap_or_default()
+}
+
+/// Convert a route's [`McpToolResult`] into the `tools/call` result, shared by
+/// the synchronous dispatch path and the task runner (so a task's `result` is
+/// exactly what the caller would have received inline).
+///
+/// The bridge's structured flag (true only on a genuine route failure) drives
+/// failure semantics: hosts see `isError` rather than a successful result. The
+/// flag is never derived by sniffing the content for an "error" key — a
+/// successful route reply shaped `{"error": null}` or as a JSON-RPC envelope
+/// stays success.
+pub(super) fn tool_result(result: McpToolResult) -> CallToolResult {
+    let blocks = vec![content_block(result.content)];
+    if result.is_error {
+        CallToolResult::error(blocks)
+    } else {
+        CallToolResult::success(blocks)
+    }
 }
 
 /// Convert a route's [`McpToolResult`] content into the `tools/call` result
@@ -975,21 +1302,31 @@ fn rmcp_skill(entry: &McpSkillEntry) -> Result<Skill, ErrorData> {
 }
 
 /// Capabilities the listener advertises: tools + resources (spec: the server
-/// hosts tool and resource consumer routes). When a skills catalog exists,
-/// the SEP-2640 extension is declared with `directoryRead: false` — the
-/// catalog serves file reads through `resources/read`, not
-/// `resources/directory/read`.
-fn capabilities(skills: bool) -> ServerCapabilities {
+/// hosts tool and resource consumer routes). Each configured opt-in extension
+/// is declared alongside the others: a skills catalog adds SEP-2640 with
+/// `directoryRead: false` (the catalog serves file reads through
+/// `resources/read`, not `resources/directory/read`), and a `tasks` block adds
+/// SEP-2663 (`io.modelcontextprotocol/tasks`) with empty settings — the
+/// advertised capability carries no settings (the empty object is the wire
+/// contract); the TTL, poll interval, and live-task cap are
+/// `McpServerConfig` knobs, not capability settings.
+fn capabilities(skills: bool, tasks: bool) -> ServerCapabilities {
     let mut capabilities = ServerCapabilities::default();
     capabilities.tools = Some(ToolsCapability::default());
     capabilities.resources = Some(ResourcesCapability::default());
+    let mut extensions: Vec<(String, serde_json::Map<String, serde_json::Value>)> = Vec::new();
     if skills {
         let mut settings = serde_json::Map::new();
         settings.insert("directoryRead".to_owned(), serde_json::Value::Bool(false));
-        capabilities.extensions = Some(ExtensionCapabilities::from([(
-            SKILLS_EXTENSION_ID.to_owned(),
-            settings,
-        )]));
+        extensions.push((SKILLS_EXTENSION_ID.to_owned(), settings));
+    }
+    if tasks {
+        extensions.push((TASKS_EXTENSION_ID.to_owned(), serde_json::Map::new()));
+    }
+    // Both keys coexist: build the entry list and install it once, never
+    // replace one extension with the other.
+    if !extensions.is_empty() {
+        capabilities.extensions = Some(ExtensionCapabilities::from_iter(extensions));
     }
     capabilities
 }
@@ -1002,15 +1339,16 @@ fn capabilities(skills: bool) -> ServerCapabilities {
 /// the baseline gets the server info; there are no sessions,
 /// `Mcp-Session-Id`, or fallback-to-server-default path), plain-JSON replies,
 /// plus the rejection warn layer. The registries, security book, skills
-/// catalog, bind identity, resolved local address, operator `allowed_hosts`,
-/// and the bind's dispatch timeout are the inputs the adapter and transport
-/// are built from.
+/// catalog, tasks state, bind identity, resolved local address, operator
+/// `allowed_hosts`, and the bind's dispatch timeout are the inputs the adapter
+/// and transport are built from.
 #[allow(clippy::too_many_arguments)] // flat parameter list mirrors the listener's config surface
 pub(crate) fn mcp_router(
     tools: Arc<McpToolRegistry>,
     resources: Arc<McpResourceRegistry>,
     security: Arc<McpBindSecurity>,
     skills: Option<Arc<McpSkillCatalog>>,
+    tasks: Option<Arc<TasksState>>,
     bind: &str,
     local_addr: SocketAddr,
     allowed_hosts: Option<Vec<String>>,
@@ -1021,6 +1359,7 @@ pub(crate) fn mcp_router(
         resources,
         security,
         skills,
+        tasks,
         dispatch_timeout,
         // The servers-map name is not visible at the shared-listener layer
         // (one bind may host many named servers), so the identity comes from
@@ -1369,9 +1708,171 @@ mod tests {
             resources: Arc::new(McpResourceRegistry::new(8)),
             security,
             skills: None,
+            tasks: None,
             dispatch_timeout: Duration::from_secs(crate::config::DEFAULT_DISPATCH_TIMEOUT_SECS),
             identity_name: "catalog-test".to_owned(),
         }
+    }
+
+    // ── Tasks creation path (Task 1.4 review) ────────────────────────────
+
+    /// The creation path drains stale owner bindings even when the client
+    /// never polls: a create-only workload must not accumulate entries for
+    /// the listener's lifetime.
+    #[tokio::test(start_paused = true)]
+    async fn task_creation_drains_stale_owner_bindings() {
+        let config = crate::config::McpTasksConfig {
+            tools: vec!["echo".to_owned()],
+            ttl_ms: 60_000,
+            poll_interval_ms: 10,
+            max_live_tasks: 4,
+        };
+        let state = Arc::new(TasksState::new(&config));
+        let adapter = McpServerAdapter::test_fixture(
+            Arc::new(McpBindSecurity::new()),
+            Some(Arc::clone(&state)),
+        );
+
+        // A live task (its binding must survive) and a task the manager has
+        // already evicted (its binding is stale).
+        let (_live_reply, live_rx) = oneshot::channel::<McpToolResult>();
+        let live = state.manager.spawn(
+            TaskOptions::new()
+                .with_ttl_ms(60_000)
+                .with_poll_interval_ms(10),
+            move |ctx| {
+                Box::pin(run_tool_task(
+                    ctx,
+                    live_rx,
+                    Duration::from_millis(60_000),
+                    "live".to_owned(),
+                ))
+            },
+        );
+        let (_evicted_reply, evicted_rx) = oneshot::channel::<McpToolResult>();
+        let evicted = state.manager.spawn(
+            TaskOptions::new().with_ttl_ms(0).with_poll_interval_ms(10),
+            move |ctx| {
+                Box::pin(run_tool_task(
+                    ctx,
+                    evicted_rx,
+                    Duration::from_millis(60_000),
+                    "evicted".to_owned(),
+                ))
+            },
+        );
+        for (task_id, route_id) in [
+            (&live.task_id, "route-live"),
+            (&evicted.task_id, "route-evicted"),
+        ] {
+            state
+                .owners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
+                    task_id.clone(),
+                    TaskOwner {
+                        route_id: route_id.to_owned(),
+                        principal_tag: None,
+                        planned: false,
+                    },
+                );
+        }
+
+        // Two bindings sit below the two-bindings-per-cap watermark, so lower
+        // it to the map's size: this test drives the creation-path drain.
+        state.drain_watermark.store(2, Ordering::Relaxed);
+
+        let (sender, mut receiver) = mpsc::channel(4);
+        let entry = ToolEntry {
+            sender,
+            input_schema: serde_json::json!({ "type": "object" }),
+            route_id: "route-created".to_owned(),
+            plan: None,
+            metadata: Default::default(),
+            ready: std::sync::atomic::AtomicBool::new(true),
+            owner: std::sync::Weak::new(),
+        };
+        let response = adapter
+            .call_tool_task(
+                &state,
+                entry,
+                "echo".to_owned(),
+                serde_json::json!({}),
+                http::HeaderMap::new(),
+                None,
+            )
+            .await
+            .expect("task creation must succeed below the cap");
+        let CallToolResponse::Task(created) = response else {
+            panic!("a task-mode call must answer with a task handle");
+        };
+        // Hold the invocation so the runner keeps awaiting its reply.
+        let _invocation = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the route must receive the invocation within 5s")
+            .expect("the route must receive the invocation");
+
+        let owners = state
+            .owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            owners.contains_key(&created.task.task_id),
+            "the created task's binding must be recorded"
+        );
+        assert!(
+            owners.contains_key(&live.task_id),
+            "a live task's binding must survive the creation-path drain"
+        );
+        assert!(
+            !owners.contains_key(&evicted.task_id),
+            "an evicted task's binding must be drained on creation"
+        );
+    }
+
+    // ── Tasks extension advertisement (Task 1.2) ─────────────────────────
+
+    #[test]
+    fn capabilities_tasks_off_by_default() {
+        let capabilities = capabilities(false, false);
+        assert!(
+            capabilities.extensions.is_none(),
+            "no opt-in extension may be advertised without config"
+        );
+    }
+
+    #[test]
+    fn capabilities_tasks_entry_when_configured() {
+        let capabilities = capabilities(false, true);
+        let extensions = capabilities.extensions.expect("extensions map");
+        let tasks = extensions
+            .get("io.modelcontextprotocol/tasks")
+            .expect("tasks extension entry under its wire key");
+        assert!(tasks.is_empty(), "tasks extension settings must be empty");
+        assert!(
+            !extensions.contains_key(SKILLS_EXTENSION_ID),
+            "skills must stay undeclared without a catalog"
+        );
+    }
+
+    #[test]
+    fn capabilities_skills_and_tasks_coexist() {
+        let capabilities = capabilities(true, true);
+        let extensions = capabilities.extensions.expect("extensions map");
+        let skills = extensions
+            .get(SKILLS_EXTENSION_ID)
+            .expect("skills extension entry");
+        assert_eq!(
+            skills.get("directoryRead"),
+            Some(&serde_json::Value::Bool(false)),
+            "skills settings keep directoryRead: false"
+        );
+        let tasks = extensions
+            .get(TASKS_EXTENSION_ID)
+            .expect("tasks extension entry");
+        assert!(tasks.is_empty(), "tasks extension settings must be empty");
+        assert_eq!(extensions.len(), 2, "both extension keys must coexist");
     }
 
     #[test]
