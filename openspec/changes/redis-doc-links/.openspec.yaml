@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-11-28
+# skip_specs: verification + one doc-comment repair (mission 647). The 12 links
+# named by rc-ys8we were already fixed on main in 82669850d (2026-11-21); the
+# remaining link at topology.rs:394 is feature-gated and invisible to the
+# default-feature acceptance command. No requirement, no behaviour, and no
+# visibility change is in scope.
+skip_specs: true

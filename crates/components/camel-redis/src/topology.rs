@@ -391,7 +391,7 @@ impl SentinelTopology {
     /// address (redis-rs rejects certificates there), so mixed
     /// TLS-plaintext plane selections each trust the CA on their own
     /// surface. Mirrors
-    /// [`StandaloneTopology::new_with_ca`]: the same fail-closed
+    /// `StandaloneTopology::new_with_ca`: the same fail-closed
     /// `read_tls_ca_pem` gate in [`topology_from_config`] feeds both.
     #[cfg(feature = "tls")]
     #[allow(clippy::too_many_arguments)] // flat parameter list mirrors the two link surfaces
