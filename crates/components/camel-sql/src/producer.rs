@@ -5,9 +5,19 @@
 //! # Pool path (standalone steps)
 //!
 //! `Service::call` initializes the endpoint's pool lazily through the pool
-//! cell, acquires one connection per statement run, and releases it through
-//! `release_after_error` on failure (rollback + keep/discard per the
-//! classifier). Batches keep their own sqlx transaction (`BatchTxMode::Own`).
+//! cell, acquires one connection per statement run, and wraps it in a
+//! [`DiscardOnDrop`] guard at the acquire site — before any user statement
+//! runs. The guard is disarmed only on an explicit finish: a completed run
+//! re-pools the connection as before, and a failed run hands it to
+//! `release_after_error` (rollback + keep/discard per the classifier) to make
+//! the cleanup decision itself. Because the guard is armed from acquire to
+//! finish, a future cancelled between the acquire and the cleanup start
+//! detaches and closes its connection instead of leaking it back into the
+//! pool with unknown state. The same contract covers every single-mode pool
+//! path: select, modify, batch, and StreamList — a StreamList consumer that
+//! abandons the body mid-iteration drops the generator at an await point with
+//! the guard armed, which detaches the connection synchronously. Batches keep
+//! their own sqlx transaction (`BatchTxMode::Own`).
 //!
 //! # Join path (joined steps inside a transacted block)
 //!
@@ -399,10 +409,16 @@ fn classify_rollback_error(err: &sqlx::Error) -> RollbackDisposition {
     }
 }
 
-/// Owns a pooled connection whose state is unknown after a failed
-/// statement. Dropping it while armed detaches the connection and closes
-/// it instead of returning it to the pool; `disarm` gives it back so the
-/// caller can re-pool it.
+/// Owns a pooled connection whose state is unknown until the run explicitly
+/// finishes.
+///
+/// Armed at the acquire site on every single-mode pool path (select, modify,
+/// batch, StreamList) and disarmed only on an explicit finish: a completed run
+/// or a failure handed to `release_after_error` for its keep/discard decision.
+/// Dropping it while still armed — a cancelled call between acquire and
+/// cleanup, or an abandoned stream generator — detaches the connection and
+/// closes it instead of returning it to the pool. `disarm` gives the
+/// connection back so the caller can re-pool it.
 struct DiscardOnDrop(Option<PoolConnection<Any>>);
 
 impl DiscardOnDrop {
@@ -593,16 +609,21 @@ async fn execute_stream_list(
 
     // Build the stream that reads rows on demand and serializes to NDJSON bytes
     let byte_stream = async_stream::try_stream! {
-        let mut conn = pool_clone
-            .acquire()
-            .await
-            .map_err(|e| fetch_error("Failed to acquire database connection", e))?;
+        // Armed from the lazy acquire: if the consumer abandons the stream
+        // mid-iteration, dropping the generator here detaches the connection
+        // instead of re-pooling it with an open transaction and session state.
+        let mut guard = DiscardOnDrop(Some(
+            pool_clone
+                .acquire()
+                .await
+                .map_err(|e| fetch_error("Failed to acquire database connection", e))?,
+        ));
 
         // Plan and execute against the SAME pooled connection so
         // normalization targets the OIDs of the statement that
         // actually runs (bd rc-mn139).
         let plan = match plan_binds(
-            &mut conn,
+            guard.conn_mut(),
             &sql_str,
             &[bindings.as_slice()],
             BindMode::Single,
@@ -615,7 +636,7 @@ async fn execute_stream_list(
                 // return", but the compiler still sees the `Ok` arm
                 // as reachable; that arm must diverge for the
                 // connection move to be accepted.
-                Err::<BindPlan, CamelError>(release_after_error(conn, original).await)?;
+                Err::<BindPlan, CamelError>(release_after_error(guard.disarm(), original).await)?;
                 unreachable!("`release_after_error` always propagates the error")
             }
         };
@@ -624,11 +645,11 @@ async fn execute_stream_list(
         let q = match bind_single_item(q, &bindings, &plan.targets) {
             Ok(q) => q,
             Err(original) => {
-                Err::<_, CamelError>(release_after_error(conn, original).await)?;
+                Err::<_, CamelError>(release_after_error(guard.disarm(), original).await)?;
                 unreachable!("`release_after_error` always propagates the error")
             }
         };
-        let mut rows = q.fetch(&mut *conn);
+        let mut rows = q.fetch(&mut **guard.conn_mut());
         let mut failure: Option<CamelError> = None;
         loop {
             let row = match rows.try_next().await {
@@ -662,8 +683,13 @@ async fn execute_stream_list(
         // `rows` borrows the connection: end the borrow before
         // handing the connection to the rollback.
         drop(rows);
-        if let Some(original) = failure {
-            Err::<(), CamelError>(release_after_error(conn, original).await)?;
+        match failure {
+            Some(original) => {
+                Err::<(), CamelError>(release_after_error(guard.disarm(), original).await)?;
+                unreachable!("`release_after_error` always propagates the error")
+            }
+            // Exhausted with no failure: healthy re-pool, exactly as before.
+            None => drop(guard.disarm()),
         }
     };
 
@@ -1005,14 +1031,17 @@ async fn run_select(
         return execute_stream_list(pool, prepared, exchange).await;
     }
 
-    let mut conn = acquire_connection(pool).await?;
+    let mut guard = DiscardOnDrop(Some(acquire_connection(pool).await?));
     let executed = {
-        let mut db = DbHandle::new(&mut conn);
+        let mut db = DbHandle::new(guard.conn_mut());
         execute_select_borrowed(&mut db, prepared, config, exchange).await
     };
     match executed {
-        Ok(()) => Ok(()),
-        Err(original) => Err(release_after_error(conn, original).await),
+        Ok(()) => {
+            drop(guard.disarm());
+            Ok(())
+        }
+        Err(original) => Err(release_after_error(guard.disarm(), original).await),
     }
 }
 
@@ -1024,14 +1053,17 @@ async fn run_modify(
     config: &SqlEndpointConfig,
     exchange: &mut Exchange,
 ) -> Result<(), CamelError> {
-    let mut conn = acquire_connection(pool).await?;
+    let mut guard = DiscardOnDrop(Some(acquire_connection(pool).await?));
     let executed = {
-        let mut db = DbHandle::new(&mut conn);
+        let mut db = DbHandle::new(guard.conn_mut());
         execute_modify_borrowed(&mut db, prepared, config, exchange).await
     };
     match executed {
-        Ok(()) => Ok(()),
-        Err(original) => Err(release_after_error(conn, original).await),
+        Ok(()) => {
+            drop(guard.disarm());
+            Ok(())
+        }
+        Err(original) => Err(release_after_error(guard.disarm(), original).await),
     }
 }
 
@@ -1042,14 +1074,17 @@ async fn run_batch(
     config: &SqlEndpointConfig,
     exchange: &mut Exchange,
 ) -> Result<(), CamelError> {
-    let mut conn = acquire_connection(pool).await?;
+    let mut guard = DiscardOnDrop(Some(acquire_connection(pool).await?));
     let executed = {
-        let mut db = DbHandle::new(&mut conn);
+        let mut db = DbHandle::new(guard.conn_mut());
         execute_batch_borrowed(&mut db, config, exchange, BatchTxMode::Own).await
     };
     match executed {
-        Ok(()) => Ok(()),
-        Err(original) => Err(release_after_error(conn, original).await),
+        Ok(()) => {
+            drop(guard.disarm());
+            Ok(())
+        }
+        Err(original) => Err(release_after_error(guard.disarm(), original).await),
     }
 }
 
@@ -1537,6 +1572,19 @@ mod tests {
         assert!(text.contains("{\"id\":1}"));
         assert!(text.contains("{\"id\":2}"));
         assert_eq!(exchange.input.header(headers::ROW_COUNT), None);
+
+        // The exhausted stream must re-pool its connection: on a
+        // `max_connections=1` SQLite memory database a discarded connection
+        // would destroy the database, so this follow-up would fail with
+        // "no such table" instead of counting the two seeded rows.
+        let rows = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .expect("the pool must still serve the seeded in-memory database");
+        assert_eq!(
+            rows, 2,
+            "the exhausted StreamList must re-pool its connection: the seeded rows are still visible"
+        );
     }
 
     // A mid-stream failure inside an explicit transaction must release the

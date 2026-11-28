@@ -3104,3 +3104,546 @@ async fn managed_producer_uses_the_joined_handle() {
 
     h.stop().await;
 }
+
+// ── Cancellation re-pool windows (sql-cancel-repool task 1.1) ─────────────
+
+/// Builds the REAL single-mode (`Auto`) `sql:` producer for `uri` exactly as
+/// the route compiler does — same construction as [`joined_producer`] — but
+/// for POOL-PATH calls: no block session is installed on the calling task, so
+/// `SqlProducer::call` takes the pool branch (acquire → statement → cleanup)
+/// instead of the joined lend.
+async fn auto_producer(h: &CamelTestContext, uri: &str) -> BoxProcessor {
+    let ctx = h.ctx().lock().await; // allow-test-wait: harness ctx mutex test-owned and uncontended in-test
+    let producer_ctx = ctx.producer_context();
+    let component = ctx
+        .registry()
+        .get("sql")
+        .expect("the harness registers the sql component");
+    let endpoint = component
+        .create_endpoint(uri, &*ctx)
+        .unwrap_or_else(|error| panic!("sql endpoint for {uri}: {error}"));
+    endpoint
+        .create_producer(support::test_rt(), &producer_ctx)
+        .unwrap_or_else(|error| panic!("sql producer for {uri}: {error}"))
+}
+
+/// `true` when another session is queued (ungranted) on advisory lock `key`.
+///
+/// `pg_locks` is cluster-wide, so `observer` MUST be an independent pool: the
+/// harness pool's sole connection is the parked call itself, and observing
+/// through it would self-deadlock.
+async fn advisory_waiter_waiting(observer: &AnyPool, key: i64) -> Result<bool, String> {
+    let queued = scalar_i64(
+        observer,
+        &format!(
+            "SELECT count(*) FROM pg_catalog.pg_locks \
+             WHERE locktype='advisory' AND objid={key} AND granted=false"
+        ),
+    )
+    .await;
+    Ok(queued == 1)
+}
+
+/// Window 1: cancellation lands AFTER the pool acquire and BEFORE the cleanup
+/// path starts. The discard guard must already be armed at the acquire, so the
+/// cancelled call's connection is discarded — never re-pooled carrying its
+/// session state (the `camel.m638` GUC marker) and its granted advisory lock.
+///
+/// The fence session holds advisory lock `638001`, so the producer's statement
+/// parks AFTER its acquire; the `FROM` subquery sets the marker before the
+/// target-list lock blocks, which makes the parking point a proven
+/// past-acquire point. The lock-queue barrier is observed through a THIRD,
+/// independent pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_between_acquire_and_cleanup_discards_the_connection() {
+    let url = pg_url().await;
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    // Fence: a separate pool whose one session holds the advisory lock.
+    let fence = new_pool(url, 1, ACQUIRE).await;
+    let mut fence_conn = acquire_conn(&fence).await;
+    sqlx::query("SELECT pg_catalog.pg_advisory_lock(638001)")
+        .execute(&mut *fence_conn)
+        .await
+        .expect("the fence session takes the advisory lock");
+
+    // Observer: a separate pool again — `pg_locks` is cluster-wide, and the
+    // harness pool's sole connection is the parked call.
+    let observer = new_pool(url, 1, ACQUIRE).await;
+
+    let producer = auto_producer(
+        &h,
+        "sql:SELECT pg_catalog.pg_advisory_lock(638001) \
+         FROM (SELECT pg_catalog.set_config('camel.m638', 'armed', false)) s\
+         ?datasource=pg",
+    )
+    .await;
+
+    let handle = tokio::spawn(async move { producer.oneshot(exchange()).await });
+
+    wait_until(
+        "window-1 statement parked on the fence lock",
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || async { advisory_waiter_waiting(&observer, 638001).await },
+    )
+    .await // allow-test-wait: server-truth barrier — the call is provably past acquire with the marker set and the statement in flight
+    .expect("the window-1 statement never parked on the fence lock");
+
+    // The cancelled statement's true backend PID, observed before cancellation.
+    let waiter_pid: i32 = sqlx::query_scalar(
+        "SELECT pid FROM pg_catalog.pg_locks \
+         WHERE locktype='advisory' AND objid=638001 AND granted=false",
+    )
+    .fetch_one(&observer)
+    .await
+    .expect("the queued waiter's backend pid");
+
+    handle.abort();
+    let join_error = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the aborted window-1 call must finish promptly")
+        .expect_err("an aborted call must report a JoinError");
+    assert!(
+        join_error.is_cancelled(),
+        "the window-1 call must be reported as cancelled, got {join_error:?}"
+    );
+
+    // Captured before any borrow: the leak discriminator (0 after the fix,
+    // 1 while the cancelled connection is re-pooled).
+    let size_at_cancel = pool.size();
+
+    // Release the fence BEFORE borrowing: today's re-pooled zombie is queued on
+    // this lock, so releasing lets it complete instead of deadlocking the
+    // borrower's ping.
+    sqlx::query("SELECT pg_catalog.pg_advisory_unlock(638001)")
+        .execute(&mut *fence_conn)
+        .await
+        .expect("the fence session releases the advisory lock");
+    drop(fence_conn);
+
+    // Observe first, assert after: the red run must print the leak.
+    let mut conn = acquire_conn(&pool).await;
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT pg_catalog.current_setting('camel.m638', true)")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("the session-marker probe on the borrowed connection");
+    let own_locks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_locks \
+         WHERE locktype='advisory' AND objid=638001 AND granted AND pid=pg_backend_pid()",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("the borrowed session's advisory-lock probe");
+    let borrower_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the borrower's backend pid");
+
+    println!(
+        "window-1 evidence: waiter_pid={waiter_pid} size_at_cancel={size_at_cancel} \
+         marker={marker:?} own_locks={own_locks} borrower_pid={borrower_pid}"
+    );
+
+    assert_eq!(
+        size_at_cancel, 0,
+        "a cancelled pool-path call must discard its connection: the pool must \
+         hold no connection after the abort (waiter_pid={waiter_pid}, \
+         borrower_pid={borrower_pid}, marker={marker:?}, own_locks={own_locks})"
+    );
+    assert_eq!(
+        marker, None,
+        "the borrowed connection must carry no session state from the cancelled \
+         call: `camel.m638` was `{marker:?}` (waiter_pid={waiter_pid}, \
+         borrower_pid={borrower_pid})"
+    );
+    assert_eq!(
+        own_locks, 0,
+        "the borrowed session must hold no advisory lock granted to the \
+         cancelled statement (waiter_pid={waiter_pid}, borrower_pid={borrower_pid})"
+    );
+    assert_ne!(
+        borrower_pid, waiter_pid,
+        "the cancelled statement's backend must be gone, not re-served to the \
+         borrower (size_at_cancel={size_at_cancel}, marker={marker:?}, \
+         own_locks={own_locks})"
+    );
+    drop(conn);
+}
+
+/// The arming point is the ACQUIRE, not the cleanup start: a call parked on
+/// the acquire owns no connection, so dropping its future leaves nothing to
+/// leak and the pool healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn guard_is_armed_from_acquire() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    // The fixture takes the pool's sole slot, so the producer's first poll can
+    // only park on the acquire.
+    let holder = acquire_conn(&pool).await;
+
+    let producer = auto_producer(&h, "sql:SELECT 1?datasource=pg").await;
+    let mut fut = Box::pin(producer.oneshot(exchange()));
+    assert!(
+        poll_once_pending(&mut fut.as_mut()),
+        "the Auto call must park at the pool acquire while the sole slot is held"
+    );
+
+    drop(fut);
+    drop(holder);
+
+    drop(acquire_conn(&pool).await);
+    run_sql(&pool, "SELECT 1").await;
+}
+
+/// Consumes the exchange's [`Body::Stream`] far enough to prove the stream is
+/// live, then drops the boxed generator at its first yield point.
+///
+/// The drop cancels the `try_stream!` generator mid-iteration with the pooled
+/// connection still held — the window-2 abandonment these fixtures pin. A
+/// non-stream body, an `Err` first chunk, or an empty chunk panics: a silent
+/// error would turn the leak assertion into a no-op.
+async fn take_first_chunk_and_drop(exchange: &mut Exchange) {
+    use futures::StreamExt;
+
+    let stream_body = match std::mem::replace(&mut exchange.input.body, Body::Empty) {
+        Body::Stream(stream_body) => stream_body,
+        other => panic!("the StreamList producer must set a stream body, got {other:?}"),
+    };
+
+    // The stream is single-consumption: take the generator out so the bounded
+    // `next()` below does not hold the mutex.
+    let mut generator = {
+        let mut slot = stream_body.stream.lock().await; // allow-test-wait: generator mutex test-owned, uncontended
+        slot.take().expect("the stream body must carry a generator")
+    };
+
+    let first = tokio::time::timeout(Duration::from_secs(5), generator.next())
+        .await
+        .expect("the first stream chunk must arrive within the 5 s fixture bound")
+        .expect("the stream must yield at least one chunk")
+        .expect("the first stream chunk must be Ok");
+    assert!(
+        !first.is_empty(),
+        "the first stream chunk must carry bytes, got an empty chunk"
+    );
+
+    // Dropping the generator here cancels the `try_stream!` mid-iteration.
+    drop(generator);
+}
+
+/// Window 2: the consumer drops the `StreamBody` after the first chunk. The
+/// lazy generator holds the pooled connection mid-iteration, so abandoning it
+/// must discard that connection instead of returning it to the pool with its
+/// open implicit transaction and its session GUC.
+///
+/// The `FROM` subquery sets `camel.m638` server-side on the first row fetch
+/// (before the first yield), so a re-pooled connection serves the marker to
+/// the next borrower. `pool.size()` is captured immediately after the
+/// generator drop: on today's code the abandoned connection is re-pooled (1);
+/// after the fix it is detached (0).
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_stream_body_does_not_re_pool_an_open_transaction() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    let producer = auto_producer(
+        &h,
+        "sql:SELECT pg_catalog.set_config('camel.m638', 'stream', false) \
+         FROM generate_series(1, 100000)?datasource=pg&outputType=StreamList",
+    )
+    .await;
+
+    // The stream is lazy: the call completes without borrowing a connection.
+    let mut out = producer
+        .oneshot(exchange())
+        .await
+        .expect("the lazy StreamList call completes");
+
+    take_first_chunk_and_drop(&mut out).await;
+
+    // Captured before any borrow: the leak discriminator (0 after the fix,
+    // 1 while the abandoned connection is re-pooled).
+    let size_at_cancel = pool.size();
+
+    // Observe first, assert after: the red run must print the leak.
+    let mut conn = acquire_conn(&pool).await;
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT pg_catalog.current_setting('camel.m638', true)")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("the session-marker probe on the borrowed connection");
+
+    println!(
+        "window-2 stream-abandonment evidence: size_at_cancel={size_at_cancel} \
+         marker={marker:?}"
+    );
+
+    assert_eq!(
+        size_at_cancel, 0,
+        "an abandoned stream must not re-pool its connection: the pool held \
+         {size_at_cancel} connection(s) right after the generator drop \
+         (marker={marker:?})"
+    );
+    assert_eq!(
+        marker, None,
+        "the borrowed connection must carry no session state from the \
+         abandoned stream: `camel.m638` was {marker:?} \
+         (size_at_cancel={size_at_cancel})"
+    );
+    drop(conn);
+}
+
+/// Window 2, session-state proof: a stream abandoned mid-iteration left a TEMP
+/// TABLE and an uncommitted implicit transaction on its connection. A healthy
+/// discard retires the session, so the next borrower's probe of that table is
+/// the undefined-table `42P01`; a re-pooled connection still sees it.
+///
+/// The UNCORRELATED scalar subquery is an InitPlan: `m638_probe_temp()` runs
+/// exactly once. The per-row form would call it 100000 times, fail `42P07` on
+/// the second row, and close the connection before the fixture could
+/// reproduce the leak (measured in the plan-bless probe).
+#[tokio::test(flavor = "multi_thread")]
+async fn pool_connection_after_cancel_carries_no_session_state() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    run_ddl(
+        &pool,
+        &[
+            "DROP FUNCTION IF EXISTS m638_probe_temp()",
+            "CREATE FUNCTION m638_probe_temp() RETURNS int AS $$ \
+             BEGIN \
+                 CREATE TEMP TABLE m638_probe_table (v int); \
+                 INSERT INTO m638_probe_table VALUES (42); \
+                 RETURN 1; \
+             END \
+             $$ LANGUAGE plpgsql",
+        ],
+    )
+    .await;
+
+    let producer = auto_producer(
+        &h,
+        "sql:SELECT (SELECT m638_probe_temp()) FROM generate_series(1, 100000)\
+         ?datasource=pg&outputType=StreamList",
+    )
+    .await;
+
+    let mut out = producer
+        .oneshot(exchange())
+        .await
+        .expect("the lazy StreamList call completes");
+
+    take_first_chunk_and_drop(&mut out).await;
+
+    // Captured before any borrow: the leak discriminator (0 after the fix,
+    // 1 while the abandoned connection is re-pooled).
+    let size_at_cancel = pool.size();
+
+    // Observe first, assert after: the borrowed connection is the probe's
+    // executor — a pool-level query would park on its own acquire.
+    let mut conn = acquire_conn(&pool).await;
+    let leak_count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM m638_probe_table")
+        .fetch_one(&mut *conn)
+        .await;
+
+    println!(
+        "window-2 session-state evidence: size_at_cancel={size_at_cancel} \
+         leak_count={leak_count:?}"
+    );
+
+    assert_eq!(
+        size_at_cancel, 0,
+        "an abandoned stream must not re-pool its connection: the pool held \
+         {size_at_cancel} connection(s) right after the generator drop \
+         (leak_count={leak_count:?})"
+    );
+    match leak_count {
+        Ok(count) => panic!(
+            "the borrowed connection still carries the abandoned stream's \
+             temp table: count(*) returned {count}; the re-pooled session kept \
+             its uncommitted transaction (size_at_cancel={size_at_cancel})"
+        ),
+        Err(sqlx::Error::Database(db)) => assert_eq!(
+            db.code().as_deref(),
+            Some("42P01"),
+            "the temp-table probe must fail with the undefined-table 42P01, \
+             got {} (size_at_cancel={size_at_cancel})",
+            db.message()
+        ),
+        Err(other) => panic!(
+            "the temp-table probe must fail with the undefined-table 42P01, \
+             got {other} (size_at_cancel={size_at_cancel})"
+        ),
+    }
+    drop(conn);
+}
+
+// ── Happy-path reuse pins (sql-cancel-repool task 1.3) ────────────────────
+
+/// The completed-transaction path must keep reusing its connection: after an
+/// acknowledged COMMIT the session hands the backend back to the pool, so the
+/// next Auto producer call borrows it instead of discarding and replacing it.
+///
+/// `max_connections=1` makes a discarded backend fatal to the follow-up call
+/// (the producer would park on the acquire), and the same backend PID pins
+/// reuse over replacement. The committed row staying visible through the
+/// reused pool connection is the third half of the proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn committed_transaction_returns_a_reusable_connection() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    run_ddl(
+        &pool,
+        &[
+            "DROP TABLE IF EXISTS m638_hp_commit_rows CASCADE",
+            "CREATE TABLE m638_hp_commit_rows (id SERIAL PRIMARY KEY, note TEXT)",
+        ],
+    )
+    .await;
+
+    let session = SqlTxSession::open_on_pool(
+        DS,
+        &pool,
+        tokio::time::Instant::now() + BLOCK_DEADLINE,
+        ACQUIRE,
+    )
+    .await
+    .expect("session opens on a healthy pool");
+    session.begin().await.expect("lazy BEGIN");
+    session
+        .exec_statement_for_test("INSERT INTO m638_hp_commit_rows (note) VALUES ('committed')")
+        .await
+        .expect("the committed write is accepted inside the transaction");
+    let outcome = session.commit().await.expect("COMMIT acknowledged");
+    assert_eq!(outcome, TransactionOutcome::Committed);
+
+    let pid_before = current_backend_pid(&pool).await;
+
+    let producer = auto_producer(
+        &h,
+        "sql:insert into m638_hp_commit_rows (note) values ('via-sql')?datasource=pg",
+    )
+    .await;
+    producer
+        .oneshot(exchange())
+        .await
+        .expect("the Auto producer reuses the committed session's connection");
+
+    let pid_after = current_backend_pid(&pool).await;
+    assert_eq!(
+        pid_before, pid_after,
+        "a committed session must return its connection to the pool: on a \
+         max_connections=1 pool the next borrower must be the same backend"
+    );
+
+    assert_eq!(
+        scalar_i64(&pool, "SELECT count(*) FROM m638_hp_commit_rows").await,
+        2,
+        "both the committed row and the Auto producer's row persist"
+    );
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT count(*) FROM m638_hp_commit_rows WHERE note = 'committed'",
+        )
+        .await,
+        1,
+        "the committed row is visible through the reused pool connection"
+    );
+}
+
+/// The rolled-back path must be just as reusable: `ROLLBACK` returns the
+/// backend to the pool, so the next Auto producer call borrows the SAME
+/// connection and the rolled-back row is absent while its own row persists.
+#[tokio::test(flavor = "multi_thread")]
+async fn rolled_back_transaction_returns_a_reusable_connection() {
+    let (h, pool) = boot_transacted_harness_with(HarnessPool {
+        max_connections: 1,
+        ..HarnessPool::DEFAULT
+    })
+    .await;
+
+    run_ddl(
+        &pool,
+        &[
+            "DROP TABLE IF EXISTS m638_hp_rollback_rows CASCADE",
+            "CREATE TABLE m638_hp_rollback_rows (id SERIAL PRIMARY KEY, note TEXT)",
+        ],
+    )
+    .await;
+
+    let session = SqlTxSession::open_on_pool(
+        DS,
+        &pool,
+        tokio::time::Instant::now() + BLOCK_DEADLINE,
+        ACQUIRE,
+    )
+    .await
+    .expect("session opens on a healthy pool");
+    session.begin().await.expect("lazy BEGIN");
+    session
+        .exec_statement_for_test("INSERT INTO m638_hp_rollback_rows (note) VALUES ('rolled')")
+        .await
+        .expect("the rolled-back write is accepted inside the transaction");
+    let outcome = session.rollback().await.expect("bounded rollback");
+    assert_eq!(outcome, TransactionOutcome::RolledBack);
+
+    let pid_before = current_backend_pid(&pool).await;
+
+    let producer = auto_producer(
+        &h,
+        "sql:insert into m638_hp_rollback_rows (note) values ('via-sql2')?datasource=pg",
+    )
+    .await;
+    producer
+        .oneshot(exchange())
+        .await
+        .expect("the Auto producer reuses the rolled-back session's connection");
+
+    let pid_after = current_backend_pid(&pool).await;
+    assert_eq!(
+        pid_before, pid_after,
+        "a rolled-back session must return its connection to the pool: on a \
+         max_connections=1 pool the next borrower must be the same backend"
+    );
+
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT count(*) FROM m638_hp_rollback_rows WHERE note = 'rolled'",
+        )
+        .await,
+        0,
+        "the rolled-back row must be absent"
+    );
+    assert_eq!(
+        scalar_i64(
+            &pool,
+            "SELECT count(*) FROM m638_hp_rollback_rows WHERE note = 'via-sql2'",
+        )
+        .await,
+        1,
+        "the Auto producer's row persists through the reused connection"
+    );
+}

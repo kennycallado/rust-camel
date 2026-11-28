@@ -1,0 +1,17 @@
+{
+  "kind": "holistic-review",
+  "change": "sql-cancel-repool",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_dddc7dc74ffeSWRTERlW964Gjo",
+  "impl_hash": "sha256:7840f9b2bca4a1e266c317a6512bdea14413bb5743f8256f09c2617514a71881",
+  "diff_base": "a82a921b1",
+  "head": "701fca2b8",
+  "findings": [
+    "ABSURD (no action): spec wording 'await point' vs fixture's yield suspension — observationally identical, async_stream tears down locals at both",
+    "ABSURD (no action): advisory_waiter_waiting's Err arm unreachable — verbatim blessed tasks.md signature matching wait_until's closure contract"
+  ],
+  "scenario_walk": "all 11 delta scenarios delivered and verified (4 canonical preserved verbatim, 7 new fixtures/extension)",
+  "not_the_blesser": "blessings were experts/e_opus + experts/e_glm (expert family); holistic reviewer is reviewers/r_glm (reviewer family)",
+  "date": "2026-11-28"
+}
