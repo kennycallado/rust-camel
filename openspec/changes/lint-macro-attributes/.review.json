@@ -1,0 +1,34 @@
+{
+  "kind": "holistic",
+  "change": "lint-macro-attributes",
+  "head_at_review": "70690ff04",
+  "artifacts_hash_sha256": "9be0fcf56b56be95c62ec244d912e11f7ef986933ba1a65a1d6567aac3bfaa83",
+  "reviewer": "reviewers/r_gpt",
+  "session": "ses_ddf341f8affefSsKctfCyCRdLH",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "outcome": "proceed",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "REJECT",
+      "session": "ses_ddf4521feffeD93QddParK0qqK",
+      "finding_important": "nested_meta all-or-nothing drop hid a literal deprecated entry beside a metavariable (#\[allow(deprecated, $l)], #\[expect(deprecated, reason = $r)])"
+    },
+    {
+      "round": 2,
+      "verdict": "REJECT",
+      "session": "ses_ddf3a36a3ffej1CrtifSbny25Y",
+      "finding_important": "fallback matched a metavariable NAMED deprecated ($deprecated) and deprecated::foo continued paths — false positives on valid Rust"
+    },
+    {
+      "round": 3,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "session": "ses_ddf341f8affefSsKctfCyCRdLH",
+      "outcome": "proceed",
+      "finding_minor": "doc overstated fallback precision (repetition separator spelled deprecated counts) — limitation documented in 70690ff04"
+    }
+  ],
+  "fix_commits": ["2b98f274c", "30cef486f", "63ddd7e64", "70690ff04"],
+  "verification_r_glm_on_fix": "ses_ddf404d38ffe9dB1qNb9l7IIqd (APPROVE-WITH-FINDINGS on fix commit 2b98f274c, original finding resolved)",
+  "notes": "All round-3 probes confirmed: no new false-negative class; bare/parenthesized deprecated beside metavariables still flags; marked counting flows through the fallback; 66 module tests + 870 xtask tests green; real-tree count stays 1."
+}

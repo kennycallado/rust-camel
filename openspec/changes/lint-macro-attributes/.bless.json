@@ -1,0 +1,19 @@
+{
+  "kind": "plan",
+  "change": "lint-macro-attributes",
+  "hash_sha256_artifacts": "9be0fcf56b56be95c62ec244d912e11f7ef986933ba1a65a1d6567aac3bfaa83",
+  "hash_sha256_tasks_md": "29a61c0d3740366b030afbede78e8b3d71a2e1be712af11e361b300db3cabdac",
+  "head_at_bless": "61e810757",
+  "expert": "experts/e_glm",
+  "session": "ses_ddf841dcaffebzgwK3NBc8IboV",
+  "verdict": "BLESSED",
+  "dispatches_used": 2,
+  "dispatch_cap": 2,
+  "history": [
+    "dispatch 1: BLESS-WITH-FIXES (F1 syn3 Meta::parse needs Parse import; F2 import only Delimiter; F3 add unparsable_cfg_attr_inside_macro_body_is_flagged; F4-F7 minors)",
+    "fixes applied: apply_edits.py F1-F6b verbatim; F7a/F7b hand-corrected against mission order 633's prescribed seven (script enumerated token_matching as prescribed and omitted lint_own_fixtures)",
+    "dispatch 2: BLESSED at HEAD 61e810757"
+  ],
+  "reviewer_loop": "r_glm APPROVE-WITH-FINDINGS (2 important, 2 legit-minor) -> fixed -> re-review APPROVE (ses_ddf99931cffefgnPY5DAPHbe53)",
+  "substitution": "mission order: spec bless e_opus, plan bless e_glm (owner-approved expert-override channel)"
+}

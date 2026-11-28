@@ -18,8 +18,14 @@
 //!
 //! The scan is a `syn` AST walk. A declaration counts when its path is
 //! `deprecated`, or when a `cfg_attr` carries `deprecated` in its payload
-//! at any nesting depth. A raw identifier is the same identifier. An
-//! attribute that a macro body spells is out of scope (bd rc-12g39).
+//! at any nesting depth. A raw identifier is the same identifier. Macro
+//! definition bodies and macro invocation token streams are scanned
+//! token-level: every nested group is entered, and string literals are never
+//! entered. A token sequence is an attribute only when a `#` punct (any
+//! spacing) is followed by an optional `!` and a bracket group whose stream
+//! parses as one `Meta`. A metavariable pass-through (`#[$m]`,
+//! `#[allow($l)]`) is not a concrete spelling and stays unscanned, while a
+//! `cfg_attr` with a metavariable payload is a violation.
 //! Mentions in comments, doc prose, and string literals are not attribute paths and
 //! therefore never match.
 //! A `cfg_attr` payload that does not parse is reported as a violation.
@@ -35,6 +41,7 @@
 use crate::Violation;
 use crate::scan_state::ScanState;
 use crate::scan_state::scan_line;
+use proc_macro2::Delimiter;
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
 use std::path::Component;
@@ -56,13 +63,88 @@ fn meta_declares_deprecated(meta: &syn::Meta) -> bool {
 
 /// True when `meta` is `allow(..)` or `expect(..)` with a nested `deprecated`
 /// path, i.e. the attribute suppresses a deprecated use. Raw identifiers are
-/// the same identifiers.
+/// the same identifiers. A list that does not fully parse is scanned
+/// token-level instead, so a literal `deprecated` entry is recognized without
+/// expanding metavariables: the substituted argument stays unscanned, because
+/// a metavariable is not a concrete spelling.
 fn meta_suppresses_deprecated(meta: &syn::Meta) -> bool {
     if !(path_is(meta.path(), "allow") || path_is(meta.path(), "expect")) {
         return false;
     }
-    nested_meta(meta)
-        .is_some_and(|items| items.iter().any(|item| path_is(item.path(), "deprecated")))
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if let Some(items) = nested_meta(meta) {
+        return items.iter().any(|item| path_is(item.path(), "deprecated"));
+    }
+    literal_list_has_deprecated(&list.tokens)
+}
+
+/// True when the token stream of a lint list that does not parse holds a
+/// literal `deprecated` path at a top-level position. A metavariable argument
+/// in the same list breaks the `syn` parse of the whole list, so the concrete
+/// entries beside it are recognized token-level instead: an identifier is a
+/// lint entry when it starts a path (it does not follow `::`), when its path
+/// does not continue into `::` (a multi-segment path is not a lint entry), and
+/// when it is not a value (it does not follow `=`). A `$`-prefixed identifier
+/// is metavariable machinery, not a concrete spelling, and stays unscanned.
+/// Contents of nested groups are never scanned. A namespaced
+/// `clippy::deprecated` stays invisible through the path-continuation rule
+/// above, and the substituted argument stays unscanned. The fallback
+/// recognizes bare and parenthesized single-segment `deprecated` entries,
+/// diverging from the parse path only where the list cannot parse. One
+/// limitation: a `macro_rules!` repetition separator spelled `deprecated`
+/// (as in `$( $lint )deprecated*`) sits at a top-level position and counts —
+/// an over-report the ratchet surfaces loudly, never a silent miss.
+fn literal_list_has_deprecated(tokens: &TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut after_path_segment = false;
+    let mut in_value = false;
+    let mut in_metavariable = false;
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Punct(punct) => match punct.as_char() {
+                ':' => after_path_segment = true,
+                '=' => {
+                    in_value = true;
+                    after_path_segment = false;
+                }
+                '$' => {
+                    in_metavariable = true;
+                    after_path_segment = false;
+                    in_value = false;
+                }
+                _ => {
+                    after_path_segment = false;
+                    in_value = false;
+                    in_metavariable = false;
+                }
+            },
+            TokenTree::Ident(ident) => {
+                let path_continues = matches!(
+                    trees.get(index + 1),
+                    Some(TokenTree::Punct(punct)) if punct.as_char() == ':'
+                );
+                if !after_path_segment
+                    && !in_value
+                    && !in_metavariable
+                    && !path_continues
+                    && ident.unraw() == "deprecated"
+                {
+                    return true;
+                }
+                after_path_segment = false;
+                in_value = false;
+                in_metavariable = false;
+            }
+            TokenTree::Group(_) | TokenTree::Literal(_) => {
+                after_path_segment = false;
+                in_value = false;
+                in_metavariable = false;
+            }
+        }
+    }
+    false
 }
 
 /// The attributes that the `cfg_attr` list in `tokens` carries after its
@@ -119,6 +201,10 @@ pub const ALLOW_MARKER: &str = "// allow-deprecated:";
 /// Suffix that a suppression violation appends to its source line, so each
 /// reported line shows the required marker format.
 const REMEDY: &str = "[needs // allow-deprecated: <reason> on the attribute's first source line or on the comment-only line directly above it, with a non-empty reason; one marker line per suppression, the own-line marker first]";
+
+/// Names the location of an attribute found inside a macro definition body
+/// or a macro invocation token stream.
+const MACRO_BODY: &str = "[attribute inside a macro body]";
 
 /// Suffix for an attribute whose `cfg_attr` payload does not parse. The
 /// lint cannot check that attribute, so it reports it.
@@ -337,6 +423,89 @@ impl DeprecatedVisitor<'_> {
             }
         }
     }
+
+    /// Walk a macro token stream for attribute spellings: recurse into every
+    /// group, and treat a `#` punct (any spacing), an optional `!`, and a
+    /// bracket group parsing as one `Meta` as an attribute. A parse failure
+    /// yields no finding, so matcher junk and index brackets stay silent.
+    fn walk_macro_trees(&mut self, trees: &[TokenTree]) {
+        use syn::parse::Parse;
+        use syn::parse::Parser;
+        let mut index = 0;
+        while index < trees.len() {
+            match &trees[index] {
+                TokenTree::Group(group) => {
+                    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                    self.walk_macro_trees(&inner);
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                    let mut next = index + 1;
+                    if let Some(TokenTree::Punct(bang)) = trees.get(next)
+                        && bang.as_char() == '!'
+                    {
+                        next += 1;
+                    }
+                    if let Some(TokenTree::Group(group)) = trees.get(next)
+                        && group.delimiter() == Delimiter::Bracket
+                        && let Ok(meta) = syn::Meta::parse.parse2(group.stream())
+                    {
+                        self.check_macro_attribute(&meta, punct.span().start().line);
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// Flag one attribute spelling found in a macro token stream. The rules
+    /// match [`Self::check_attribute`]; the snippet names the macro body.
+    fn check_macro_attribute(&mut self, meta: &syn::Meta, line: usize) {
+        let source = self
+            .lines
+            .get(line.saturating_sub(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let declared = meta_matches(meta, meta_declares_deprecated);
+        let suppressed = meta_matches(meta, meta_suppresses_deprecated);
+        if declared == Some(true) {
+            self.violations.push(Violation {
+                file: self.file_path.to_string(),
+                line,
+                snippet: format!("{source} {MACRO_BODY}"),
+            });
+        }
+        if suppressed == Some(true) {
+            let candidates = [
+                own_marker(&self.lines, &self.starts, line),
+                above_marker(&self.lines, &self.starts, line),
+            ];
+            let free = candidates
+                .into_iter()
+                .flatten()
+                .find(|marker| !self.used_markers.contains(marker));
+            match free {
+                Some(marker) => {
+                    self.used_markers.insert(marker);
+                    self.marked += 1;
+                }
+                None => {
+                    self.violations.push(Violation {
+                        file: self.file_path.to_string(),
+                        line,
+                        snippet: format!("{source} {REMEDY} {MACRO_BODY}"),
+                    });
+                }
+            }
+        }
+        if declared.is_none() || suppressed.is_none() {
+            self.violations.push(Violation {
+                file: self.file_path.to_string(),
+                line,
+                snippet: format!("{source} {UNPARSABLE_CFG_ATTR} {MACRO_BODY}"),
+            });
+        }
+    }
 }
 
 impl syn::visit::Visit<'_> for DeprecatedVisitor<'_> {
@@ -378,6 +547,12 @@ impl syn::visit::Visit<'_> for DeprecatedVisitor<'_> {
             self.check_verbatim(tokens);
         }
         syn::visit::visit_expr(self, expr);
+    }
+
+    fn visit_macro(&mut self, mac: &syn::Macro) {
+        let trees: Vec<TokenTree> = mac.tokens.clone().into_iter().collect();
+        self.walk_macro_trees(&trees);
+        syn::visit::visit_macro(self, mac);
     }
 }
 
@@ -1070,19 +1245,206 @@ fn current() {
         );
     }
 
-    /// An attribute that a macro body spells is out of scope: `syn` leaves
-    /// macro bodies opaque (bd rc-12g39).
+    /// A suppression that a `macro_rules!` body spells is flagged: the body
+    /// is scanned token-level, not left opaque (bd rc-12g39).
     #[test]
-    fn macro_body_attribute_is_out_of_scope() {
+    fn suppression_inside_macro_rules_body_is_flagged() {
         let src = "macro_rules! helper {\n    () => {\n        #[allow(deprecated)]\n        pub fn extra() {}\n    };\n}\n";
         let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "a suppression inside a macro body must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 3, "attribute is on line 3: {v:?}");
+        assert_eq!(v[0].file, "synthetic.rs", "file must be reported: {v:?}");
         assert!(
-            v.is_empty(),
-            "a macro body is out of scope (bd rc-12g39): {v:?}"
+            v[0].snippet.contains("#[allow(deprecated)]"),
+            "snippet must contain the source line: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
         );
         assert_eq!(
             marked, 0,
             "a macro body adds no marked suppression: marked {marked}"
+        );
+    }
+
+    /// A suppression that a macro invocation token stream spells is flagged:
+    /// the invocation body is scanned token-level too (bd rc-12g39).
+    #[test]
+    fn suppression_inside_macro_invocation_is_flagged() {
+        let src = "macro_rules! emit { ($($t:tt)*) => { $($t)* }; }\nemit! {\n    #[allow(deprecated)]\n    pub fn extra() {}\n}\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "a suppression inside a macro invocation must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 3, "attribute is on line 3: {v:?}");
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// An inner attribute (`#!`) inside a macro body is flagged: the `#` of
+    /// `#!` is `Spacing::Joint` in the fallback parser, and the scan accepts
+    /// any spacing (expert bless finding F1).
+    #[test]
+    fn inner_suppression_inside_macro_body_is_flagged() {
+        let src = "macro_rules! m { () => {\n    mod inner {\n        #![allow(deprecated)]\n    }\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "an inner suppression inside a macro body must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 3, "attribute is on line 3: {v:?}");
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// A declaration that a `macro_rules!` body spells is flagged, and its
+    /// snippet carries no suppression remedy: a declaration is not a
+    /// suppression (bd rc-12g39).
+    #[test]
+    fn declaration_inside_macro_rules_body_is_flagged() {
+        let src = "macro_rules! m { () => {\n    #[deprecated]\n    pub fn old() {}\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "a declaration inside a macro body must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 2, "attribute is on line 2: {v:?}");
+        assert!(
+            v[0].snippet.contains("#[deprecated]"),
+            "snippet must contain the source line: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            !v[0].snippet.contains("needs // allow-deprecated"),
+            "a declaration carries no suppression remedy: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// A marked suppression inside a macro body passes and counts: the marker
+    /// is a code line comment above the attribute, and its reason names the
+    /// deprecated item (bd rc-12g39).
+    #[test]
+    fn marked_macro_body_suppression_passes_and_counts() {
+        let src = "macro_rules! m { () => {\n    // allow-deprecated: legacy Foo::bar\n    #[allow(deprecated)]\n    pub fn old() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a marked suppression inside a macro body passes: {v:?}"
+        );
+        assert_eq!(
+            marked, 1,
+            "a marked macro-body suppression counts: marked {marked}"
+        );
+    }
+
+    /// An attribute spelling inside a string literal in a macro body stays
+    /// invisible: the scan enters groups, never literals.
+    #[test]
+    fn string_literal_mentioning_the_attribute_stays_invisible() {
+        let src = "macro_rules! m { () => {\n    let _s = \"#[allow(deprecated)]\";\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(v.is_empty(), "a string literal is not an attribute: {v:?}");
+        assert_eq!(marked, 0, "a string literal marks nothing: marked {marked}");
+    }
+
+    /// Token soup that is not one `Meta` is not an attribute: an
+    /// expression-position invocation of a token-matching macro and a
+    /// definition whose matcher holds a meta fragment stay silent.
+    #[test]
+    fn token_matching_macro_invocation_is_not_flagged() {
+        let invocation = "fn f() { assert_eq!(1 + 1, 2); }\n";
+        let v = lint_no_deprecated_src(invocation, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "an expression-position invocation is not an attribute: {v:?}"
+        );
+        let matcher = "macro_rules! attrs { ($(#[$m:meta])*) => { $(#[$m])* }; }\n";
+        let v = lint_no_deprecated_src(matcher, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a matcher meta fragment is not a concrete spelling: {v:?}"
+        );
+    }
+
+    /// A doc comment inside a macro body is not an attribute path: the
+    /// fallback parser renders it as a `doc` attribute, which matches no
+    /// predicate.
+    #[test]
+    fn doc_comment_inside_macro_body_is_not_flagged() {
+        let src = "macro_rules! m { () => {\n    /// Deprecated since forever.\n    pub fn f() {}\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a doc comment is a doc attribute, not a declaration: {v:?}"
+        );
+    }
+
+    /// `allow(clippy::deprecated)` is not a suppression: the nested path has
+    /// two segments, so `path_is` is false.
+    #[test]
+    fn clippy_namespaced_allow_is_not_a_suppression() {
+        let src =
+            "macro_rules! m { () => {\n    #[allow(clippy::deprecated)]\n    pub fn f() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a namespaced lint name is not the deprecated lint: {v:?}"
+        );
+        assert_eq!(
+            marked, 0,
+            "a namespaced lint name marks nothing: marked {marked}"
+        );
+    }
+
+    /// A `cfg_attr` inside a macro body whose payload is a metavariable does
+    /// not parse, so the lint reports it: it cannot check that attribute.
+    #[test]
+    fn unparsable_cfg_attr_inside_macro_body_is_flagged() {
+        let src = "macro_rules! m { ($a:meta) => {\n    #[cfg_attr(all(), $a)]\n    pub fn f() {}\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "an unparsable cfg_attr payload must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 2, "attribute is on line 2: {v:?}");
+        assert!(
+            v[0].snippet.contains("does not parse"),
+            "snippet must name the unparsable payload: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            !v[0].snippet.contains("needs // allow-deprecated"),
+            "an unparsable payload carries no suppression remedy: {:?}",
+            v[0].snippet
         );
     }
 
@@ -1406,6 +1768,25 @@ fn current() {
         assert!(v.is_empty(), "this file must not flag itself: {v:?}");
     }
 
+    /// The whole-tree form of the preserved `include_str!` fixture test above:
+    /// walk the real workspace from `CARGO_MANIFEST_DIR` and require the
+    /// widened macro-body scan to find no new site (the one real marked
+    /// suppression passes the ratchet at 1).
+    #[test]
+    fn lint_own_fixtures_do_not_self_flag_after_macro_scan() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("scripts dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let violations = lint_no_deprecated(&root).expect("the real tree must pass the lint");
+        assert!(
+            violations.is_empty(),
+            "the widened scan must find nothing new in the real tree: {violations:?}"
+        );
+    }
+
     /// The ratchet counts marked suppressions across every integration root,
     /// and the exact-count comparison names the across-roots total on both
     /// the above-value and the stale side.
@@ -1462,5 +1843,144 @@ fn current() {
         let v = lint_no_deprecated(root.path())
             .expect("absent bridges/ and fuzz/ must not fail the walk");
         assert!(v.is_empty(), "absent roots add no violation: {v:?}");
+    }
+
+    /// A metavariable beside a literal `deprecated` entry breaks the parse of
+    /// the whole list, so the tolerant scan must recognize the concrete
+    /// entry: the suppression is flagged with the marker remedy.
+    #[test]
+    fn literal_deprecated_beside_metavariable_in_macro_body_is_flagged() {
+        let src = "macro_rules! m { ($l:meta) => {\n    #[allow(deprecated, $l)]\n    pub fn f() {}\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "a literal entry beside a metavariable must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 2, "attribute is on line 2: {v:?}");
+        assert!(
+            v[0].snippet.contains("// allow-deprecated: <reason>"),
+            "snippet must show the marker format: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// The same shape with a marker directly above the attribute passes and
+    /// counts as one marked suppression, even though a metavariable breaks
+    /// the list parse.
+    #[test]
+    fn literal_deprecated_beside_metavariable_counts_when_marked() {
+        let src = "macro_rules! m { ($l:meta) => {\n    // allow-deprecated: legacy rmcp::subscribe\n    #[allow(deprecated, $l)]\n    pub fn f() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a marked literal entry beside a metavariable passes: {v:?}"
+        );
+        assert_eq!(
+            marked, 1,
+            "a marked literal entry beside a metavariable counts: marked {marked}"
+        );
+    }
+
+    /// An `expect(reason = $r)` list whose metavariable breaks the parse still
+    /// hides a literal `deprecated` entry, so an unmarked one is flagged.
+    #[test]
+    fn expect_reason_metavariable_with_literal_deprecated_is_flagged() {
+        let src = "macro_rules! m { ($r:literal) => {\n    #[expect(deprecated, reason = $r)]\n    pub fn f() {}\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "a literal entry beside a reason metavariable must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 2, "attribute is on line 2: {v:?}");
+        assert!(
+            v[0].snippet.contains("// allow-deprecated: <reason>"),
+            "snippet must show the marker format: {:?}",
+            v[0].snippet
+        );
+        assert!(
+            v[0].snippet.contains("[attribute inside a macro body]"),
+            "snippet must name the macro body: {:?}",
+            v[0].snippet
+        );
+    }
+
+    /// The tolerant scan does not match a namespaced entry: `clippy::deprecated`
+    /// beside a metavariable is not a suppression.
+    #[test]
+    fn clippy_namespaced_entry_beside_metavariable_is_not_a_suppression() {
+        let src = "macro_rules! m { ($l:meta) => {\n    #[allow(clippy::deprecated, $l)]\n    pub fn f() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a namespaced entry beside a metavariable is not a suppression: {v:?}"
+        );
+        assert_eq!(
+            marked, 0,
+            "a namespaced entry beside a metavariable marks nothing: marked {marked}"
+        );
+    }
+
+    /// The tolerant fallback applies through `cfg_attr` recursion: a literal
+    /// `deprecated` beside a metavariable inside a `cfg_attr` payload is
+    /// flagged as an unmarked suppression.
+    #[test]
+    fn literal_deprecated_beside_metavariable_in_cfg_attr_is_flagged() {
+        let src = "macro_rules! m { ($l:meta) => {\n    #[cfg_attr(all(), allow(deprecated, $l))]\n    pub fn f() {}\n}; }\n";
+        let v = lint_no_deprecated_src(src, "synthetic.rs").expect("snippet parses");
+        assert_eq!(
+            v.len(),
+            1,
+            "a literal entry inside a cfg_attr payload must be flagged: {v:?}"
+        );
+        assert_eq!(v[0].line, 2, "attribute is on line 2: {v:?}");
+    }
+
+    /// A metavariable whose name is `deprecated` is machinery, not a concrete
+    /// spelling: `#[allow($deprecated)]` and `#[expect(.., reason =
+    /// $deprecated)]` stay unscanned, so no violation and no marker counts.
+    #[test]
+    fn metavariable_named_deprecated_is_not_a_lint_entry() {
+        let src = "macro_rules! m { ($deprecated:meta) => {\n    #[allow($deprecated)]\n    pub fn f() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a metavariable named deprecated is not a lint entry: {v:?}"
+        );
+        assert_eq!(marked, 0, "a metavariable marks nothing: marked {marked}");
+
+        let src = "macro_rules! m { ($deprecated:literal) => {\n    #[expect(unused_variables, reason = $deprecated)]\n    pub fn f() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a metavariable in value position is not a lint entry: {v:?}"
+        );
+        assert_eq!(
+            marked, 0,
+            "a value metavariable marks nothing: marked {marked}"
+        );
+    }
+
+    /// A leading namespace segment named `deprecated` is a multi-segment path,
+    /// not a single-segment lint entry: `deprecated::foo` beside a
+    /// metavariable stays unscanned, as the parse path would reject it.
+    #[test]
+    fn leading_namespace_deprecated_is_not_a_lint_entry() {
+        let src = "macro_rules! m { ($l:meta) => {\n    #[allow(deprecated::foo, $l)]\n    pub fn f() {}\n}; }\n";
+        let (v, marked) = scan_src(src, "synthetic.rs").expect("snippet parses");
+        assert!(
+            v.is_empty(),
+            "a multi-segment path is not a lint entry: {v:?}"
+        );
+        assert_eq!(
+            marked, 0,
+            "a multi-segment path marks nothing: marked {marked}"
+        );
     }
 }
