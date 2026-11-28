@@ -20,7 +20,7 @@ use camel_component_mcp::adapter::RmcpClient;
 use camel_component_mcp::client::McpClient;
 use camel_component_mcp::config::{McpRemoteConfig, McpServerConfig, McpTransport};
 use camel_component_mcp::error::McpError;
-use camel_component_mcp::types::{McpResourceRead, McpToolInvocation};
+use camel_component_mcp::types::{McpResource, McpResourceRead, McpToolInvocation};
 use rmcp::ClientLifecycleMode;
 use rmcp::model::{ClientCapabilities, ProtocolVersion, RequestMetaObject};
 use rmcp::service::ClientServiceExt;
@@ -511,6 +511,197 @@ async fn tools_list_empty_catalog_still_carries_cache_metadata() {
     assert_eq!(value["result"]["tools"], serde_json::json!([]));
     assert_eq!(value["result"]["ttlMs"], serde_json::json!(0));
     assert_eq!(value["result"]["cacheScope"], serde_json::json!("private"));
+}
+
+/// The route's canned answer text both route-resource read wire tests assert
+/// on.
+const CANNED_ROUTE_RESOURCE_BODY: &str = "canned-route-resource-body";
+
+/// A `resources/read` JSON-RPC request for `crm://customers`, plus the
+/// protocol headers its caller sends.
+///
+/// `with_version_meta = true` carries both `_meta` keys — rmcp's
+/// `missing_required_keys(&V_2026_07_28)` rejects a version-only `_meta`
+/// with `-32602` — and the three SEP-2243 headers. `Mcp-Name` equal to
+/// `params.uri` is mandatory for name-bearing methods at that version:
+/// rmcp's `validate_standard_headers` answers 400 / `-32020` without it
+/// (probe-verified). `list_request` needs no `Mcp-Name` because list
+/// methods carry no name. `with_version_meta = false` is a stateless
+/// request with bare params and no protocol headers.
+fn resources_read_request(
+    id: i64,
+    with_version_meta: bool,
+) -> (serde_json::Value, Vec<(&'static str, &'static str)>) {
+    if with_version_meta {
+        (
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "resources/read",
+                "params": {
+                    "uri": "crm://customers",
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }),
+            vec![
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "resources/read"),
+                ("Mcp-Name", "crm://customers"),
+            ],
+        )
+    } else {
+        (
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "resources/read",
+                "params": {"uri": "crm://customers"}
+            }),
+            Vec::new(),
+        )
+    }
+}
+
+/// Act as the route's pipeline for the resource-read wire tests: the
+/// adapter's `src/adapter/server.rs::read_resource` dispatches the read and
+/// awaits the oneshot reply through `dispatch_bound`, which these tests must
+/// keep alive. The bounded receive follows the `next_envelope` precedent in
+/// `error_projection_test.rs` and keeps `cargo xtask lint-unbounded-wait`
+/// green (a bare `rx.recv().await` fails that gate).
+async fn answer_resource_reads(mut rx: tokio::sync::mpsc::Receiver<McpResourceRead>) {
+    while let Some(read) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("route read must arrive within 2s")
+    {
+        let _ = read.reply.send(McpResource {
+            uri: read.uri.clone(),
+            content: CANNED_ROUTE_RESOURCE_BODY.as_bytes().to_vec(),
+            mime_type: "text/plain".to_owned(),
+        });
+    }
+}
+
+#[tokio::test]
+async fn route_resource_read_carries_cache_hints_for_2026_07_28() {
+    let bind = "127.0.0.96:0";
+    let addr = spawn_server(bind).await;
+    let handle = McpServerRegistry::global()
+        .get_or_spawn(bind, &server_cfg(bind))
+        .await
+        .expect("listener must spawn");
+    let (rtx, rrx) = tokio::sync::mpsc::channel::<McpResourceRead>(8);
+    // Local owner, deliberately not extracted into a helper: a dropped owner
+    // is pruned in `resolve()` and answers `-32601 resource not available`,
+    // which would mimic a false gap.
+    let owner = Arc::new(());
+    handle
+        .resource_registry
+        .register(
+            "crm://customers".to_string(),
+            "cache-hint-wire-route".to_string(),
+            rtx,
+            Arc::downgrade(&owner),
+        )
+        .expect("resource must register");
+    handle.resource_registry.mark_ready("crm://customers");
+    tokio::spawn(answer_resource_reads(rrx));
+
+    let (request, headers) = resources_read_request(21, true);
+    let response = raw_json_rpc_post(addr, &request, &headers).await;
+    let value: serde_json::Value =
+        serde_json::from_str(&response.body).expect("reply must be JSON");
+    assert_eq!(
+        value["result"]["ttlMs"],
+        serde_json::json!(0),
+        "a 2026-07-28 read must carry ttlMs 0, got: {value}"
+    );
+    assert_eq!(
+        value["result"]["cacheScope"],
+        serde_json::json!("private"),
+        "a 2026-07-28 read must carry cacheScope private, got: {value}"
+    );
+    let contents = value["result"]["contents"]
+        .as_array()
+        .expect("contents must be an array");
+    assert_eq!(
+        contents.len(),
+        1,
+        "the read must answer exactly one content entry, got: {value}"
+    );
+    assert_eq!(
+        contents[0]["uri"],
+        serde_json::json!("crm://customers"),
+        "the content entry must name the requested URI, got: {value}"
+    );
+    assert_eq!(
+        contents[0]["text"],
+        serde_json::json!(CANNED_ROUTE_RESOURCE_BODY),
+        "the hints must ride a complete read carrying the route body, got: {value}"
+    );
+}
+
+#[tokio::test]
+async fn route_resource_read_without_version_meta_has_no_hints() {
+    let bind = "127.0.0.97:0";
+    let addr = spawn_server(bind).await;
+    let handle = McpServerRegistry::global()
+        .get_or_spawn(bind, &server_cfg(bind))
+        .await
+        .expect("listener must spawn");
+    let (rtx, rrx) = tokio::sync::mpsc::channel::<McpResourceRead>(8);
+    // Local owner — see the note in the hint-carrying test above.
+    let owner = Arc::new(());
+    handle
+        .resource_registry
+        .register(
+            "crm://customers".to_string(),
+            "cache-hint-fallback-route".to_string(),
+            rtx,
+            Arc::downgrade(&owner),
+        )
+        .expect("resource must register");
+    handle.resource_registry.mark_ready("crm://customers");
+    tokio::spawn(answer_resource_reads(rrx));
+
+    let (request, headers) = resources_read_request(22, false);
+    let response = raw_json_rpc_post(addr, &request, &headers).await;
+    let value: serde_json::Value =
+        serde_json::from_str(&response.body).expect("reply must be JSON");
+    assert!(
+        value.get("error").is_none(),
+        "a bare read must be served, not rejected, got: {value}"
+    );
+    let contents = value["result"]["contents"]
+        .as_array()
+        .expect("contents must be an array");
+    assert_eq!(
+        contents.len(),
+        1,
+        "the read must answer exactly one content entry, got: {value}"
+    );
+    assert_eq!(
+        contents[0]["uri"],
+        serde_json::json!("crm://customers"),
+        "the content entry must name the requested URI, got: {value}"
+    );
+    assert_eq!(
+        contents[0]["text"],
+        serde_json::json!(CANNED_ROUTE_RESOURCE_BODY),
+        "the read must carry the route body, got: {value}"
+    );
+    // Absence, not merely null: rmcp's legacy fallback must not fill the
+    // hints, and the reply must not carry the keys at all.
+    assert!(
+        value["result"].get("ttlMs").is_none(),
+        "a bare read must not carry ttlMs, got: {value}"
+    );
+    assert!(
+        value["result"].get("cacheScope").is_none(),
+        "a bare read must not carry cacheScope, got: {value}"
+    );
 }
 
 /// A `server/discover` JSON-RPC request (no `_meta` — discover is the

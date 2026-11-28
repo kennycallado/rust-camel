@@ -1,0 +1,32 @@
+{
+  "kind": "plan",
+  "change": "mcp-cache-hint-wire",
+  "verdict": "BLESS",
+  "expert": "experts/e_glm",
+  "session": "ses_ddeaebf92ffe8tpBf6EFhBK36Z",
+  "blessed_hash": "sha256:08b87daeeba2a882040edb900cf202ecbfb586d6c086d8c1e34793f840eb8008",
+  "per_file_digests_expert_recorded": {
+    "proposal.md": "a2ae3298…",
+    "design.md": "107efae7…",
+    "tasks.md": "2d6d717f…",
+    "specs/mcp-component/spec.md": "a48de701…",
+    ".openspec.yaml": "99c506b7…"
+  },
+  "note": "Dispatch 1 of 2 at this gate (order budget: at most 2 plan dispatches, no round 4). Dispatch 1 went interim with a provisional semantic finding; the mission ran the expert's wire probe (after fixing a probe-helper bug: ready_route dropped the owner Arc, dead-owner reclaim hid the resource, -32601) which CONFIRMED the finding: rmcp validate_standard_headers rejects a name-bearing resources/read at >= 2026-07-28 without Mcp-Name equal to params.uri (400 / -32020). Plan amended (design.md probe item 5 + test 1 header vector gains Mcp-Name; tasks.md step 2 + Tests spec). Follow-up in the same session returned VERDICT: BLESS, binding to the expert's per-file digests above. Wire payloads recorded in design.md probe item 5. Probe binary deleted after the run.",
+  "reviewer_loop": {
+    "reviewer": "reviewers/r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "findings_applied": [
+      "important: answer_resource_reads bounds each recv with a 2s timeout (lint-unbounded-wait); gate added to acceptance",
+      "minor: answering-precedent citation corrected to src/adapter/server.rs::read_resource / dispatch_bound",
+      "minor: canned literal aligned to design's canned-route-resource-body"
+    ]
+  },
+  "post_bless_implementer_guidance_non_binding": [
+    "keep owner Arc a test-body local + expect on register (dead owner resolves -32601 and mimics a false gap)",
+    "prefer key-absence check (value[\"result\"].get(\"ttlMs\").is_none()) over is_null() in test 2",
+    "answer_resource_reads may be one-shot bounded to avoid a latent 2s panic after the test ends",
+    "design.md Approach section's precedent citation (server_resource_dispatch_test.rs) is stale — tasks.md carries the corrected citation; editing the blessed design was declined to keep the hash binding"
+  ],
+  "date": "2026-11-28"
+}

@@ -1,0 +1,35 @@
+{
+  "kind": "holistic-review",
+  "change": "mcp-cache-hint-wire",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_dde6e34cbffeoAZ0X13ZqF3W3S",
+  "substitution": "reviewers/r_gpt was dispatched twice for the holistic gate and failed both times with 'usage limit reached' (sessions ses_dde70f00affem0kwFy0Dvb7s9e, ses_dde6e75d8ffeGvwyECyDWPawog). No other non-GLM reviewer family was reachable, so the mission order's blesser-independence preference degraded: r_glm shares the GLM family with the plan blesser e_glm (the spec blesser e_opus is a different family). The master conductor may re-run a fresh-family holistic review before merge; the r_glm reviewer was instructed to re-derive every load-bearing claim from source rather than trust plan text, and did.",
+  "impl_hash": "sha256:816d12d29358a38d66f5f9393d8db316ca0032382d86eb06789361fb1c2d5946",
+  "head": "8d2dc78e7a9e41c7d0c6310f5d7f20df0cf12363",
+  "findings": [
+    {
+      "severity": "minor",
+      "legitimacy": "legitimate, no fix required (reviewer's own verdict)",
+      "summary": "tasks.md assertion letter (.is_null()) vs implementation (.get().is_none()) — absence check is strictly stronger and matches the blessed scenario intent; recorded in .bless.json as blessed non-binding guidance"
+    },
+    {
+      "severity": "minor",
+      "legitimacy": "legitimate, no fix required",
+      "summary": "design.md Approach section stale precedent citation (server_resource_dispatch_test.rs); authoritative citation lives in the code doc-comment and tasks.md; design.md left unedited to preserve the blessed hash, per the plan gate"
+    },
+    {
+      "severity": "minor",
+      "legitimacy": "legitimate, no fix required",
+      "summary": "answer_resource_reads keeps looping after the last read (latent 2s expect panic in a detached task); unobservable on the success path, panic in a spawned task cannot fail the test, lint-unbounded-wait green; prescribed by the blessed tasks.md step 2"
+    }
+  ],
+  "independently_verified": [
+    "rmcp 3.9.0 fill/strip/peer-fallback/Mcp-Name claims re-derived from installed source",
+    "server_protocol_test re-run: 13 passed, 0 failed",
+    "diff touches only the test file (code), canonical openspec/specs/ untouched",
+    "requirement + scenario names unique in canonical, no collision",
+    "docs/examples/CONTEXT-MAP/GLOSSARY not invalidated (tests-only change)"
+  ],
+  "date": "2026-11-28"
+}
