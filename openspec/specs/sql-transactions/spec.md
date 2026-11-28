@@ -730,12 +730,6 @@ PostgreSQL fixtures SHALL pin the paths: `pg_p1_deferred_fk_violation_at_commit`
 - **WHEN** the step runs
 - **THEN** it fails with typed `JoinScopeMismatch` naming the datasource and both scope ids, no write occurs, and it never falls back to auto-commit
 
-#### Scenario: a buffered layer inside a block fails closed
-
-- **GIVEN** a loaded route whose block contains a `LayeredTo` joined sql step behind a `tower::buffer::Buffer` layer (named unit-tier fixture)
-- **WHEN** the joined step runs through the buffer's worker task
-- **THEN** it fails with typed `JoinSessionMissing` naming the datasource, no write occurs, and it never falls back to auto-commit
-
 #### Scenario: deferred FK violation surfaces at commit as CommitFailed
 
 - **GIVEN** a block whose transaction writes a row violating a `DEFERRABLE INITIALLY DEFERRED` foreign key (fixture `pg_p1_deferred_fk_violation_at_commit`, probe P1)
