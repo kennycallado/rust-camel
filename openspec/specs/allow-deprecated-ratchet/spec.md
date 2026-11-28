@@ -6,8 +6,10 @@ Exact-count control of `allow(deprecated)` and `expect(deprecated)` suppressions
 ### Requirement: A suppression needs a marker with a reason
 
 The `lint-no-deprecated` xtask command SHALL flag each `allow(deprecated)`
-suppression in the workspace Rust sources that it scans (`crates/` and
-`bridges/`) when the suppression has no valid marker. A suppression is an
+suppression in the workspace Rust sources that it scans (`crates/`, `bridges/`
+when present, `scripts/`, `examples/`, `benchmarks/`, and `fuzz/`) when the
+suppression has no valid marker. A root directory that does not exist is
+skipped and is not an error. A suppression is an
 `allow` attribute or an `expect` attribute that lists the bare path
 `deprecated`, or a `cfg_attr` attribute that carries such an attribute after
 its condition. The condition of a `cfg_attr` attribute takes any form, a
@@ -18,7 +20,10 @@ attribute with a `cfg_attr` payload that does not parse is a violation,
 because the lint cannot check it. An attribute in front of an item that the
 parser keeps as tokens is checked too. A raw identifier (`r#deprecated`, `r#allow`) is
 the same identifier. The scan is an AST walk. An attribute that a macro body
-spells is out of scope (bd `rc-12g39`). A valid marker is a line comment `// allow-deprecated: <reason>`
+spells is out of scope (bd `rc-12g39`). An attribute text that a string
+literal or a doc comment spells is not an attribute, so suppression-shaped
+text inside the lint's own fixtures does not self-flag. A valid marker is a
+line comment `// allow-deprecated: <reason>`
 in code context, in one of two positions: on the first source line of the
 attribute, or on the line directly above that line as a comment-only line.
 Marker text inside a string literal or inside a block comment is not a marker.
@@ -178,11 +183,42 @@ format.
 - **WHEN** the lint scans the file
 - **THEN** it reports one violation, on the fourth line
 
+#### Scenario: The walk covers the workspace
+
+- **GIVEN** a scanned tree with one marked suppression in each of the six root directories `crates/`, `bridges/`, `scripts/`, `examples/`, `benchmarks/`, and `fuzz/`, and a ratchet value equal to their total
+- **WHEN** `cargo xtask lint-no-deprecated` runs
+- **THEN** the command exits 0, because the marked count across all roots equals the ratchet value
+
+#### Scenario: A suppression outside `crates/` is flagged
+
+- **GIVEN** a source file under `examples/` with `#[allow(deprecated)]` and no marker
+- **WHEN** the lint scans the tree
+- **THEN** it reports one violation with that file name and the line of the attribute
+
+#### Scenario: A declared `deprecated` outside `crates/` is flagged
+
+- **GIVEN** a source file under `scripts/` with `#[deprecated]`
+- **WHEN** the lint scans the tree
+- **THEN** it reports one violation, on the line of `#[deprecated]`
+
+#### Scenario: The lint's own fixtures do not self-flag
+
+- **GIVEN** the lint's own source file under `scripts/xtask/src/`, whose test fixtures spell `#[allow(deprecated)]`-shaped attribute text inside string literals and doc comments
+- **WHEN** the lint scans that file
+- **THEN** it reports no violation for the literal and prose spellings
+
+#### Scenario: A missing root directory is not an error
+
+- **GIVEN** a scanned tree where `bridges/` and `fuzz/` do not exist and the marked count equals the ratchet value
+- **WHEN** `cargo xtask lint-no-deprecated` runs
+- **THEN** the command exits 0
+
 ### Requirement: The marked count must equal the ratchet value
 
 The file `scripts/xtask/ratchet-allow-deprecated.max` SHALL hold exactly one
 integer line, the ratchet value. It starts at 4. When the scan reports no
-violation, the command SHALL compare the marked count with the ratchet value.
+violation, the command SHALL compare the marked count across all scanned
+roots with the ratchet value.
 The command SHALL exit non-zero when the two numbers differ. A missing ratchet
 file, a ratchet file without an integer line, and a ratchet file with more than
 one data line SHALL also exit non-zero. The command SHALL report per-site
@@ -225,6 +261,12 @@ header of the ratchet file.
 - **GIVEN** a `scripts/xtask/ratchet-allow-deprecated.max` whose data lines are `4` and `5`
 - **WHEN** the lint runs
 - **THEN** it returns an error that names `ratchet-allow-deprecated.max`
+
+#### Scenario: The ratchet counts suppressions across all roots
+
+- **GIVEN** one marked suppression in `crates/` and one marked suppression in `fuzz/`, and ratchet value 2
+- **WHEN** `cargo xtask lint-no-deprecated` runs
+- **THEN** the command exits 0, and a ratchet value of 3 fails it as stale
 
 ### Requirement: Declared deprecated attributes stay flagged
 
