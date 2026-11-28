@@ -216,9 +216,12 @@ format.
 ### Requirement: The marked count must equal the ratchet value
 
 The file `scripts/xtask/ratchet-allow-deprecated.max` SHALL hold exactly one
-integer line, the ratchet value. It starts at 4. When the scan reports no
-violation, the command SHALL compare the marked count across all scanned
-roots with the ratchet value.
+integer line, the ratchet value. After the rc-rgajy audit (2026-11-28) the
+value is 1: exactly one marked suppression remains, the
+`resources_subscribe_declines` test that calls the deprecated rmcp
+`subscribe` method on purpose. When the scan reports no violation, the
+command SHALL compare the marked count across all scanned roots with the
+ratchet value.
 The command SHALL exit non-zero when the two numbers differ. A missing ratchet
 file, a ratchet file without an integer line, and a ratchet file with more than
 one data line SHALL also exit non-zero. The command SHALL report per-site
@@ -325,4 +328,26 @@ report one violation for each.
 - **GIVEN** a source file with `#[deprecated]` on line 1 and `pub use {::std::sync::ONCE_INIT};` on line 2
 - **WHEN** the lint scans the file
 - **THEN** it reports one violation, on line 1, with the source line as snippet
+
+### Requirement: A marker's reason names the deprecated item
+
+A valid marker's reason SHALL name the deprecated item the suppression
+silences: the item, method, or trait whose deprecation would otherwise
+produce the warning. A placeholder reason that names no deprecated item —
+such as a seed marker that defers the choice to a future audit — SHALL NOT
+be kept: the site is deleted, or the reason is rewritten to name the item
+when the audit proves the warning is real. The lint does not parse the
+reason for a name; this requirement is enforced at audit and review time.
+
+#### Scenario: A marker that names the deprecated item conforms
+
+- **GIVEN** the marked suppression `resources_subscribe_declines`, whose marker reason names the rmcp `subscribe` method as the deprecated item it silences
+- **WHEN** the site is audited
+- **THEN** the marker conforms and the suppression stays marked
+
+#### Scenario: A placeholder reason does not conform
+
+- **GIVEN** a suppression whose marker reason is a seed placeholder that names no deprecated item
+- **WHEN** the site is audited and the owning crate compiles with no deprecation warning
+- **THEN** the attribute and the marker are deleted, and the ratchet is shrunk by one
 
