@@ -1,0 +1,28 @@
+{
+  "kind": "plan",
+  "change": "route-stop-through-carry",
+  "verdict": "BLESS",
+  "expert": "experts/e_opus",
+  "session": "ses_ddbfd166bffek1tMCtwtTzRNZS",
+  "blessed_hash": "sha256:eb5003d8e3e2f356063cfcc952ce3f6e811dbd7049061a064d5200bcaeb1597c",
+  "supersedes": [
+    "sha256:68bde0b4a29c8a4edae6f187b62a6f8413823cc78b6f4eb75b1db60f00ad24fc",
+    "sha256:4380fefdab1007d30c76cfc2a75d779b808e59158352f6f6112fdc14a59555f3"
+  ],
+  "substitution": "Mission-order expert-override: @experts/e_opus replaces e_gpt at both blessing gates (GLM weekly exhausted until 2026-11-30T22:29Z; r_gpt usage-limited). Owner-approved channel; no self-bless. Review families: r_glm and r_gpt both unreachable, e_opus reviewed per the order's explicit allowance.",
+  "history": [
+    {"kind": "spec", "round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:c376ade8138ebbcd229a59fc2773b40ee0c7e1a8e3a0f6bd2a69509aae1026e8", "findings": "2 blocking (audit row on the camel-processor retry hook was wrong: it IS reachable by a non-stop carry and drops primary+cleanup; scenario 2 asserted no cancellation) + 6 non-blocking"},
+    {"kind": "spec", "round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:00e87122091b23f4f57a3dcd65ba5ec95039c02bf5f701f9486e1731bd249822", "findings": "0 blocking, 4 non-blocking"},
+    {"kind": "spec", "round": 3, "verdict": "BLESS", "hash": "sha256:4380fefdab1007d30c76cfc2a75d779b808e59158352f6f6112fdc14a59555f3"},
+    {"kind": "plan", "round": 1, "verdict": "REJECT", "findings": "3 blocking (mutation B/C expected failure sets wrong; evidence file would have changed the blessed hash) + 2 important + non-blocking", "reviewer": "experts/e_opus (substitution: r_glm GLM-exhausted, r_gpt usage-limited; no other family reachable)"},
+    {"kind": "plan", "round": 2, "verdict": "APPROVE-WITH-FINDINGS", "findings": "0 blocking, 3 non-blocking (AtomicUsize import scope, CARGO_TARGET_DIR prefixes, design.md mutation-C incompleteness)"},
+    {"kind": "plan", "round": 3, "verdict": "BLESS", "hash": "sha256:68bde0b4a29c8a4edae6f187b62a6f8413823cc78b6f4eb75b1db60f00ad24fc"},
+    {"kind": "plan", "round": 4, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:76d5380589c61db4bf36e25d942970e1bb18e365a824f0b4c4981e9affac620e", "findings": "holistic-review follow-up: audit row 13 missed the third camel-processor dispatch hook (:460); one off-by-one anchor (:398 should be :399)"},
+    {"kind": "plan", "round": 4, "verdict": "BLESS", "hash": "sha256:eb5003d8e3e2f356063cfcc952ce3f6e811dbd7049061a064d5200bcaeb1597c", "note": "same session confirmation after the one-line anchor fix; no new blessing round"}
+  ],
+  "budget_deviations": [
+    "spec gate: 3 dispatches against the order's 1. Round 1 raised two blocking findings (one a factual audit error), so blessing over it was not an option. Within the global 3-re-bless cap.",
+    "plan gate: 2 blessing dispatches against the order's 2 (initial + one re-bless after the holistic audit fix), plus a same-session one-line confirmation. Not a new round."
+  ],
+  "date": "2026-11-28"
+}

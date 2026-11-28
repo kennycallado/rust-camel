@@ -1,0 +1,29 @@
+{
+  "change": "route-stop-through-carry",
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "session": "ses_ddbfec0a8ffeAJjlyXA8YYuPdz",
+  "substitution": "Reviewed by experts/e_opus ONLY because no other review family was reachable: r_glm's GLM weekly quota is exhausted until 2026-11-30T22:29Z and r_gpt is usage-limited (mission order). Separation between author and reviewer family is therefore not claimed.",
+  "impl_hash": "sha256:eb5003d8e3e2f356063cfcc952ce3f6e811dbd7049061a064d5200bcaeb1597c",
+  "head": "7a95a75ad80c6cff6e66103f3e8648c4dd5aa4d8",
+  "base": "3483ab817643d50626e5d938edfd9511257e38d1",
+  "findings": {
+    "blocking": 0,
+    "important": [
+      "audit row 13 missed the third camel-processor dispatch hook at error_handler.rs:460 — fixed in design.md and in bd rc-ddw4c"
+    ],
+    "minor_resolved": [
+      "audit anchors row 1 (:611-:612), row 4 (:757/:765), row 6 (:665) corrected",
+      "counter_calls().is_empty() kept with a comment marking it a classification guard, not a short-circuit witness",
+      "tests 1 and 2 gained /// doc comments"
+    ],
+    "declined": [
+      "duplication helper for CountingHandler across four tests — tasks.md names the struct fields literally and the plan-bless binds them"
+    ],
+    "noted_unfixed": [
+      "audit row 12 cites base lines 2150-2183 for the pre-existing helper test; at HEAD it sits at 2166-2201 (cosmetic anchor drift; fixing it would invalidate the final bless hash)"
+    ]
+  },
+  "date": "2026-11-28"
+}

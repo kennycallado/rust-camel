@@ -15,8 +15,9 @@ use camel_processor::error_handler::DefaultRouteErrorHandler;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 fn make_test_exchange() -> Exchange {
@@ -1665,6 +1666,21 @@ impl LanguageMetricRecorder {
             .cloned()
             .collect()
     }
+
+    /// Every `record_counter` call for the counter named `name` (any label
+    /// set). `counter_calls()` stays pinned to the language counter. A counter
+    /// recorded without labels keys as bare `name` (no colon), so the
+    /// `"{name}:"` prefix does not match it.
+    fn counter_calls_named(&self, name: &str) -> Vec<String> {
+        let prefix = format!("{name}:");
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|call| call.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
 }
 
 impl MetricsCollector for LanguageMetricRecorder {
@@ -2181,5 +2197,474 @@ fn post_invoke_cancel_sees_the_primary_of_a_carry() {
     assert!(
         !super::is_cancelled_failure(&completed),
         "a completed outcome is not a cancelled failure"
+    );
+}
+
+// ── Post-invoke dispatch-cancel short-circuit (route-stop-through-carry) ──
+
+/// Segment that cancels the dispatch token while its first invocation is in
+/// flight, then fails. The pre-step cancellation check cannot fire because the
+/// token is still live when the step starts; only the post-invoke branch sees
+/// a cancelled dispatch.
+#[derive(Clone)]
+struct CarrySegment {
+    entries: Arc<AtomicUsize>,
+    cancel: CancellationToken,
+    error: CamelError,
+}
+
+impl OutcomePipeline for CarrySegment {
+    fn clone_box(&self) -> Box<dyn OutcomePipeline> {
+        Box::new(self.clone())
+    }
+
+    fn run<'a>(
+        &'a mut self,
+        exchange: Exchange,
+    ) -> Pin<Box<dyn Future<Output = PipelineOutcome> + Send + 'a>> {
+        let entries = self.entries.clone();
+        let cancel = self.cancel.clone();
+        let error = self.error.clone();
+        Box::pin(async move {
+            let entry = entries.fetch_add(1, Ordering::SeqCst);
+            if entry == 0 {
+                cancel.cancel();
+                PipelineOutcome::Failed(error)
+            } else {
+                PipelineOutcome::Completed(exchange)
+            }
+        })
+    }
+}
+
+fn carry_segment_step(segment: CarrySegment) -> CompiledStep {
+    CompiledStep::Segment {
+        segment: OutcomeSegment::new(Box::new(segment)),
+        body_contract: None,
+        lifecycle: None,
+        label: Some("transacted".into()),
+    }
+}
+
+/// Handler double that records every entry point it is asked to run, so the
+/// post-invoke short-circuit can prove the handler was never consulted.
+struct CountingHandler {
+    match_policy_calls: Arc<AtomicUsize>,
+    retry_step_calls: Arc<AtomicUsize>,
+    handle_step_calls: Arc<AtomicUsize>,
+    seen_errors: Arc<Mutex<Vec<CamelError>>>,
+}
+
+#[async_trait::async_trait]
+impl RouteErrorHandler for CountingHandler {
+    fn match_policy(&self, error: &CamelError) -> Option<PolicyId> {
+        self.match_policy_calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_errors
+            .lock()
+            .expect("seen_errors mutex not poisoned")
+            .push(error.clone());
+        Some(PolicyId(0))
+    }
+
+    async fn retry_step(
+        &self,
+        _policy: Option<PolicyId>,
+        step: &mut dyn camel_api::error_handler::RetryableStep,
+        original: Exchange,
+        error: CamelError,
+    ) -> RetryOutcome {
+        self.retry_step_calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_errors
+            .lock()
+            .expect("seen_errors mutex not poisoned")
+            .push(error);
+        match step.invoke(original.branch_clone()).await {
+            PipelineOutcome::Completed(ex) => RetryOutcome::Recovered(ex),
+            PipelineOutcome::Stopped(ex) => RetryOutcome::Stopped(ex),
+            PipelineOutcome::Failed(error) => RetryOutcome::Exhausted {
+                exchange: original,
+                error,
+                policy: Some(PolicyId(0)),
+            },
+        }
+    }
+
+    async fn handle_step(
+        &self,
+        _policy: Option<PolicyId>,
+        _exchange: Exchange,
+        error: CamelError,
+    ) -> Result<StepDisposition, CamelError> {
+        self.handle_step_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(StepDisposition::Propagate(error))
+    }
+
+    async fn handle_boundary(
+        &self,
+        _kind: BoundaryKind,
+        exchange: Exchange,
+        _error: CamelError,
+    ) -> Result<Exchange, CamelError> {
+        Ok(exchange)
+    }
+}
+
+async fn run_steps_under_dispatch(
+    step: CompiledStep,
+    handler: Arc<dyn RouteErrorHandler>,
+    token: CancellationToken,
+    trace: bool,
+    ctx: &PipelineRuntimeCtx,
+) -> PipelineOutcome {
+    let steps = SharedSnapshot(Arc::from([step]));
+    DISPATCH_CANCEL
+        .scope(Some(token), async {
+            run_steps(
+                steps,
+                make_test_exchange(),
+                Some(handler),
+                trace,
+                "rt-carry",
+                ctx,
+            )
+            .await
+        })
+        .await
+}
+
+/// A carry whose primary is a graceful stop short-circuits the dispatch-cancel
+/// branch: the ORIGINAL outcome comes back with its cleanup context intact and
+/// the handler is never consulted.
+#[tokio::test]
+async fn post_invoke_carry_of_consumer_stopping_short_circuits() {
+    let entries = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let step = carry_segment_step(CarrySegment {
+        entries: Arc::clone(&entries),
+        cancel: cancel.clone(),
+        error: CamelError::ConsumerStopping.with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        ),
+    });
+
+    let match_policy_calls = Arc::new(AtomicUsize::new(0));
+    let retry_step_calls = Arc::new(AtomicUsize::new(0));
+    let handle_step_calls = Arc::new(AtomicUsize::new(0));
+    let seen_errors = Arc::new(Mutex::new(Vec::new()));
+    let handler: Arc<dyn RouteErrorHandler> = Arc::new(CountingHandler {
+        match_policy_calls: Arc::clone(&match_policy_calls),
+        retry_step_calls: Arc::clone(&retry_step_calls),
+        handle_step_calls: Arc::clone(&handle_step_calls),
+        seen_errors: Arc::clone(&seen_errors),
+    });
+
+    let ctx = PipelineRuntimeCtx::compile_time();
+    let result = run_steps_under_dispatch(step, handler, cancel, false, &ctx).await;
+
+    match result {
+        PipelineOutcome::Failed(CamelError::WithCleanup {
+            primary,
+            cleanup,
+            outcome: finalization,
+        }) => {
+            assert!(
+                matches!(*primary, CamelError::ConsumerStopping),
+                "the carry's primary must stay ConsumerStopping, got: {primary:?}"
+            );
+            assert!(
+                matches!(
+                    cleanup,
+                    TransactionError::RollbackUncertain { ref datasource } if datasource == "pg"
+                ),
+                "the carry's cleanup context must be preserved, got: {cleanup:?}"
+            );
+            assert!(
+                matches!(finalization, TransactionOutcome::Detached),
+                "the carry's finalization must stay Detached, got: {finalization:?}"
+            );
+        }
+        other => panic!("expected the original carry, got: {other:?}"),
+    }
+    assert_eq!(
+        entries.load(Ordering::SeqCst),
+        1,
+        "the segment must be invoked exactly once"
+    );
+    assert_eq!(
+        match_policy_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not consult match_policy"
+    );
+    assert_eq!(
+        retry_step_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not retry"
+    );
+    assert_eq!(
+        handle_step_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not consult handle_step"
+    );
+    assert!(
+        seen_errors
+            .lock()
+            .expect("seen_errors mutex not poisoned")
+            .is_empty(),
+        "the handler must see no errors on a cancelled dispatch"
+    );
+}
+
+/// A business error that carries transaction context is NOT a cancelled
+/// failure: the dispatch marker fired, but the primary is not a graceful stop,
+/// so the handler still gets the retry and the pipeline recovers.
+#[tokio::test]
+async fn post_invoke_carry_of_a_business_error_still_retries() {
+    let entries = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let step = carry_segment_step(CarrySegment {
+        entries: Arc::clone(&entries),
+        cancel: cancel.clone(),
+        error: CamelError::ProcessorError("boom".into()).with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        ),
+    });
+
+    let match_policy_calls = Arc::new(AtomicUsize::new(0));
+    let retry_step_calls = Arc::new(AtomicUsize::new(0));
+    let handle_step_calls = Arc::new(AtomicUsize::new(0));
+    let seen_errors = Arc::new(Mutex::new(Vec::new()));
+    let handler: Arc<dyn RouteErrorHandler> = Arc::new(CountingHandler {
+        match_policy_calls: Arc::clone(&match_policy_calls),
+        retry_step_calls: Arc::clone(&retry_step_calls),
+        handle_step_calls: Arc::clone(&handle_step_calls),
+        seen_errors: Arc::clone(&seen_errors),
+    });
+
+    let ctx = PipelineRuntimeCtx::compile_time();
+    let result = run_steps_under_dispatch(step, handler, cancel, false, &ctx).await;
+
+    assert_eq!(
+        match_policy_calls.load(Ordering::SeqCst),
+        1,
+        "a business error must still consult match_policy"
+    );
+    assert_eq!(
+        retry_step_calls.load(Ordering::SeqCst),
+        1,
+        "a business error must still be retried"
+    );
+    assert_eq!(
+        entries.load(Ordering::SeqCst),
+        2,
+        "the segment must be invoked once per attempt"
+    );
+    assert!(
+        matches!(result, PipelineOutcome::Completed(_)),
+        "a recovered retry must end the pipeline Completed, got: {result:?}"
+    );
+
+    let seen = seen_errors.lock().expect("seen_errors mutex not poisoned");
+    assert_eq!(
+        seen.len(),
+        2,
+        "both hook points (match_policy, retry_step) must see the error"
+    );
+    for (error, hook) in [(&seen[0], "match_policy"), (&seen[1], "retry_step")] {
+        match error {
+            CamelError::WithCleanup {
+                primary,
+                cleanup,
+                outcome: finalization,
+            } => {
+                assert!(
+                    matches!(**primary, CamelError::ProcessorError(ref msg) if msg == "boom"),
+                    "at {hook}: the carry's primary must stay ProcessorError(\"boom\"), got: {primary:?}"
+                );
+                assert!(
+                    matches!(
+                        cleanup,
+                        TransactionError::RollbackUncertain { datasource } if datasource == "pg"
+                    ),
+                    "at {hook}: the carry's cleanup context must be preserved, got: {cleanup:?}"
+                );
+                assert!(
+                    matches!(finalization, TransactionOutcome::Detached),
+                    "at {hook}: the carry's finalization must stay Detached, got: {finalization:?}"
+                );
+            }
+            other => panic!("at {hook}: expected the intact carry, got: {other:?}"),
+        }
+    }
+}
+
+/// The traced (`trace = true`) path short-circuits a carried stop the same way
+/// the untraced path does: no retry, no disposition counter.
+#[tokio::test]
+async fn carried_stop_does_not_emit_retry_attempts() {
+    let entries = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let step = carry_segment_step(CarrySegment {
+        entries: Arc::clone(&entries),
+        cancel: cancel.clone(),
+        error: CamelError::ConsumerStopping.with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        ),
+    });
+
+    let match_policy_calls = Arc::new(AtomicUsize::new(0));
+    let retry_step_calls = Arc::new(AtomicUsize::new(0));
+    let handle_step_calls = Arc::new(AtomicUsize::new(0));
+    let seen_errors = Arc::new(Mutex::new(Vec::new()));
+    let handler: Arc<dyn RouteErrorHandler> = Arc::new(CountingHandler {
+        match_policy_calls: Arc::clone(&match_policy_calls),
+        retry_step_calls: Arc::clone(&retry_step_calls),
+        handle_step_calls: Arc::clone(&handle_step_calls),
+        seen_errors: Arc::clone(&seen_errors),
+    });
+
+    let recorder = Arc::new(LanguageMetricRecorder::default());
+    let ctx = PipelineRuntimeCtx {
+        metrics: recorder.clone(),
+        route_id: "rt-carry".into(),
+    };
+    let result = run_steps_under_dispatch(step, handler, cancel, true, &ctx).await;
+
+    match result {
+        PipelineOutcome::Failed(CamelError::WithCleanup {
+            primary,
+            cleanup,
+            outcome: finalization,
+        }) => {
+            assert!(
+                matches!(*primary, CamelError::ConsumerStopping),
+                "the carry's primary must stay ConsumerStopping, got: {primary:?}"
+            );
+            assert!(
+                matches!(
+                    cleanup,
+                    TransactionError::RollbackUncertain { ref datasource } if datasource == "pg"
+                ),
+                "the carry's cleanup context must be preserved, got: {cleanup:?}"
+            );
+            assert!(
+                matches!(finalization, TransactionOutcome::Detached),
+                "the carry's finalization must stay Detached, got: {finalization:?}"
+            );
+        }
+        other => panic!("expected the original carry, got: {other:?}"),
+    }
+    assert_eq!(
+        entries.load(Ordering::SeqCst),
+        1,
+        "the segment must be invoked exactly once"
+    );
+    assert_eq!(
+        match_policy_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not consult match_policy"
+    );
+    assert_eq!(
+        retry_step_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not retry"
+    );
+    assert_eq!(
+        handle_step_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not consult handle_step"
+    );
+    assert!(
+        seen_errors
+            .lock()
+            .expect("seen_errors mutex not poisoned")
+            .is_empty(),
+        "the handler must see no errors on a cancelled dispatch"
+    );
+    assert!(
+        recorder
+            .counter_calls_named("pipeline_disposition")
+            .is_empty(),
+        "a carried stop must emit no disposition counter, got: {:?}",
+        recorder.counter_calls_named("pipeline_disposition")
+    );
+    // Classification guard, not a short-circuit witness: the language counter
+    // filters on the primary, so this can only fire if a future classification
+    // change starts treating a stop as a language failure. The disposition
+    // assertion above is the one a reverted branch breaks.
+    assert!(
+        recorder.counter_calls().is_empty(),
+        "a carried stop must emit no language-eval counter, got: {:?}",
+        recorder.counter_calls()
+    );
+}
+
+/// A bare `ConsumerStopping` keeps the pre-carry behaviour: the same error is
+/// returned and the handler is never consulted.
+#[tokio::test]
+async fn post_invoke_bare_consumer_stopping_is_unchanged() {
+    let entries = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let step = carry_segment_step(CarrySegment {
+        entries: Arc::clone(&entries),
+        cancel: cancel.clone(),
+        error: CamelError::ConsumerStopping,
+    });
+
+    let match_policy_calls = Arc::new(AtomicUsize::new(0));
+    let retry_step_calls = Arc::new(AtomicUsize::new(0));
+    let handle_step_calls = Arc::new(AtomicUsize::new(0));
+    let seen_errors = Arc::new(Mutex::new(Vec::new()));
+    let handler: Arc<dyn RouteErrorHandler> = Arc::new(CountingHandler {
+        match_policy_calls: Arc::clone(&match_policy_calls),
+        retry_step_calls: Arc::clone(&retry_step_calls),
+        handle_step_calls: Arc::clone(&handle_step_calls),
+        seen_errors: Arc::clone(&seen_errors),
+    });
+
+    let ctx = PipelineRuntimeCtx::compile_time();
+    let result = run_steps_under_dispatch(step, handler, cancel, false, &ctx).await;
+
+    assert!(
+        matches!(
+            result,
+            PipelineOutcome::Failed(CamelError::ConsumerStopping)
+        ),
+        "a bare ConsumerStopping must pass through unchanged, got: {result:?}"
+    );
+    assert_eq!(
+        entries.load(Ordering::SeqCst),
+        1,
+        "the segment must be invoked exactly once"
+    );
+    assert_eq!(
+        match_policy_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not consult match_policy"
+    );
+    assert_eq!(
+        retry_step_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not retry"
+    );
+    assert_eq!(
+        handle_step_calls.load(Ordering::SeqCst),
+        0,
+        "a cancelled dispatch must not consult handle_step"
+    );
+    assert!(
+        seen_errors
+            .lock()
+            .expect("seen_errors mutex not poisoned")
+            .is_empty(),
+        "the handler must see no errors on a cancelled dispatch"
     );
 }
