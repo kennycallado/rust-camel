@@ -37,7 +37,17 @@ ANY other rollback error SHALL cause the connection to be discarded (detached
 from the pool and closed). A benign rollback error SHALL be treated as
 expected: the connection is kept for reuse. While cleanup is in flight, an
 abrupt cancellation of the cleanup MUST also discard the connection rather
-than return it to the pool.
+than return it to the pool. The cancellation-safety window extends from
+cleanup in flight to ACQUIRE-TO-FINISH: on every single-mode pool path
+(select, modify, batch, StreamList) the discard guard SHALL be armed from the
+instant the pooled connection is acquired, before any user statement can run,
+so that any drop path — a statement cancelled mid-flight, an early return, or
+an unwind — discards the connection unless the run explicitly finished (a
+completed statement or batch, or a decided cleanup: rollback succeeded or
+benignly kept) or the drop happened before the acquire resolved. A discarded connection MUST NOT hand its session state (open
+transaction, session GUC, session temp table, advisory lock, buffered
+protocol state) to the next borrower; PostgreSQL fixtures SHALL prove the
+absence of leaked session state on the next borrower of the same pool.
 
 #### Scenario: Failing manual BEGIN does not poison the pool
 
@@ -62,4 +72,60 @@ than return it to the pool.
 - **GIVEN** a plain failing statement with no manual BEGIN
 - **WHEN** the statement fails
 - **THEN** the original error message is preserved unchanged and the next call on the same pool succeeds
+
+#### Scenario: Cancellation between acquire and cleanup start discards the connection
+
+- **GIVEN** a single-mode `sql:` call whose statement has set a session-scoped marker and is deterministically blocked on an advisory lock held by a fence connection (fixture `cancel_between_acquire_and_cleanup_discards_the_connection`)
+- **WHEN** the call future is cancelled while the statement is in flight
+- **THEN** the connection is discarded: the next borrower of the same `max_connections=1` pool observes a different backend PID, the session marker absent, and the borrowed session (`pg_backend_pid()`) holds no advisory lock on 638001 — none of the cancelled statement's session state
+
+#### Scenario: The discard guard is armed from acquire
+
+- **GIVEN** the pool's sole slot is held so a `sql:` call polled once is deterministically parked `Pending` at the acquire await (fixture `guard_is_armed_from_acquire`)
+- **WHEN** the parked call future is dropped before the acquire resolves, the slot holder releases, and the next call runs on the same pool
+- **THEN** no connection existed or leaked before the acquire resolved and the next call completes within the acquire bound — pinning the arming point together with the window-1 scenario, not alone
+
+#### Scenario: A pool connection after a cancelled statement carries no session state
+
+- **GIVEN** a StreamList `sql:` call whose statement created a session temp table with a row through a fixture-unique PL/pgSQL function before the consumer drops the `StreamBody` mid-iteration (fixture `pool_connection_after_cancel_carries_no_session_state`; the function is dropped again in the fixture's DDL cleanup)
+- **WHEN** the next connection is borrowed from the same pool
+- **THEN** the temp table is absent from that session (undefined-table `42P01`), proving the cancelled connection did not re-pool its session state
+
+#### Scenario: A committed transaction returns a reusable connection
+
+- **GIVEN** a session transaction that commits (fixture `committed_transaction_returns_a_reusable_connection`)
+- **WHEN** a real single-mode `sql:` call runs on the same pool afterwards
+- **THEN** the call completes within the acquire bound, the committed row is visible, and the pool reuses the same backend on `max_connections=1`
+
+#### Scenario: A rolled-back transaction returns a reusable connection
+
+- **GIVEN** a session transaction that rolls back (fixture `rolled_back_transaction_returns_a_reusable_connection`)
+- **WHEN** a real single-mode `sql:` call runs on the same pool afterwards
+- **THEN** the call completes within the acquire bound, the rolled-back row is absent, and the pool reuses the same backend on `max_connections=1`
+
+### Requirement: Mid-stream abandonment never re-pools the stream's pooled connection
+
+The StreamList path acquires its pooled connection lazily when the exchange
+body is drained. The stream SHALL arm the discard guard from that acquire,
+SHALL disarm it only when the stream is exhausted (healthy re-pool) or its
+error path has decided (rollback keep/discard), and SHALL discard the
+connection when the consumer abandons the `StreamBody` mid-iteration and the
+`try_stream!` generator is cancelled at an await point. A dropped `StreamBody`
+MUST never leave an open transaction or unknown protocol state on a pooled
+connection — "open transaction" meaning the implicit transaction of the
+statement's unfinished portal — and PostgreSQL fixtures SHALL observe the
+leaked or absent session state (session GUC marker, backend PID) on the next
+borrower of the same pool.
+
+#### Scenario: Dropped StreamBody does not re-pool an open transaction
+
+- **GIVEN** a StreamList `sql:` call whose statement sets a session-scoped marker before streaming rows (fixture `dropped_stream_body_does_not_re_pool_an_open_transaction`)
+- **WHEN** the consumer takes exactly one streamed chunk and drops the `StreamBody`
+- **THEN** the stream's connection is discarded: the next borrower of the same `max_connections=1` pool observes the session marker absent and a different backend PID
+
+#### Scenario: An exhausted StreamList returns its connection healthy
+
+- **GIVEN** a StreamList `sql:` call whose stream is drained to completion (fixture `execute_stream_list_materializes_ndjson`)
+- **WHEN** the consumer drains the stream to exhaustion
+- **THEN** every streamed chunk is produced and the connection re-pools healthy for reuse — the fixture's follow-up query on the same `max_connections=1` SQLite memory pool still sees the seeded `items` table (a wrongly discarded connection would have destroyed the in-memory database)
 
