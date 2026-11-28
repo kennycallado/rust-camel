@@ -1,0 +1,39 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@experts/e_opus",
+  "session": "ses_ddc7a002effeEKd9e4v2a9CRtD",
+  "date": "2026-11-28",
+  "scope": "holistic-whole-change",
+  "impl_commits": ["4bb30087b test(dev-watch): de-flake the swap/restore case"],
+  "bless_hash": "sha256:09920c01625486e7cbbbdf6814c6f6e092a7260005f02a843dd4f8ac47c214fd",
+  "hash_method": "scripts/bless-hash.sh (prebuilt `xtask hash-artifacts` over the change dir). This is the blessed plan value and is not recomputed after task-checkbox ticks.",
+  "family_separation": "none — the glm family is exhausted weekly until 2026-11-30T22:29Z; @experts/e_opus blessed the spec, blessed the plan, and is also this reviewer. Recorded here rather than claiming separation.",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The 700 ms gap probe is not a discriminating test: with V1 staged and V1 on disk no pass could ever read different bytes. probe_3.log also flags SCRIPT_V2/wait_for_marker as dead code because the probe ran only part (b).",
+      "resolution": "Reported as a worst-case gap regression check, not as 100 independent discriminations. The logs contain 10/10 processes green and 10 iteration records per log (100 PROBE_GAP lines total, all swapped=false), but the discriminating evidence is the pre-fix 400 ms and 700 ms injected-gap rows in design.md (5/7 and 10/10 `rebuilt=[route]`) together with the fix leaving no intermediate state on disk by construction."
+    },
+    {
+      "severity": "minor",
+      "summary": "The natural mechanism is inferred, not reproduced: 1600 loaded iterations produced 0 rebuilds; every natural stall (15 writes >300 ms, max 2.70 s; 7 truncated reads) left the file truncated and the pass aborted.",
+      "resolution": "The park states that rc-5aiam was reproduced only with an injected gap, and the mechanism rests on (a) the code chain — equal folded hash ⇒ Skip ⇒ never in `rebuilt`, so `rebuilt=[route]` proves the pass read different bytes — plus (b) the measured multi-second write stalls on this filesystem. The park also rejects the mission's poller hypothesis explicitly: a missed poll cannot create a `rebuilt` entry. No test-file edit, so the evidence stays valid."
+    },
+    {
+      "severity": "minor",
+      "summary": "The test doc comment says 'no pass after the offset may report the route'; the code checks the window from the offset up to the log snapshot.",
+      "resolution": "Recorded here. A late pass from part (b) that publishes after the snapshot either reads V1 (skip) or reads V2 after part (a)'s rename (a real swap), so the narrower window is harmless. No code change, to keep the evidence bound to the committed file."
+    },
+    {
+      "severity": "minor",
+      "summary": "The first `cargo test --workspace --lib` run (rc=101) log was overwritten by the successful rerun, so the sccache diagnosis cannot be re-read from that file.",
+      "resolution": "Environmental, not a mission gate and not caused by this change: the transcript of the first run showed `sccache: Failed to create temp dir ... /home/shared/tmp/sql-segment-carry/sccache...` (another mission had removed its temp dir); `gate_hex-boundaries.log` retains the same sccache error; after `sccache --stop-server` + start with a valid TMPDIR both gates re-ran green (workspace-lib 0, hex-boundaries 0). The `gates-local.sh` sweep covers the surface (0 failed)."
+    },
+    {
+      "severity": "minor",
+      "summary": "Task 1.4 left unticked in the ledger.",
+      "resolution": "Ticked in this review commit together with .review.json; the blessed hash above is retained and not recomputed."
+    }
+  ],
+  "notes": "Diff scope verified: only crates/camel-test/tests/dev_watch_script_test.rs plus openspec/changes/dev-watch-swap-flake/** ; production code untouched; `read_publish_log_since` is the only new function; the test keeps its exact name; no sleep/retry/#[ignore]/timeout change/copy. Committed-file sha256 (8c6381504f5bdb9bdf00d530588252cf20fed98fa52e8fc8bcf9eda132b29bdc) equals the evidence testfile.sha256. skip_specs correct: no requirement, scenario, capability, docs, examples, GLOSSARY or CONTEXT-MAP change."
+}

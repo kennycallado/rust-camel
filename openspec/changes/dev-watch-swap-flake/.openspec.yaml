@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-11-28
+# skip_specs: test-only change (one integration test file). No requirement,
+# scenario or capability surface changes: the canonical cli-dev-watch
+# requirement already covers the behaviour, and this change only makes the
+# existing test prove it deterministically. See proposal.md "What Changes"
+# and design.md "Mechanism evidence".
+skip_specs: true

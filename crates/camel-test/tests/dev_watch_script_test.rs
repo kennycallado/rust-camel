@@ -56,6 +56,19 @@ const SCRIPT_B_V2: &str = "headers[\"marker\"] = \"b2\";";
 /// registry so the watch set advances exactly like production.
 type PublishLog = Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>;
 
+/// Snapshot the publish log entries recorded at or after `since`.
+///
+/// One lock acquisition, so a pass that publishes after the caller stopped
+/// waiting cannot tear the slice. Entries are only ever appended, so the
+/// offset stays stable.
+fn read_publish_log_since(log: &PublishLog, since: usize) -> Vec<(Vec<String>, Vec<String>)> {
+    log.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(since..)
+        .unwrap_or_default()
+        .to_vec()
+}
+
 /// Poll `cond` until it returns `true` or `bound` elapses.
 async fn wait_for(mut cond: impl FnMut() -> bool, bound: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + bound;
@@ -343,9 +356,20 @@ async fn route_status(ctx: &CamelContext, route_id: &str) -> String {
 }
 
 /// (a) A script-only edit runs the reload pass and the route swaps to the
-/// generation built from the new contents; (b) a script edit restored to its
-/// previous bytes inside one debounce window leaves the route on its committed
-/// generation (the folded hash is unchanged, so the route is skipped).
+/// generation built from the new contents; (b) a script file replaced with
+/// byte-identical content leaves the route on its committed generation (the
+/// folded hash is unchanged, so the route is skipped).
+///
+/// Both mutations are atomic same-directory replacements: write a sibling file,
+/// then `rename` it over the script. The guarantee under test is conditioned on
+/// the reload pass observing the committed bytes — the canonical
+/// `cli-dev-watch` scenario excludes "an intervening reload commit", i.e. an
+/// edited state that survives a debounce window. Two back-to-back in-place
+/// writes cannot guarantee that: a descheduled test thread lets the window close
+/// on the intermediate bytes and the watcher then commits them legitimately
+/// (rc-5aiam). A rename is one directory mutation, so every pass it triggers
+/// observes exactly the committed contents, and the expectation is
+/// order-independent: no pass after the offset may report the route.
 #[tokio::test(flavor = "multi_thread")]
 async fn script_edit_swaps_route_and_restored_content_skips() {
     let _serial = acquire_deadline(
@@ -363,8 +387,9 @@ async fn script_edit_swaps_route_and_restored_content_skips() {
         &[("enrich.rhai", SCRIPT_V1)],
     );
     let harness = start_harness(project).await;
-    let script_path = std::fs::canonicalize(harness.project_root.join("scripts/enrich.rhai"))
-        .expect("canonicalize script");
+    let script_file = harness.project_root.join("scripts/enrich.rhai");
+    let staged_file = harness.project_root.join("scripts/enrich.rhai.next");
+    let script_path = std::fs::canonicalize(&script_file).expect("canonicalize script");
 
     assert_eq!(marker(&harness.ctx, "direct:in").await, "v1");
     assert!(
@@ -372,32 +397,26 @@ async fn script_edit_swaps_route_and_restored_content_skips() {
         "the resolved script path must be the published dependency"
     );
 
-    // (b) Edit then restore identical bytes inside one debounce window. Both
-    // writes land before the debounce closes, so discovery reads SCRIPT_V1 and
-    // the folded hash equals the committed hash: the route is skipped.
+    // (b) Replace the script with byte-identical content. The reload pass runs
+    // (the rename is a script-source event) and discovery reads the committed
+    // bytes, so the folded hash matches and the route is skipped.
     let passes_before_restore = harness.publish_count();
-    std::fs::write(harness.project_root.join("scripts/enrich.rhai"), SCRIPT_V2)
-        .expect("edit script");
-    std::fs::write(harness.project_root.join("scripts/enrich.rhai"), SCRIPT_V1)
-        .expect("restore script");
+    std::fs::write(&staged_file, SCRIPT_V1).expect("stage restored script");
+    std::fs::rename(&staged_file, &script_file).expect("atomically restore the script");
     assert!(
         wait_for(
             || harness.publish_count() > passes_before_restore,
             WAIT_BOUND
         )
         .await,
-        "the restored-content batch must still run one reload pass"
+        "the identical-content replacement must still run one reload pass"
     );
-    let restored_pass = harness
-        .publish_log
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)[passes_before_restore..]
-        .to_vec();
+    let restored_passes = read_publish_log_since(&harness.publish_log, passes_before_restore);
     assert!(
-        restored_pass.iter().all(|(rebuilt, removed)| {
+        restored_passes.iter().all(|(rebuilt, removed)| {
             !rebuilt.contains(&route_id.to_string()) && !removed.contains(&route_id.to_string())
         }),
-        "identical restored content must not swap the route, got pass outcomes: {restored_pass:?}"
+        "identical restored content must not swap the route, got pass outcomes: {restored_passes:?}"
     );
     assert_eq!(
         marker(&harness.ctx, "direct:in").await,
@@ -406,8 +425,8 @@ async fn script_edit_swaps_route_and_restored_content_skips() {
     );
 
     // (a) Script-only edit: a full reload pass, then a route swap.
-    std::fs::write(harness.project_root.join("scripts/enrich.rhai"), SCRIPT_V2)
-        .expect("edit script");
+    std::fs::write(&staged_file, SCRIPT_V2).expect("stage edited script");
+    std::fs::rename(&staged_file, &script_file).expect("atomically swap in the edited script");
     assert!(
         wait_for(|| harness.was_rebuilt(route_id), WAIT_BOUND).await,
         "a script-only edit must rebuild the route"
@@ -510,12 +529,9 @@ async fn partial_success_keeps_failed_route_script_dep() {
     // A never appears as rebuilt in any pass: its rebuild failed while B's
     // succeeded, so the published dependency above is a genuinely retained
     // entry, not a fresh promotion.
-    let rebuilt_passes = harness
-        .publish_log
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .map(|(rebuilt, _)| rebuilt.clone())
+    let rebuilt_passes = read_publish_log_since(&harness.publish_log, 0)
+        .into_iter()
+        .map(|(rebuilt, _)| rebuilt)
         .collect::<Vec<_>>();
     assert!(
         rebuilt_passes

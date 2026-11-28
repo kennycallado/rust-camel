@@ -1,0 +1,27 @@
+{
+  "change": "dev-watch-swap-flake",
+  "kind": "plan (tasks.md; supersedes the spec blessing at close)",
+  "expert": "experts/e_opus",
+  "date": "2026-11-28",
+  "hash_method": "scripts/bless-hash.sh (execs prebuilt `xtask hash-artifacts --change-dir`, a digest over the sorted artifact digests; NOT sha256sum of tasks.md alone)",
+  "rounds": [
+    {
+      "hash": "sha256:852a1dede841dafe25d9a33a5e7823114901628469f9231d47b7576b2be8b9c4",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 9,
+      "applied": "gates sweep given an explicit systemd-run env/exit-capture command; added the 700 ms injected-gap probe as a discriminating check against the pre-fix 10/10 rebuild; consecutive-run rule (any failure resets to 0); added Task 1.4 for commit/review/park; corrected the pre-change expectation; tallies kept out of design.md after the bless; scope acceptance names the openspec change dir; fresh evidence dir bound to a test-file sha256; env vars and the 25 G cap added to every gate step"
+    },
+    {
+      "hash": "sha256:4d9cb37ca17d9abbcccc3d3a58bf88e7add678de192de242ee7390d85d7dff6c",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 5,
+      "applied": "impl commit precedes the review and gets its own sha; review is an e_opus dispatch whose session id is recorded and whose verdict the worker cannot author; any finding that changes the test file voids Tasks 1.2/1.3 and forces a rerun; one pre-existing-failure rule for the sweep exit code; deferred-to-CI and skip_specs made explicit; exact probe command and deletion point"
+    },
+    {
+      "hash": "sha256:09920c01625486e7cbbbdf6814c6f6e092a7260005f02a843dd4f8ac47c214fd",
+      "verdict": "BLESSED",
+      "notes": "hash recomputed independently by the expert from the worktree; two non-blocking notes recorded (impl_commits should list every implementation commit; the review must cite this blessed hash rather than one recomputed after checkbox ticks)"
+    }
+  ],
+  "substitution": "e_opus substituted for e_gpt at both blessing gates per the mission order (GLM family exhausted weekly until 2026-11-30T22:29Z). Reviewer/blesser separation is impossible in this window; recorded in .review.json at close."
+}
