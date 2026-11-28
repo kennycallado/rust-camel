@@ -19,8 +19,7 @@ after its condition, so a `<` inside one payload item is not a separator. An
 attribute with a `cfg_attr` payload that does not parse is a violation,
 because the lint cannot check it. An attribute in front of an item that the
 parser keeps as tokens is checked too. A raw identifier (`r#deprecated`, `r#allow`) is
-the same identifier. The scan is an AST walk. An attribute that a macro body
-spells is out of scope (bd `rc-12g39`). An attribute text that a string
+the same identifier. The scan is an AST walk plus a token-level scan of macro bodies. An attribute text that a string
 literal or a doc comment spells is not an attribute, so suppression-shaped
 text inside the lint's own fixtures does not self-flag. A valid marker is a
 line comment `// allow-deprecated: <reason>`
@@ -146,12 +145,6 @@ format.
 - **GIVEN** a scanned tree with four marked suppressions and this unmarked suppression, and ratchet value 4
 - **WHEN** `cargo xtask lint-no-deprecated` runs
 - **THEN** it reports one violation, on line 13
-
-#### Scenario: An attribute that a macro body spells is out of scope
-
-- **GIVEN** a source file whose `macro_rules!` body spells `#[allow(deprecated)]`
-- **WHEN** the lint scans the file
-- **THEN** it reports no violation for that attribute and counts no suppression
 
 #### Scenario: Marker above marks only the next suppression
 
