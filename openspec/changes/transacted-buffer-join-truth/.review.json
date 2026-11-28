@@ -1,0 +1,37 @@
+{
+  "kind": "holistic",
+  "change": "transacted-buffer-join-truth",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "session": "ses_ddc346fa6ffetyoVyab2LmJc36",
+  "date": "2026-11-28",
+  "diff_base": "a1cc5ed6f",
+  "impl_commit": "ddc8c91d601af6764f5adaca584e6439ee9911d1",
+  "impl_hash": "sha256:68d00cf89a01baea9791508be37e67c0351411ef1f9bace7ecc67f70e2112d9f",
+  "hash_method": "sha256 of `git diff a1cc5ed6f..HEAD` over the complete feature branch.",
+  "findings": [
+    {
+      "severity": "Minor",
+      "status": "fixed",
+      "finding": "NoopJoinIo doc still said the tests fail during admission before any SQL; the new buffered-in-block test reaches exec and depends on TxIoFailure::Lost.",
+      "fix": "Doc now states every exec (including the lazy BEGIN) returns TxIoFailure::Lost and no connection is lent; admission-failure tests never reach it, a joined statement surfaces RollbackUncertain."
+    },
+    {
+      "severity": "Minor",
+      "status": "accepted",
+      "finding": "'today the load walk accepts…' wording in the camel-core probe suggests a pending rejection.",
+      "resolution": "The blessed Task 1.1 requires the mission-644 probe body to stay verbatim; the statement is still true. No edit."
+    },
+    {
+      "severity": "Minor",
+      "status": "deferred",
+      "finding": "The canonical spec still carries the false Buffer premise until archive; this mission may not run `openspec archive`.",
+      "resolution": "Canonicalization is the post-merge archive step owned by the master. The park records the canonical lines (spec.md:674, :733) that still carry the old text until then."
+    }
+  ],
+  "substitution": {
+    "ordered_reviewer_families": "r_glm (GLM weekly quota exhausted until 2026-11-30T22:29Z) and r_gpt (usage-limited)",
+    "used": "experts/e_opus",
+    "note": "No other expert/reviewer family is reachable on 2026-11-28. This holistic review is by e_opus per the mission order's explicit allowance ('e_opus may review only because no other family is reachable'). It is not claimed separation of duties."
+  }
+}

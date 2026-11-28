@@ -431,9 +431,12 @@ mod tests {
     }
 
     /// The wrapper travels with the producer, not with the route task: a
-    /// `tower::buffer::Buffer` worker calls the baked producer on its own
-    /// task, and the scope install happens THERE (the worker-task pattern
-    /// camel-api/src/layer.rs composes layers over).
+    /// tower::buffer::Buffer worker runs the wrapper's synchronous call on its
+    /// own task but returns the inner response future to the caller, which
+    /// polls it. JoinScope::set installs the scope while the future is polled,
+    /// so the scope lands on the caller task. The recorded scope proves the
+    /// wrapper travelled with the producer across the layer, not that the
+    /// worker polled it.
     #[tokio::test]
     async fn joined_sql_step_behind_buffer_layer_still_baked() {
         let spy = Spy::new();
@@ -447,9 +450,9 @@ mod tests {
         );
         let processor = compile_to(&ctx, "sql:select 1?datasource=pg&transactionMode=Managed");
 
-        // Buffer hands the call to its worker task: the spy future is
-        // polled there, so the recorded scope proves the wrapper crossed
-        // the task hop with the producer.
+        // Buffer's worker only runs the synchronous call and hands the response
+        // future back; the spy future is polled on the caller task, so the
+        // recorded scope proves the wrapper travelled with the producer.
         let buffered = tower::buffer::Buffer::new(processor, 4);
 
         let session = BlockSession::new("pg", JoinScope::new(5), Arc::new(StubTxSession));
@@ -464,7 +467,155 @@ mod tests {
         assert_eq!(
             spy.observed(),
             vec![Some(5)],
-            "the buffer worker task must land inside the baked scope"
+            "the polling task must land inside the baked scope (the wrapper travelled with the producer)"
+        );
+    }
+
+    /// Regression guard for the task-local contract behind
+    /// `tower::buffer::Buffer`: the worker returns the inner response future
+    /// to the caller, so the caller's poll holds both the baked JoinScope and
+    /// the block session and the joined branch is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffered_layer_inside_a_block_joins_the_session() {
+        use camel_api::LayerFactory;
+        use camel_api::transaction::join::current_block_session;
+
+        /// Records `(baked scope, block-session present)` on the task that
+        /// polls the producer.
+        type Cells = Arc<Mutex<Vec<(Option<u64>, bool)>>>;
+
+        struct CellsEndpoint {
+            uri: String,
+            cells: Cells,
+        }
+
+        impl Endpoint for CellsEndpoint {
+            fn uri(&self) -> &str {
+                &self.uri
+            }
+
+            fn create_consumer(
+                &self,
+                _rt: Arc<dyn RuntimeObservability>,
+            ) -> Result<Box<dyn camel_component_api::Consumer>, CamelError> {
+                Err(CamelError::EndpointCreationFailed("not a consumer".into()))
+            }
+
+            fn create_producer(
+                &self,
+                _rt: Arc<dyn RuntimeObservability>,
+                _ctx: &ProducerContext,
+            ) -> Result<BoxProcessor, CamelError> {
+                let cells = Arc::clone(&self.cells);
+                Ok(BoxProcessor::from_fn(move |ex: Exchange| {
+                    let cells = Arc::clone(&cells);
+                    Box::pin(async move {
+                        cells.lock().expect("cells mutex").push((
+                            JoinScope::current().map(JoinScope::get),
+                            current_block_session().is_some(),
+                        ));
+                        Ok(ex)
+                    })
+                }))
+            }
+
+            fn lifecycle(&self) -> Option<Arc<dyn StepLifecycle>> {
+                None
+            }
+        }
+
+        struct CellsComponent {
+            cells: Cells,
+        }
+
+        #[async_trait]
+        impl Component for CellsComponent {
+            fn scheme(&self) -> &str {
+                "sql"
+            }
+
+            fn create_endpoint(
+                &self,
+                uri: &str,
+                _ctx: &dyn ComponentContext,
+            ) -> Result<Box<dyn Endpoint>, CamelError> {
+                Ok(Box::new(CellsEndpoint {
+                    uri: uri.to_string(),
+                    cells: Arc::clone(&self.cells),
+                }))
+            }
+        }
+
+        struct StubManager;
+
+        impl camel_api::transaction::TransactionManager for StubManager {
+            fn datasource(&self) -> &str {
+                "pg"
+            }
+
+            fn open_session(&self) -> camel_api::transaction::OpenSessionFuture<'_> {
+                panic!("the load walk must never open a session");
+            }
+
+            fn acquire_deadline(&self) -> std::time::Duration {
+                std::time::Duration::from_secs(1)
+            }
+        }
+
+        let cells: Cells = Arc::default();
+        let fixture = Fixture::new(vec![Arc::new(CellsComponent {
+            cells: Arc::clone(&cells),
+        })]);
+        let ctx = fixture.ctx(
+            Some(("pg".into(), JoinScope::new(5))),
+            InterceptRules::default(),
+        );
+        let step = BuilderStep::LayeredTo {
+            uri: "sql:select 1?datasource=pg&transactionMode=Managed".into(),
+            factory: LayerFactory::new(tower::buffer::BufferLayer::new(4)),
+        };
+
+        // (1) LOAD: the shared walk accepts the buffered joined step today.
+        crate::transacted_walk::walk_transacted_block(
+            &BuilderStep::Transacted {
+                datasource: "pg".into(),
+                steps: vec![step.clone()],
+            },
+            &|datasource| {
+                (datasource == "pg").then(|| {
+                    Arc::new(StubManager) as Arc<dyn camel_api::transaction::TransactionManager>
+                })
+            },
+            &|_datasource| Some("postgres://probe/db".to_string()),
+        )
+        .expect("today the load walk accepts a buffered joined step");
+
+        // (2) COMPILE: the route compiler accepts it too.
+        let compiled = build_registry()
+            .compile_step(step, 0, &ctx)
+            .expect("the buffered joined step compiles")
+            .expect("the LayeredTo compiler handles the step");
+        let processor = match compiled {
+            super::super::step_compilers::CompiledStep::Process { processor, .. } => processor,
+            other => panic!("expected CompiledStep::Process, got {other:?}"),
+        };
+
+        // (3) RUN: the polling task keeps the baked scope AND the block
+        // session — Buffer's worker hands the inner future back to the caller,
+        // so the joined producer takes the join branch, not JoinSessionMissing.
+        let session = BlockSession::new("pg", JoinScope::new(5), Arc::new(StubTxSession));
+        session
+            .enter(async {
+                ServiceExt::oneshot(processor, Exchange::new(Message::new("x")))
+                    .await
+                    .expect("the probe producer itself succeeds");
+            })
+            .await;
+
+        assert_eq!(
+            cells.lock().expect("cells mutex").clone(),
+            vec![(Some(5), true)],
+            "Buffer returns the inner future to the caller: the polling task keeps both cells"
         );
     }
 

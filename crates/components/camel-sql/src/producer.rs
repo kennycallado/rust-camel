@@ -1104,9 +1104,12 @@ async fn run_joined_statement(
     baked_scope: JoinScope,
 ) -> Result<Exchange, CamelError> {
     let datasource = config.datasource_name.clone().unwrap_or_default();
-    // The segment's body task-local does not cross layer hops: a joined step
-    // polled outside the block body (the buffered-layer scenario) fails
-    // typed instead of auto-committing.
+    // The block session is task-local and is installed by whichever task polls
+    // the step. A tower::buffer::Buffer layer is safe: its worker only runs the
+    // synchronous call and returns the response future to the caller, so a
+    // buffered joined step is still polled inside the block's session scope.
+    // A genuinely task-spawning layer (none in-tree) would lose the session;
+    // fail typed below instead of auto-committing.
     let Some(block) = join::current_block_session() else {
         return Err(CamelError::Transaction(
             TransactionError::JoinSessionMissing { datasource },
@@ -2465,8 +2468,9 @@ mod tests {
     use tower::ServiceExt;
 
     /// Minimal backend for building a real [`SqlTxSession`] in the join
-    /// tests: the tests fail during admission (before any SQL), and the
-    /// scripted contract lends no connection.
+    /// tests. Every exec — including the lazy BEGIN — returns
+    /// [`TxIoFailure::Lost`] and no connection is lent; admission-failure
+    /// tests never reach it, a joined statement surfaces `RollbackUncertain`.
     struct NoopJoinIo;
 
     impl TxIo for NoopJoinIo {
@@ -2512,8 +2516,10 @@ mod tests {
         SqlProducer::new(config, Arc::new(OnceCell::new()), None, test_rt(), route)
     }
 
-    /// A real block session handle for the join tests (admission fails
-    /// before any session I/O, so the backend stays a no-op).
+    /// A real block session handle for the join tests. A no-op backend whose
+    /// every exec — including the lazy BEGIN — returns `TxIoFailure::Lost`;
+    /// admission-failure tests never reach it, and a joined statement surfaces
+    /// `RollbackUncertain`.
     fn noop_block_session() -> Arc<dyn TransactionSession> {
         Arc::new(SqlTxSession::with_io(
             "pg",
@@ -2529,7 +2535,7 @@ mod tests {
     /// (a joined step polled outside the block body task) fails typed
     /// `JoinSessionMissing` and never initializes the pool — no autocommit.
     #[tokio::test]
-    async fn joined_step_without_block_session_fails_typed() {
+    async fn missing_block_session_still_fails_closed() {
         let mut producer = joined_step_producer("join-missing-route");
         let exchange = Exchange::new(Message::default());
 
@@ -2582,9 +2588,9 @@ mod tests {
     }
 
     /// Producer wrapper that installs the baked scope around the inner call
-    /// (the task 1.3 decorator shape): the wrapper runs INSIDE the layer, so
-    /// the buffer's worker task — which carries no task-locals of its own —
-    /// sees the scope through [`JoinScope::set`].
+    /// (the task 1.3 decorator shape). [`JoinScope::set`] installs the scope
+    /// while the returned future is polled, so the install lands on the task
+    /// that polls the buffer's response future — the caller.
     struct BakedScopeFive<S> {
         inner: S,
     }
@@ -2607,21 +2613,21 @@ mod tests {
         }
     }
 
-    /// The delta's buffered-layer scenario, composed at the camel-api seam:
-    /// the producer service sits behind `tower::buffer::Buffer`; the inner
-    /// (worker-side) service installs baked scope 5 around the producer call
-    /// while `BLOCK_SESSION` is absent on the buffer's worker task (the
-    /// segment's body task-local does not cross the hop) — the producer
-    /// takes the joined branch and fails typed `JoinSessionMissing`, with
-    /// no write and no pool touch. Only camel-api types cross the seam.
+    /// No block session exists on any task: the wrapper's baked scope still
+    /// travels with the producer across the Buffer hop, so the producer enters
+    /// the joined branch and returns the exact missing-session error. A
+    /// producer that read the scope in `call()` (on the worker, before the
+    /// install) would surface ManagedOutsideBlock instead. No write, no pool.
     #[tokio::test]
-    async fn joined_step_behind_buffer_layer_fails_join_session_missing() {
+    async fn baked_scope_is_present_without_a_block_session() {
         let producer = joined_step_producer("join-buffered-route");
+        let pool = Arc::clone(&producer.pool);
         let buffered = tower::buffer::Buffer::new(BakedScopeFive { inner: producer }, 16);
         let exchange = Exchange::new(Message::default());
 
-        // The caller task holds no join cells; the scope lands on the
-        // buffer's worker task only.
+        // No block session exists anywhere; the wrapper's baked scope is installed
+        // while the caller polls the buffered future, so the producer reaches the
+        // joined branch's missing-session guard.
         let Err(error) = buffered.oneshot(exchange).await else {
             panic!("a buffered joined step without a block session must fail");
         };
@@ -2636,6 +2642,47 @@ mod tests {
             }
             other => panic!("expected typed JoinSessionMissing, got: {other}"),
         }
+        assert!(
+            pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+    }
+
+    /// The mission's buffered-layer scenario inside a block: the caller polls
+    /// the buffer's response future inside `BlockSession`, so the producer sees
+    /// both the block session and the wrapper's baked scope, takes the joined
+    /// branch, and dies at the lazy BEGIN instead of on the join guards.
+    #[tokio::test]
+    async fn buffered_layer_join_does_not_emit_join_session_missing() {
+        let producer = joined_step_producer("join-buffered-in-block-route");
+        let pool = Arc::clone(&producer.pool);
+        let buffered = tower::buffer::Buffer::new(BakedScopeFive { inner: producer }, 16);
+
+        let block = BlockSession::new("pg", JoinScope::new(5), noop_block_session());
+        let result = block
+            .enter(buffered.oneshot(Exchange::new(Message::default())))
+            .await;
+
+        // The noop backend's lazy BEGIN returns `TxIoFailure::Lost`, so
+        // `RollbackUncertain` proves the join guards (datasource + scope)
+        // passed and the joined statement branch ran. `JoinSessionMissing`
+        // and `JoinScopeMismatch` would be different variants.
+        let Err(error) = result else {
+            panic!("the noop backend's lost BEGIN must fail the statement");
+        };
+        let Some(camel_error) = error.downcast_ref::<CamelError>() else {
+            panic!("expected a CamelError behind the buffer error: {error}");
+        };
+        match camel_error {
+            CamelError::Transaction(TransactionError::RollbackUncertain { datasource }) => {
+                assert_eq!(datasource, "pg");
+            }
+            other => panic!("expected RollbackUncertain from the joined BEGIN, got {other}"),
+        }
+        assert!(
+            pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
     }
 
     /// The standalone pin for the join branch: no join cells on the task →

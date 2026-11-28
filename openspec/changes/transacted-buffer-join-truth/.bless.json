@@ -1,0 +1,34 @@
+{
+  "kind": "plan",
+  "change": "transacted-buffer-join-truth",
+  "verdict": "BLESS",
+  "expert": "experts/e_opus",
+  "session": "ses_ddc673c36ffeBa1mli1rre5yYx",
+  "blessed_hash": "sha256:07e88c09c0aa41a18fce1cdf489fd2a084ec178fb817c25a1357350e06b59ffd",
+  "date": "2026-11-28",
+  "hash_method": "scripts/bless-hash.sh (xtask hash-artifacts) over the change dir, recomputed before the plan dispatch; `.bless.json` is outside the hashed artifact set. This hash covers proposal.md, design.md, specs/sql-transactions/spec.md and tasks.md.",
+  "substitution": {
+    "ordered_gate_owner": "experts/e_opus (mission 645 order: 'Blessings: @experts/e_opus only (GLM weekly exhausted until 2026-11-30 22:29Z; r_gpt usage-limited)')",
+    "used": "experts/e_opus",
+    "separation_note": "Spec blessing, plan review, plan blessing and the later review are all by e_opus because no other expert/reviewer family is reachable. This is not claimed separation of duties; the mission order directs it and requires it to be recorded."
+  },
+  "history": {
+    "spec": [
+      "BLESS-WITH-FIXES (hash 897d7408) — enumerate corrected spans; name scenario fixtures; prescribe producer-seam expectations; state call-vs-poll invariant",
+      "BLESS (hash eaa8dab0)"
+    ],
+    "plan_review": [
+      "APPROVE-WITH-FINDINGS (e_opus, no reviewer family reachable) — Important: repurposed test lacked the pool assertion; split-line rg guards could not fail; no task owned the mission gate sweep. Minor: module-doc check was not executable; test-3 doc named the wrong failure mode.",
+      "APPROVE (same review dispatch, fixes confirmed) at hash 07e88c09"
+    ],
+    "plan": [
+      "BLESS (hash 07e88c09) — no blocking findings"
+    ]
+  },
+  "budget_deviation": "Mission order: 1 spec dispatch, at most 2 plan. Spec used 2 dispatches (1 initial + 1 re-bless after BLESS-WITH-FIXES). Plan used 2 dispatches (1 plan review + 1 plan blessing), within the order's cap; the plan-review confirmation was a follow-up in the same review session, not a new dispatch. No budget exhausted.",
+  "non_binding_implementer_guidance": [
+    "The apply start-of-task hash check must run BEFORE Task 1.1 step 1 edits proposal.md (the count fix). Ticking checkboxes also changes the change-dir hash; that is expected after the plan blessing.",
+    "Task 1.2 step 5: use `#[tokio::test]` (current-thread) for `buffered_layer_join_does_not_emit_join_session_missing`, matching the neighbouring tests.",
+    "The module doc of crates/camel-core/src/lifecycle/adapters/join_scope_baked.rs lines 22-25 must stay untouched; quote it in the park as the extra false-premise site with a recommended discovered-from bd follow-up."
+  ]
+}
