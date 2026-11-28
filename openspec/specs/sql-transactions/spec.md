@@ -591,14 +591,21 @@ resolution and catalog-backed dialect resolution, BEFORE the runtime side
 effect and BEFORE the duplicate-route check. The scan SHALL enter every
 outermost `BuilderStep::Transacted` reachable in the definition's step tree,
 including the circuit-breaker fallback; a block nested inside another block
-remains the shared walk's structural `NestedBlock` rejection. The seam SHALL
+remains the shared walk's structural `NestedBlock` rejection. The same scan
+SHALL also walk the definition's body steps that sit outside any block — and
+the `onException`/`on_exceptions` sequences where the definition carries
+them — so a `transactionMode=Managed` sql step outside any `transacted`
+block fails at this seam with the typed `ManagedOutsideBlock` error, which
+crosses the internal registration port preserved like every other
+`TransactionError` variant. The seam SHALL
 preserve the typed `TransactionError` variant produced by the scan across the
 internal registration port — it SHALL NOT be stringified into `RouteError` —
 while every non-scan registration failure keeps its existing formatting
 (`invalid state: …`). The `JoinSessionMissing` route-add backstop is removed by the executor
 slice deliberately: a clean block on a managed datasource lowers to a
 running segment at route compile and registers without a route-add error.
-A definition with no transacted block SHALL register exactly as before.
+A definition with no transacted block and no `transactionMode=Managed` sql
+step SHALL register exactly as before.
 
 #### Scenario: registration rejects a pre-lowered parallel split
 
@@ -733,4 +740,73 @@ PostgreSQL fixtures SHALL pin the paths: `pg_p1_deferred_fk_violation_at_commit`
 - **GIVEN** a block session whose single execution slot is held (fixture `pg_p6_try_lock_fails_fast`, probe P6)
 - **WHEN** a concurrent join is attempted on the same session
 - **THEN** the attempt returns the typed `Busy` error deterministically without awaiting
+
+### Requirement: Managed transaction mode is join-required
+
+The system SHALL treat `transactionMode=Managed` as join-required: a
+`Managed` sql step requires an enclosing `transacted { datasource }` block —
+outside one, the route fails at load with the named `ManagedOutsideBlock`
+error (redacted URI, pointing at the block); endpoint creation SHALL NOT
+reject `Managed` (the `validate_transaction_mode` rejection is removed) and
+URI parsing SHALL continue to accept and preserve the value; no path SHALL
+warn and continue — the producer's and consumer's "not yet implemented;
+using Auto mode" fallbacks are removed, a programmatic `Managed` producer
+outside a block fails with the typed `ManagedOutsideBlock` error (never an
+Auto fallback, no warning), and a `Managed` consumer fails with the
+named `ManagedUnsupportedOnConsumer` error — at load through the route-level
+scan when the route's `from` URI carries `transactionMode=Managed` (a route
+source sits outside any block by construction), and at start as the backstop
+for programmatic construction (before pool init, no warning); a
+`transacted` block wraps pipeline steps, not route sources, so a consumer
+can never join; error
+messages SHALL retain URI-secret redaction. `Auto` semantics SHALL be
+unchanged everywhere.
+
+#### Scenario: managed outside a block fails at load with a named error
+
+- **GIVEN** a lowered route (no `transacted` block) containing a sql step with `transactionMode=Managed` (test `managed_outside_a_block_fails_at_load_with_a_named_error`)
+- **WHEN** the registration seam loads the route
+- **THEN** the load fails with the typed `ManagedOutsideBlock` variant carrying the redacted URI and a message pointing at the enclosing `transacted { datasource }` block (or `transactionMode=Auto`)
+
+#### Scenario: the dsl rejects managed outside a block at load
+
+- **GIVEN** a declarative YAML route with a `transactionMode=Managed` sql step outside any block (test `dsl_rejects_managed_outside_a_block_at_load`)
+- **WHEN** the route is compiled through the declarative entry
+- **THEN** compilation fails with the same typed `ManagedOutsideBlock` error produced by the one walk module
+
+#### Scenario: managed start emits no fallback warning
+
+- **GIVEN** a `Managed`-configured sql producer and consumer started outside any block with captured logs (test `managed_start_emits_no_fallback_warning`)
+- **WHEN** the producer processes and the consumer starts
+- **THEN** the typed errors are returned, and the log capture contains no "transactionManager not yet implemented" (or any warn-and-continue) record for either surface
+
+#### Scenario: endpoint creation accepts Managed
+
+- **GIVEN** a `sql:` URI with `transactionMode=Managed` (test `managed_endpoint_creation_accepts_managed`)
+- **WHEN** `SqlComponent::create_endpoint` builds the endpoint
+- **THEN** endpoint creation succeeds — the former rejection no longer exists — and the route-level (or runtime, for programmatic construction) Managed rules above are the only gate
+
+#### Scenario: a managed from endpoint fails at load
+
+- **GIVEN** a route whose `from` URI is a sql consumer endpoint with `transactionMode=Managed` (test `dsl_rejects_managed_consumer_from_uri_at_load`)
+- **WHEN** the route is loaded through the declarative entry
+- **THEN** the load fails with the typed `ManagedUnsupportedOnConsumer` error naming the URI and the transacted-block rule, before any consumer is built
+
+#### Scenario: a managed consumer fails at start with a named error
+
+- **GIVEN** a sql consumer endpoint constructed programmatically with `transactionMode=Managed` (bypassing load walks)
+- **WHEN** the consumer starts
+- **THEN** start fails with the typed `ManagedUnsupportedOnConsumer` error naming the URI and the transacted-block rule, before any pool is initialized, and no warning is emitted
+
+#### Scenario: a programmatic Managed producer outside a block fails typed
+
+- **GIVEN** a `SqlEndpoint` constructed programmatically with `transactionMode=Managed` (bypassing load walks) and no enclosing block session
+- **WHEN** the producer processes an exchange
+- **THEN** the typed `ManagedOutsideBlock` error is returned, no write occurs, no Auto fallback happens, and no warning is emitted
+
+#### Scenario: an in-block Auto step may carry transaction-control text
+
+- **GIVEN** a `transacted` block containing a `transactionMode=Auto` sql step whose statement text contains `COMMIT` (test `auto_step_in_block_control_sql_allowed`)
+- **WHEN** the route is loaded
+- **THEN** the load succeeds — the step is not joined, so `TransactionControlSql` does not fire for it (the fail-closed guard stays on `Managed` in-block steps)
 
