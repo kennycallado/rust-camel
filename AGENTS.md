@@ -172,6 +172,8 @@ camel-component-validator | local | cargo test -p camel-component-validator
 camel-component-mcp | local | cargo test -p camel-component-mcp
 camel-processor | local | cargo test -p camel-processor
 camel-json-schema | local | cargo test -p camel-json-schema
+# --- camel-component-file: own tests/ + src cfg(test)
+camel-component-file | local | cargo test -p camel-component-file
 # --- camel-cli: declared deliberately (mission 601) — the lane sweep
 #     fail-safe asked for this declaration; matches ci.yml:288
 camel-cli | local | cargo test -p camel-cli --no-default-features --features flavor-regular,exec --no-fail-fast

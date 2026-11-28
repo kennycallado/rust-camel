@@ -215,6 +215,10 @@ pub(crate) async fn sweep_stale_temps(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::fs::File;
+    use std::fs::FileTimes;
+
     use super::*;
     use camel_component_api::Body;
 
@@ -471,16 +475,16 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_stale_temps_removes_old_preserves_fresh() {
-        use std::fs;
-        use std::time::SystemTime;
-
         let dir = tempfile::tempdir().unwrap();
 
         // Create a stale temp (old mtime — 300s ago)
         let stale = dir.path().join(".tmp.output.txt");
         fs::write(&stale, "stale").unwrap();
         let old_time = SystemTime::now() - Duration::from_secs(300);
-        filetime::set_file_mtime(&stale, filetime::FileTime::from_system_time(old_time)).unwrap();
+        File::open(&stale)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old_time))
+            .unwrap();
 
         // Create a fresh temp (recent mtime — just now)
         let fresh = dir.path().join(".tmp.other.txt");
@@ -502,20 +506,16 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_stale_temps_ignores_non_matching_prefix() {
-        use std::fs;
-        use std::time::SystemTime;
-
         let dir = tempfile::tempdir().unwrap();
 
         // Stale file with different prefix — should NOT be removed
         let other_prefix = dir.path().join(".bak.old.txt");
         fs::write(&other_prefix, "keep me").unwrap();
         let old_time = SystemTime::now() - Duration::from_secs(300);
-        filetime::set_file_mtime(
-            &other_prefix,
-            filetime::FileTime::from_system_time(old_time),
-        )
-        .unwrap();
+        File::open(&other_prefix)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old_time))
+            .unwrap();
 
         sweep_stale_temps(dir.path(), ".tmp.", Duration::from_secs(60))
             .await
@@ -563,6 +563,114 @@ mod tests {
         assert_eq!(
             parent_entries[0].as_ref().unwrap().file_name(),
             std::ffi::OsString::from("deep.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn mtime_is_set_via_std_file_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("stamped.txt");
+        fs::write(&p, "stamped").unwrap();
+
+        let t = SystemTime::now() - Duration::from_secs(120);
+        File::open(&p)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(t))
+            .unwrap();
+
+        let actual = fs::metadata(&p).unwrap().modified().unwrap();
+        let delta = actual
+            .duration_since(t)
+            .or_else(|_| t.duration_since(actual))
+            .unwrap();
+        assert!(
+            delta <= Duration::from_secs(1),
+            "mtime {actual:?} should equal {t:?} within ±1s (delta {delta:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mtime_update_works_on_a_read_only_owned_file_or_reports_the_permission_error() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("readonly.txt");
+        fs::write(&p, "read only").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let t = SystemTime::now() - Duration::from_secs(120);
+        let result = File::open(&p)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(t));
+
+        match result {
+            Ok(()) => {
+                let actual = fs::metadata(&p).unwrap().modified().unwrap();
+                let delta = actual
+                    .duration_since(t)
+                    .or_else(|_| t.duration_since(actual))
+                    .unwrap();
+                assert!(
+                    delta <= Duration::from_secs(1),
+                    "mtime {actual:?} should equal {t:?} within ±1s (delta {delta:?})"
+                );
+            }
+            Err(e) => {
+                assert_eq!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied,
+                    "only PermissionDenied is an accepted failure, got: {e:?}"
+                );
+            }
+        }
+
+        // Restore writability so tempdir cleanup stays trivial.
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_write_durable_still_persists_content_after_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("durable.bin");
+        let body_bytes = b"durable-payload-630".to_vec();
+        let body = Body::from(body_bytes.clone());
+
+        let before = SystemTime::now();
+        atomic_write(
+            &target,
+            body,
+            None,
+            true, // durable
+            Duration::from_secs(5),
+            &None,
+            0,
+        )
+        .await
+        .unwrap();
+        sweep_stale_temps(dir.path(), ".tmp.", Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            body_bytes,
+            "durable write must persist the body content"
+        );
+        let mtime = fs::metadata(&target).unwrap().modified().unwrap();
+        assert!(
+            mtime >= before - Duration::from_secs(1),
+            "mtime {mtime:?} must not predate the write start {before:?} beyond 1s"
+        );
+        let leftover_temps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "no .tmp. file may remain after the sweep; found: {leftover_temps:?}"
         );
     }
 }

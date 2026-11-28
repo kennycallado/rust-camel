@@ -14,6 +14,8 @@ use crate::cache::offload::{
 use crate::cache::{DiskPayloadStore, OffloadRepository};
 use camel_api::cache::{CacheEntry, CacheRepository, ContentType};
 use std::collections::HashSet;
+use std::fs::File;
+use std::fs::FileTimes;
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -777,7 +779,11 @@ async fn sweep_gcs_stale_tmp_by_age() {
         .expect("post-epoch")
         .as_secs() as i64
         - 2 * 3600;
-    filetime::set_file_mtime(&stale, filetime::FileTime::from_unix_time(two_hours_ago, 0))
+    File::open(&stale)
+        .expect("open a.tmp")
+        .set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(two_hours_ago as u64)),
+        )
         .expect("backdate a.tmp");
 
     let swept = sweep_payload_dir(dir.path(), SystemTime::now(), Duration::from_secs(3600)).await;
@@ -788,6 +794,38 @@ async fn sweep_gcs_stale_tmp_by_age() {
         "one stale tmp unlinked, nothing else"
     );
     assert!(!stale.exists(), "tmp older than one sweep interval must go");
+    assert!(fresh.exists(), "fresh tmp must survive the sweep");
+}
+
+#[tokio::test]
+async fn cache_freshness_uses_the_documented_mtime_contract() {
+    let dir = tempdir().expect("tempdir");
+    let stale = dir.path().join("a.tmp");
+    let fresh = dir.path().join("b.tmp");
+    std::fs::write(&stale, b"a").expect("write stale tmp");
+    std::fs::write(&fresh, b"b").expect("write fresh tmp");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+    File::open(&stale)
+        .expect("open a.tmp")
+        .set_times(FileTimes::new().set_modified(two_hours_ago))
+        .expect("backdate a.tmp");
+    let backdated = stale
+        .metadata()
+        .expect("stat a.tmp")
+        .modified()
+        .expect("mtime");
+    assert!(
+        backdated < SystemTime::now() - Duration::from_secs(3600),
+        "backdate must land beyond the 1h sweep interval, got {backdated:?}"
+    );
+
+    let swept = sweep_payload_dir(dir.path(), SystemTime::now(), Duration::from_secs(3600)).await;
+
+    assert_eq!(
+        swept.tmps_unlinked, 1,
+        "the backdated tmp is the only one unlinked"
+    );
+    assert!(!stale.exists(), "backdated tmp must be unlinked");
     assert!(fresh.exists(), "fresh tmp must survive the sweep");
 }
 

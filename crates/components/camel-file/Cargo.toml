@@ -38,7 +38,6 @@ dashmap.workspace = true
 camel-api.workspace = true
 camel-component-api = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
-filetime = "0.2"
 
 [lints]
 workspace = true

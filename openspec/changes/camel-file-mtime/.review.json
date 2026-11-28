@@ -1,0 +1,23 @@
+{
+  "kind": "holistic-review",
+  "change": "camel-file-mtime",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "reviewer_family_differs_from_blessers": true,
+  "blesser_experts": ["experts/e_opus", "experts/e_glm"],
+  "impl_hash": "sha256:b7a2c99b0 (HEAD at review; diff base f42cfbd9d = main)",
+  "findings": {
+    "critical": 0,
+    "important": 0,
+    "minor": 1,
+    "minor_detail": "atomic_write.rs:618-622 — 0644 permission restore skipped on assertion-failure path; cosmetic-robustness only (unix-only test; unlink of 0444 from writable dir succeeds). Non-blocking per reviewer."
+  },
+  "independently_rerun_by_reviewer": [
+    "cargo test -p camel-component-file (138 unit + 4 integration, 0 fail)",
+    "cargo test -p camel-core --lib cache::disk_offload (37, 0 fail)",
+    "cargo test -p camel-cli --test feature_profiles (20/20)",
+    "cargo metadata --locked (0)",
+    "grep filetime:: crates/ (0)"
+  ],
+  "gate_table_relied_on": "fmt 0, build --workspace 0, clippy 4 legs 0, ws --lib 14002/0, hexagonal 33/0, lint-no-deprecated OK, gates-local.sh 0 (83 PASS, lanes 3/3), openspec validate valid"
+}
