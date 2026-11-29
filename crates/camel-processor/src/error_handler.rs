@@ -21,6 +21,40 @@ fn is_business(error: &CamelError) -> bool {
     matches!(error.primary(), CamelError::Business { .. })
 }
 
+/// `true` when the error's primary is a graceful consumer stop.
+///
+/// bd `rc-ddw4c` carry contract: classification reads
+/// [`CamelError::primary`], so a cleanup carry resolves to the failure that
+/// actually stopped the route. `camel-processor` cannot depend on
+/// `camel-core`'s copy of this helper (dependency direction); every copy
+/// (camel-core's `is_graceful_stop`, this one, and camel-direct's consumer
+/// predicate) must stay identical.
+fn is_graceful_stop(error: &CamelError) -> bool {
+    matches!(error.primary(), CamelError::ConsumerStopping)
+}
+
+/// `true` when a cleanup carry's primary is a graceful consumer stop.
+///
+/// The outer-shape guard is deliberate: a bare `ConsumerStopping` keeps its
+/// pre-existing retry-hook path (mission requirement "no behaviour change for a
+/// bare error"). The rule itself reads the primary (bd `rc-ddw4c`).
+fn is_carry_graceful_stop(error: &CamelError) -> bool {
+    matches!(error, CamelError::WithCleanup { .. }) && is_graceful_stop(error)
+}
+
+/// Error a dispatch-cancelled retry hook reports, preserving an incoming carry.
+///
+/// Replacing a carry with a fresh [`CamelError::ConsumerStopping`] drops the
+/// primary and the cleanup context (bd `rc-ddw4c`); a bare error still yields
+/// the bare stop exactly as before.
+fn dispatch_cancel_error(error: CamelError) -> CamelError {
+    if matches!(error, CamelError::WithCleanup { .. }) {
+        error
+    } else {
+        CamelError::ConsumerStopping
+    }
+}
+
 /// Emit the business-error info record for an error handled in place, i.e.
 /// without a delegate dispatch (clause `on_steps`, or a handled/continued
 /// disposition with no producer configured).
@@ -358,6 +392,17 @@ impl RouteErrorHandler for DefaultRouteErrorHandler {
                 policy,
             };
         }
+        // A carried graceful stop is final: the carry is returned intact
+        // (primary, cleanup uncertainty, outcome) and never redelivered, and no
+        // fresh `ConsumerStopping` is synthesised (bd rc-ddw4c). A bare stop
+        // keeps its pre-existing path.
+        if is_carry_graceful_stop(&error) {
+            return RetryOutcome::Exhausted {
+                exchange: original,
+                error,
+                policy,
+            };
+        }
         let Some(PolicyId(idx)) = policy else {
             return RetryOutcome::Exhausted {
                 exchange: original,
@@ -386,10 +431,15 @@ impl RouteErrorHandler for DefaultRouteErrorHandler {
         if step.dispatch_cancelled() {
             return RetryOutcome::Exhausted {
                 exchange: original,
-                error: CamelError::ConsumerStopping,
+                error: dispatch_cancel_error(error),
                 policy,
             };
         }
+
+        // Track the latest failure: from the second iteration onward the
+        // pre-invoke hook must classify the previous attempt's error, not the
+        // initial one (bd rc-ddw4c).
+        let mut error = error;
 
         for attempt in 0..backoff.max_attempts {
             let delay = backoff.delay_for(attempt);
@@ -399,7 +449,7 @@ impl RouteErrorHandler for DefaultRouteErrorHandler {
             if step.dispatch_cancelled() {
                 return RetryOutcome::Exhausted {
                     exchange: original,
-                    error: CamelError::ConsumerStopping,
+                    error: dispatch_cancel_error(error),
                     policy,
                 };
             }
@@ -435,6 +485,15 @@ impl RouteErrorHandler for DefaultRouteErrorHandler {
                             policy,
                         };
                     }
+                    // A graceful carry produced by an attempt must not be
+                    // redelivered while attempts remain (bd rc-ddw4c).
+                    if is_carry_graceful_stop(&retry_err) {
+                        return RetryOutcome::Exhausted {
+                            exchange: original,
+                            error: retry_err,
+                            policy,
+                        };
+                    }
                     if attempt + 1 == backoff.max_attempts {
                         let mut final_ex = original;
                         final_ex
@@ -460,10 +519,13 @@ impl RouteErrorHandler for DefaultRouteErrorHandler {
                     if step.dispatch_cancelled() {
                         return RetryOutcome::Exhausted {
                             exchange: original,
-                            error: CamelError::ConsumerStopping,
+                            error: dispatch_cancel_error(retry_err),
                             policy,
                         };
                     }
+                    // The next pre-invoke hook must classify this attempt's
+                    // failure, not a stale initial one (bd rc-ddw4c).
+                    error = retry_err;
                 }
             }
         }
@@ -1061,6 +1123,47 @@ mod tests {
         })
     }
 
+    /// Retryable-step double for the graceful-carry hooks: counts invocations
+    /// and dispatch-cancel checks so each test pins which hook fired.
+    struct CountingRetryableStep {
+        calls: Arc<AtomicU32>,
+        result: Option<CamelError>,
+        dispatch_cancelled_after: Option<u32>,
+        checks: Arc<AtomicU32>,
+    }
+
+    impl RetryableStep for CountingRetryableStep {
+        fn invoke<'a>(
+            &'a mut self,
+            exchange: Exchange,
+        ) -> Pin<Box<dyn Future<Output = PipelineOutcome> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let outcome = if self.result.is_none() {
+                PipelineOutcome::Completed(exchange)
+            } else {
+                PipelineOutcome::Failed(self.result.clone().expect("configured result"))
+            };
+            Box::pin(async move { outcome })
+        }
+
+        fn dispatch_cancelled(&self) -> bool {
+            let n = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatch_cancelled_after
+                .is_some_and(|limit| n >= limit)
+        }
+    }
+
+    /// Policy with a short live backoff, so the retry loop has a branch to take.
+    fn retry_policy() -> ExceptionPolicy {
+        let mut policy = ExceptionPolicy::new(|_| true);
+        policy.retry = Some(
+            RedeliveryPolicy::new(3)
+                .with_initial_delay(Duration::from_millis(1))
+                .with_max_delay(Duration::from_millis(2)),
+        );
+        policy
+    }
+
     #[tokio::test]
     async fn test_ok_passthrough() {
         let svc = ErrorHandlerService::new(ok_processor(), None, vec![]);
@@ -1622,6 +1725,411 @@ mod tests {
             outcome,
             RetryOutcome::Exhausted { policy: None, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn retry_step_does_not_retry_a_carried_graceful_stop() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: None,
+            checks: Arc::clone(&checks),
+        };
+        let incoming =
+            CamelError::ConsumerStopping.with_cleanup(cleanup(), TransactionOutcome::Detached);
+
+        let outcome = handler
+            .retry_step(Some(PolicyId(0)), &mut step, make_exchange(), incoming)
+            .await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a carried graceful stop must never be redelivered"
+        );
+        match outcome {
+            RetryOutcome::Exhausted { error, policy, .. } => {
+                assert_eq!(policy, Some(PolicyId(0)), "the incoming policy id is kept");
+                match error {
+                    CamelError::WithCleanup {
+                        primary,
+                        cleanup: carried_cleanup,
+                        outcome: carried_outcome,
+                    } => {
+                        assert!(matches!(*primary, CamelError::ConsumerStopping));
+                        assert_eq!(carried_cleanup, cleanup());
+                        assert_eq!(carried_outcome, TransactionOutcome::Detached);
+                    }
+                    other => panic!("expected the carry intact, got {other:?}"),
+                }
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_step_does_not_redeliver_a_carried_graceful_stop_from_an_attempt() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: Some(
+                CamelError::ConsumerStopping.with_cleanup(cleanup(), TransactionOutcome::Detached),
+            ),
+            dispatch_cancelled_after: None,
+            checks: Arc::clone(&checks),
+        };
+
+        let outcome = handler
+            .retry_step(
+                Some(PolicyId(0)),
+                &mut step,
+                make_exchange(),
+                CamelError::ProcessorError("initial".into()),
+            )
+            .await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "an attempt's carried stop must stop the loop after one invocation"
+        );
+        match outcome {
+            RetryOutcome::Exhausted {
+                exchange,
+                error,
+                policy,
+            } => {
+                assert_eq!(policy, Some(PolicyId(0)), "the incoming policy id is kept");
+                assert!(
+                    exchange.input.header(HEADER_REDELIVERED).is_none(),
+                    "the attempt's carry is exhausted before any redelivery header is set"
+                );
+                match error {
+                    CamelError::WithCleanup {
+                        primary,
+                        cleanup: carried_cleanup,
+                        outcome: carried_outcome,
+                    } => {
+                        assert!(matches!(*primary, CamelError::ConsumerStopping));
+                        assert_eq!(carried_cleanup, cleanup());
+                        assert_eq!(carried_outcome, TransactionOutcome::Detached);
+                    }
+                    other => panic!("expected the attempt's carry intact, got {other:?}"),
+                }
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    /// "Retries" here means the ordinary retry decision runs: a carried
+    /// business error follows the business policy (zero declarative
+    /// redeliveries) and comes back as the same carry — the graceful branch
+    /// must not swallow it.
+    #[tokio::test]
+    async fn retry_step_still_retries_a_carried_business_error() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: None,
+            checks: Arc::clone(&checks),
+        };
+        let incoming = CamelError::Business {
+            code: "ORDER_NOT_FOUND".into(),
+            kind: "not-found".into(),
+            message: "m".into(),
+            data: None,
+        }
+        .with_cleanup(cleanup(), TransactionOutcome::Detached);
+
+        let outcome = handler
+            .retry_step(Some(PolicyId(0)), &mut step, make_exchange(), incoming)
+            .await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "business errors are never redelivered"
+        );
+        match outcome {
+            RetryOutcome::Exhausted { error, policy, .. } => {
+                assert_eq!(policy, Some(PolicyId(0)));
+                match error {
+                    CamelError::WithCleanup { primary, .. } => match *primary {
+                        CamelError::Business { code, kind, .. } => {
+                            assert_eq!(code, "ORDER_NOT_FOUND");
+                            assert_eq!(kind, "not-found");
+                        }
+                        other => panic!("expected the business carry, got {other:?}"),
+                    },
+                    other => panic!("expected the business carry, got {other:?}"),
+                }
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_step_graceful_rule_is_scoped_to_a_stop_carry() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+
+        // (a) a carry over a technical primary keeps the ordinary path.
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: None,
+            checks: Arc::clone(&checks),
+        };
+        let carried_technical = CamelError::ProcessorError("boom".into())
+            .with_cleanup(cleanup(), TransactionOutcome::Detached);
+        let outcome = handler
+            .retry_step(
+                Some(PolicyId(0)),
+                &mut step,
+                make_exchange(),
+                carried_technical,
+            )
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(outcome, RetryOutcome::Recovered(_)));
+
+        // (b) a bare stop keeps its pre-existing path.
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: None,
+            checks: Arc::clone(&checks),
+        };
+        let outcome = handler
+            .retry_step(
+                Some(PolicyId(0)),
+                &mut step,
+                make_exchange(),
+                CamelError::ConsumerStopping,
+            )
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(outcome, RetryOutcome::Recovered(_)));
+
+        // (c) the rule's scope: a carry over a stop only.
+        let carried_business = CamelError::Business {
+            code: "ORDER_NOT_FOUND".into(),
+            kind: "not-found".into(),
+            message: "m".into(),
+            data: None,
+        }
+        .with_cleanup(cleanup(), TransactionOutcome::Detached);
+        let carried_stop =
+            CamelError::ConsumerStopping.with_cleanup(cleanup(), TransactionOutcome::Detached);
+        assert!(!super::is_carry_graceful_stop(&carried_business));
+        assert!(!super::is_carry_graceful_stop(
+            &CamelError::ConsumerStopping
+        ));
+        assert!(super::is_carry_graceful_stop(&carried_stop));
+    }
+
+    #[tokio::test]
+    async fn retry_step_dispatch_hook_preserves_a_carried_technical_error() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: Some(1),
+            checks: Arc::clone(&checks),
+        };
+        let incoming = CamelError::ProcessorError("boom".into())
+            .with_cleanup(cleanup(), TransactionOutcome::Detached);
+
+        let outcome = handler
+            .retry_step(Some(PolicyId(0)), &mut step, make_exchange(), incoming)
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        match outcome {
+            RetryOutcome::Exhausted { error, .. } => match error {
+                CamelError::WithCleanup {
+                    primary,
+                    cleanup: carried_cleanup,
+                    outcome: carried_outcome,
+                } => {
+                    assert!(matches!(*primary, CamelError::ProcessorError(m) if m == "boom"));
+                    assert_eq!(carried_cleanup, cleanup());
+                    assert_eq!(carried_outcome, TransactionOutcome::Detached);
+                }
+                other => panic!("expected the carry intact, got {other:?}"),
+            },
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_step_dispatch_hook_preserves_a_carry_between_attempts() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: Some(2),
+            checks: Arc::clone(&checks),
+        };
+        let incoming = CamelError::ProcessorError("initial".into())
+            .with_cleanup(cleanup(), TransactionOutcome::Detached);
+
+        let outcome = handler
+            .retry_step(Some(PolicyId(0)), &mut step, make_exchange(), incoming)
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            2,
+            "the hook must fire on the pre-invoke check after the backoff sleep"
+        );
+        match outcome {
+            RetryOutcome::Exhausted { error, .. } => match error {
+                CamelError::WithCleanup {
+                    primary,
+                    cleanup: carried_cleanup,
+                    outcome: carried_outcome,
+                } => {
+                    assert!(matches!(*primary, CamelError::ProcessorError(m) if m == "initial"));
+                    assert_eq!(carried_cleanup, cleanup());
+                    assert_eq!(carried_outcome, TransactionOutcome::Detached);
+                }
+                other => panic!("expected the initial carry intact, got {other:?}"),
+            },
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_step_dispatch_hook_preserves_a_carry_after_an_attempt() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: Some(
+                CamelError::ProcessorError("attempt".into())
+                    .with_cleanup(cleanup(), TransactionOutcome::Detached),
+            ),
+            dispatch_cancelled_after: Some(3),
+            checks: Arc::clone(&checks),
+        };
+
+        let outcome = handler
+            .retry_step(
+                Some(PolicyId(0)),
+                &mut step,
+                make_exchange(),
+                CamelError::ProcessorError("initial".into()),
+            )
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        match outcome {
+            RetryOutcome::Exhausted { error, .. } => match error {
+                CamelError::WithCleanup {
+                    primary,
+                    cleanup: carried_cleanup,
+                    outcome: carried_outcome,
+                } => {
+                    assert!(matches!(*primary, CamelError::ProcessorError(m) if m == "attempt"));
+                    assert_eq!(carried_cleanup, cleanup());
+                    assert_eq!(carried_outcome, TransactionOutcome::Detached);
+                }
+                other => panic!("expected the attempt's carry intact, got {other:?}"),
+            },
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_step_dispatch_hook_preserves_a_carry_from_the_latest_attempt() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: Some(
+                CamelError::ProcessorError("attempt".into())
+                    .with_cleanup(cleanup(), TransactionOutcome::Detached),
+            ),
+            // 1 pre-loop, 2 pre-invoke attempt 0, 3 post-attempt 0,
+            // 4 pre-invoke attempt 1.
+            dispatch_cancelled_after: Some(4),
+            checks: Arc::clone(&checks),
+        };
+
+        let outcome = handler
+            .retry_step(
+                Some(PolicyId(0)),
+                &mut step,
+                make_exchange(),
+                CamelError::ProcessorError("initial".into()),
+            )
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        match outcome {
+            RetryOutcome::Exhausted { error, .. } => match error {
+                CamelError::WithCleanup {
+                    primary,
+                    cleanup: carried_cleanup,
+                    outcome: carried_outcome,
+                } => {
+                    assert!(matches!(*primary, CamelError::ProcessorError(m) if m == "attempt"));
+                    assert_eq!(carried_cleanup, cleanup());
+                    assert_eq!(carried_outcome, TransactionOutcome::Detached);
+                }
+                other => panic!("expected the latest attempt's carry intact, got {other:?}"),
+            },
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_step_dispatch_hook_still_synthesises_stop_for_a_bare_error() {
+        let handler = DefaultRouteErrorHandler::new(None, vec![(retry_policy(), None)]);
+        let calls = Arc::new(AtomicU32::new(0));
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut step = CountingRetryableStep {
+            calls: Arc::clone(&calls),
+            result: None,
+            dispatch_cancelled_after: Some(1),
+            checks: Arc::clone(&checks),
+        };
+
+        let outcome = handler
+            .retry_step(
+                Some(PolicyId(0)),
+                &mut step,
+                make_exchange(),
+                CamelError::ProcessorError("boom".into()),
+            )
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        match outcome {
+            RetryOutcome::Exhausted { error, .. } => {
+                assert!(matches!(error, CamelError::ConsumerStopping));
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
     }
 
     // ── handle_step tests ──

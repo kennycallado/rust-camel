@@ -795,11 +795,16 @@ pub fn is_seda_terminal_config_error(err: &CamelError) -> bool {
 /// retry can ever satisfy ([`is_seda_terminal_config_error`]). Boundary
 /// (rc-utx98): a text-carrying `ProcessorError` ("… not registered") is
 /// NOT a startup race — terminal, never retried; only the variant decides.
+/// Classification reads the primary, so a cleanup carry over an
+/// endpoint-creation failure still classifies as the race (audit row 47 of
+/// this change); a bare error's primary is itself, so bare behaviour is
+/// unchanged.
 pub fn is_direct_startup_race(err: &CamelError) -> bool {
-    match err {
+    let primary = err.primary();
+    match primary {
         CamelError::EndpointCreationFailed(_) => true,
         CamelError::EndpointCreationFailedWithSource(..) => {
-            !(is_no_active_consumers_gate(err) || is_seda_terminal_config_error(err))
+            !(is_no_active_consumers_gate(primary) || is_seda_terminal_config_error(primary))
         }
         _ => false,
     }
@@ -1643,6 +1648,8 @@ mod config_tests {
 #[cfg(test)]
 mod consumer_producer_tests {
     use super::*;
+    use camel_api::TransactionError;
+    use camel_api::TransactionOutcome;
     use camel_api::Value;
     use camel_component_api::Message;
     use camel_component_api::NoOpComponentContext;
@@ -3011,6 +3018,39 @@ mod consumer_producer_tests {
         );
         assert!(!is_no_active_consumers_gate(&e));
         assert!(is_direct_startup_race(&e));
+    }
+
+    /// A cleanup carry over an endpoint-creation failure classifies exactly
+    /// as its primary: the startup-race check binds `err.primary()`, so a
+    /// `WithCleanup` wrapper over the bare variant (or over an
+    /// `EndpointCreationFailedWithSource` whose gate marker sits beyond the
+    /// bounded walk) is still a retryable startup race, while a carried gate
+    /// rejection still fails fast (audit row 47, carry-primary-hooks).
+    #[test]
+    fn is_direct_startup_race_sees_the_primary_of_a_carry() {
+        let cleanup = || TransactionError::RollbackUncertain {
+            datasource: "pg".into(),
+        };
+        let bare =
+            CamelError::EndpointCreationFailed("direct endpoint 'x' not registered".to_string());
+        let carried = bare
+            .clone()
+            .with_cleanup(cleanup(), TransactionOutcome::Detached);
+        let with_source_bare = CamelError::EndpointCreationFailedWithSource(
+            "outer".to_string(),
+            OpaqueErrorSource::new(Arc::new(ChainHop(8))),
+        );
+        let with_source_carried = with_source_bare
+            .clone()
+            .with_cleanup(cleanup(), TransactionOutcome::Detached);
+        let carried_gate =
+            single_mode_gate_rejection("q").with_cleanup(cleanup(), TransactionOutcome::Detached);
+
+        assert!(is_direct_startup_race(&bare));
+        assert!(is_direct_startup_race(&carried));
+        assert!(is_direct_startup_race(&with_source_bare));
+        assert!(is_direct_startup_race(&with_source_carried));
+        assert!(!is_direct_startup_race(&carried_gate));
     }
 
     /// The marker's Display is deliberately non-canonical diagnostic text:

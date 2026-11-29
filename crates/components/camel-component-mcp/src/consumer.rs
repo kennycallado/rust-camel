@@ -516,8 +516,13 @@ static INTERNAL_ERROR_BODY: std::sync::LazyLock<serde_json::Value> =
 /// their exchange-derived `message`/`data` are log-only. Every other variant
 /// collapses to the generic constant — the bridge never forwards `Display`
 /// text, which can carry URLs, guard wording, and upstream type names.
+///
+/// Classification resolves a cleanup carry ([`CamelError::WithCleanup`])
+/// through [`CamelError::primary`] (bd `rc-6vsyd`), so a transacted block's
+/// business failure projects as its business envelope. The cleanup context is
+/// never projected, and `message`/`data` stay log-only.
 fn project_failure(error: &CamelError) -> serde_json::Value {
-    match error {
+    match error.primary() {
         CamelError::Business { code, kind, .. } => {
             camel_api::error_projection::business_envelope(code, kind)
         }
@@ -812,5 +817,60 @@ async fn body_to_resource(out: Exchange, uri: &str) -> McpResource {
         uri: uri.to_owned(),
         content,
         mime_type,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INTERNAL_ERROR_BODY, project_failure};
+    use camel_api::{CamelError, TransactionError, TransactionOutcome};
+
+    /// Wrap `error` the way `SqlSegment::finalize` does: a cleanup-context
+    /// carry over the pipeline failure (bd `rc-6vsyd`).
+    fn carried(error: CamelError) -> CamelError {
+        error.with_cleanup(
+            TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            TransactionOutcome::Detached,
+        )
+    }
+
+    #[test]
+    fn mcp_projects_a_carried_business_error_as_the_business_envelope() {
+        let value = carried(CamelError::Business {
+            code: "ORDER_NOT_FOUND".into(),
+            kind: "not-found".into(),
+            message: "m".into(),
+            data: None,
+        });
+
+        let projected = project_failure(&value);
+
+        assert_eq!(
+            projected,
+            camel_api::error_projection::business_envelope("ORDER_NOT_FOUND", "not-found")
+        );
+        assert!(projected.get("message").is_none());
+        assert!(projected.get("data").is_none());
+        assert!(projected.get("cleanup").is_none());
+        assert_ne!(projected, *INTERNAL_ERROR_BODY);
+    }
+
+    #[test]
+    fn mcp_projects_a_bare_business_error_unchanged() {
+        let bare = CamelError::Business {
+            code: "ORDER_NOT_FOUND".into(),
+            kind: "not-found".into(),
+            message: "m".into(),
+            data: None,
+        };
+        let technical = carried(CamelError::ProcessorError("boom".into()));
+
+        assert_eq!(
+            project_failure(&bare),
+            camel_api::error_projection::business_envelope("ORDER_NOT_FOUND", "not-found")
+        );
+        assert_eq!(project_failure(&technical), *INTERNAL_ERROR_BODY);
     }
 }

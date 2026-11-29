@@ -1,0 +1,35 @@
+{
+  "change": "carry-primary-hooks",
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "session": "ses_dd8f9952bffey1StRw31BfdV9k",
+  "substitution": "Reviewed by experts/e_opus ONLY because no other review family was reachable: r_glm's GLM weekly quota is exhausted until 2026-11-30T22:29Z and r_gpt is usage-limited (mission order). Separation between author and reviewer family is therefore not claimed.",
+  "impl_hash": "sha256:f01bc2daac35ec4785f50fafaf9abc7b49e84352944e5ae41a97d0417557b00b",
+  "head": "e0d21f1b8e7aa8da0252d9058ae6d4e277951603",
+  "base": "033b3c15a58771f0f264fec1af0356740b02c869",
+  "findings": {
+    "blocking": 0,
+    "important": [
+      "between-attempts dispatch hook used the stale initial error instead of the previous attempt's failure, dropping an attempt carry on iteration >= 2 — FIXED in e0d21f1b8 (`let mut error` + `error = retry_err` on the continuing arm) with test `retry_step_dispatch_hook_preserves_a_carry_from_the_latest_attempt`; re-review of that commit: APPROVE"
+    ],
+    "minor_noted_unfixed": [
+      "test name `retry_step_still_retries_a_carried_business_error` is mission-prescribed and reads against its assertion (zero redeliveries); the test doc comment states the intent — cosmetic, not renamed",
+      "route_compiler.rs:699 comment 'A dispatch-cancelled exhaustion never reaches the disposition handler' is stale for a non-stop carry (pre-existing from rc-bwvyt, outside this diff); left untouched to keep the change scoped"
+    ],
+    "withdrawn": [
+      "reviewer's claim that the camel-direct is_graceful_stop copy does not exist — it is at crates/components/camel-direct/src/lib.rs:419-421 and is identical; the new doc comment is accurate"
+    ]
+  },
+  "gates": {
+    "gates-local.sh": "exit 0 (registry 31 passed / 0 failed / 4 skipped; lanes mcp+processor passed, camel-component-seda no-lane non-blocking)",
+    "cargo build --workspace": 0,
+    "cargo test --workspace --lib": "0 (14137 passed / 0 failed)",
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test": "0 (33/0)",
+    "cargo test -p camel-component-seda --lib": "0 (89/0)",
+    "cargo test -p camel-processor": "0 (1003/0)",
+    "cargo test -p camel-component-mcp": "0 (308/0)",
+    "openspec validate carry-primary-hooks --type change --json": "0 (valid)"
+  },
+  "date": "2026-11-29"
+}
