@@ -3,9 +3,9 @@
 //! (`lint-gate-parity`, ci-clippy-parity / bd rc-2s1vm).
 //!
 //! The registry is the single source of truth for the local sweep
-//! (`scripts/gates-local.sh` parses it), but two gates also appear,
-//! hand-copied, as workflow steps: the `clippy` gate in
-//! `.github/workflows/ci.yml` and the `doc-build` gate in
+//! (`scripts/gates-local.sh` parses it), but three gates also appear,
+//! hand-copied, as workflow steps: the `clippy` and `lint-doc-links` gates
+//! in `.github/workflows/ci.yml` and the `doc-build` gate in
 //! `.github/workflows/docs.yml`. A hand-copied command drifts silently —
 //! rc-2s1vm found the ci.yml clippy step missing `--all-features` and
 //! `--all-targets` relative to the registry.
@@ -23,16 +23,24 @@
 use std::path::Path;
 
 /// Gates checked for parity: registry gate name, workflow file, job id,
-/// step name. Only gates named here are checked; the `lint-gate-parity`
+/// step name. Three gates are checked — `clippy` and `lint-doc-links` in
+/// the ci.yml `quality` job, `doc-build` in the docs.yml `validate` job.
+/// Only gates named here are checked; the `lint-gate-parity`
 /// gate itself is deliberately absent, so the lint does not demand a
 /// workflow step for itself.
-const PARITY_GATES: [(&str, &str, &str, &str); 2] = [
+const PARITY_GATES: [(&str, &str, &str, &str); 3] = [
     ("clippy", ".github/workflows/ci.yml", "quality", "clippy"),
     (
         "doc-build",
         ".github/workflows/docs.yml",
         "validate",
         "Build Rustdoc",
+    ),
+    (
+        "lint-doc-links",
+        ".github/workflows/ci.yml",
+        "quality",
+        "lint-doc-links",
     ),
 ];
 
@@ -581,6 +589,8 @@ mod tests {
     cargo clippy -p camel-cli -- -D warnings
     cargo clippy -p camel-cli --no-default-features \
       --features flavor-regular,exec --all-targets -- -D warnings
+- name: lint-doc-links
+  run: cargo xtask lint-doc-links
 - name: doc-build
   run: RUSTDOCFLAGS="-D warnings" cargo doc -p camel-api -p camel-core
     -p camel-xslt --no-deps
@@ -610,7 +620,9 @@ jobs:
     steps:
       - name: fmt check
         run: cargo fmt --check --all
-{CLIPPY_STEP}      - name: lint-unwrap
+{CLIPPY_STEP}      - name: lint-doc-links
+        run: cargo xtask lint-doc-links
+      - name: lint-unwrap
         run: cargo xtask lint-unwrap
   other:
     runs-on: ubuntu-latest
@@ -651,6 +663,7 @@ jobs:
         let violations = run(&registry(), &ci_yml(), &docs_yml());
 
         assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(parity_gate_count(), 3, "parity gates must be three");
     }
 
     #[test]
@@ -702,6 +715,22 @@ jobs:
         );
         assert!(
             violations[0].contains("gate 'doc-build' is missing from the AGENTS.md"),
+            "{violations:?}"
+        );
+
+        // Variant C: ci.yml has no lint-doc-links step.
+        let ci = ci_yml().replace(
+            "      - name: lint-doc-links\n        run: cargo xtask lint-doc-links\n",
+            "",
+        );
+        let violations = run(&registry(), &ci, &docs_yml());
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations[0].contains("MISMATCH gate 'lint-doc-links' (.github/workflows/ci.yml)"),
+            "{violations:?}"
+        );
+        assert!(
+            violations[0].contains("mapped workflow step 'quality' / 'lint-doc-links' is missing"),
             "{violations:?}"
         );
     }

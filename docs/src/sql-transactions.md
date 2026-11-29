@@ -14,7 +14,7 @@ the datasource and the steps that share one database transaction:
 The scope and the commit point are lexical: they appear in the route text and
 are never inferred from exchange completion. The design ruling, the rejected
 alternatives, the pool cost, and the at-least-once window are recorded in
-[ADR-0101](../adr/0101-transacted-block-surface.md).
+[ADR-0101](adr/0101-transacted-block-surface.md).
 
 ## Status
 
@@ -162,7 +162,7 @@ transaction usage outside blocks is unchanged.
 
 Place the block inside the `idempotent_consumer` body. A rollback then fails
 the exchange and key disposition follows
-[ADR-0099](../adr/0099-idempotent-reservation-semantics.md). The window between
+[ADR-0099](adr/0099-idempotent-reservation-semantics.md). The window between
 a successful DB commit and the idempotent-key confirmation is an inherent
 at-least-once window: outbox rows must carry a unique message id, and the relay
 or downstream must deduplicate on it. Exactly-once delivery is not claimed.

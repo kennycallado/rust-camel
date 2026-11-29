@@ -500,6 +500,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: lint-context-citations
         run: cargo xtask lint-context-citations
+      - name: lint-doc-links
+        run: cargo xtask lint-doc-links
       - name: lint-metric-labels
         run: cargo xtask lint-metric-labels
       - name: lint-gates-lanes

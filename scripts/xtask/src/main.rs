@@ -3,6 +3,7 @@ mod fuzz;
 mod lint_cancel_tokens;
 mod lint_component_deps;
 mod lint_context_citations;
+mod lint_doc_links;
 mod lint_gate_forwarding;
 mod lint_gate_parity;
 mod lint_metric_labels;
@@ -137,6 +138,9 @@ enum Commands {
     /// existence, anchor resolution, and (later) symbol validation against
     /// the workspace's own crate definitions. Exits non-zero on violations.
     LintContextCitations,
+    /// Check every relative Markdown link, anchor, and SUMMARY entry under
+    /// `docs/src`. Exits 1 on a violation.
+    LintDocLinks,
     /// Ratchet-count sleep calls in test function bodies
     /// (`tokio::time::sleep`, `std::thread::sleep`) against a monotone
     /// ceiling in `scripts/xtask/ratchet-test-sleep.max`
@@ -204,8 +208,8 @@ enum Commands {
     LintGateForwarding,
     /// Enforce parity between the `AGENTS.md ## QUALITY GATES` registry and
     /// the workflow steps that mirror its checked gates (`clippy`,
-    /// `doc-build`): same statements, same effective environment. Exits
-    /// non-zero on drift.
+    /// `doc-build`, `lint-doc-links`): same statements, same effective
+    /// environment. Exits non-zero on drift.
     LintGateParity,
     /// Enforce ADR-0090: the pre-1.0 policy is delete, not hide — no
     /// `#[deprecated]` attributes (including `#[cfg_attr(.., deprecated)]`
@@ -576,6 +580,29 @@ fn main() {
                 Err(e) => {
                     eprintln!("lint-context-citations error: {e}");
                     std::process::exit(1);
+                }
+            }
+        }
+        Commands::LintDocLinks => {
+            let workspace_root = workspace_root_or_exit();
+            match lint_doc_links::lint_doc_links(&workspace_root) {
+                Ok(report) if report.violations.is_empty() => {
+                    println!(
+                        "lint-doc-links: OK ({} relative links in {} pages)",
+                        report.links, report.pages
+                    );
+                }
+                Ok(report) => {
+                    println!("DOC-LINK VIOLATIONS ({} found):", report.violations.len());
+                    for v in &report.violations {
+                        println!("  {}:{}  {}", v.file, v.line, v.snippet.trim());
+                    }
+                    eprintln!("\nlint-doc-links: FAILED");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("lint-doc-links error: {e}");
+                    std::process::exit(2);
                 }
             }
         }

@@ -103,6 +103,8 @@
   run: cargo xtask lint-no-deprecated
 - name: lint-context-citations
   run: cargo xtask lint-context-citations
+- name: lint-doc-links
+  run: cargo xtask lint-doc-links
 - name: lint-metric-labels
   run: cargo xtask lint-metric-labels
 - name: lint-gates-lanes
@@ -113,7 +115,7 @@
   run: RUSTDOCFLAGS="-D warnings" cargo doc -p camel-api -p camel-core
     -p camel-builder -p camel-dsl -p camel-endpoint
     -p camel-component-api -p camel-component-validator -p camel-xslt --no-deps
-- name: doc-guide-test   # only when docs/** changed; else "N/A — no docs changed"
+- name: doc-guide-test   # mdbook test only; links are lint-doc-links; only when docs/** changed
   run: cd docs && mdbook test
 - name: cargo-audit
   run: cargo audit

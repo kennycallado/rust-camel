@@ -20,6 +20,12 @@ nix shell nixpkgs#mdbook -c mdbook serve docs --open
 The rendered HTML lands in `docs/book`. That directory is disposable. The build
 output is not committed.
 
+`mdbook build` and `mdbook test` do not fail on a missing relative link. Run
+`cargo xtask lint-doc-links` before you push. The checker verifies page files,
+heading anchors, and `SUMMARY.md` entries, and every target must stay inside
+the book. The one allowed directory outside `docs/src/` is `docs/adr/`, which
+holds the published ADR pages.
+
 ## The include system
 
 Code examples come from compiled example crates, not from hand-written

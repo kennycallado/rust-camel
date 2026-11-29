@@ -1,0 +1,29 @@
+{
+  "kind": "plan",
+  "change": "docs-link-check",
+  "hash_sha256_artifacts": "1e25a353aa48ed839101e5483bfc07e1ca2d4bf94be65385bf0d7f491f0d46a5",
+  "hash_source": "scripts/bless-hash.sh openspec/changes/docs-link-check",
+  "expert": "experts/e_opus",
+  "session": "ses_dda0ff7e5ffe0fb8CJUQSVI2t6",
+  "verdict": "BLESS",
+  "dispatches_used": 1,
+  "spec_bless": {
+    "expert": "experts/e_opus",
+    "verdict": "BLESS",
+    "hash": "4658068b793e8cc8e9ed7159d2b2a9e24e0d513589b9635429f20d3ff928fe45",
+    "session": "ses_dda15ae35ffeGYcLEsm9G9bBeJ",
+    "dispatches_used": 2
+  },
+  "plan_review": {
+    "reviewer": "experts/e_opus",
+    "reason": "r_glm family weekly-exhausted until 2026-11-30 22:29Z; r_gpt usage-limited; no other family reachable",
+    "session": "ses_dda13be7bffeW2TiHOGTd1m6tm",
+    "verdicts": [
+      "REJECT (C1 CLI fixtures need bridges/; C2 duplicate-anchor fixture; I1 dead_code window; I2 snippet format; I3 adr hub link; I4 slug table; minors)",
+      "APPROVE-WITH-FINDINGS (I5 enum payload dead_code)",
+      "APPROVE"
+    ]
+  },
+  "substitution": "mission order: blessings by @experts/e_opus only (GLM weekly exhausted until 2026-11-30 22:29Z; r_gpt usage-limited). 1 plan dispatch.",
+  "date": "2026-11-29"
+}

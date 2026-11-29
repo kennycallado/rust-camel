@@ -1,0 +1,55 @@
+{
+  "kind": "holistic",
+  "change": "docs-link-check",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "session": "ses_dd9e42bb1ffeSlI58EZw6h0A2u",
+  "date": "2026-11-29",
+  "diff_base": "f17603e5bda283daefb40c553052a7f307fce2d1",
+  "impl_commit": "cca13709d5344b86d5bdf9408d20dee103a90a9b",
+  "impl_hash": "sha256:3d94ea5f3d9936187171c4aa5cc39a28d442f55351f231bdf8d4c960cc74b03b",
+  "hash_method": "sha256 of `git diff f17603e5b...HEAD` over the complete feature branch, computed before this file was added; `.review.json` is therefore outside the hashed set.",
+  "initial_verdict": "APPROVE-WITH-FINDINGS",
+  "findings": [
+    {
+      "severity": "Important",
+      "status": "fixed",
+      "finding": "HTML comments were masked before inline code, so a prose inline-code span containing `<!--` opened a comment that hid real links until the next `-->`.",
+      "fix": "Commit cca13709d: mask fences, then inline code, then locate comment ranges on that masked text and apply the same ranges to the link text and to the fence-masked heading source; `anchor_ids` uses comment_free_heading_source. New test inline_code_comment_opener_does_not_hide_links reproduces the reviewer's fixture."
+    },
+    {
+      "severity": "Minor",
+      "status": "fixed",
+      "finding": "AGENTS.md doc-guide-test comment said `mdbook build/test only`; the gate runs `mdbook test` only.",
+      "fix": "Commit cca13709d: comment now reads `# mdbook test only; links are lint-doc-links; only when docs/** changed`."
+    },
+    {
+      "severity": "Minor",
+      "status": "fixed",
+      "finding": "No anchor test covered the virtual ADR hub or a real ADR target.",
+      "fix": "Commit cca13709d extends missing_anchor_is_a_violation with `adr/index.md#nope` and `adr/0001-example.md#nope`; 3 violations asserted."
+    },
+    {
+      "severity": "Minor",
+      "status": "follow-up",
+      "finding": "Titled links `[x](gone.md \"t\")` and nested-bracket labels `[a [b]](gone.md)` are skipped with no violation. Titles are a declared non-goal; nested brackets are not.",
+      "follow_up": "bd rc-rmmgh (discovered-from rc-onryk). No such link exists in the current tree."
+    },
+    {
+      "severity": "Minor",
+      "status": "follow-up",
+      "finding": "openspec/specs/documentation-governance/spec.md still carries the older `Guide builds with zero errors and zero broken links` requirement, whose `zero broken-link warnings` scenario is always true on mdBook 0.5.2 (it emits none).",
+      "follow_up": "bd rc-h2yc1 (discovered-from rc-onryk). This change's delta modifies the sibling requirement and names lint-doc-links as the enforcement point."
+    }
+  ],
+  "residual_risk": [
+    "The checker is a regex parser; heading forms the tree does not use (setext headings, `{#custom-id}`) and the fail-open forms above are recorded in bd rc-rmmgh.",
+    "A stray backtick inside a real HTML comment can still stretch the inline-code pairing; no such case exists in the tree and it belongs with rc-rmmgh.",
+    "The real-tree test catches false positives on today's anchors; it does not prove that every possible broken link would be caught."
+  ],
+  "substitution": {
+    "ordered_reviewer_families": "r_glm (GLM weekly quota exhausted until 2026-11-30T22:29Z) and r_gpt (usage-limited)",
+    "used": "experts/e_opus",
+    "note": "The mission order explicitly allows e_opus to review only because no other family is reachable. e_opus also blessed the spec and plan, so separation of duties is not claimed and this is not an independent review. Recorded per the mission order."
+  }
+}
