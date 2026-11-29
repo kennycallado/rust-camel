@@ -158,6 +158,15 @@ pub struct MetricsLeversConfig {
     /// Per-component enablement for the component-operations family,
     /// keyed by component name. An absent key inherits `components`.
     pub component_overrides: std::collections::BTreeMap<String, bool>,
+    /// Context-declared user instruments (`[[observability.metrics.instruments]]`).
+    ///
+    /// Raw grammar only: no validation, no policy, no new port. The resolved
+    /// form is produced by
+    /// [`DeclaredInstrument::from_specs`](camel_api::config_instruments::DeclaredInstrument::from_specs)
+    /// in camel-config, which calls it from `CamelConfig::validate` (file
+    /// loads fail before a context exists) and again when the context is
+    /// configured.
+    pub instruments: Vec<camel_api::config_instruments::ConfigInstrumentSpec>,
 }
 
 impl MetricsLeversConfig {
@@ -212,6 +221,7 @@ impl Default for MetricsLeversConfig {
             duration: true,
             components: false,
             component_overrides: std::collections::BTreeMap::new(),
+            instruments: Vec::new(),
         }
     }
 }
@@ -238,6 +248,8 @@ impl<'de> Deserialize<'de> for MetricsLeversConfig {
             components: Option<bool>,
             #[serde(default)]
             component_overrides: Option<std::collections::BTreeMap<String, bool>>,
+            #[serde(default)]
+            instruments: Vec<camel_api::config_instruments::ConfigInstrumentSpec>,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -247,6 +259,7 @@ impl<'de> Deserialize<'de> for MetricsLeversConfig {
             duration: raw.duration.unwrap_or(true),
             components: raw.components.unwrap_or(false),
             component_overrides: raw.component_overrides.unwrap_or_default(),
+            instruments: raw.instruments,
         })
     }
 }
@@ -289,6 +302,7 @@ mod tests {
                 duration: true,
                 components,
                 component_overrides: overrides,
+                instruments: Vec::new(),
             };
             assert_eq!(
                 levers.component_enabled("http"),
@@ -308,6 +322,7 @@ mod tests {
             duration: true,
             components: false,
             component_overrides: overrides,
+            instruments: Vec::new(),
         };
         assert!(!levers.component_enabled("http"));
     }

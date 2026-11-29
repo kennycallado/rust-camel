@@ -54,12 +54,19 @@ impl StepCompiler for CoreCompiler {
             BuilderStep::Stop => Ok(CompileOutcome::Matched(CompiledStep::Stop)),
 
             // ── User-defined metric (late-bound collector) ──
-            // The instrument was validated at load; the collector is injected
-            // here because routes compile before a context exists.
+            // The instrument grammar was validated at load; the collector is
+            // injected here because routes compile before a context exists, and
+            // a step that references a context declaration is resolved against
+            // it now, with the compiling route id for the automatic `route`
+            // label.
             BuilderStep::Metric { instrument } => {
                 Ok(CompileOutcome::Matched(CompiledStep::Process {
                     processor: camel_api::BoxProcessor::new(
-                        camel_api::user_metrics::MetricProcessor::new(instrument, ctx.rt.metrics()),
+                        camel_api::user_metrics::MetricProcessor::new(
+                            instrument,
+                            ctx.rt.metrics(),
+                            ctx.route_id,
+                        )?,
                     ),
                     body_contract: None,
                     lifecycle: None,

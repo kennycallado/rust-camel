@@ -1375,6 +1375,13 @@ mod prometheus_config_tests;
 #[path = "config_tests/component_overrides_tests.rs"]
 mod component_overrides_tests;
 
+/// Context-declared user instruments (`[[observability.metrics.instruments]]`):
+/// the table loads, `validate()` enforces the declaration grammar, and
+/// `configure_context` wires the declarations into the metrics handle.
+#[cfg(test)]
+#[path = "config_tests/metrics_instruments_tests.rs"]
+mod metrics_instruments_tests;
+
 #[cfg(test)]
 #[path = "config_tests/platform_config_tests.rs"]
 mod platform_config_tests;
@@ -2047,6 +2054,27 @@ async fn read_capped_async(path: &str, max_bytes: u64) -> Result<String, ConfigE
 }
 
 impl CamelConfig {
+    /// Resolve the context-declared user instruments
+    /// (`[[observability.metrics.instruments]]`).
+    ///
+    /// The table holds raw grammar only; this is the one resolution point, so
+    /// [`CamelConfig::validate`] (every file load) and the context wiring
+    /// enforce the same rules through
+    /// [`DeclaredInstrument::from_specs`](camel_api::config_instruments::DeclaredInstrument::from_specs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CamelError::ConfigInstrument`] carrying the first violated
+    /// declaration rule.
+    pub fn metrics_instruments(
+        &self,
+    ) -> Result<Vec<camel_api::config_instruments::DeclaredInstrument>, CamelError> {
+        camel_api::config_instruments::DeclaredInstrument::from_specs(
+            self.observability.metrics.instruments.clone(),
+        )
+        .map_err(CamelError::from)
+    }
+
     pub fn validate(&self) -> Result<(), CamelError> {
         if self.timeout_ms == 0 {
             return Err(CamelError::Config("timeout_ms must be > 0".to_string()));
@@ -2068,6 +2096,9 @@ impl CamelConfig {
                 )));
             }
         }
+        // Context-declared instruments: the same resolution the context
+        // wiring runs, so a malformed table never reaches a built context.
+        self.metrics_instruments()?;
         if let Some(ref journal) = self.runtime_journal {
             if journal.path.as_os_str().is_empty() {
                 return Err(CamelError::Config(

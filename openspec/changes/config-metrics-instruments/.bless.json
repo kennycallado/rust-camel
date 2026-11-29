@@ -1,0 +1,40 @@
+{
+  "kind": "plan",
+  "change": "config-metrics-instruments",
+  "verdict": "BLESSED",
+  "expert": "@experts/e_opus",
+  "hash": "sha256:cd295b50af11dca0a33ee41fbeab99159c99adad10542cc69c70eca0f52480e3",
+  "supersedes": {
+    "kind": "spec",
+    "verdict": "BLESSED",
+    "hash": "sha256:a83215b87d68f39e788542e7d46bd5ffd73511f4303bc1c2926b2fce174a3f77",
+    "rounds": 3
+  },
+  "plan_history": [
+    {
+      "round": "review",
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "session": "ses_dd8936d25ffePI1bh756XDusGM",
+      "findings": 17
+    },
+    {
+      "round": "bless-1",
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:8cc80a4473fc0dcbfd4f9521c69b2a11102fdbb34c40521a34b2d4828b46338b",
+      "session": "ses_dd889ac41ffeTNfvBKoakDGHux",
+      "findings": 6
+    },
+    {
+      "round": "bless-2",
+      "verdict": "BLESSED",
+      "hash": "sha256:cd295b50af11dca0a33ee41fbeab99159c99adad10542cc69c70eca0f52480e3",
+      "session": "ses_dd882f470ffeKv9329J7rWOe7u",
+      "findings": 0
+    }
+  ],
+  "substitution": "Mission order 657 mandates @experts/e_opus for both blessing gates and for review: GLM weekly quota is exhausted until 2026-11-30T22:29Z and r_gpt is usage-limited. No other family is reachable. Never self-blessed.",
+  "post_bless_edits": [
+    "The shadow-scenario WHEN was changed after the spec bless from 'both are registered and the inline step records first' to 'the declared family is registered first and the inline step records'. This agrees with the blessed eager-registration decision, does not narrow any requirement, and is superseded by the plan-bless hash."
+  ],
+  "date": "2026-11-29"
+}

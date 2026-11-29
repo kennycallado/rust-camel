@@ -3,12 +3,15 @@
 //! This module provides `OtelMetrics`, an implementation of the `MetricsCollector`
 //! trait that integrates with OpenTelemetry for distributed metrics collection.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use camel_api::config_instruments::ConfigInstrumentKind;
+use camel_api::config_instruments::DeclaredInstrument;
 use camel_api::metrics::MetricsCollector;
 use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
@@ -98,6 +101,10 @@ pub struct OtelMetrics {
     /// registered as a provider view; storage is deliberately NOT start-gated
     /// so pre-start declarations are collected.
     declared_buckets: std::sync::Mutex<DeclaredBuckets>,
+    /// Context-declared instruments keyed by the raw user name. The unit is
+    /// read at instrument creation; a declaration that arrives later cannot
+    /// change an instrument that already exists.
+    declarations: std::sync::Mutex<BTreeMap<String, DeclaredInstrument>>,
     /// Names that have already emitted a `warn!` — dedup per D7.
     warned: dashmap::DashSet<String>,
 }
@@ -125,6 +132,7 @@ impl OtelMetrics {
             dyn_counters: dashmap::DashMap::new(),
             dyn_histograms: dashmap::DashMap::new(),
             declared_buckets: std::sync::Mutex::new(DeclaredBuckets::default()),
+            declarations: std::sync::Mutex::new(BTreeMap::new()),
             warned: dashmap::DashSet::new(),
         }
     }
@@ -225,6 +233,42 @@ impl OtelMetrics {
                  settled; restart to change buckets"
             );
         }
+    }
+
+    /// Warn once (per raw name) that a second, different declaration of the
+    /// same instrument was ignored; the first declaration wins.
+    fn warn_declaration_conflict(&self, name: &str) {
+        if self.warned.insert(format!("declaration-conflict:{name}")) {
+            tracing::warn!(
+                name,
+                "conflicting user instrument declaration ignored; the first declaration wins"
+            );
+        }
+    }
+
+    /// Warn once (per raw name) that a declaration arrived after the
+    /// instrument was created, so its unit cannot be applied.
+    fn warn_unit_not_applied(&self, declaration: &DeclaredInstrument) {
+        if self.warned.insert(format!("unit:{}", declaration.name())) {
+            tracing::warn!(
+                name = declaration.name(),
+                unit = declaration.unit().otel_unit(),
+                "declared metric unit ignored: the instrument already exists; observations keep \
+                 the unit it was created with"
+            );
+        }
+    }
+
+    /// The OTel unit of the context declaration for the raw user `name`, or
+    /// `None` when the name is not declared.
+    ///
+    /// Read at instrument creation only: the SDK fixes an instrument's unit
+    /// when it is built, so a later declaration cannot change it.
+    fn declared_unit(&self, name: &str) -> Option<&'static str> {
+        let declarations = self.declarations.lock().unwrap_or_else(|e| e.into_inner());
+        declarations
+            .get(name)
+            .map(|declaration| declaration.unit().otel_unit())
     }
 
     /// Seals the declared set and returns a snapshot of normalized instrument
@@ -410,10 +454,62 @@ impl MetricsCollector for OtelMetrics {
                 // None = tombstone → skip silently
             }
             Entry::Vacant(v) => {
-                let counter = meter.u64_counter(normalized.clone()).build();
+                let builder = meter.u64_counter(normalized.clone());
+                // The declared unit is applied once, at creation: the SDK
+                // fixes an instrument's unit when it is built.
+                let counter = match self.declared_unit(name) {
+                    Some(unit) => builder.with_unit(unit).build(),
+                    None => builder.build(),
+                };
                 counter.add(value_u64, &attributes);
                 v.insert(Some(counter));
             }
+        }
+    }
+
+    /// Records a context instrument declaration.
+    ///
+    /// The declaration stores the unit applied at instrument creation and, for
+    /// a histogram, feeds the declared-buckets set the provider view is built
+    /// from. The first declaration of a name wins: an identical repeat is
+    /// silent, a different one warns once.
+    fn declare_instrument(&self, declaration: &DeclaredInstrument) {
+        {
+            let mut declarations = self.declarations.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = declarations.get(declaration.name()) {
+                if existing != declaration {
+                    self.warn_declaration_conflict(declaration.name());
+                }
+                return;
+            }
+            declarations.insert(declaration.name().to_string(), declaration.clone());
+        }
+
+        if declaration.kind() == ConfigInstrumentKind::Histogram
+            && let Some(buckets) = declaration.buckets()
+        {
+            // The existing declaration path owns the seal and conflict rules;
+            // the start-time view snapshot reads from it.
+            self.declare_histogram(declaration.name(), buckets);
+        }
+
+        // An instrument created before the declaration fixes its unit; warn
+        // once at declaration time so the loss is not silent until a record.
+        // Best-effort under a race: the record path reads `declared_unit` from
+        // this same map, so a record that starts after the insert above takes
+        // the declared unit while this check still sees the fresh cache entry
+        // and warns spuriously. Checking before the insert would only trade
+        // that spurious warning for a silent miss, so the order stands; the
+        // configure-time wiring (declarations before routes, routes before
+        // start) keeps declaration and first record apart in practice. The
+        // instrument is never rebuilt.
+        let normalized = normalize_otel_name(declaration.name());
+        let exists = match declaration.kind() {
+            ConfigInstrumentKind::Counter => self.dyn_counters.contains_key(&normalized),
+            ConfigInstrumentKind::Histogram => self.dyn_histograms.contains_key(&normalized),
+        };
+        if exists {
+            self.warn_unit_not_applied(declaration);
         }
     }
 
@@ -490,7 +586,13 @@ impl MetricsCollector for OtelMetrics {
                 }
             }
             Entry::Vacant(v) => {
-                let histogram = meter.f64_histogram(normalized.clone()).build();
+                let builder = meter.f64_histogram(normalized.clone());
+                // The declared unit is applied once, at creation: the SDK
+                // fixes an instrument's unit when it is built.
+                let histogram = match self.declared_unit(name) {
+                    Some(unit) => builder.with_unit(unit).build(),
+                    None => builder.build(),
+                };
                 histogram.record(value, &attributes);
                 v.insert(Some(histogram));
             }

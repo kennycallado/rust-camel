@@ -474,6 +474,13 @@ pub enum CamelError {
     #[error(transparent)]
     UserMetric(#[from] crate::user_metrics::MetricStepError),
 
+    /// Typed load-time failure from the context instrument declaration
+    /// grammar (`[[observability.metrics.instruments]]`,
+    /// config-metrics-instruments capability). Carries the rule and the
+    /// offending instrument so operators can discriminate programmatically.
+    #[error(transparent)]
+    ConfigInstrument(#[from] crate::config_instruments::ConfigInstrumentError),
+
     /// Cleanup-context carry: a primary pipeline failure plus the typed
     /// finalization uncertainty observed after it.
     ///
@@ -593,6 +600,7 @@ impl Clone for CamelError {
             },
             Self::Transaction(e) => Self::Transaction(e.clone()),
             Self::UserMetric(e) => Self::UserMetric(e.clone()),
+            Self::ConfigInstrument(e) => Self::ConfigInstrument(e.clone()),
             Self::WithCleanup {
                 primary,
                 cleanup,
@@ -644,6 +652,7 @@ impl CamelError {
             Self::Business { .. } => "business",
             Self::Transaction(_) => "transaction",
             Self::UserMetric(_) => "config",
+            Self::ConfigInstrument(_) => "config",
             Self::WithCleanup { .. } => self.primary().classify(),
             _ => "unknown",
         }
@@ -692,6 +701,7 @@ impl CamelError {
             Self::Business { .. } => "Business",
             Self::Transaction(_) => "Transaction",
             Self::UserMetric(_) => "UserMetric",
+            Self::ConfigInstrument(_) => "ConfigInstrument",
             Self::WithCleanup { .. } => self.primary().variant_name(),
         }
     }
@@ -1573,11 +1583,19 @@ mod variant_name_tests {
                 CamelError::UserMetric(crate::user_metrics::MetricStepError::InstrumentMissing),
                 "UserMetric",
             ),
+            (
+                CamelError::ConfigInstrument(
+                    crate::config_instruments::ConfigInstrumentError::DuplicateName {
+                        name: "app_orders".into(),
+                    },
+                ),
+                "ConfigInstrument",
+            ),
         ];
 
         assert_eq!(
             cases.len(),
-            31,
+            32,
             "variant_name_covers_all_variants must cover every CamelError variant; \
              extend this table and the camel-dsl classification guard"
         );

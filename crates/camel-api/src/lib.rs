@@ -14,6 +14,7 @@ pub mod circuit_breaker;
 pub mod claim_check;
 pub mod component_metadata;
 pub mod component_metrics;
+pub mod config_instruments;
 pub mod data_format;
 pub mod datasource;
 pub mod declarative;
@@ -80,6 +81,10 @@ pub use circuit_breaker::CircuitBreakerConfig;
 pub use claim_check::ClaimCheckRepository;
 pub use component_metrics::ComponentMetrics;
 pub use component_metrics::ComponentMetricsLevers;
+pub use config_instruments::{
+    ConfigInstrumentError, ConfigInstrumentKind, ConfigInstrumentSpec, ConfigLabelSpec,
+    DeclaredInstrument, MAX_CONFIG_LABEL_VALUES, MAX_CONFIG_LABELS, MetricUnit,
+};
 pub use data_format::DataFormat;
 pub use datasource::{
     DatasourceCatalog, DatasourceConfig, DatasourceHandle, PoolFactory, ResourceRef,

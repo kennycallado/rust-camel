@@ -1583,12 +1583,15 @@
           ]
         },
         "values": {
-          "default": [],
-          "description": "Declared value set; must be non-empty, distinct, and must not contain\n`other` (the `other` value is implicit). Omitted means the named\n`EmptyValueSet` load error.",
+          "default": null,
+          "description": "Declared label values.\n\n`Some(list)` is an inline declaration: the list must be non-empty,\ndistinct, and must not contain `other` (the `other` value is implicit);\nan explicit empty list is the named `EmptyValueSet` load error. `None`\ninherits the value set of the context declaration for the instrument\nname and is resolved at route load.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "type": "object"

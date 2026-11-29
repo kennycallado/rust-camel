@@ -1,7 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+
+use crate::config_instruments::DeclaredInstrument;
 
 /// The closed set of allocator memory statistics published through
 /// [`MetricsCollector::set_allocator_memory`].
@@ -149,6 +152,25 @@ pub trait MetricsCollector: Send + Sync {
     /// exists for steady-state readability ("who leads lock X now"), not
     /// transition counting. Default: no-op (backward-compatible).
     fn set_master_leadership(&self, _lock: &str, _leader: bool) {}
+
+    /// Register a context-declared instrument with this collector.
+    ///
+    /// Called at context configure, before routes are added, so a backend can
+    /// create the family or metadata eagerly and a route reference can resolve
+    /// before the first observation. Implementations are called without the
+    /// [`MetricsHandle`] state lock held, so they may lock their own state.
+    /// Declarations made before registration are replayed by the handle.
+    /// Default: no-op (backward-compatible).
+    fn declare_instrument(&self, _declaration: &DeclaredInstrument) {}
+
+    /// Answer the context declaration registered for `name`, if any.
+    ///
+    /// [`MetricsHandle`] is the single lookup authority: it answers from its
+    /// own store, so a context with no backend still resolves every reference.
+    /// Backends keep the default. Default: `None` (backward-compatible).
+    fn declared_instrument(&self, _name: &str) -> Option<DeclaredInstrument> {
+        None
+    }
 }
 
 /// No-op metrics collector for default behavior
@@ -182,14 +204,32 @@ struct CollectorSlot(Arc<dyn MetricsCollector>);
 /// - **Same-Arc idempotence:** registering the same collector `Arc` twice is a no-op
 ///   (detected via `Arc::ptr_eq` against the membership list), so a call site that
 ///   wires the same collector through two builder paths does not double-count.
+/// - **Declaration authority:** the handle stores context instrument declarations
+///   and answers [`MetricsCollector::declared_instrument`] from that store only.
+///   A collector registered after a declaration receives it once, as a replay;
+///   a declaration made after a registration reaches every member once through
+///   the stored composite. Collector callbacks never run while the state lock is
+///   held.
 /// - **Delegation cost:** each trait-method call costs one atomic load of the stored
 ///   `Arc` (`ArcSwap::load`); the hot path never clones the `Arc`.
 pub struct MetricsHandle {
     inner: ArcSwap<CollectorSlot>,
+    /// Membership, declarations, and warn bookkeeping, under one mutex so the
+    /// stored inner cell and the declaration snapshot cannot be observed apart.
+    state: Mutex<HandleState>,
+}
+
+/// Mutable [`MetricsHandle`] state.
+struct HandleState {
     /// Membership list of every accepted collector, parallel to `inner`.
     /// Kept because the stored `dyn` composite cannot be introspected for
     /// `Arc::ptr_eq` dedupe.
-    members: Mutex<Vec<Arc<dyn MetricsCollector>>>,
+    members: Vec<Arc<dyn MetricsCollector>>,
+    /// Context declarations by raw instrument name. The first declaration of a
+    /// name wins; a repeat is never forwarded or replayed again.
+    declarations: BTreeMap<String, DeclaredInstrument>,
+    /// Names whose conflicting repeat has already warned (warn once).
+    warned_conflicts: BTreeSet<String>,
 }
 
 impl MetricsHandle {
@@ -198,34 +238,46 @@ impl MetricsHandle {
     pub fn new() -> Self {
         Self {
             inner: ArcSwap::from_pointee(CollectorSlot(Arc::new(NoOpMetrics))),
-            members: Mutex::new(Vec::new()),
+            state: Mutex::new(HandleState {
+                members: Vec::new(),
+                declarations: BTreeMap::new(),
+                warned_conflicts: BTreeSet::new(),
+            }),
         }
     }
 
     /// Registers `collector`, composing it over whatever is currently stored.
     ///
     /// If the exact same `Arc` was already registered, this is a no-op
-    /// (see *same-Arc idempotence* in the type-level docs).
+    /// (see *same-Arc idempotence* in the type-level docs). Declarations stored
+    /// before this registration are replayed to `collector` once, after the
+    /// membership and inner-cell update, with no lock held.
     pub fn register(&self, collector: Arc<dyn MetricsCollector>) {
-        let mut members = self
-            .members
+        let mut state = self
+            .state
             .lock()
-            .expect("metrics members lock poisoned by a panicked register"); // allow-unwrap
-        if members.iter().any(|m| Arc::ptr_eq(m, &collector)) {
+            .expect("metrics handle state lock poisoned by a panicked register"); // allow-unwrap
+        if state.members.iter().any(|m| Arc::ptr_eq(m, &collector)) {
             return;
         }
-        let first = members.is_empty();
-        members.push(Arc::clone(&collector));
+        let first = state.members.is_empty();
+        state.members.push(Arc::clone(&collector));
         if first {
             // Store directly — composing over the seeded NoOp would leave a
             // permanent dead leg in every later composite chain.
-            self.inner.store(Arc::new(CollectorSlot(collector)));
-            return;
+            self.inner
+                .store(Arc::new(CollectorSlot(Arc::clone(&collector))));
+        } else {
+            let prev = Arc::clone(&self.inner.load().0);
+            self.inner.store(Arc::new(CollectorSlot(Arc::new(
+                CompositeMetricsCollector::new(vec![prev, Arc::clone(&collector)]),
+            ))));
         }
-        let prev = Arc::clone(&self.inner.load().0);
-        self.inner.store(Arc::new(CollectorSlot(Arc::new(
-            CompositeMetricsCollector::new(vec![prev, collector]),
-        ))));
+        let replay: Vec<DeclaredInstrument> = state.declarations.values().cloned().collect();
+        drop(state);
+        for declaration in &replay {
+            collector.declare_instrument(declaration);
+        }
     }
 }
 
@@ -338,6 +390,41 @@ impl MetricsCollector for MetricsHandle {
 
     fn set_master_leadership(&self, lock: &str, leader: bool) {
         self.inner.load().0.set_master_leadership(lock, leader)
+    }
+
+    fn declare_instrument(&self, declaration: &DeclaredInstrument) {
+        let name = declaration.name().to_string();
+        let forward_to = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("metrics handle state lock poisoned by a panicked declaration"); // allow-unwrap
+            if let Some(existing) = state.declarations.get(&name) {
+                if existing != declaration && state.warned_conflicts.insert(name.clone()) {
+                    tracing::warn!(
+                        instrument = %name,
+                        "keeping the first context instrument declaration: a later declaration \
+                         of the same name differs"
+                    );
+                }
+                return;
+            }
+            state.declarations.insert(name, declaration.clone());
+            // Load under the lock: a concurrent `register` that stored a new
+            // inner cell either sees this declaration in its replay snapshot or
+            // is already the cell forwarded to here — never both.
+            Arc::clone(&self.inner.load().0)
+        };
+        forward_to.declare_instrument(declaration);
+    }
+
+    fn declared_instrument(&self, name: &str) -> Option<DeclaredInstrument> {
+        self.state
+            .lock()
+            .expect("metrics handle state lock poisoned by a panicked lookup") // allow-unwrap
+            .declarations
+            .get(name)
+            .cloned()
     }
 }
 
@@ -489,6 +576,12 @@ impl MetricsCollector for CompositeMetricsCollector {
     fn set_master_leadership(&self, lock: &str, leader: bool) {
         for collector in &self.collectors {
             collector.set_master_leadership(lock, leader);
+        }
+    }
+
+    fn declare_instrument(&self, declaration: &DeclaredInstrument) {
+        for collector in &self.collectors {
+            collector.declare_instrument(declaration);
         }
     }
 }

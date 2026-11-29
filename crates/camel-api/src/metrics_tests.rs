@@ -7,6 +7,10 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+use crate::config_instruments::{
+    ConfigInstrumentKind, ConfigInstrumentSpec, ConfigLabelSpec, DeclaredInstrument, MetricUnit,
+};
+
 /// Test double that records observations for later inspection.
 struct RecordingMetrics {
     durations: Mutex<Vec<(String, Duration)>>,
@@ -575,6 +579,159 @@ fn handle_and_composite_forward_set_master_leadership() {
             .expect("leadership lock")
             .is_empty(),
         "unwired-handle emissions are dropped, not replayed"
+    );
+}
+
+/// Test double that records context instrument declarations.
+struct DeclaredRecorder {
+    declarations: Mutex<Vec<DeclaredInstrument>>,
+}
+
+impl DeclaredRecorder {
+    fn new() -> Self {
+        Self {
+            declarations: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<DeclaredInstrument> {
+        self.declarations.lock().expect("declarations lock").clone()
+    }
+}
+
+impl MetricsCollector for DeclaredRecorder {
+    fn record_exchange_duration(&self, _route_id: &str, _duration: Duration) {}
+    fn increment_errors(&self, _route_id: &str, _error_type: &str) {}
+    fn increment_exchanges(&self, _route_id: &str) {}
+    fn set_queue_depth(&self, _queue: &str, _depth: usize) {}
+    fn record_circuit_breaker_change(&self, _route_id: &str, _from: &str, _to: &str) {}
+
+    fn declare_instrument(&self, declaration: &DeclaredInstrument) {
+        self.declarations
+            .lock()
+            .expect("declarations lock")
+            .push(declaration.clone());
+    }
+}
+
+/// A valid `app_orders` counter declaration with one `channel` label.
+fn counter_declaration(channel_values: &[&str]) -> DeclaredInstrument {
+    let spec = ConfigInstrumentSpec {
+        name: "app_orders".to_string(),
+        kind: ConfigInstrumentKind::Counter,
+        unit: MetricUnit::One,
+        labels: vec![ConfigLabelSpec {
+            name: "channel".to_string(),
+            values: channel_values
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+        }],
+        buckets: None,
+    };
+    DeclaredInstrument::from_specs(vec![spec])
+        .expect("valid declaration")
+        .remove(0)
+}
+
+#[test]
+fn handle_stores_and_answers_a_declaration() {
+    let handle = MetricsHandle::new();
+    let recorder = Arc::new(DeclaredRecorder::new());
+    handle.register(recorder.clone());
+    let declaration = counter_declaration(&["web", "mobile"]);
+
+    handle.declare_instrument(&declaration);
+
+    assert_eq!(
+        handle.declared_instrument("app_orders"),
+        Some(declaration.clone()),
+        "the handle must answer the declaration it stores"
+    );
+    assert_eq!(
+        recorder.recorded(),
+        vec![declaration],
+        "a wired handle must forward the declaration through the stored collector exactly once"
+    );
+}
+
+#[test]
+fn handle_answers_a_declaration_with_no_collector_registered() {
+    let handle = MetricsHandle::new();
+    let declaration = counter_declaration(&["web"]);
+
+    handle.declare_instrument(&declaration);
+
+    assert_eq!(
+        handle.declared_instrument("app_orders"),
+        Some(declaration),
+        "a context without a backend still resolves every declaration"
+    );
+}
+
+#[test]
+fn handle_replays_declarations_to_a_late_collector() {
+    let handle = MetricsHandle::new();
+    let declaration = counter_declaration(&["web"]);
+    handle.declare_instrument(&declaration);
+
+    let recorder = Arc::new(DeclaredRecorder::new());
+    handle.register(recorder.clone());
+
+    assert_eq!(
+        recorder.recorded(),
+        vec![declaration],
+        "a late collector must receive exactly one copy of the declaration"
+    );
+}
+
+#[test]
+fn handle_keeps_first_declaration_on_conflict() {
+    let handle = MetricsHandle::new();
+    let recorder = Arc::new(DeclaredRecorder::new());
+    handle.register(recorder.clone());
+    let first = counter_declaration(&["web"]);
+    let second = counter_declaration(&["mobile"]);
+
+    handle.declare_instrument(&first);
+    handle.declare_instrument(&second);
+    handle.declare_instrument(&first);
+
+    assert_eq!(
+        handle.declared_instrument("app_orders"),
+        Some(first.clone()),
+        "the first declaration wins"
+    );
+    assert_eq!(
+        recorder.recorded(),
+        vec![first],
+        "only the first declaration is forwarded; repeats are never replayed"
+    );
+}
+
+#[test]
+fn composite_forwards_instrument_declarations() {
+    let a = Arc::new(DeclaredRecorder::new());
+    let b = Arc::new(DeclaredRecorder::new());
+    let composite = CompositeMetricsCollector::new(vec![
+        Arc::clone(&a) as Arc<dyn MetricsCollector>,
+        Arc::clone(&b) as Arc<dyn MetricsCollector>,
+    ]);
+    let declaration = counter_declaration(&["web"]);
+
+    composite.declare_instrument(&declaration);
+
+    for member in [&a, &b] {
+        assert_eq!(
+            member.recorded(),
+            vec![declaration.clone()],
+            "every composite member must see the declaration"
+        );
+    }
+    assert_eq!(
+        composite.declared_instrument("app_orders"),
+        None,
+        "the composite forwards declarations but does not answer lookups"
     );
 }
 

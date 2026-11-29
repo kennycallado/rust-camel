@@ -123,6 +123,60 @@ Metric-family levers. Unknown keys fail at load, consistent with the sibling obs
 | `duration` | bool | `true` | Opt-out for the `camel_exchange_duration_seconds` family. Only takes effect when `enabled` is `true`. |
 | `components` | bool | `false` | Opt-in for the component-operations metric family (`camel_component_operations_total`). |
 | `component_overrides` | table | `{}` (empty) | Per-component switch overrides for `camel_component_operations_total`. The effective switch is `enabled && component_overrides.get(component).unwrap_or(components)`. Keys must be non-empty ASCII component identities matching `[a-z0-9][a-z0-9_-]*`; an invalid key fails load. An override for an unregistered component is inert. Profiles and includes merge the table key by key. |
+| `instruments` | array of tables | `[]` (empty) | Context-declared user instruments. Each entry declares the name, kind, unit, label value sets, and optional histogram buckets that route `metric` steps reference by name. `[]` or an absent key declares no instruments. |
+
+### [observability.metrics.instruments]
+
+A context can declare user instruments once and let route `metric` steps
+reference them by name. The declaration is fixed at configuration load and is
+the authority for the instrument kind, unit, label names, label value sets,
+and histogram boundaries. An absent or empty list declares no instruments.
+
+```toml
+[observability.metrics]
+
+[[observability.metrics.instruments]]
+name = "app_orders"
+kind = "counter"
+unit = "1"
+labels = [
+  { name = "channel", values = ["web", "mobile"] },
+  { name = "region", values = ["eu", "us"] },
+]
+
+[[observability.metrics.instruments]]
+name = "app_order_value"
+kind = "histogram"
+unit = "bytes"
+buckets = [1024, 10240, 102400, 1048576]
+labels = [{ name = "channel", values = ["web", "mobile"] }]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | string | (required) | Instrument name. Must match `^app_[a-z][a-z0-9_]{0,58}$`, must not end in a generated suffix (`_seconds`, `_bytes`, `_total`), and must be unique in the list. |
+| `kind` | string | (required) | `counter` or `histogram`. A gauge is not expressible. |
+| `unit` | string | (required) | `seconds`, `bytes`, or `1`. The dimensionless unit is the string `"1"` (`unit = "1"`), not the integer `1`. |
+| `labels` | array of tables | `[]` | Declared labels. Each entry carries a `name` and a non-empty `values` list. |
+| `buckets` | array of floats | (absent) | Histogram boundaries. Only a histogram may declare them; absent means the backend default. |
+
+The declaration is validated at load. An invalid declaration fails the
+configuration load with a named error, and no context is built:
+
+- A label `name` matches `^[a-zA-Z_][a-zA-Z0-9_]*$`. `route`, `le`,
+  `quantile`, and every `__*` key are reserved. The runtime adds `route`
+  itself, carrying the compiling route id.
+- An instrument declares at most five labels. The automatic `route` label is
+  not counted. A label declares at most 32 values.
+- A `values` list is non-empty and contains no empty string, no duplicate, and
+  no explicit `other`; `other` is implicit and is not declarable.
+- `buckets` on a counter is an error. A histogram list holds at most 20
+  boundaries, each finite and greater than zero, strictly increasing.
+- The same name twice in the list is an error, whatever the two entries
+  declare.
+
+Route steps reference the declaration by name. See
+[Metrics: context-declared instruments](../services/metrics.md#context-declared-instruments).
 
 ### [observability.otel]
 

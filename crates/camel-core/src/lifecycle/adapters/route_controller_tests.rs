@@ -6473,6 +6473,7 @@ fn set_tracer_config_derives_gating() {
             duration: false,
             components: true,
             component_overrides: std::collections::BTreeMap::new(),
+            instruments: Vec::new(),
         },
     });
     assert!(

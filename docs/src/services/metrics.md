@@ -168,6 +168,135 @@ Prometheus exporter caveats:
 - One name cannot be a counter in one step and a histogram in another. The
   registry rejects the second registration and tombstones the name.
 
+### Context-declared instruments
+
+`[observability.metrics.instruments]` declares a user instrument once for the
+whole context: name, kind, unit, label value sets, and optional histogram
+boundaries. A `metric` step whose instrument name matches a declaration is a
+reference: it binds the labels to exchange sources and inherits everything
+else.
+
+```toml
+[observability.metrics]
+
+[[observability.metrics.instruments]]
+name = "app_orders"
+kind = "counter"
+unit = "1"
+labels = [
+  { name = "channel", values = ["web", "mobile"] },
+  { name = "region", values = ["eu", "us"] },
+]
+
+[[observability.metrics.instruments]]
+name = "app_order_value"
+kind = "histogram"
+unit = "bytes"
+buckets = [1024, 10240, 102400, 1048576]
+labels = [{ name = "channel", values = ["web", "mobile"] }]
+```
+
+The declaration lives in the `app_` namespace (`^app_[a-z][a-z0-9_]{0,58}$`),
+an instrument declares at most five labels, a label declares at most 32
+values, and `route` is reserved. The full grammar and every validation rule
+are in [Camel.toml schema](../configuration/schema.md). A rejected
+declaration fails the configuration load before a context exists; a name
+outside the grammar, a generated `_seconds`/`_bytes`/`_total` suffix, and a
+duplicate name are all load errors.
+
+#### Referencing the declaration
+
+A step that names a declared instrument binds each declared label and never
+restates the declaration. Omit `values` on a projected label to inherit the
+declared value set, and omit `buckets` on a histogram to inherit the declared
+boundaries:
+
+```yaml
+routes:
+  - id: checkout
+    from: direct:checkout
+    steps:
+      - metric:
+          inc:
+            name: app_orders
+            labels:
+              channel:
+                header: order.channel
+              region: eu
+          record:
+            name: app_order_value
+            value:
+              header: order.value
+              max: 1048576
+            labels:
+              channel:
+                header: order.channel
+```
+
+- The step binds exactly the declared label names. A missing binding fails
+  with `MetricStepError::MissingLabel`, an extra one with
+  `MetricStepError::UndeclaredLabel`.
+- A literal label value must be in the declared set (`region: eu` above).
+  Otherwise the route fails with `MetricStepError::ValueNotInDeclaredSet`.
+- An explicit `values` list or histogram `buckets` list on a declared name
+  fails with `MetricStepError::InstrumentRedeclared`. A kind that differs from
+  the declaration fails with `MetricStepError::RedeclarationKindMismatch`. A
+  projection without `values` on a name with no declaration fails with
+  `MetricStepError::InstrumentNotDeclared`.
+- An inline step name must not be `camel_` plus a declared name, because OTel
+  normalizes both onto the same instrument and the inline step would shadow the
+  declaration; such a step fails with `MetricStepError::InstrumentRedeclared`.
+- The `route` label is appended with the compiling route id and cannot be
+  declared in the configuration. A reference compiled outside a route fails
+  with `MetricStepError::RouteLabelMissing`.
+- A projection whose value is outside the declared set, a missing header, or a
+  non-scalar value emits `other`, exactly as for an inline declaration. The
+  runtime mapping can emit only a declared value or `other`; no exchange
+  string reaches the collector.
+
+A reference resolves at route load through the context metrics handle, so a
+context with no metrics backend still loads and runs the route. The
+configuration registers every instrument before routes are added; a collector
+registered later receives the declarations once as a replay.
+
+#### Backend naming
+
+Both backends bind the declared labels plus `route` and receive the same
+declaration. Prometheus derives the family name from the declared name, unit,
+and kind:
+
+| Kind | Unit | Prometheus family |
+|---|---|---|
+| counter | `1` | `camel_<name>_total` |
+| counter | `seconds` | `camel_<name>_seconds_total` |
+| counter | `bytes` | `camel_<name>_bytes_total` |
+| histogram | `1` | `camel_<name>` |
+| histogram | `seconds` | `camel_<name>_seconds` |
+| histogram | `bytes` | `camel_<name>_bytes` |
+
+A declared family is registered when the context is configured, before any
+observation, with the declared label keys plus `route`, sorted. The
+`max_dynamic_collectors` cap covers dynamically created names only, so a
+declared family is never dropped by the cap. Declared boundaries feed the
+histogram at creation, not at the first observation.
+
+OTel keeps the normalized dotted name (a declared `app_order_value` becomes
+`camel.app.order.value`), records the unit as instrument metadata (`s`, `By`,
+or `1`), and applies the declared histogram boundaries through the meter
+provider view.
+
+Two timing caveats remain:
+
+- OTel fixes an instrument's unit when the instrument is created and seals the
+  histogram view when the provider starts. A declaration that arrives after
+  the instrument exists cannot change its unit and warns once. Boundaries
+  declared after the provider is built warn once, and observations keep the
+  provider aggregation.
+- A step-level inline `buckets` list keeps the older no-replay rule: the list
+  must reach the collector before the provider starts, and it is not replayed
+  to a collector registered after the route. A context declaration is
+  replayed; an inline one is not.
+
 ### Histogram buckets
 
 The Prometheus default boundaries are `0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10`.
@@ -178,7 +307,8 @@ keeps its provider's default aggregation unless the route declares buckets
 before the context starts.
 
 The example above sets `record.buckets`. The declared list replaces the
-default list for that histogram.
+default list for that histogram. A context-declared histogram takes its list
+from the declaration, and the referencing step must not repeat it.
 
 The list must obey these rules. An invalid list fails load with a named
 `MetricStepError`:
@@ -194,14 +324,17 @@ The list must obey these rules. An invalid list fails load with a named
 
 Backend timing differs:
 
-- Prometheus creates the family at the first observation, with the declared
-  list.
+- Prometheus creates an inline histogram's family at the first observation,
+  with the declared list. A context-declared histogram is registered when the
+  context is configured.
 - OpenTelemetry applies a list that is declared before the context starts,
-  through a provider view. A list declared after the provider is built logs
-  one warning, and observations keep the provider aggregation.
+  through a provider view. A context declaration is made before the context
+  starts, so it always applies. A list declared after the provider is built
+  logs one warning, and observations keep the provider aggregation.
 
-Register the collector before you add the route. A declaration is not
-replayed to a collector that is registered later.
+Register the collector before you add a route that declares its own `buckets`:
+a step-level inline declaration is not replayed to a collector that is
+registered later. Context declarations are replayed.
 
 ## Custom metrics collector
 

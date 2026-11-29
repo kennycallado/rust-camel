@@ -1,0 +1,63 @@
+{
+  "change": "config-metrics-instruments",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@experts/e_opus",
+  "review_session": "ses_dd78cf602ffe8dIRSx1YxCnitz",
+  "impl_hash": "067b3d08b",
+  "date": "2026-11-29",
+  "substitution": "No other reviewer family was reachable: GLM weekly quota is exhausted until 2026-11-30T22:29Z and r_gpt is usage-limited. The mission order authorizes e_opus for review. This review stands in for the holistic gate.",
+  "scope_reviewed": "Complete diff merge-base(main)..HEAD, 32 files; all 8 tasks; 22 spec scenarios; the nine prescribed tests.",
+  "findings": [
+    {
+      "severity": "MINOR",
+      "status": "FIXED",
+      "summary": "OTel identity collision: an inline step named camel_<declared> normalized to the same OTel instrument as the declared name, losing the declared unit and mixing label sets. Fixed in MetricProcessor::new: an inline sub-instrument whose name strips a leading camel_ to a context-declared name is rejected with InstrumentRedeclared; test inline_camel_prefixed_name_cannot_shadow_a_declaration; docs bullet added.",
+      "commit": "067b3d08b"
+    },
+    {
+      "severity": "MINOR",
+      "status": "DEFERRED-OUT-OF-SCOPE",
+      "summary": "Prometheus series-name collision between declarations (histogram app_x creates _count/_sum/_bucket; a declared app_x_count can clash). The blessed spec's generated-suffix list is exhaustive (_total/_seconds/_bytes), so widening it needs a spec change. Filed as a bd follow-up (discovered-from rc-mmyrc).",
+      "bd": "created 2026-11-29 via scripts/bd-create-idempotent.sh"
+    },
+    {
+      "severity": "MINOR",
+      "status": "DEFERRED-OUT-OF-SCOPE",
+      "summary": "The camel-test proof declares through ctx.metrics() directly; no single test loads Camel.toml and captures both backends. Each link is covered (configure_context_declares_instruments_into_the_handle + the proof). Filed as a bd follow-up (discovered-from rc-mmyrc).",
+      "bd": "created 2026-11-29 via scripts/bd-create-idempotent.sh"
+    }
+  ],
+  "review_rounds": [
+    {
+      "round": 0,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": 3,
+      "note": "No blocking defect; findings 2 and 3 deferred as filed follow-ups."
+    },
+    {
+      "round": 1,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": 2,
+      "note": "Finding 1 fix verified; the one-line Display widening was applied and reviewed as non-blocking."
+    }
+  ],
+  "gates": {
+    "fmt": 0,
+    "build_workspace": 0,
+    "clippy_main": 0,
+    "clippy_kafka": 0,
+    "clippy_cli": 0,
+    "clippy_cli_regular": 0,
+    "test_camel_api": 0,
+    "test_camel_config": 0,
+    "test_camel_prometheus": 0,
+    "test_camel_otel": 0,
+    "test_workspace_lib": 0,
+    "schema_check": 0,
+    "lint_metric_labels": 0,
+    "gates_local": 0,
+    "mdbook_build": 0,
+    "mdbook_test": 0,
+    "openspec_validate": 0
+  }
+}

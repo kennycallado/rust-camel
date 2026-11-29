@@ -15,10 +15,14 @@ use super::{
     CounterSpec, HistogramSpec, HistogramValueSpec, LabelExpr, MetricInstrument, MetricProcessor,
     MetricStepError, MetricStepSpec, OpenLabel, ProjectedLabel,
 };
+use crate::config_instruments::{
+    ConfigInstrumentError, ConfigInstrumentKind, ConfigInstrumentSpec, ConfigLabelSpec,
+    DeclaredInstrument, MetricUnit,
+};
 use crate::error::CamelError;
 use crate::exchange::Exchange;
 use crate::message::Message;
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, MetricsHandle};
 use crate::value::Value;
 
 /// A counter spec with a valid name and one literal label per key.
@@ -183,7 +187,7 @@ fn projection_source_and_values_are_validated() {
         LabelExpr::Projected(ProjectedLabel {
             header: header.map(str::to_string),
             property: property.map(str::to_string),
-            values: values.iter().map(|value| value.to_string()).collect(),
+            values: Some(values.iter().map(|value| value.to_string()).collect()),
         })
     };
     let error_for = |expression: LabelExpr| {
@@ -370,14 +374,30 @@ struct Recorded {
 }
 
 /// A collector that records user-instrument emissions for assertions.
+///
+/// It also answers [`MetricsCollector::declared_instrument`] from an optional
+/// context declaration, so it stands in for a backend in the resolution tests.
 #[derive(Default)]
 struct RecordingMetrics {
     counters: Mutex<Vec<Recorded>>,
     histograms: Mutex<Vec<Recorded>>,
     declared: Mutex<Vec<(String, Vec<f64>)>>,
+    instrument_declarations: Mutex<Vec<DeclaredInstrument>>,
 }
 
 impl RecordingMetrics {
+    /// A collector whose declaration store answers `declared_instrument` for
+    /// `declaration`.
+    fn with_declaration(declaration: DeclaredInstrument) -> Self {
+        let collector = Self::default();
+        collector
+            .instrument_declarations
+            .lock()
+            .expect("declaration store mutex poisoned")
+            .push(declaration);
+        collector
+    }
+
     fn counters(&self) -> Vec<Recorded> {
         self.counters
             .lock()
@@ -447,13 +467,40 @@ impl MetricsCollector for RecordingMetrics {
             .expect("declaration recording mutex poisoned")
             .push((name.to_string(), buckets.to_vec()));
     }
+
+    fn declared_instrument(&self, name: &str) -> Option<DeclaredInstrument> {
+        self.instrument_declarations
+            .lock()
+            .expect("declaration store mutex poisoned")
+            .iter()
+            .find(|declaration| declaration.name() == name)
+            .cloned()
+    }
 }
 
 /// Build a processor from `spec`, emitting into `collector`.
+///
+/// The inline path is compiled without a route id: an inline instrument never
+/// gets the automatic `route` label.
 fn processor_for(spec: MetricStepSpec, collector: &Arc<RecordingMetrics>) -> MetricProcessor {
     MetricProcessor::new(
         MetricInstrument::from_spec(spec).expect("test spec must validate"),
         Arc::clone(collector) as Arc<dyn MetricsCollector>,
+        None,
+    )
+    .expect("processor builds")
+}
+
+/// Build a processor from `spec` for a route, through `collector`.
+fn processor_for_route(
+    spec: MetricStepSpec,
+    collector: Arc<dyn MetricsCollector>,
+    route_id: Option<&str>,
+) -> Result<MetricProcessor, MetricStepError> {
+    MetricProcessor::new(
+        MetricInstrument::from_spec(spec).expect("test spec must validate"),
+        collector,
+        route_id,
     )
 }
 
@@ -490,7 +537,7 @@ async fn label_expression_from_a_header_is_mapped_through_the_closed_set() {
         LabelExpr::Projected(ProjectedLabel {
             header: Some("order.channel".to_string()),
             property: None,
-            values: vec!["web".to_string(), "mobile".to_string()],
+            values: Some(vec!["web".to_string(), "mobile".to_string()]),
         }),
     )]));
     let mut processor = processor_for(spec, &collector);
@@ -535,7 +582,7 @@ async fn no_code_path_passes_a_raw_string_label() {
         LabelExpr::Projected(ProjectedLabel {
             header: Some("channel".to_string()),
             property: None,
-            values: vec!["web".to_string(), "mobile".to_string()],
+            values: Some(vec!["web".to_string(), "mobile".to_string()]),
         })
     };
 
@@ -557,7 +604,7 @@ async fn no_code_path_passes_a_raw_string_label() {
             LabelExpr::Projected(ProjectedLabel {
                 header: None,
                 property: Some("channel".to_string()),
-                values: vec!["web".to_string(), "mobile".to_string()],
+                values: Some(vec!["web".to_string(), "mobile".to_string()]),
             }),
         )])),
         &collector,
@@ -686,7 +733,7 @@ async fn literal_label_is_emitted_verbatim_never_interpreted() {
 }
 
 #[tokio::test]
-async fn projection_values_are_strings_and_missing_values_is_a_named_error() {
+async fn projection_values_are_strings_and_omitted_values_are_pending() {
     // Values are strings: a quoted number matches the scalar text of a
     // numeric header (200 -> "200").
     let spec: MetricStepSpec = serde_json::from_value(json!({
@@ -703,7 +750,9 @@ async fn projection_values_are_strings_and_missing_values_is_a_named_error() {
     let processor = MetricProcessor::new(
         MetricInstrument::from_spec(spec).expect("spec validates"),
         Arc::clone(&collector) as Arc<dyn MetricsCollector>,
-    );
+        None,
+    )
+    .expect("processor builds");
     let mut processor = processor;
     process(&mut processor, exchange_with_header("code", 200)).await;
     let recorded = collector.counters();
@@ -712,16 +761,16 @@ async fn projection_values_are_strings_and_missing_values_is_a_named_error() {
         vec![("code".to_string(), "200".to_string())]
     );
 
-    // A projection without `values` now deserializes and fails with the named
-    // load error instead of a generic untagged-enum parse failure.
+    // A projection without `values` is a reference: it deserializes and builds
+    // a pending instrument whose value set is resolved at route load.
     let spec: MetricStepSpec = serde_json::from_value(json!({
         "inc": {"name": "orders_total", "labels": {"code": {"header": "code"}}}
     }))
     .expect("a projection without values still deserializes");
-    assert!(matches!(
-        MetricInstrument::from_spec(spec),
-        Err(MetricStepError::EmptyValueSet { .. })
-    ));
+    assert!(
+        MetricInstrument::from_spec(spec).is_ok(),
+        "an omitted `values` list is a reference resolved at route load"
+    );
 }
 
 #[test]
@@ -745,7 +794,9 @@ fn configured_buckets_are_declared_when_the_processor_is_built() {
     let _processor = MetricProcessor::new(
         instrument,
         Arc::clone(&collector) as Arc<dyn MetricsCollector>,
-    );
+        None,
+    )
+    .expect("processor builds");
 
     assert_eq!(
         collector.declarations(),
@@ -763,10 +814,595 @@ fn unconfigured_histogram_declares_nothing() {
     let _processor = MetricProcessor::new(
         instrument,
         Arc::clone(&collector) as Arc<dyn MetricsCollector>,
-    );
+        None,
+    )
+    .expect("processor builds");
 
     assert!(
         collector.declarations().is_empty(),
         "an absent bucket list leaves aggregation to the backend"
     );
+}
+
+/// A config declaration spec with one label per given value set.
+fn config_spec(
+    name: &str,
+    kind: ConfigInstrumentKind,
+    unit: MetricUnit,
+    labels: Vec<ConfigLabelSpec>,
+) -> ConfigInstrumentSpec {
+    ConfigInstrumentSpec {
+        name: name.to_string(),
+        kind,
+        unit,
+        labels,
+        buckets: None,
+    }
+}
+
+/// A label declaration with the given name and value set.
+fn config_label(name: &str, values: &[&str]) -> ConfigLabelSpec {
+    ConfigLabelSpec {
+        name: name.to_string(),
+        values: values.iter().map(|value| (*value).to_string()).collect(),
+    }
+}
+
+#[test]
+fn config_declaration_rejects_a_gauge_kind() {
+    let error = serde_json::from_value::<ConfigInstrumentSpec>(json!({
+        "name": "app_orders",
+        "kind": "gauge",
+        "unit": "1"
+    }))
+    .expect_err("a gauge kind must not deserialize");
+
+    let message = error.to_string();
+    assert!(message.contains("unknown variant"), "{message}");
+    assert!(message.contains("gauge"), "{message}");
+}
+
+#[test]
+fn config_declaration_unit_maps_to_both_backends() {
+    let cases = [
+        (MetricUnit::Seconds, "_seconds", "s"),
+        (MetricUnit::Bytes, "_bytes", "By"),
+        (MetricUnit::One, "", "1"),
+    ];
+
+    for (unit, prometheus, otel) in cases {
+        assert_eq!(unit.prometheus_suffix(), prometheus, "{unit:?}");
+        assert_eq!(unit.otel_unit(), otel, "{unit:?}");
+    }
+}
+
+#[test]
+fn config_declaration_rejects_empty_value_set() {
+    let specs = vec![config_spec(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        MetricUnit::One,
+        vec![ConfigLabelSpec {
+            name: "channel".to_string(),
+            values: Vec::new(),
+        }],
+    )];
+
+    assert_eq!(
+        DeclaredInstrument::from_specs(specs),
+        Err(ConfigInstrumentError::EmptyValueSet {
+            instrument: "app_orders".to_string(),
+            label: "channel".to_string(),
+        })
+    );
+}
+
+#[test]
+fn config_declaration_rejects_reserved_route_label() {
+    for label in ["route", "le", "__x"] {
+        let specs = vec![config_spec(
+            "app_orders",
+            ConfigInstrumentKind::Counter,
+            MetricUnit::One,
+            vec![config_label(label, &["web"])],
+        )];
+
+        assert_eq!(
+            DeclaredInstrument::from_specs(specs),
+            Err(ConfigInstrumentError::ReservedLabelName {
+                instrument: "app_orders".to_string(),
+                label: label.to_string(),
+            }),
+            "`{label}` must be reserved"
+        );
+    }
+}
+
+#[test]
+fn config_declaration_rejects_duplicate_label_name() {
+    let specs = vec![config_spec(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        MetricUnit::One,
+        vec![
+            config_label("channel", &["web"]),
+            config_label("channel", &["mobile"]),
+        ],
+    )];
+
+    assert_eq!(
+        DeclaredInstrument::from_specs(specs),
+        Err(ConfigInstrumentError::DuplicateLabelName {
+            instrument: "app_orders".to_string(),
+            label: "channel".to_string(),
+        })
+    );
+}
+
+#[test]
+fn config_declaration_rejects_buckets_on_counter() {
+    let mut spec = config_spec(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        MetricUnit::One,
+        Vec::new(),
+    );
+    spec.buckets = Some(vec![1.0]);
+
+    assert_eq!(
+        DeclaredInstrument::from_specs(vec![spec]),
+        Err(ConfigInstrumentError::BucketsOnCounter {
+            instrument: "app_orders".to_string(),
+        })
+    );
+}
+
+#[test]
+fn config_declaration_name_length_and_first_char_boundaries() {
+    let longest = format!("app_a{}", "b".repeat(58));
+    assert_eq!(longest.len(), 63, "`app_` plus 59 characters");
+    let declared = DeclaredInstrument::from_specs(vec![config_spec(
+        &longest,
+        ConfigInstrumentKind::Counter,
+        MetricUnit::One,
+        Vec::new(),
+    )])
+    .expect("a 63-character `app_` name is accepted");
+    assert_eq!(declared[0].name(), longest);
+
+    let rejected = [
+        format!("app_a{}", "b".repeat(59)),
+        "app_1x".to_string(),
+        "app__x".to_string(),
+        "app_".to_string(),
+    ];
+    for name in rejected {
+        assert_eq!(
+            DeclaredInstrument::from_specs(vec![config_spec(
+                &name,
+                ConfigInstrumentKind::Counter,
+                MetricUnit::One,
+                Vec::new(),
+            )]),
+            Err(ConfigInstrumentError::InvalidName { name: name.clone() }),
+            "`{name}` must be rejected"
+        );
+    }
+}
+
+/// A context declaration built through the single declaration constructor.
+fn declared(
+    name: &str,
+    kind: ConfigInstrumentKind,
+    labels: Vec<ConfigLabelSpec>,
+) -> DeclaredInstrument {
+    let mut declarations =
+        DeclaredInstrument::from_specs(vec![config_spec(name, kind, MetricUnit::One, labels)])
+            .expect("test declaration must validate");
+    declarations.remove(0)
+}
+
+/// A projection without `values`: a reference to the context declaration.
+fn reference_projection(header: &str) -> LabelExpr {
+    LabelExpr::Projected(ProjectedLabel {
+        header: Some(header.to_string()),
+        property: None,
+        values: None,
+    })
+}
+
+/// A counter spec for `name` with the given labels.
+fn counter_named(
+    name: &str,
+    labels: impl IntoIterator<Item = (&'static str, LabelExpr)>,
+) -> CounterSpec {
+    CounterSpec {
+        name: name.to_string(),
+        by: 1,
+        labels: labels
+            .into_iter()
+            .map(|(key, expression)| (key.to_string(), expression))
+            .collect(),
+    }
+}
+
+#[test]
+fn redeclaration_with_a_different_kind_is_a_load_error() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        Vec::new(),
+    )));
+    let spec = step_with_histogram(HistogramSpec {
+        name: "app_orders".to_string(),
+        buckets: None,
+        value: HistogramValueSpec {
+            header: "v".to_string(),
+            max: 10.0,
+        },
+        labels: BTreeMap::new(),
+    });
+
+    assert_eq!(
+        processor_for_route(
+            spec,
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            Some("r"),
+        )
+        .err(),
+        Some(MetricStepError::RedeclarationKindMismatch {
+            instrument: "app_orders".to_string(),
+            declared: "counter".to_string(),
+            step: "histogram".to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn undeclared_label_value_becomes_other() {
+    let recorder = Arc::new(RecordingMetrics::default());
+    let handle = Arc::new(MetricsHandle::new());
+    handle.declare_instrument(&declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web", "mobile"])],
+    ));
+    handle.register(Arc::clone(&recorder) as Arc<dyn MetricsCollector>);
+
+    let spec = step_with_counter(counter_named(
+        "app_orders",
+        [("channel", reference_projection("channel"))],
+    ));
+    let mut processor = MetricProcessor::new(
+        MetricInstrument::from_spec(spec).expect("a reference spec validates at load"),
+        Arc::clone(&handle) as Arc<dyn MetricsCollector>,
+        Some("r"),
+    )
+    .expect("a declared reference resolves");
+
+    for value in ["web", "mobile", "partner", ""] {
+        process(&mut processor, exchange_with_header("channel", value)).await;
+    }
+    process(&mut processor, Exchange::new(Message::default())).await;
+
+    let values: Vec<String> = recorder
+        .counters()
+        .iter()
+        .map(|record| record.labels[0].1.clone())
+        .collect();
+    assert_eq!(
+        values,
+        ["web", "mobile", "other", "other", "other"],
+        "undeclared, empty, and missing values all map to `other`"
+    );
+}
+
+#[tokio::test]
+async fn route_label_is_added_automatically() {
+    let recorder = Arc::new(RecordingMetrics::default());
+    let handle = Arc::new(MetricsHandle::new());
+    handle.declare_instrument(&declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web", "mobile"])],
+    ));
+    handle.register(Arc::clone(&recorder) as Arc<dyn MetricsCollector>);
+
+    let spec = step_with_counter(counter_named(
+        "app_orders",
+        [("channel", reference_projection("channel"))],
+    ));
+    let mut processor = MetricProcessor::new(
+        MetricInstrument::from_spec(spec).expect("a reference spec validates at load"),
+        Arc::clone(&handle) as Arc<dyn MetricsCollector>,
+        Some("checkout"),
+    )
+    .expect("a declared reference resolves");
+
+    process(&mut processor, exchange_with_header("channel", "web")).await;
+
+    let recorded = recorder.counters();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].labels,
+        vec![
+            ("channel".to_string(), "web".to_string()),
+            ("route".to_string(), "checkout".to_string()),
+        ],
+        "the route label is appended by the runtime, never declared on the step"
+    );
+}
+
+#[tokio::test]
+async fn combined_step_resolves_each_instrument_independently() {
+    let recorder = Arc::new(RecordingMetrics::default());
+    let handle = Arc::new(MetricsHandle::new());
+    handle.declare_instrument(&declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        Vec::new(),
+    ));
+    handle.register(Arc::clone(&recorder) as Arc<dyn MetricsCollector>);
+
+    let mut histogram = histogram_with("v", 1000.0);
+    histogram.buckets = Some(vec![1.0, 10.0]);
+    let spec = MetricStepSpec {
+        inc: Some(counter_named("app_orders", [])),
+        record: Some(histogram),
+    };
+    let mut processor = MetricProcessor::new(
+        MetricInstrument::from_spec(spec).expect("the combined step validates at load"),
+        Arc::clone(&handle) as Arc<dyn MetricsCollector>,
+        Some("r"),
+    )
+    .expect("the declared counter resolves and the inline histogram stays inline");
+
+    process(&mut processor, exchange_with_header("v", 12.5)).await;
+
+    assert_eq!(
+        recorder.counters()[0].labels,
+        vec![("route".to_string(), "r".to_string())],
+        "the referenced counter gets the automatic route label"
+    );
+    assert!(
+        recorder.histograms()[0].labels.is_empty(),
+        "the inline histogram gets no automatic route label"
+    );
+    assert_eq!(
+        recorder.declarations(),
+        vec![("order_value_usd".to_string(), vec![1.0, 10.0])],
+        "only the inline histogram half declares its buckets, exactly once"
+    );
+}
+
+#[test]
+fn referencing_an_undeclared_instrument_is_a_load_error() {
+    let collector = Arc::new(RecordingMetrics::default());
+    let spec = step_with_counter(counter_named(
+        "orders_total",
+        [("channel", reference_projection("channel"))],
+    ));
+
+    assert_eq!(
+        processor_for_route(
+            spec,
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            Some("r"),
+        )
+        .err(),
+        Some(MetricStepError::InstrumentNotDeclared {
+            instrument: "orders_total".to_string(),
+        })
+    );
+}
+
+#[test]
+fn inline_values_on_a_declared_instrument_are_rejected() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web"])],
+    )));
+    let inline = LabelExpr::Projected(ProjectedLabel {
+        header: Some("channel".to_string()),
+        property: None,
+        values: Some(vec!["web".to_string()]),
+    });
+
+    let rejected = processor_for_route(
+        step_with_counter(counter_named("app_orders", [("channel", inline)])),
+        Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+        Some("r"),
+    );
+    assert_eq!(
+        rejected.err(),
+        Some(MetricStepError::InstrumentRedeclared {
+            instrument: "app_orders".to_string(),
+        })
+    );
+
+    let reference = processor_for_route(
+        step_with_counter(counter_named(
+            "app_orders",
+            [("channel", reference_projection("channel"))],
+        )),
+        Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+        Some("r"),
+    );
+    assert!(
+        reference.is_ok(),
+        "the reference form is the remedy for a redeclaration"
+    );
+}
+
+#[test]
+fn missing_declared_label_binding_is_a_load_error() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web"])],
+    )));
+
+    assert_eq!(
+        processor_for_route(
+            step_with_counter(counter_named("app_orders", [])),
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            Some("r"),
+        )
+        .err(),
+        Some(MetricStepError::MissingLabel {
+            instrument: "app_orders".to_string(),
+            label: "channel".to_string(),
+        })
+    );
+}
+
+#[test]
+fn extra_step_label_is_a_load_error() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web"])],
+    )));
+
+    assert_eq!(
+        processor_for_route(
+            step_with_counter(counter_named(
+                "app_orders",
+                [
+                    ("channel", reference_projection("channel")),
+                    ("region", reference_projection("region")),
+                ],
+            )),
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            Some("r"),
+        )
+        .err(),
+        Some(MetricStepError::UndeclaredLabel {
+            instrument: "app_orders".to_string(),
+            label: "region".to_string(),
+        })
+    );
+}
+
+#[test]
+fn literal_outside_the_declared_set_is_a_load_error() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["mobile"])],
+    )));
+
+    assert_eq!(
+        processor_for_route(
+            step_with_counter(counter_named(
+                "app_orders",
+                [("channel", LabelExpr::Literal("web".to_string()))],
+            )),
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            Some("r"),
+        )
+        .err(),
+        Some(MetricStepError::ValueNotInDeclaredSet {
+            instrument: "app_orders".to_string(),
+            label: "channel".to_string(),
+            value: "web".to_string(),
+        })
+    );
+}
+
+#[test]
+fn reference_without_a_route_id_is_a_load_error() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web"])],
+    )));
+
+    assert_eq!(
+        processor_for_route(
+            step_with_counter(counter_named(
+                "app_orders",
+                [("channel", reference_projection("channel"))],
+            )),
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            None,
+        )
+        .err(),
+        Some(MetricStepError::RouteLabelMissing {
+            instrument: "app_orders".to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn reference_resolves_with_no_backend_registered() {
+    let handle = Arc::new(MetricsHandle::new());
+    handle.declare_instrument(&declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        vec![config_label("channel", &["web"])],
+    ));
+
+    let spec = step_with_counter(counter_named(
+        "app_orders",
+        [("channel", reference_projection("channel"))],
+    ));
+    let mut processor = MetricProcessor::new(
+        MetricInstrument::from_spec(spec).expect("a reference spec validates at load"),
+        Arc::clone(&handle) as Arc<dyn MetricsCollector>,
+        Some("r"),
+    )
+    .expect("the handle answers the declaration without any backend");
+
+    let message = Message::new("payload");
+    let body = message.body.clone();
+    let returned = process(&mut processor, Exchange::new(message)).await;
+    assert_eq!(
+        returned.input.body, body,
+        "the exchange passes through unchanged with no backend registered"
+    );
+}
+
+#[test]
+fn inline_camel_prefixed_name_cannot_shadow_a_declaration() {
+    let collector = Arc::new(RecordingMetrics::with_declaration(declared(
+        "app_orders",
+        ConfigInstrumentKind::Counter,
+        Vec::new(),
+    )));
+    let spec = step_with_counter(counter_named("camel_app_orders", []));
+
+    assert_eq!(
+        processor_for_route(
+            spec,
+            Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+            Some("r"),
+        )
+        .err(),
+        Some(MetricStepError::InstrumentRedeclared {
+            instrument: "camel_app_orders".to_string(),
+        }),
+        "OTel normalizes `camel_app_orders` onto the declared `app_orders`"
+    );
+}
+
+#[test]
+fn explicit_empty_values_list_stays_an_empty_value_set() {
+    let spec = step_with_counter(counter_named(
+        "orders_total",
+        [(
+            "channel",
+            LabelExpr::Projected(ProjectedLabel {
+                header: Some("channel".to_string()),
+                property: None,
+                values: Some(Vec::new()),
+            }),
+        )],
+    ));
+
+    assert!(matches!(
+        MetricInstrument::from_spec(spec),
+        Err(MetricStepError::EmptyValueSet { .. })
+    ));
 }

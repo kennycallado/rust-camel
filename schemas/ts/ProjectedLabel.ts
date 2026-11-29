@@ -13,8 +13,12 @@ header: string | null,
  */
 property: string | null, 
 /**
- * Declared value set; must be non-empty, distinct, and must not contain
- * `other` (the `other` value is implicit). Omitted means the named
- * `EmptyValueSet` load error.
+ * Declared label values.
+ *
+ * `Some(list)` is an inline declaration: the list must be non-empty,
+ * distinct, and must not contain `other` (the `other` value is implicit);
+ * an explicit empty list is the named `EmptyValueSet` load error. `None`
+ * inherits the value set of the context declaration for the instrument
+ * name and is resolved at route load.
  */
-values: Array<string>, };
+values: Array<string> | null, };

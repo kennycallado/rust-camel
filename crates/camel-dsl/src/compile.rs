@@ -3052,6 +3052,7 @@ mod tests {
         "CircuitOpen",
         "ComponentNotFound",
         "Config",
+        "ConfigInstrument",
         "ConfigValidation",
         "ConsumerStopping",
         "DeadLetterChannelFailed",
@@ -3082,8 +3083,12 @@ mod tests {
     /// Variants raised only at startup fail-fast: they abort route
     /// compilation/creation and never reach the route error handler, so an
     /// `on_exceptions` clause could never fire for them (rc-5u8co).
-    const STARTUP_UNMATCHABLE_VARIANTS: &[&str] =
-        &["ConfigValidation", "EndpointUri", "UserMetric"];
+    const STARTUP_UNMATCHABLE_VARIANTS: &[&str] = &[
+        "ConfigInstrument",
+        "ConfigValidation",
+        "EndpointUri",
+        "UserMetric",
+    ];
 
     /// Variants deferred pending a bd decision (rc-5u8co): raised outside the
     /// data-plane pipeline, so rejected as unknown kinds until an in-pipeline
@@ -3110,7 +3115,7 @@ mod tests {
     fn test_exception_kind_vocabulary_classification_guard() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            31,
+            32,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert_eq!(
@@ -3118,8 +3123,8 @@ mod tests {
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            31
-        ); // dupe+omission swap would keep len==31
+            32
+        ); // dupe+omission swap would keep len==32
 
         let vocab = supported_exception_kinds();
 
@@ -3233,7 +3238,7 @@ mod tests {
     fn all_camel_error_variants_includes_with_cleanup() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            31,
+            32,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert!(

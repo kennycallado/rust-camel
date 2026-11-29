@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use camel_api::config_instruments::{
+    ConfigInstrumentKind, ConfigInstrumentSpec, ConfigLabelSpec, DeclaredInstrument, MetricUnit,
+};
 use camel_api::{Exchange, Lifecycle, Message, MetricsCollector};
 use camel_component_api::NoOpComponentContext;
 use camel_component_direct::DirectComponent;
@@ -82,6 +85,22 @@ impl ProofHarness {
     /// and installs the OTel meter provider from the collector's declared
     /// buckets — the exact `OtelService::start()` sequence without OTLP.
     async fn build(routes_yaml: &str) -> Self {
+        Self::build_inner(routes_yaml, None).await
+    }
+
+    /// Same as [`ProofHarness::build`], plus one context instrument
+    /// declaration made after both collectors are registered and before the
+    /// routes parse.
+    ///
+    /// The position is the point of this constructor: the declaration reaches
+    /// both backends before the route step resolves its reference and before
+    /// the OTel provider snapshots the declared boundaries.
+    async fn build_with_declaration(routes_yaml: &str, declaration: DeclaredInstrument) -> Self {
+        Self::build_inner(routes_yaml, Some(declaration)).await
+    }
+
+    /// The shared sequence: collectors, optional declaration, routes, provider.
+    async fn build_inner(routes_yaml: &str, declaration: Option<DeclaredInstrument>) -> Self {
         let prom = Arc::new(PrometheusMetrics::new());
         let otel = Arc::new(OtelMetrics::new(SERVICE_NAME));
 
@@ -93,6 +112,9 @@ impl ProofHarness {
         ctx.add_lifecycle(OtelCollectorLifecycle {
             collector: Arc::clone(&otel),
         });
+        if let Some(declaration) = &declaration {
+            ctx.metrics().declare_instrument(declaration);
+        }
         ctx.set_tracer_config(TracerConfig {
             pipeline_enabled: true,
             ..Default::default()
@@ -257,6 +279,64 @@ fn otel_histogram_points(metrics: &[ResourceMetrics], name: &str) -> Vec<Histogr
         }
     }
     points
+}
+
+/// The unit metadata of the exported metric named `name`, or `None` when the
+/// capture does not carry that metric.
+fn otel_metric_unit(metrics: &[ResourceMetrics], name: &str) -> Option<String> {
+    metrics
+        .iter()
+        .flat_map(|resource_metrics| resource_metrics.scope_metrics())
+        .flat_map(|scope_metrics| scope_metrics.metrics())
+        .find(|metric| metric.name() == name)
+        .map(|metric| metric.unit().to_string())
+}
+
+/// Every exported attribute value, across all metrics and data points.
+fn otel_attribute_values(metrics: &[ResourceMetrics]) -> Vec<String> {
+    fn from_data<T>(data: &MetricData<T>) -> Vec<String> {
+        let points: Vec<Vec<String>> = match data {
+            MetricData::Gauge(gauge) => gauge
+                .data_points()
+                .map(|point| attributes_of(point.attributes()))
+                .collect(),
+            MetricData::Sum(sum) => sum
+                .data_points()
+                .map(|point| attributes_of(point.attributes()))
+                .collect(),
+            MetricData::Histogram(histogram) => histogram
+                .data_points()
+                .map(|point| attributes_of(point.attributes()))
+                .collect(),
+            MetricData::ExponentialHistogram(histogram) => histogram
+                .data_points()
+                .map(|point| attributes_of(point.attributes()))
+                .collect(),
+        };
+        points.into_iter().flatten().collect()
+    }
+
+    fn attributes_of<'a>(
+        attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+    ) -> Vec<String> {
+        attributes
+            .map(|kv| kv.value.as_str().into_owned())
+            .collect()
+    }
+
+    let mut values = Vec::new();
+    for resource_metrics in metrics {
+        for scope_metrics in resource_metrics.scope_metrics() {
+            for metric in scope_metrics.metrics() {
+                values.extend(match metric.data() {
+                    AggregatedMetrics::U64(data) => from_data(data),
+                    AggregatedMetrics::F64(data) => from_data(data),
+                    AggregatedMetrics::I64(data) => from_data(data),
+                });
+            }
+        }
+    }
+    values
 }
 
 /// Every exported metric name, across all resources and scopes.
@@ -598,6 +678,167 @@ routes:
     assert!(
         !names.iter().any(|name| name.contains("evil")),
         "exchange data must never become an OTel name; names: {names:?}"
+    );
+
+    harness.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Context-declared instrument proofs
+// ---------------------------------------------------------------------------
+
+/// One context declaration shared by both config proofs: a bytes histogram with
+/// a closed `channel` set and explicit boundaries. The exchange's
+/// `order.channel` is the only variable between the two tests.
+fn order_value_declaration() -> DeclaredInstrument {
+    DeclaredInstrument::from_specs(vec![ConfigInstrumentSpec {
+        name: "app_order_value".into(),
+        kind: ConfigInstrumentKind::Histogram,
+        unit: MetricUnit::Bytes,
+        labels: vec![ConfigLabelSpec {
+            name: "channel".into(),
+            values: vec!["web".into(), "mobile".into()],
+        }],
+        buckets: Some(vec![1024.0, 10240.0, 102400.0]),
+    }])
+    .expect("fixture declaration is valid")
+    .pop()
+    .expect("exactly one fixture declaration")
+}
+
+/// The reference form: the `channel` label carries no `values`, so the step
+/// inherits the context declaration's closed set at route load and gains the
+/// automatic `route` label.
+const CONFIG_DECLARED_ROUTE: &str = r#"
+routes:
+  - id: proof-config
+    from: direct:start
+    steps:
+      - metric:
+          record:
+            name: app_order_value
+            value:
+              header: order.value
+              max: 1000000
+            labels:
+              channel:
+                header: order.channel
+"#;
+
+/// One context declaration reaches both backends: the name, the unit, the
+/// declared boundaries, and the projected label and automatic route label are
+/// identical on Prometheus and on the OTel export.
+#[tokio::test]
+async fn one_declaration_reaches_both_backends() {
+    let _guard = GLOBAL_METER_LOCK.lock().await; // allow-test-wait: test-body serialization mutex, held for one test and released on scope exit; no contended production wait
+
+    let harness =
+        ProofHarness::build_with_declaration(CONFIG_DECLARED_ROUTE, order_value_declaration())
+            .await;
+
+    let mut message = Message::new("payload");
+    message.set_header("order.value", json!(2048));
+    message.set_header("order.channel", json!("web"));
+    harness.run_one(Exchange::new(message)).await;
+
+    let text = harness.prometheus_text();
+    let expected =
+        r#"camel_app_order_value_bytes_bucket{channel="web",route="proof-config",le="10240"} 1"#;
+    assert!(
+        text.lines().any(|line| line == expected),
+        "Prometheus capture must carry `{expected}`; capture:\n{text}"
+    );
+    assert!(
+        !text.lines().any(
+            |line| line.starts_with("camel_app_order_value_bytes_bucket")
+                && line.contains(r#"le="0.001""#)
+        ),
+        "the declared boundaries must replace the backend defaults; capture:\n{text}"
+    );
+
+    let otel = harness.otel_metrics();
+    assert_eq!(
+        otel_metric_unit(&otel, "camel.app.order.value").as_deref(),
+        Some("By"),
+        "the declared `bytes` unit must be exported; names: {:?}",
+        otel_metric_names(&otel)
+    );
+    let points = otel_histogram_points(&otel, "camel.app.order.value");
+    assert_eq!(
+        points.len(),
+        1,
+        "exactly one histogram point expected; names: {:?}",
+        otel_metric_names(&otel)
+    );
+    let (attributes, bounds, _) = &points[0];
+    assert_eq!(
+        attributes,
+        &BTreeMap::from([
+            (String::from("channel"), String::from("web")),
+            (String::from("route"), String::from("proof-config")),
+        ]),
+        "the point carries the declared label plus the automatic route label"
+    );
+    assert_eq!(
+        bounds,
+        &[1024.0, 10240.0, 102400.0],
+        "the declared boundaries must reach the OTel view"
+    );
+
+    harness.stop().await;
+}
+
+/// The same declaration maps an undeclared `channel` value to `other` on both
+/// backends, and the rejected exchange value never reaches either capture.
+#[tokio::test]
+async fn undeclared_value_reaches_both_backends_as_other() {
+    let _guard = GLOBAL_METER_LOCK.lock().await; // allow-test-wait: test-body serialization mutex, held for one test and released on scope exit; no contended production wait
+
+    let harness =
+        ProofHarness::build_with_declaration(CONFIG_DECLARED_ROUTE, order_value_declaration())
+            .await;
+
+    let mut message = Message::new("payload");
+    message.set_header("order.value", json!(2048));
+    message.set_header("order.channel", json!("partner"));
+    harness.run_one(Exchange::new(message)).await;
+
+    let text = harness.prometheus_text();
+    let expected =
+        r#"camel_app_order_value_bytes_bucket{channel="other",route="proof-config",le="10240"} 1"#;
+    assert!(
+        text.lines().any(|line| line == expected),
+        "Prometheus capture must carry `{expected}`; capture:\n{text}"
+    );
+    assert!(
+        !text.contains("partner"),
+        "the undeclared value must not reach Prometheus; capture:\n{text}"
+    );
+
+    let otel = harness.otel_metrics();
+    let points = otel_histogram_points(&otel, "camel.app.order.value");
+    assert_eq!(
+        points.len(),
+        1,
+        "exactly one histogram point expected; names: {:?}",
+        otel_metric_names(&otel)
+    );
+    let (attributes, ..) = &points[0];
+    assert_eq!(
+        attributes,
+        &BTreeMap::from([
+            (String::from("channel"), String::from("other")),
+            (String::from("route"), String::from("proof-config")),
+        ]),
+        "the point carries the `other` value plus the automatic route label"
+    );
+
+    assert!(
+        !otel_attribute_values(&otel)
+            .iter()
+            .any(|value| value.contains("partner")),
+        "no OTel data point may carry the undeclared value; names: {:?}",
+        otel_metric_names(&otel)
     );
 
     harness.stop().await;

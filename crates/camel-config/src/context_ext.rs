@@ -560,6 +560,11 @@ impl CamelConfig {
         config: &CamelConfig,
         beans: Option<Arc<std::sync::Mutex<camel_bean::BeanRegistry>>>,
     ) -> Result<CamelContext, CamelError> {
+        // Resolve the context-declared instruments FIRST: a malformed
+        // declaration must fail before any service (and any global OTel
+        // provider) is built. The resolved list is declared pre-route below.
+        let declarations = config.metrics_instruments()?;
+
         let otel_enabled = config
             .observability
             .otel
@@ -881,6 +886,13 @@ impl CamelConfig {
                 .await
                 .push(("health".to_string(), health_server.status_arc()));
             ctx = ctx.with_lifecycle(health_server);
+        }
+
+        // Context-declared user instruments: already resolved above, declared
+        // before any route is added, so a `metric` step referencing them
+        // resolves at load and a backend can build its family eagerly.
+        for declaration in declarations {
+            ctx.metrics().declare_instrument(&declaration);
         }
 
         Ok(ctx)
@@ -2685,6 +2697,7 @@ mod tests {
             duration: true,
             components: components_on,
             component_overrides: std::collections::BTreeMap::new(),
+            instruments: Vec::new(),
         };
         config
     }

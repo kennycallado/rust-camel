@@ -1,5 +1,10 @@
 use super::*;
 use camel_api::ComponentMetrics;
+use camel_api::config_instruments::ConfigInstrumentKind;
+use camel_api::config_instruments::ConfigInstrumentSpec;
+use camel_api::config_instruments::ConfigLabelSpec;
+use camel_api::config_instruments::DeclaredInstrument;
+use camel_api::config_instruments::MetricUnit;
 use std::sync::Arc;
 
 #[test]
@@ -852,5 +857,189 @@ fn identical_bucket_redeclaration_after_observation_is_silent() {
     assert!(
         body.contains("le=\"10\"} 1"),
         "observation must land in le=10: {body}"
+    );
+}
+
+/// Build one validated context declaration for the declaration-path tests.
+fn declared(spec: ConfigInstrumentSpec) -> DeclaredInstrument {
+    let mut declarations =
+        DeclaredInstrument::from_specs(vec![spec]).expect("test declaration must validate");
+    declarations.remove(0)
+}
+
+/// Build one declared label with a closed value set.
+fn label(name: &str, values: &[&str]) -> ConfigLabelSpec {
+    ConfigLabelSpec {
+        name: name.to_string(),
+        values: values.iter().map(|v| (*v).to_string()).collect(),
+    }
+}
+
+/// Task 1.5: a declared counter carries the unit suffix plus `_total`, binds
+/// the declared keys plus `route`, and exposes exactly the declared series.
+#[test]
+fn config_counter_generates_unit_suffix_and_total() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_instrument(&declared(ConfigInstrumentSpec {
+        name: "app_orders".to_string(),
+        kind: ConfigInstrumentKind::Counter,
+        unit: MetricUnit::Seconds,
+        labels: vec![label("channel", &["web", "mobile"])],
+        buckets: None,
+    }));
+    metrics.record_counter(
+        "app_orders",
+        1.0,
+        &[("route", "checkout"), ("channel", "web")],
+    );
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_app_orders_seconds_total{channel=\"web\",route=\"checkout\"} 1"),
+        "declared counter line missing: {body}"
+    );
+}
+
+/// Task 1.5: a declared histogram carries the unit suffix and the declared
+/// boundaries instead of the fallback list.
+#[test]
+fn config_histogram_generates_unit_suffix_and_uses_declared_buckets() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_instrument(&declared(ConfigInstrumentSpec {
+        name: "app_order_value".to_string(),
+        kind: ConfigInstrumentKind::Histogram,
+        unit: MetricUnit::Bytes,
+        labels: vec![],
+        buckets: Some(vec![1024.0, 10240.0, 102400.0]),
+    }));
+    metrics.record_histogram("app_order_value", 2048.0, &[("route", "checkout")]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_app_order_value_bytes_bucket{route=\"checkout\",le=\"10240\"} 1"),
+        "declared bucket le=10240 missing: {body}"
+    );
+    assert!(
+        !body.contains("camel_app_order_value_bytes_bucket{route=\"checkout\",le=\"0.001\"}"),
+        "default bucket le=0.001 must not exist for the declared family: {body}"
+    );
+}
+
+/// Task 1.5: unit `1` adds no suffix, so the family is just the normalized name
+/// plus `_total`.
+#[test]
+fn dimensionless_config_counter_has_no_unit_suffix() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_instrument(&declared(ConfigInstrumentSpec {
+        name: "app_orders".to_string(),
+        kind: ConfigInstrumentKind::Counter,
+        unit: MetricUnit::One,
+        labels: vec![],
+        buckets: None,
+    }));
+    metrics.record_counter("app_orders", 1.0, &[("route", "r")]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_app_orders_total{route=\"r\"} 1"),
+        "dimensionless declared family must be camel_app_orders_total: {body}"
+    );
+    assert!(
+        !body.contains("camel_app_orders_1_total"),
+        "unit 1 must not add a suffix: {body}"
+    );
+}
+
+/// Task 1.5 review: a conflicting re-declaration keeps the first family and
+/// warns once; an identical repeat stays silent.
+#[tracing_test::traced_test]
+#[test]
+fn conflicting_declaration_keeps_the_first_family() {
+    let metrics = PrometheusMetrics::new();
+    let first = || {
+        declared(ConfigInstrumentSpec {
+            name: "app_orders".to_string(),
+            kind: ConfigInstrumentKind::Counter,
+            unit: MetricUnit::One,
+            labels: vec![],
+            buckets: None,
+        })
+    };
+    metrics.declare_instrument(&first());
+    metrics.declare_instrument(&first()); // identical replay — silent
+    assert!(
+        !logs_contain("conflicting user instrument declaration"),
+        "an identical repeat must not warn"
+    );
+    metrics.declare_instrument(&declared(ConfigInstrumentSpec {
+        name: "app_orders".to_string(),
+        kind: ConfigInstrumentKind::Counter,
+        unit: MetricUnit::Seconds,
+        labels: vec![],
+        buckets: None,
+    }));
+    assert!(
+        logs_contain("conflicting user instrument declaration"),
+        "a differing declaration of the same name must warn once"
+    );
+    metrics.record_counter("app_orders", 1.0, &[("route", "r")]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_app_orders_total{route=\"r\"} 1"),
+        "the first family must be kept: {body}"
+    );
+    assert!(
+        !body.contains("camel_app_orders_seconds_total"),
+        "the conflicting declaration must not create a family: {body}"
+    );
+}
+
+/// Task 1.5: an inline instrument whose normalized name equals the declared
+/// family takes the dynamic tombstone + warning; the declared family survives.
+#[tracing_test::traced_test]
+#[test]
+fn inline_family_cannot_shadow_a_declared_family() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_instrument(&declared(ConfigInstrumentSpec {
+        name: "app_orders".to_string(),
+        kind: ConfigInstrumentKind::Counter,
+        unit: MetricUnit::One,
+        labels: vec![],
+        buckets: None,
+    }));
+    // The colliding inline name normalizes to the declared family name.
+    metrics.record_counter("app_orders_total", 1.0, &[]);
+    // A CounterVec without children is absent from the gather output, so the
+    // declared name needs one observation to prove it was not lost.
+    metrics.record_counter("app_orders", 1.0, &[("route", "r")]);
+    assert!(
+        logs_contain("dynamic counter registration failed"),
+        "the inline collision must be the source of the registration failure"
+    );
+    assert!(
+        !logs_contain("user instrument declaration registration failed"),
+        "the declared registration itself must succeed — no declaration failure log"
+    );
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_app_orders_total{route=\"r\"} 1"),
+        "declared family must survive the inline collision: {body}"
+    );
+}
+
+/// Task 1.5: declarations register eagerly, so a cap of zero dynamic
+/// collectors does not drop them.
+#[test]
+fn declared_family_bypasses_the_dynamic_cap() {
+    let metrics = PrometheusMetrics::new().with_max_dynamic_collectors(0);
+    metrics.declare_instrument(&declared(ConfigInstrumentSpec {
+        name: "app_orders".to_string(),
+        kind: ConfigInstrumentKind::Counter,
+        unit: MetricUnit::One,
+        labels: vec![],
+        buckets: None,
+    }));
+    metrics.record_counter("app_orders", 1.0, &[("route", "checkout")]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_app_orders_total{route=\"checkout\"} 1"),
+        "declared family must bypass the dynamic cap: {body}"
     );
 }

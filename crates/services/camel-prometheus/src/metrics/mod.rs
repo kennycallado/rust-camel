@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use camel_api::config_instruments::ConfigInstrumentKind;
+use camel_api::config_instruments::DeclaredInstrument;
 use camel_api::metrics::{AllocatorStat, MetricsCollector};
-use prometheus::{CounterVec, HistogramVec, Opts, Registry};
+use prometheus::{CounterVec, HistogramOpts, HistogramVec, Opts, Registry};
 
 mod families;
 
@@ -73,6 +75,50 @@ fn keys_match(frozen: &[String], incoming: &[(&str, &str)]) -> bool {
     frozen.iter().zip(incoming.iter()).all(|(f, (k, _))| f == k)
 }
 
+/// The Prometheus family behind one context-declared instrument: the family is
+/// created and registered eagerly (before any observation) with the declared
+/// label keys plus the automatic `route` label, sorted. The creating
+/// declaration is kept so a conflicting re-declaration can be told apart from
+/// an identical replay.
+enum DeclaredFamily {
+    /// A declared counter family plus its frozen, sorted label keys.
+    Counter {
+        cv: CounterVec,
+        keys: Vec<String>,
+        declaration: DeclaredInstrument,
+    },
+    /// A declared histogram family (declared buckets) plus its frozen keys.
+    Histogram {
+        hv: HistogramVec,
+        keys: Vec<String>,
+        declaration: DeclaredInstrument,
+    },
+}
+
+impl DeclaredFamily {
+    /// The declaration that created this family.
+    fn declaration(&self) -> &DeclaredInstrument {
+        match self {
+            DeclaredFamily::Counter { declaration, .. }
+            | DeclaredFamily::Histogram { declaration, .. } => declaration,
+        }
+    }
+}
+
+/// The Prometheus family name generated from a context declaration:
+/// `camel_<name>` + the unit suffix, plus `_total` for a counter.
+fn generated_prom_name(decl: &DeclaredInstrument) -> String {
+    let mut name = format!(
+        "{}{}",
+        normalize_prom_name(decl.name()),
+        decl.unit().prometheus_suffix()
+    );
+    if decl.kind() == ConfigInstrumentKind::Counter {
+        name.push_str("_total");
+    }
+    name
+}
+
 /// Prometheus metrics collector for rust-camel
 ///
 /// This struct implements the `MetricsCollector` trait and exposes metrics
@@ -90,6 +136,9 @@ pub struct PrometheusMetrics {
     /// Boundaries declared before the histogram family is created, keyed by
     /// normalized name.
     declared_buckets: dashmap::DashMap<String, Arc<[f64]>>,
+    /// Eagerly registered families for context-declared instruments, keyed by
+    /// the raw user name. Declared families live outside the dynamic cap.
+    declarations: dashmap::DashMap<String, Arc<DeclaredFamily>>,
     /// Names that have already emitted a `warn!` — dedup so a bad metric
     /// logs once, not per-call (log-flood prevention).
     warned: dashmap::DashSet<String>,
@@ -118,6 +167,7 @@ impl PrometheusMetrics {
             dyn_counters: dashmap::DashMap::new(),
             dyn_histograms: dashmap::DashMap::new(),
             declared_buckets: dashmap::DashMap::new(),
+            declarations: dashmap::DashMap::new(),
             warned: dashmap::DashSet::new(),
             max_dynamic_collectors: 1024,
         }
@@ -150,6 +200,43 @@ impl PrometheusMetrics {
                 name,
                 "histogram bucket declaration ignored: boundaries for this name \
                  were already settled; restart to change buckets"
+            );
+        }
+    }
+
+    /// Warn once per raw name that a context-declared family could not be
+    /// registered; the dynamic path then owns the name.
+    fn warn_declaration_failed(&self, name: &str) {
+        if self.warned.insert(format!("declaration:{name}")) {
+            tracing::warn!(name, "user instrument declaration registration failed");
+        }
+    }
+
+    /// Clone the declared family for `name`, releasing the map guard before the
+    /// caller binds into it.
+    fn declared_family(&self, name: &str) -> Option<Arc<DeclaredFamily>> {
+        self.declarations.get(name).map(|f| Arc::clone(f.value()))
+    }
+
+    /// Warn once per raw name that a declared family was observed with the
+    /// wrong kind; the observation is dropped.
+    fn warn_kind_mismatch(&self, name: &str, declared: &'static str) {
+        if self.warned.insert(format!("kind:{name}")) {
+            tracing::warn!(
+                name,
+                declared,
+                "declared instrument kind mismatch; observation dropped"
+            );
+        }
+    }
+
+    /// Warn once per raw name that a declared family was observed with an
+    /// unexpected label key-set; the observation is dropped.
+    fn warn_declared_key_drift(&self, name: &str) {
+        if self.warned.insert(format!("declared-drift:{name}")) {
+            tracing::warn!(
+                name,
+                "declared instrument label arity/key drift; observation dropped"
             );
         }
     }
@@ -300,6 +387,95 @@ impl MetricsCollector for PrometheusMetrics {
             .inc();
     }
 
+    fn declare_instrument(&self, declaration: &DeclaredInstrument) {
+        // The family carries every declared label plus the automatic `route`
+        // label, sorted, so positional binding is stable.
+        let mut keys: Vec<String> = declaration
+            .labels()
+            .map(|(label, _)| label.to_string())
+            .collect();
+        keys.push("route".to_string());
+        keys.sort();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let name = generated_prom_name(declaration);
+
+        // First declaration wins, decided atomically against the map entry: a
+        // pure `contains_key` check would leave a check→register→insert window
+        // in which two declarations both register (the loser then warns
+        // spuriously). The registry never re-enters `declarations`, so holding
+        // the entry guard across `register` is safe.
+        use dashmap::mapref::entry::Entry;
+        match self.declarations.entry(declaration.name().to_string()) {
+            Entry::Occupied(o) => {
+                if o.get().declaration() != declaration
+                    && self
+                        .warned
+                        .insert(format!("declaration-conflict:{}", declaration.name()))
+                {
+                    tracing::warn!(
+                        name = declaration.name(),
+                        "conflicting user instrument declaration ignored; \
+                         the first declaration wins"
+                    );
+                }
+            }
+            Entry::Vacant(v) => {
+                let family = match declaration.kind() {
+                    ConfigInstrumentKind::Counter => {
+                        let cv = match CounterVec::new(Opts::new(&name, "User counter"), &key_refs)
+                        {
+                            Ok(cv) => cv,
+                            Err(_) => {
+                                self.warn_declaration_failed(declaration.name());
+                                return;
+                            }
+                        };
+                        match self.registry.register(Box::new(cv.clone())) {
+                            Ok(()) => DeclaredFamily::Counter {
+                                cv,
+                                keys,
+                                declaration: declaration.clone(),
+                            },
+                            Err(_) => {
+                                self.warn_declaration_failed(declaration.name());
+                                return;
+                            }
+                        }
+                    }
+                    ConfigInstrumentKind::Histogram => {
+                        let buckets = declaration
+                            .buckets()
+                            .map(<[f64]>::to_vec)
+                            .unwrap_or_else(|| DEFAULT_BUCKETS.to_vec());
+                        let hv = match HistogramVec::new(
+                            HistogramOpts::new(&name, "User histogram").buckets(buckets),
+                            &key_refs,
+                        ) {
+                            Ok(hv) => hv,
+                            Err(_) => {
+                                self.warn_declaration_failed(declaration.name());
+                                return;
+                            }
+                        };
+                        match self.registry.register(Box::new(hv.clone())) {
+                            Ok(()) => DeclaredFamily::Histogram {
+                                hv,
+                                keys,
+                                declaration: declaration.clone(),
+                            },
+                            Err(_) => {
+                                self.warn_declaration_failed(declaration.name());
+                                return;
+                            }
+                        }
+                    }
+                };
+
+                v.insert(Arc::new(family));
+            }
+        }
+    }
+
     fn record_counter(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
         // Guard value first — cheap check, no cache access needed for bad values.
         if !counter_value_ok(value) {
@@ -310,6 +486,26 @@ impl MetricsCollector for PrometheusMetrics {
                     "dynamic counter value rejected (NaN/negative/non-integer); \
                      further rejections for this name will be silent"
                 );
+            }
+            return;
+        }
+
+        // Context-declared families bind into the eagerly registered vector:
+        // the declared path outranks the dynamic cap and the sanitize warning.
+        if let Some(family) = self.declared_family(name) {
+            match family.as_ref() {
+                DeclaredFamily::Counter { cv, keys, .. } => {
+                    let sorted = sort_label_pairs(labels);
+                    let values: Vec<&str> = sorted.iter().map(|(_, v)| *v).collect();
+                    if keys_match(keys, &sorted) {
+                        cv.with_label_values(&values).inc_by(value);
+                    } else {
+                        self.warn_declared_key_drift(name);
+                    }
+                }
+                DeclaredFamily::Histogram { .. } => {
+                    self.warn_kind_mismatch(name, "histogram");
+                }
             }
             return;
         }
@@ -451,6 +647,26 @@ impl MetricsCollector for PrometheusMetrics {
                     "dynamic histogram value rejected (NaN); \
                      further NaN for this name will be silent"
                 );
+            }
+            return;
+        }
+
+        // Context-declared families bind into the eagerly registered histogram
+        // vector, which already carries the declared buckets.
+        if let Some(family) = self.declared_family(name) {
+            match family.as_ref() {
+                DeclaredFamily::Histogram { hv, keys, .. } => {
+                    let sorted = sort_label_pairs(labels);
+                    let values: Vec<&str> = sorted.iter().map(|(_, v)| *v).collect();
+                    if keys_match(keys, &sorted) {
+                        hv.with_label_values(&values).observe(value);
+                    } else {
+                        self.warn_declared_key_drift(name);
+                    }
+                }
+                DeclaredFamily::Counter { .. } => {
+                    self.warn_kind_mismatch(name, "counter");
+                }
             }
             return;
         }
