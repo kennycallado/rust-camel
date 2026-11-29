@@ -1,7 +1,7 @@
 # user-telemetry-metrics Specification
 
 ## Purpose
-TBD - created by archiving change dsl-metric-step. Update Purpose after archive.
+The user-defined metrics surface: a route step declares `inc` (counter) and `record` (histogram) instruments with label expressions. Label values are constrained to the instrument's closed set - a declared value or the static `other` - so cardinality is bounded by operator configuration and never by exchange data (ADR-0032). An expression that cannot be proven closed fails at load, and `MetricInstrument::from_spec` is the only constructor, so no runtime path can forward raw text as a label.
 ## Requirements
 ### Requirement: Metric step declares counter and histogram instruments
 
