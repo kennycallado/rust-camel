@@ -641,6 +641,7 @@ pub enum RouteDslStep {
     Sampling(SamplingStep),
     Sort(SortStep),
     Resequence(ResequenceStep),
+    Metric(MetricStep),
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -1617,6 +1618,20 @@ pub struct CacheStatsStep {
 pub struct CacheStatsBody {
     /// Name of the registered CacheRepository (optional; defaults to system default).
     pub repository: Option<String>,
+}
+
+/// `metric:` step — declares user telemetry instruments for the route.
+///
+/// The body is the validated-at-load grammar owned by
+/// [`camel_api::user_metrics`]: an optional counter (`inc`) and an optional
+/// histogram (`record`), at least one of which must be present. The
+/// `at-least-one` rule is enforced at load, not by the derived schema.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct MetricStep {
+    /// The declared instruments (`inc` and/or `record`).
+    pub metric: camel_api::user_metrics::MetricStepSpec,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]

@@ -253,6 +253,7 @@ fn walk_steps<'a>(steps: &'a [BuilderStep], uris: &mut Vec<&'a str>, dynamic_dis
             | BuilderStep::CacheClear { .. }
             | BuilderStep::CacheStats { .. }
             | BuilderStep::CachePeekStale { .. }
+            | BuilderStep::Metric { .. }
             | BuilderStep::Resequence { .. } => {}
         }
     }

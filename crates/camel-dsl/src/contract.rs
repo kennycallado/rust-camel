@@ -54,6 +54,9 @@ pub enum DeclarativeStepKind {
     Sort,
     Resequence,
     RemoveHeader,
+    /// A `metric:` telemetry block. Not in the mandatory list: authorable,
+    /// but not part of the baseline step contract every front-end implements.
+    Metric,
 }
 
 pub const MANDATORY_DECLARATIVE_STEP_KINDS: [DeclarativeStepKind; 42] = [

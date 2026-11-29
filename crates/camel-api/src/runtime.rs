@@ -33,6 +33,7 @@ pub const CANONICAL_CONTRACT_EXCLUDED_DECLARATIVE_STEPS: &[&str] = &[
     "bean",
     "marshal",
     "unmarshal",
+    "metric",
 ];
 pub const CANONICAL_CONTRACT_RUST_ONLY_STEPS: &[&str] = &[
     "processor",

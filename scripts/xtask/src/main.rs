@@ -2339,7 +2339,17 @@ fn export_ts_types(ts_config: &ts_rs::Config) -> Result<(), String> {
     ts_export!(ts_config, camel_dsl::route_ast::LogStep);
     ts_export!(ts_config, camel_dsl::route_ast::LoopStep);
     ts_export!(ts_config, camel_dsl::route_ast::MarshalStep);
+    ts_export!(ts_config, camel_dsl::route_ast::MetricStep);
     ts_export!(ts_config, camel_dsl::route_ast::MulticastStep);
+    // Metric grammar types (dsl-metric-step) — the step body is published
+    // through camel-api's `user_metrics` grammar.
+    ts_export!(ts_config, camel_api::user_metrics::MetricStepSpec);
+    ts_export!(ts_config, camel_api::user_metrics::CounterSpec);
+    ts_export!(ts_config, camel_api::user_metrics::HistogramSpec);
+    ts_export!(ts_config, camel_api::user_metrics::HistogramValueSpec);
+    ts_export!(ts_config, camel_api::user_metrics::LabelExpr);
+    ts_export!(ts_config, camel_api::user_metrics::ProjectedLabel);
+    ts_export!(ts_config, camel_api::user_metrics::OpenLabel);
     ts_export!(ts_config, camel_dsl::route_ast::TransactedStep);
     ts_export!(ts_config, camel_dsl::route_ast::PollEnrichStep);
     ts_export!(ts_config, camel_dsl::route_ast::RecipientListStep);

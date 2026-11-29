@@ -133,6 +133,7 @@ fn _assert_all_variants_covered(step: &RouteDslStep) {
         RouteDslStep::Sampling(_) => (),
         RouteDslStep::Sort(_) => (),
         RouteDslStep::Resequence(_) => (),
+        RouteDslStep::Metric(_) => (),
         RouteDslStep::ScatterGather(_) => (),
         // Intentionally NO `_ => ()` wildcard.
         // A new variant added to RouteDslStep will cause a compile error here,
@@ -651,6 +652,31 @@ routes:
             fixtures: &[],
         },
         ParityCase {
+            name: "Metric",
+            yaml: r#"
+routes:
+  - id: r1
+    from: direct:start
+    steps:
+      - metric:
+          inc:
+            name: orders_total
+            labels:
+              outcome: success
+          record:
+            name: order_value_usd
+            value:
+              header: order.value
+              max: 1000
+            labels:
+              channel:
+                header: order.channel
+                values: [web, mobile]
+"#,
+            json: r#"{"routes":[{"id":"r1","from":"direct:start","steps":[{"metric":{"inc":{"name":"orders_total","labels":{"outcome":"success"}},"record":{"name":"order_value_usd","value":{"header":"order.value","max":1000},"labels":{"channel":{"header":"order.channel","values":["web","mobile"]}}}}}]}]}"#,
+            fixtures: &[],
+        },
+        ParityCase {
             name: "ScatterGather",
             yaml: r#"
 routes:
@@ -877,7 +903,7 @@ fn test_variant_count_matches_matrix() {
     //   2. Bumped EXPECTED_VARIANTS below.
     //   3. Added a ParityCase for the new variant.
     // Step 3 is not mechanically enforced; review discipline applies.
-    const EXPECTED_VARIANTS: usize = 43;
+    const EXPECTED_VARIANTS: usize = 44;
     let actual = parity_cases().len();
     assert!(
         actual >= EXPECTED_VARIANTS,

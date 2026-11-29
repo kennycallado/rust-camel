@@ -221,6 +221,7 @@ fn collect_from_steps(steps: &[BuilderStep], calls: &mut Vec<(String, String)>) 
             | BuilderStep::CacheClear { .. }
             | BuilderStep::CacheStats { .. }
             | BuilderStep::CachePeekStale { .. }
+            | BuilderStep::Metric { .. }
             | BuilderStep::Resequence { .. } => {}
         }
     }

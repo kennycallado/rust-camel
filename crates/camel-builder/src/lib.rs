@@ -1621,6 +1621,7 @@ fn canonical_step_name(step: &BuilderStep) -> &'static str {
         BuilderStep::LayeredTo { .. } => "to_layered",
         BuilderStep::Layered { .. } => "layered",
         BuilderStep::Transacted { .. } => "transacted",
+        BuilderStep::Metric { .. } => "metric",
     }
 }
 

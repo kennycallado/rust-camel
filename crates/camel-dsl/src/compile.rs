@@ -1726,6 +1726,9 @@ fn compile_declarative_step_with_threshold(
             expression,
             reverse,
         }),
+        DeclarativeStep::Metric(spec) => Ok(BuilderStep::Metric {
+            instrument: camel_api::user_metrics::MetricInstrument::from_spec(spec)?,
+        }),
         DeclarativeStep::Loop(def) => {
             compile_loop_step(def, stream_cache_threshold, resolve_manager)
         }
@@ -2039,6 +2042,9 @@ fn compile_declarative_step_to_canonical(
         DeclarativeStep::Resequence(_) => Err(CamelError::RouteError(
             "canonical v2 does not support step `resequence`".into(),
         )),
+        DeclarativeStep::Metric(_) => Err(CamelError::RouteError(
+            "canonical v2 does not support step `metric`".into(),
+        )),
         other => {
             let step_name = declarative_step_name(&other);
             let detail = canonical_contract_rejection_reason(step_name)
@@ -2171,6 +2177,7 @@ fn declarative_step_name(step: &DeclarativeStep) -> &'static str {
         DeclarativeStep::Sampling(_) => "sampling",
         DeclarativeStep::Sort(_) => "sort",
         DeclarativeStep::Resequence(_) => "resequence",
+        DeclarativeStep::Metric(_) => "metric",
         DeclarativeStep::DoTry { .. } => "do_try",
     }
 }
@@ -2636,6 +2643,7 @@ fn validate_step(step: &DeclarativeStep) -> Result<(), CamelError> {
         | DeclarativeStep::Sampling(_)
         | DeclarativeStep::Sort(_)
         | DeclarativeStep::Resequence(_)
+        | DeclarativeStep::Metric(_)
         | DeclarativeStep::ContentNegotiation(_) => {}
         DeclarativeStep::DoTry {
             steps,
@@ -3064,6 +3072,7 @@ mod tests {
         "Unauthenticated",
         "Unauthorized",
         "UnsupportedMediaType",
+        "UserMetric",
         "ValidationError",
         "Business",
         "Transaction",
@@ -3073,7 +3082,8 @@ mod tests {
     /// Variants raised only at startup fail-fast: they abort route
     /// compilation/creation and never reach the route error handler, so an
     /// `on_exceptions` clause could never fire for them (rc-5u8co).
-    const STARTUP_UNMATCHABLE_VARIANTS: &[&str] = &["ConfigValidation", "EndpointUri"];
+    const STARTUP_UNMATCHABLE_VARIANTS: &[&str] =
+        &["ConfigValidation", "EndpointUri", "UserMetric"];
 
     /// Variants deferred pending a bd decision (rc-5u8co): raised outside the
     /// data-plane pipeline, so rejected as unknown kinds until an in-pipeline
@@ -3100,7 +3110,7 @@ mod tests {
     fn test_exception_kind_vocabulary_classification_guard() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            30,
+            31,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert_eq!(
@@ -3108,8 +3118,8 @@ mod tests {
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            30
-        ); // dupe+omission swap would keep len==30
+            31
+        ); // dupe+omission swap would keep len==31
 
         let vocab = supported_exception_kinds();
 
@@ -3223,7 +3233,7 @@ mod tests {
     fn all_camel_error_variants_includes_with_cleanup() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            30,
+            31,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert!(
@@ -6403,6 +6413,64 @@ rest:
         assert!(
             matches!(err, CamelError::Config(ref s) if s.contains(needle)),
             "expected Config error containing '{needle}', got: {err:?}"
+        );
+    }
+
+    /// A `metric` step whose counter declares one literal label.
+    fn metric_step_with_counter(outcome: &str) -> DeclarativeStep {
+        DeclarativeStep::Metric(camel_api::user_metrics::MetricStepSpec {
+            inc: Some(camel_api::user_metrics::CounterSpec {
+                name: "orders_total".into(),
+                by: 1,
+                labels: std::collections::BTreeMap::from([(
+                    "outcome".to_string(),
+                    camel_api::user_metrics::LabelExpr::Literal(outcome.to_string()),
+                )]),
+            }),
+            record: None,
+        })
+    }
+
+    #[test]
+    fn metric_step_compiles_to_builder_step() {
+        let route = make_basic_route("direct:start", vec![metric_step_with_counter("success")]);
+        let compiled = compile_declarative_route(route).expect("metric step must compile");
+        match &compiled.steps()[0] {
+            BuilderStep::Metric { .. } => {}
+            other => panic!("expected BuilderStep::Metric, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn metric_step_without_instrument_fails_compile() {
+        let result = compile_declarative_step(DeclarativeStep::Metric(
+            camel_api::user_metrics::MetricStepSpec {
+                inc: None,
+                record: None,
+            },
+        ));
+        let err = result.expect_err("an empty metric step must not compile");
+        assert!(
+            matches!(
+                &err,
+                CamelError::UserMetric(camel_api::user_metrics::MetricStepError::InstrumentMissing)
+            ),
+            "expected CamelError::UserMetric(InstrumentMissing), got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("metric"),
+            "the load error must name the step, got: {err}"
+        );
+    }
+
+    #[test]
+    fn canonical_v2_rejects_metric_step() {
+        let route = make_basic_route("direct:start", vec![metric_step_with_counter("success")]);
+        let err = compile_declarative_route_to_canonical(route, false)
+            .expect_err("canonical v2 must reject the metric step");
+        assert!(
+            err.to_string().contains("metric"),
+            "the canonical rejection must name the step, got: {err}"
         );
     }
 

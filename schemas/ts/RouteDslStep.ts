@@ -20,6 +20,7 @@ import type { LoadBalanceStep } from "./LoadBalanceStep";
 import type { LogStep } from "./LogStep";
 import type { LoopStep } from "./LoopStep";
 import type { MarshalStep } from "./MarshalStep";
+import type { MetricStep } from "./MetricStep";
 import type { MulticastStep } from "./MulticastStep";
 import type { PollEnrichStep } from "./PollEnrichStep";
 import type { RecipientListStep } from "./RecipientListStep";
@@ -45,4 +46,4 @@ import type { UnmarshalStep } from "./UnmarshalStep";
 import type { ValidateStep } from "./ValidateStep";
 import type { WireTapStep } from "./WireTapStep";
 
-export type RouteDslStep = ToStep | SetHeaderStep | ThrowStep | RemoveHeaderStep | SetPropertyStep | SetBodyStep | BeanStep | ChoiceStep | DynamicRouterStep | FilterStep | FunctionStep | LoadBalanceStep | LogStep | SplitStep | AggregateStep | WireTapStep | MulticastStep | TransactedStep | RoutingSlipStep | RecipientListStep | ScatterGatherStep | StopStep | StreamCacheStep | ThrottleStep | TransformStep | ScriptStep | ConvertBodyToStep | MarshalStep | UnmarshalStep | DelayStep | DoTryStep | LoopStep | ValidateStep | EnrichStep | PollEnrichStep | IdempotentConsumerStep | CacheStep | CacheInvalidateStep | CachePeekStaleStep | CacheClearStep | CacheStatsStep | ClaimCheckStep | SamplingStep | SortStep | ResequenceStep;
+export type RouteDslStep = ToStep | SetHeaderStep | ThrowStep | RemoveHeaderStep | SetPropertyStep | SetBodyStep | BeanStep | ChoiceStep | DynamicRouterStep | FilterStep | FunctionStep | LoadBalanceStep | LogStep | SplitStep | AggregateStep | WireTapStep | MulticastStep | TransactedStep | RoutingSlipStep | RecipientListStep | ScatterGatherStep | StopStep | StreamCacheStep | ThrottleStep | TransformStep | ScriptStep | ConvertBodyToStep | MarshalStep | UnmarshalStep | DelayStep | DoTryStep | LoopStep | ValidateStep | EnrichStep | PollEnrichStep | IdempotentConsumerStep | CacheStep | CacheInvalidateStep | CachePeekStaleStep | CacheClearStep | CacheStatsStep | ClaimCheckStep | SamplingStep | SortStep | ResequenceStep | MetricStep;

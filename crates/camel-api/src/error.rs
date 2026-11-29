@@ -467,6 +467,13 @@ pub enum CamelError {
     #[error(transparent)]
     Transaction(#[from] crate::transaction::TransactionError),
 
+    /// Typed load-time failure from the `metric` step grammar
+    /// (user-telemetry-metrics capability). Carries the offending instrument
+    /// name and, where one exists, the label or value so operators can
+    /// discriminate programmatically.
+    #[error(transparent)]
+    UserMetric(#[from] crate::user_metrics::MetricStepError),
+
     /// Cleanup-context carry: a primary pipeline failure plus the typed
     /// finalization uncertainty observed after it.
     ///
@@ -585,6 +592,7 @@ impl Clone for CamelError {
                 data: data.clone(),
             },
             Self::Transaction(e) => Self::Transaction(e.clone()),
+            Self::UserMetric(e) => Self::UserMetric(e.clone()),
             Self::WithCleanup {
                 primary,
                 cleanup,
@@ -635,6 +643,7 @@ impl CamelError {
             Self::NotAcceptable { .. } => "not_acceptable",
             Self::Business { .. } => "business",
             Self::Transaction(_) => "transaction",
+            Self::UserMetric(_) => "config",
             Self::WithCleanup { .. } => self.primary().classify(),
             _ => "unknown",
         }
@@ -682,6 +691,7 @@ impl CamelError {
             Self::ExpressionFailed { .. } => "ExpressionFailed",
             Self::Business { .. } => "Business",
             Self::Transaction(_) => "Transaction",
+            Self::UserMetric(_) => "UserMetric",
             Self::WithCleanup { .. } => self.primary().variant_name(),
         }
     }
@@ -1559,11 +1569,15 @@ mod variant_name_tests {
                 ),
                 "Transaction",
             ),
+            (
+                CamelError::UserMetric(crate::user_metrics::MetricStepError::InstrumentMissing),
+                "UserMetric",
+            ),
         ];
 
         assert_eq!(
             cases.len(),
-            30,
+            31,
             "variant_name_covers_all_variants must cover every CamelError variant; \
              extend this table and the camel-dsl classification guard"
         );

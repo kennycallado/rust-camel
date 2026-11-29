@@ -454,6 +454,18 @@ pub enum BuilderStep {
         /// Block body, compiled as one transacted section.
         steps: Vec<BuilderStep>,
     },
+    /// A user-defined metric step: the validated instrument declarations
+    /// emitted per exchange through the route's late-bound
+    /// `MetricsCollector` (see `openspec/changes/dsl-metric-step`).
+    ///
+    /// The collector cannot be captured at DSL compile time (routes compile
+    /// before a context exists), so the variant carries only the validated
+    /// instrument; the compiler arm in `step_compilers/core.rs` builds the
+    /// `MetricProcessor` with `ctx.rt.metrics()`.
+    Metric {
+        /// The validated counter/histogram declarations.
+        instrument: camel_api::user_metrics::MetricInstrument,
+    },
 }
 
 impl BuilderStep {
@@ -540,6 +552,7 @@ impl BuilderStep {
             Self::Resequence { .. } => Some("resequence".into()),
             Self::Layered { .. } => Some("layered".into()),
             Self::Transacted { .. } => Some("transacted".into()),
+            Self::Metric { .. } => Some("metric".into()),
         }
     }
 
@@ -614,7 +627,8 @@ impl BuilderStep {
             | Self::DoTry { .. }
             | Self::Layered { .. }
             | Self::Resequence { .. }
-            | Self::Transacted { .. } => None,
+            | Self::Transacted { .. }
+            | Self::Metric { .. } => None,
         }
     }
 
@@ -695,7 +709,8 @@ impl BuilderStep {
             | Self::DoTry { .. }
             | Self::Layered { .. }
             | Self::Resequence { .. }
-            | Self::Transacted { .. } => SpanKindHint::Internal,
+            | Self::Transacted { .. }
+            | Self::Metric { .. } => SpanKindHint::Internal,
         }
     }
 }
@@ -2217,5 +2232,34 @@ mod tests {
         assert_eq!(step.span_label(), Some("layered".to_string()));
         assert_eq!(step.to_uri_metadata(), None);
         assert_eq!(step.span_kind_hint(), SpanKindHint::Internal);
+    }
+
+    /// Task 2.1 (dsl-metric-step): a `metric` step is a labelled, internal,
+    /// non-send step.
+    ///
+    /// The instrument is validated at load; the compiler arm injects the
+    /// collector, so the variant itself carries no URI. It labels `metric`
+    /// and stays `Internal` route processing.
+    #[test]
+    fn builder_step_metric_span_label() {
+        use std::collections::BTreeMap;
+
+        use camel_api::user_metrics::{CounterSpec, MetricInstrument, MetricStepSpec};
+
+        let instrument = MetricInstrument::from_spec(MetricStepSpec {
+            inc: Some(CounterSpec {
+                name: "orders_total".into(),
+                by: 1,
+                labels: BTreeMap::new(),
+            }),
+            record: None,
+        })
+        .expect("counter-only metric spec must validate");
+
+        let step = BuilderStep::Metric { instrument };
+
+        assert_eq!(step.span_label(), Some("metric".to_string()));
+        assert_eq!(step.span_kind_hint(), camel_api::SpanKindHint::Internal);
+        assert!(step.to_uri_metadata().is_none());
     }
 }

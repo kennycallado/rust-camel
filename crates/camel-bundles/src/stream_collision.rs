@@ -188,6 +188,7 @@ fn steps_contain_stream_out(steps: &[BuilderStep]) -> bool {
         | BuilderStep::CacheClear { .. }
         | BuilderStep::CacheStats { .. }
         | BuilderStep::CachePeekStale { .. }
+        | BuilderStep::Metric { .. }
         | BuilderStep::Resequence { .. } => false,
     })
 }

@@ -874,4 +874,38 @@ fn emit(m: &dyn MetricsCollector) {
             "well-formed forwarding literals must pass: {v:?}"
         );
     }
+
+    /// rc-hjw91: the real `MetricInstrument::emit` `record_counter` /
+    /// `record_histogram` calls pass because of the operator annotation.
+    /// Dropping every `allow-open-label` line from the same source is the
+    /// negative twin: the lint must then deny the exchange-resolved label
+    /// vectors, proving the annotation (not a lint exemption) carries them.
+    #[test]
+    fn lint_metric_labels_accepts_the_declared_names() {
+        let src = include_str!("../../../crates/camel-api/src/user_metrics.rs");
+        let file_path = "crates/camel-api/src/user_metrics.rs";
+
+        let violations = lint_metric_labels_src(src, file_path).expect("processor source parses");
+        assert!(
+            violations.is_empty(),
+            "annotated processor emission must pass: {violations:?}"
+        );
+
+        let twin = src
+            .lines()
+            .filter(|line| !line.contains(ALLOW_MARKER))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let twin_violations = lint_metric_labels_src(&twin, file_path).expect("twin source parses");
+        assert!(
+            !twin_violations.is_empty(),
+            "stripping the annotation must expose the open label sites"
+        );
+        assert!(
+            twin_violations
+                .iter()
+                .any(|v| v.snippet.contains("not provably closed")),
+            "a twin violation must say 'not provably closed': {twin_violations:?}"
+        );
+    }
 }

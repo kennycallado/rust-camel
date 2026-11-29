@@ -489,6 +489,34 @@
       ],
       "type": "object"
     },
+    "CounterSpec": {
+      "additionalProperties": false,
+      "description": "A counter instrument declaration.",
+      "properties": {
+        "by": {
+          "default": 1,
+          "description": "Literal increment applied on every exchange; defaults to one.\nExchange data never raises it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelExpr"
+          },
+          "description": "Labels declared for this counter, keyed by label name.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Metric name; must match `^[a-zA-Z_][a-zA-Z0-9_]*$`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "CredentialSourceDsl": {
       "description": "Extraction source for a route's credential, as declared in YAML.\n\nAccepted forms: `authorization_header` (bare string),\n`{ query_param: { param: token } }`, `{ cookie: { name: session } }`,\n`{ header: { name: X-API-Key } }`. The field values are the user-declared\nparameter/cookie/header names; they must be non-empty after trimming and,\nfor `header`, a valid RFC 9110 token (validated at load time in `yaml.rs`).",
       "oneOf": [
@@ -882,6 +910,52 @@
       ],
       "type": "object"
     },
+    "HistogramSpec": {
+      "additionalProperties": false,
+      "description": "A histogram instrument declaration.",
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelExpr"
+          },
+          "description": "Labels declared for this histogram, keyed by label name.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Metric name; must match `^[a-zA-Z_][a-zA-Z0-9_]*$`.",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/HistogramValueSpec",
+          "description": "Bounded observation source (header key plus a positive finite bound)."
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "HistogramValueSpec": {
+      "additionalProperties": false,
+      "description": "The bounded observation source of a histogram.",
+      "properties": {
+        "header": {
+          "description": "Header key holding the observation.",
+          "type": "string"
+        },
+        "max": {
+          "description": "Upper bound; must be finite and greater than zero.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "header",
+        "max"
+      ],
+      "type": "object"
+    },
     "HttpErrorMappingTable": {
       "additionalProperties": false,
       "description": "The DSL-side serde surface of a business error to HTTP status table\n(review m2): mirrors [`camel_api::HttpErrorMapping`]'s `{codes, kinds}`\nwith plain serde maps so the rest block stays schema/ts-derived. Both\ntables are exact, case-sensitive string keys to client/server statuses;\nload-time validation rejects blank keys and values outside `400..=599`.",
@@ -976,6 +1050,23 @@
         "idempotent_consumer"
       ],
       "type": "object"
+    },
+    "LabelExpr": {
+      "anyOf": [
+        {
+          "description": "A constant label value. Never interpreted as an expression.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ProjectedLabel",
+          "description": "A header/property value mapped through the declared value set."
+        },
+        {
+          "$ref": "#/$defs/OpenLabel",
+          "description": "A `simple` template, which can resolve to any string; rejected at load\nwith [`MetricStepError::LabelNotClosed`]."
+        }
+      ],
+      "description": "One declared label value: a literal, a closed projection, or an open\nexpression the grammar recognises so load can name the defect."
     },
     "LoadBalanceData": {
       "additionalProperties": false,
@@ -1267,6 +1358,49 @@
       ],
       "type": "object"
     },
+    "MetricStep": {
+      "additionalProperties": false,
+      "description": "`metric:` step — declares user telemetry instruments for the route.\n\nThe body is the validated-at-load grammar owned by\n[`camel_api::user_metrics`]: an optional counter (`inc`) and an optional\nhistogram (`record`), at least one of which must be present. The\n`at-least-one` rule is enforced at load, not by the derived schema.",
+      "properties": {
+        "metric": {
+          "$ref": "#/$defs/MetricStepSpec",
+          "description": "The declared instruments (`inc` and/or `record`)."
+        }
+      },
+      "required": [
+        "metric"
+      ],
+      "type": "object"
+    },
+    "MetricStepSpec": {
+      "additionalProperties": false,
+      "description": "The `metric` step body: an optional counter and an optional histogram.\n\nAt least one instrument must be present; the rule is enforced by\n[`MetricInstrument::from_spec`] because JSON Schema cannot express it.",
+      "properties": {
+        "inc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CounterSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Counter declaration (`metric: { inc: ... }`)."
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HistogramSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Histogram declaration (`metric: { record: ... }`)."
+        }
+      },
+      "type": "object"
+    },
     "MulticastData": {
       "additionalProperties": false,
       "properties": {
@@ -1318,6 +1452,20 @@
       },
       "required": [
         "multicast"
+      ],
+      "type": "object"
+    },
+    "OpenLabel": {
+      "additionalProperties": false,
+      "description": "An open `simple` label expression, rejected at load.",
+      "properties": {
+        "simple": {
+          "description": "The expression text, echoed by [`MetricStepError::LabelNotClosed`].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "simple"
       ],
       "type": "object"
     },
@@ -1398,6 +1546,37 @@
             "string",
             "null"
           ]
+        }
+      },
+      "type": "object"
+    },
+    "ProjectedLabel": {
+      "additionalProperties": false,
+      "description": "A projection reading exactly one source and mapping it into `values`.",
+      "properties": {
+        "header": {
+          "default": null,
+          "description": "Header key read with exact-key lookup.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "property": {
+          "default": null,
+          "description": "Exchange property key read with exact-key lookup.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "default": [],
+          "description": "Declared value set; must be non-empty, distinct, and must not contain\n`other` (the `other` value is implicit). Omitted means the named\n`EmptyValueSet` load error.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -2741,6 +2920,9 @@
         },
         {
           "$ref": "#/$defs/ResequenceStep"
+        },
+        {
+          "$ref": "#/$defs/MetricStep"
         }
       ]
     },

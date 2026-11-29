@@ -828,6 +828,8 @@ pub enum DeclarativeStep {
     Sampling(SamplingStepDef),
     Sort(SortStepDef),
     Resequence(ResequenceStepDef),
+    /// `metric:` step: user telemetry instruments declared for the route.
+    Metric(camel_api::user_metrics::MetricStepSpec),
     DoTry {
         steps: Vec<DeclarativeStep>,
         catch: Vec<DoTryCatchClauseDef>,
@@ -900,6 +902,7 @@ impl DeclarativeStep {
             DeclarativeStep::Sampling(_) => crate::contract::DeclarativeStepKind::Sampling,
             DeclarativeStep::Sort(_) => crate::contract::DeclarativeStepKind::Sort,
             DeclarativeStep::Resequence(_) => crate::contract::DeclarativeStepKind::Resequence,
+            DeclarativeStep::Metric(_) => crate::contract::DeclarativeStepKind::Metric,
             DeclarativeStep::DoTry { .. } => crate::contract::DeclarativeStepKind::DoTry,
         }
     }

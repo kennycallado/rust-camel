@@ -53,6 +53,22 @@ impl StepCompiler for CoreCompiler {
             // ── Stop ──
             BuilderStep::Stop => Ok(CompileOutcome::Matched(CompiledStep::Stop)),
 
+            // ── User-defined metric (late-bound collector) ──
+            // The instrument was validated at load; the collector is injected
+            // here because routes compile before a context exists.
+            BuilderStep::Metric { instrument } => {
+                Ok(CompileOutcome::Matched(CompiledStep::Process {
+                    processor: camel_api::BoxProcessor::new(
+                        camel_api::user_metrics::MetricProcessor::new(instrument, ctx.rt.metrics()),
+                    ),
+                    body_contract: None,
+                    lifecycle: None,
+                    label: None,
+                    to_uri: None,
+                    kind_hint: camel_api::SpanKindHint::Internal,
+                }))
+            }
+
             // ── Resequence (N4: must be top-level only) ──
             BuilderStep::Resequence { .. } => Err(CamelError::RouteError(
                 "resequence must be a top-level step".into(),

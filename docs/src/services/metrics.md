@@ -106,6 +106,70 @@ ASCII identities matching `[a-z0-9][a-z0-9_-]*`; an invalid key fails
 configuration load. Profiles and includes merge the table key by key, so
 a profile overrides only the components it names.
 
+## User-defined instruments
+
+A route author declares a counter with `inc` or a bounded histogram with
+`record` in a `metric` step. A step carries one instrument or both. Labels
+are literals or projections. A projection reads one exchange header or
+property and maps the value through a declared value set. A value outside
+that set becomes `other`. An unbounded expression such as
+`simple: "${header.channel}"` fails at load with
+`MetricStepError::LabelNotClosed`.
+
+```yaml
+steps:
+  - metric:
+      inc:
+        name: orders_total
+        labels:
+          outcome: success
+          channel:
+            header: order.channel
+            values: [web, mobile]
+      record:
+        name: order_value_usd
+        value:
+          header: order.value
+          max: 1000000
+        labels:
+          channel:
+            header: order.channel
+            values: [web, mobile]
+```
+
+`outcome` is a literal label. `channel` is a projection. The mapping is
+fixed at load:
+
+| Declaration | Exchange value | Emitted label |
+|---|---|---|
+| literal `success` | not read | `success` |
+| projection, `values: [web, mobile]` | `web` | `web` |
+| projection, `values: [web, mobile]` | `partner` | `other` |
+| projection, `values: [web, mobile]` | header is missing | `other` |
+| projection, `values: [web, mobile]` | header value is not a scalar | `other` |
+
+Label values are strings. Quote numeric values in `values` (for example
+`values: ["200"]`). A numeric header `200` matches the declared `"200"`.
+
+The closed set is a security boundary, not a style rule:
+
+> A label value derived from exchange data (header, body, property, correlation key) creates a new time series per distinct value in backends such as Prometheus and OTel; the series registry grows without eviction, so an adversary who controls exchanges can inflate cardinality toward OOM. The `MetricsCollector::record_counter` and `record_histogram` contract (`camel-api`) and its implementations MUST receive only closed-set or otherwise bounded label values; a raw exchange-derived value is never an admissible label.
+
+Source: [ADR-0032](../adr/0032-exchange-data-trust-boundary.md), amendment
+`FC-METRICS-CARDINALITY`.
+
+Prometheus exporter caveats:
+
+- The exporter prepends `camel_` unless the name already starts with it.
+  `orders_total` becomes `camel_orders_total`.
+- Histogram buckets are fixed at `0.001` to `10`. An observation above `10`
+  lands in the `+Inf` bucket. Configurable buckets are tracked in
+  `rc-rwhld`.
+- The first observation of a name freezes its label keys. A later
+  observation with different keys is dropped with a log.
+- One name cannot be a counter in one step and a histogram in another. The
+  registry rejects the second registration and tombstones the name.
+
 ## Custom metrics collector
 
 Implement `MetricsCollector` to receive route-level metrics. The

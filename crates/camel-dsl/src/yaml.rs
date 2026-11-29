@@ -2113,6 +2113,7 @@ pub(crate) fn route_step_to_declarative_step(
             };
             Ok(DeclarativeStep::Resequence(ResequenceStepDef { mode }))
         }
+        RouteDslStep::Metric(step) => Ok(DeclarativeStep::Metric(step.metric)),
         RouteDslStep::SetHeaderIfAbsent(SetHeaderStep { set_header }) => {
             if set_header.key.trim().is_empty() {
                 return Err(CamelError::RouteError(

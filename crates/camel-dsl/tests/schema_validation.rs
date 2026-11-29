@@ -403,6 +403,115 @@ fn dsl_schema_publishes_description_and_annotations() {
 }
 
 #[test]
+fn schema_publishes_the_metric_step() {
+    // The committed schema must publish the `metric` step and its whole
+    // grammar surface. schemars keys `$defs` by the bare Rust name, so the
+    // metric types appear unqualified.
+    let schema = load_json(&schema_path());
+    let defs = schema["$defs"]
+        .as_object()
+        .expect("schema must publish $defs");
+
+    let metric_step = defs.get("MetricStep").expect("$defs.MetricStep must exist");
+    assert!(
+        metric_step["properties"]
+            .as_object()
+            .is_some_and(|properties| properties.contains_key("metric")),
+        "$defs.MetricStep must declare a `metric` property, got: {metric_step}"
+    );
+
+    let spec = defs
+        .get("MetricStepSpec")
+        .expect("$defs.MetricStepSpec must exist");
+    let spec_properties = spec["properties"]
+        .as_object()
+        .expect("MetricStepSpec must publish a properties object");
+    for instrument in ["inc", "record"] {
+        assert!(
+            spec_properties.contains_key(instrument),
+            "MetricStepSpec.properties must define `{instrument}`, got keys: {:?}",
+            spec_properties.keys().collect::<Vec<_>>()
+        );
+    }
+    // At least one instrument is enforced at load, so neither is required.
+    let spec_required: Vec<&str> = spec["required"]
+        .as_array()
+        .map(|required| {
+            required
+                .iter()
+                .map(|v| v.as_str().expect("required entries are strings"))
+                .collect()
+        })
+        .unwrap_or_default();
+    for instrument in ["inc", "record"] {
+        assert!(
+            !spec_required.contains(&instrument),
+            "`{instrument}` must be optional, required: {spec_required:?}"
+        );
+    }
+
+    let label = defs.get("LabelExpr").expect("$defs.LabelExpr must exist");
+    let variants = label["anyOf"]
+        .as_array()
+        .expect("LabelExpr must be an anyOf union");
+    assert!(
+        variants
+            .iter()
+            .any(|variant| variant["type"] == serde_json::Value::String("string".into())),
+        "LabelExpr must admit the literal string branch, got: {variants:?}"
+    );
+    let branch_ref = |name: &str| {
+        variants
+            .iter()
+            .find(|variant| {
+                variant["$ref"]
+                    .as_str()
+                    .and_then(|ref_path| ref_path.strip_prefix("#/$defs/"))
+                    == Some(name)
+            })
+            .unwrap_or_else(|| panic!("LabelExpr must reference $defs/{name}, got: {variants:?}"))
+    };
+    for (name, fields) in [
+        (
+            "ProjectedLabel",
+            &["header", "property", "values"] as &[&str],
+        ),
+        ("OpenLabel", &["simple"]),
+    ] {
+        let target = branch_ref(name);
+        let target_name = target["$ref"]
+            .as_str()
+            .expect("branch is a $ref")
+            .strip_prefix("#/$defs/")
+            .expect("branch references $defs");
+        let properties = defs[target_name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("$defs.{target_name} must publish a properties object"));
+        for field in fields {
+            assert!(
+                properties.contains_key(*field),
+                "$defs.{target_name}.properties must define `{field}`, got keys: {:?}",
+                properties.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    let value = defs
+        .get("HistogramValueSpec")
+        .expect("$defs.HistogramValueSpec must exist");
+    let value_properties = value["properties"]
+        .as_object()
+        .expect("HistogramValueSpec must publish a properties object");
+    for field in ["header", "max"] {
+        assert!(
+            value_properties.contains_key(field),
+            "HistogramValueSpec.properties must define `{field}`, got keys: {:?}",
+            value_properties.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn cache_invalidate_both_key_and_key_prefix_rejected_at_compile() {
     let yaml = r#"
 routes:

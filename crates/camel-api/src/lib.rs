@@ -66,6 +66,7 @@ pub mod template;
 pub mod throttler;
 pub mod transaction;
 pub mod unit_of_work;
+pub mod user_metrics;
 pub mod value;
 pub mod xml_convert;
 
@@ -174,6 +175,10 @@ pub use transaction::{
     TransactionError, TransactionManager, TransactionOutcome, TransactionSession, TransactionState,
 };
 pub use unit_of_work::UnitOfWorkConfig;
+pub use user_metrics::{
+    CounterSpec, HistogramSpec, HistogramValueSpec, LabelExpr, MetricInstrument, MetricProcessor,
+    MetricStepError, MetricStepSpec, OpenLabel, ProjectedLabel,
+};
 pub use value::{Headers, Value, cmp_values, value_type_name};
 
 // Template types

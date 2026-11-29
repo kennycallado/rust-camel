@@ -1,0 +1,47 @@
+{
+  "verdict": "BLESSED",
+  "kind": "plan",
+  "change": "dsl-metric-step",
+  "expert": "@experts/e_opus",
+  "session": "ses_ddb5eab32ffet82XSpsmmTFNSO",
+  "date": "2026-11-29",
+  "hash": "sha256:d25e1960d0982c892c4bafed72156a302cad380d760f7c1d569f68adbdfba930",
+  "rounds": 2,
+  "history": [
+    {
+      "kind": "spec",
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:f2a1cc96e0ec31120e2ae725438ed9946fde6112cb3256aa501a983f67130445",
+      "session": "ses_ddb6af57affeSTwfR9Y0qLUpZD"
+    },
+    {
+      "kind": "spec",
+      "round": 1,
+      "verdict": "BLESSED",
+      "hash": "sha256:06cbd0c1fcd113fad71ab3ebcc5905ad0af69b1a982124f3311317f7a4b13e32",
+      "session": "ses_ddb6af57affeSTwfR9Y0qLUpZD"
+    },
+    {
+      "kind": "plan",
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:dcc38015aea55f8f94c0028c6fe73a074402b71bdb2a47f6f4b11bdc4d683aff",
+      "session": "ses_ddb5eab32ffet82XSpsmmTFNSO"
+    },
+    {
+      "kind": "plan",
+      "round": 1,
+      "verdict": "BLESSED",
+      "hash": "sha256:d25e1960d0982c892c4bafed72156a302cad380d760f7c1d569f68adbdfba930",
+      "session": "ses_ddb5eab32ffet82XSpsmmTFNSO"
+    }
+  ],
+  "review": {
+    "reviewer": "@experts/e_opus (plan review, session ses_ddb6466adffeMvgOwICMjKXugH)",
+    "verdict": "APPROVE",
+    "substitution": "GLM weekly quota exhausted until 2026-11-30T22:29Z; r_gpt usage-limited; e_opus reviewed only because no other family is reachable",
+    "findings": "15 applied"
+  },
+  "notes": "Spec dispatch: 1 session (2 rounds). Plan dispatch: 1 session (2 rounds). No self-bless. Follow-up bd rc-rwhld (configurable histogram buckets)."
+}

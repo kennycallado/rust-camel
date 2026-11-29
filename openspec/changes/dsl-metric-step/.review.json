@@ -1,0 +1,72 @@
+{
+  "kind": "holistic-review",
+  "change": "dsl-metric-step",
+  "verdict": "APPROVE",
+  "reviewer": "@experts/e_opus",
+  "session": "ses_ddb01fea1ffeLoO4ncLkHPW79W",
+  "substitution": "GLM weekly quota exhausted until 2026-11-30T22:29Z and r_gpt usage-limited; e_opus was the only reachable reviewer family. The mission order explicitly permits this review and requires the substitution to be recorded here. A different family should re-check before release if one becomes available.",
+  "impl_hash": "sha256:cff24b000cdbd98e0aec618a3cfcbb8823137d7ff21e9039d167a35f19cd033f",
+  "impl_hash_note": "sha256 over `git diff HEAD` plus every untracked file's path+content in the worktree, at review time (before .review.json existed).",
+  "head_at_review": "c8d5c112c (plan bless); implementation uncommitted at review",
+  "rounds": 2,
+  "first_pass": {
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "findings": [
+      {
+        "severity": "important",
+        "summary": "common YAML mistakes (projection without values, numeric values) failed as a generic untagged-enum parse error instead of a named MetricStepError"
+      },
+      {
+        "severity": "minor",
+        "summary": "literal empty label value accepted while empty projection value was rejected"
+      },
+      {
+        "severity": "minor",
+        "summary": "comments claimed declaration order; BTreeMap yields key order"
+      },
+      {
+        "severity": "minor",
+        "summary": "docs claimed camel_ prefix is always added; normalize_prom_name skips names already prefixed"
+      },
+      {
+        "severity": "minor",
+        "summary": "pub serde helper default_by leaked into the public API and schema description"
+      },
+      {
+        "severity": "minor",
+        "summary": "test gaps: literal never interpreted, lower clamp, missing-values named error, quoted numeric value matching a numeric header"
+      }
+    ]
+  },
+  "second_pass": {
+    "verdict": "APPROVE",
+    "notes": "All six findings fixed and re-checked in the same review session. One wording nit (validation order vs declaration order) applied by the conductor before commit.",
+    "independently_verified": [
+      "camel-api user_metrics tests 14 passed",
+      "camel-dsl metric_step_tests 3 passed",
+      "camel-dsl schema_validation 15 passed",
+      "cargo xtask schema --check exit 0",
+      "closed mapping: only declared values or other reach the collector",
+      "no public raw-label constructor; instrument fields private",
+      "late-bound collector via CompilationContext::rt.metrics()",
+      "scope matches the five design deviations; no new external dependency"
+    ]
+  },
+  "gates": {
+    "fmt_check": "PASS exit 0",
+    "build_workspace": "PASS exit 0",
+    "clippy_registry_4_legs": "PASS exit 0",
+    "test_camel_dsl": "PASS exit 0",
+    "test_camel_api": "PASS exit 0 (783 lib)",
+    "test_workspace_lib": "PASS exit 0",
+    "test_boundary": "PASS exit 0",
+    "schema_check": "PASS exit 0",
+    "lint_metric_labels": "PASS exit 0 (0 violations)",
+    "mdbook_build": "PASS exit 0",
+    "mdbook_test": "PASS exit 0",
+    "openspec_validate": "PASS exit 0",
+    "gates_local": "PASS exit 0 — 30 passed, 0 failed, 4 CI-owned skips; 11 lanes passed, 0 failed, 1 docker skip",
+    "deferred_to_ci": "lint-commits, lint-bridge-releases, doc-guide-test inside gates-local, cargo-audit, docker lanes, full integration suites"
+  },
+  "date": "2026-11-29"
+}
