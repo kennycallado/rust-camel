@@ -1,0 +1,23 @@
+{
+  "verdict": "BLESSED",
+  "kind": "plan",
+  "expert": "experts/e_opus",
+  "hash": "sha256:6007ee2a147ebbd9323acf06d65905bf8dff5386ac26c89a2a84aa67906ff976",
+  "artifacts": [
+    "proposal.md",
+    "design.md",
+    "tasks.md",
+    ".openspec.yaml"
+  ],
+  "verdict_detail": "Expert returned BLESS-WITH-FIXES with three task-level fixes; the fixes were applied verbatim (timing measurement adapted from /usr/bin/time, absent on this host, to shell date +%s) and no re-dispatch was made under the mission-order cap of 1 plan dispatch.",
+  "fixes_applied": [
+    "Task 1.1 step 0: pre-edit redis doc-build stop rule (park blocked: doc, change no product docs).",
+    "Task 1.3: comparable timing protocol - cold 8-crate before, warm 9-crate after, optional second-fresh-target cold after, target temperature stated for each.",
+    "Task 1.3 steps 7-8: file the --all-features follow-up (discovered-from:rc-nzjgn) and comment on rc-t1klk that the integration-surface premise is stale."
+  ],
+  "substitutions": [
+    "Blessing gate: experts/e_opus replaces experts/e_gpt per mission order 656 (GLM weekly exhausted until 2026-11-30T22:29Z; r_gpt usage-limited)."
+  ],
+  "no_self_bless": true,
+  "date": "2026-11-29"
+}

@@ -1,0 +1,22 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "experts/e_opus",
+  "impl_hash": "sha256:ed96bb1f9139e2390f7ba89ba8ce75f22aedb6fa78af73bdc8d9de241ac1bc59",
+  "reviewer_substitution": "Only reachable reviewer family: GLM weekly quota exhausted until 2026-11-30T22:29Z and r_gpt usage-limited (mission order 656). This review exists because no other family is reachable, not by preference.",
+  "findings": [
+    {
+      "id": 1,
+      "severity": "minor",
+      "text": "Deferred-to-CI items were only in evidence, not named in the artifacts.",
+      "resolution": "Named explicitly in the park's deferred_to_ci field: the four sweep-skipped gates (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit) plus rc-1tztp for the redis --all-features doc leg. Archive is not run in a mission session (mission order 656 forbids it), so the park is the durable record."
+    },
+    {
+      "id": 2,
+      "severity": "minor",
+      "text": "The seda local lane covers lib + doctests, slightly more than CI's nextest --lib.",
+      "resolution": "Recorded as a comment on bd rc-t1klk; not drift because lint-gate-parity tracks only the three mapped gates."
+    }
+  ],
+  "gate_summary": "fmt/build-workspace/clippy x4/lint-gate-parity/lint-gate-forwarding/gates-lanes-test/redis doc/seda test/openspec validate all exit 0; full registry sweep via systemd-run exit 0 (31 passed, 0 failed, 4 skipped by design).",
+  "date": "2026-11-29"
+}

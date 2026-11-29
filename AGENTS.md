@@ -114,7 +114,8 @@
 - name: doc-build
   run: RUSTDOCFLAGS="-D warnings" cargo doc -p camel-api -p camel-core
     -p camel-builder -p camel-dsl -p camel-endpoint
-    -p camel-component-api -p camel-component-validator -p camel-xslt --no-deps
+    -p camel-component-api -p camel-component-validator -p camel-xslt
+    -p camel-component-redis --no-deps
 - name: doc-guide-test   # mdbook test only; links are lint-doc-links; only when docs/** changed
   run: cd docs && mdbook test
 - name: cargo-audit
@@ -276,6 +277,9 @@ camel-test | docker | cargo test -p camel-test --features integration-tests --te
 # --- camel-error-cleanup-context: camel-component-rabbitmq tests/ starts real
 #     rabbitmq:3.13-alpine containers; GATES_LANES=all only, no CI job today
 camel-component-rabbitmq | docker | cargo test -p camel-component-rabbitmq
+# --- camel-component-seda: inline src/lib.rs #[cfg(test)] modules (no tests/
+#     dir, no features), so the lane runs the lib + doc tests when touched
+camel-component-seda | local | cargo test -p camel-component-seda
 ```
 
 ## NEW-CODE-ONLY STYLE NORMS (ADR-0091)
