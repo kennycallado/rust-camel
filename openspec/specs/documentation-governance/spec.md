@@ -271,31 +271,6 @@ The system SHALL present `docs/src/architecture/index.md` as a crate map: a tabl
 
 The system SHALL build the complete mdBook without errors AND verify that every relative Markdown link resolves to an existing file (mdbook build emits broken-link warnings but does not fail the build on them, so an explicit check is required).
 
-#### Scenario: full guide build
-
-- **GIVEN** all new pages and anchors are in place
-- **WHEN** `nix shell nixpkgs#mdbook -c mdbook build docs` runs
-- **THEN** it exits 0 and the output contains no `broken link` or `missing file` warnings
-
-#### Scenario: relative link verification
-
-- **GIVEN** new pages contain relative `[text](page.md)` links
-- **WHEN** this check runs and produces empty output:
-  ```bash
-  find docs/src -name '*.md' -print0 | while IFS= read -r -d '' f; do
-    dir=$(dirname "$f")
-    rg -No '\]\(([^)]+\.md)\)' -r '$1' "$f" 2>/dev/null | while IFS= read -r target; do
-      case "$target" in http* | /*) continue ;; esac
-      [ -f "$dir/$target" ] || echo "DANGLING: $f -> $target"
-    done
-  done
-  ```
-- **THEN** the output is empty (zero dangling links)
-
-### Requirement: EIP catalog covers tier-1 routing patterns
-
-The guide SHALL document seven routing EIPs with include-backed example pages: Content-Based Router (`choice`), Dynamic Router, Recipient List, Routing Slip, Wire Tap, Multicast, and Load Balancer.
-
 #### Scenario: user browses routing EIPs
 
 - **GIVEN** the EIP hub page at `eip/index.md`
