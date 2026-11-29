@@ -5,7 +5,6 @@ Governance of the mdBook guide. A user-visible contract change triggers a
 guide refresh; concept, recipe, and operations pages follow the two-source
 rule, ADR citations stay valid, the EIP catalog and index hubs stay complete,
 and the guide builds with no broken links.
-
 ## Requirements
 ### Requirement: User-visible-contract guide refresh trigger
 
@@ -269,7 +268,40 @@ The system SHALL present `docs/src/architecture/index.md` as a crate map: a tabl
 
 ### Requirement: Guide builds and links resolve
 
-The system SHALL build the complete mdBook without errors AND verify that every relative Markdown link resolves to an existing file (mdbook build emits broken-link warnings but does not fail the build on them, so an explicit check is required).
+The system SHALL build the complete mdBook without errors AND verify that every
+relative Markdown link authored under `docs/src/**` resolves to an existing
+file. mdBook 0.5.2 exits 0 and emits no broken-link warning for a missing
+relative target, so `mdbook build` and `mdbook test` alone cannot enforce this;
+`cargo xtask lint-doc-links` SHALL be the enforcement point, run from the
+`lint-doc-links` entry in `AGENTS.md ## QUALITY GATES` and from the `quality`
+job in `.github/workflows/ci.yml`.
+
+The checker SHALL:
+
+- resolve a target against the linking page's book path, treating `.` and `..`
+  as page-path segments (`./page.md` and `page.md` are equivalent);
+- accept a target that exists under `docs/src/`, the preprocessor-generated
+  `adr/index.md`, and an ADR target `adr/<file>` where `<file>` matches
+  `^\d{4}-.*\.md$` and exists under `docs/adr/` (other files in `docs/adr/`
+  are not published by the preprocessor and are a violation);
+- reject a target that normalizes above the book root;
+- reject a `#fragment` that does not match an mdBook heading id in the target
+  page, using mdBook's lowercase, punctuation-stripping, whitespace-to-hyphen
+  algorithm with `-N` suffixes for duplicate headings;
+- treat every `SUMMARY.md` entry as a link from the book root and reject an
+  entry whose page does not exist;
+- ignore external schemes (`https:`, `mailto:`, …), site-absolute paths
+  (`/…`), and links inside fenced or inline code.
+
+On a clean tree it SHALL exit 0. On any violation it SHALL exit 1 and print
+`<page>:<line>  <reason>: <target>` for each violation, so the finding is
+actionable without a second tool.
+
+#### Scenario: Full guide build
+
+- **GIVEN** all pages and anchors are in place
+- **WHEN** `mdbook build docs` runs
+- **THEN** it exits 0
 
 #### Scenario: user browses routing EIPs
 
@@ -283,6 +315,22 @@ The system SHALL build the complete mdBook without errors AND verify that every 
 - **GIVEN** the `examples/content-based-router/` directory
 - **WHEN** `cargo build -p content-based-router` runs
 - **THEN** the build succeeds with zero errors
+
+#
+
+#### Scenario: user reads Marshal and Unmarshal page
+
+- **GIVEN** the `eip/marshal-unmarshal.md` page
+- **WHEN** the user reads the include blocks
+- **THEN** the page shows marshal from `examples/marshal-csv/` AND unmarshal from `examples/marshal-unmarshal/`
+- **AND** the prose explains the serialization format parameter
+
+#### Scenario: user reads Poll Enrich page
+
+- **GIVEN** the `eip/poll-enrich.md` page
+- **WHEN** the user reads the include block
+- **THEN** the page shows poll enrichment from `examples/file-pollenrich/`
+- **AND** the prose explains how the consumer polls a resource and the default `UseEnrichedBody` strategy replaces the exchange body with the polled result
 
 ### Requirement: EIP catalog covers tier-1 transformation patterns
 

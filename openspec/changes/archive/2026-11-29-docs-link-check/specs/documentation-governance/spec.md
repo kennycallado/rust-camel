@@ -37,6 +37,40 @@ actionable without a second tool.
 - **WHEN** `mdbook build docs` runs
 - **THEN** it exits 0
 
+#### Scenario: user browses routing EIPs
+
+- **GIVEN** the EIP hub page at `eip/index.md`
+- **WHEN** the user reads the Routing family section
+- **THEN** all seven routing patterns appear as links to dedicated pages
+- **AND** each page includes at least one `{{#include}}` from a compiled example
+
+#### Scenario: Content-Based Router example compiles
+
+- **GIVEN** the `examples/content-based-router/` directory
+- **WHEN** `cargo build -p content-based-router` runs
+- **THEN** the build succeeds with zero errors
+
+#
+
+#### Scenario: user reads Marshal and Unmarshal page
+
+- **GIVEN** the `eip/marshal-unmarshal.md` page
+- **WHEN** the user reads the include blocks
+- **THEN** the page shows marshal from `examples/marshal-csv/` AND unmarshal from `examples/marshal-unmarshal/`
+- **AND** the prose explains the serialization format parameter
+
+#### Scenario: user reads Poll Enrich page
+
+- **GIVEN** the `eip/poll-enrich.md` page
+- **WHEN** the user reads the include block
+- **THEN** the page shows poll enrichment from `examples/file-pollenrich/`
+- **AND** the prose explains how the consumer polls a resource and the default `UseEnrichedBody` strategy replaces the exchange body with the polled result
+
+
+## Requirement: EIP catalog covers tier-1 transformation patterns
+
+The guide SHALL document three transformation EIP pages with include-backed example regions: Convert Body, Marshal/Unmarshal (consolidated), and Poll Enrich. The Marshal/Unmarshal page SHALL include from both `examples/marshal-csv/` and `examples/marshal-unmarshal/`. The Poll Enrich page SHALL include from `examples/file-pollenrich/`.
+
 #### Scenario: Missing target file fails the gate
 
 - **GIVEN** a page under `docs/src/` containing `[x](missing.md)` where
