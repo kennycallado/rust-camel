@@ -3085,6 +3085,7 @@ dependencies = [
  "camel-language-xpath",
  "camel-master",
  "camel-matchers",
+ "camel-otel",
  "camel-platform-kubernetes",
  "camel-processor",
  "camel-prometheus",

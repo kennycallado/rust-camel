@@ -1,0 +1,11 @@
+schema: expert-gated
+created: 2026-11-29
+# skip_specs: integration proof only (bd rc-942pe). This change adds one
+# executable test suite and widens two camel-otel helpers to `pub`; it changes
+# no requirement, scenario, capability, public behaviour, configuration key or
+# runtime output. The proved behaviour is already normative in
+# openspec/specs/user-telemetry-metrics/spec.md (closed label set + `other`
+# under "Label values resolve to a declared value or other"; bucket application
+# by both collectors under "Configured bucket boundaries are applied by both
+# collectors"). See proposal.md "What Changes" and design.md "Test mapping".
+skip_specs: true

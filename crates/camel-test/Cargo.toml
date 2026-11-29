@@ -84,6 +84,7 @@ camel-bean.workspace = true
 camel-function.workspace = true
 camel-component-ws.workspace = true
 camel-prometheus.workspace = true
+camel-otel.workspace = true
 camel-template.workspace = true
 camel-component-validator.workspace = true
 camel-component-cron.workspace = true

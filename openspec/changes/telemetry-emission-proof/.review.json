@@ -1,0 +1,63 @@
+{
+  "kind": "holistic-review",
+  "change": "telemetry-emission-proof",
+  "verdict": "APPROVE",
+  "reviewer": "@experts/e_opus",
+  "session": "ses_dd9593087ffeOjDkCtX8nNe65S",
+  "substitution": "GLM weekly quota exhausted until 2026-11-30T22:29Z and r_gpt usage-limited; e_opus was the only reachable reviewer family. The mission order (654) explicitly permits e_opus reviews for this reason. Per-task reviews and the holistic review were all e_opus; the plan blessing used the same family because no other was reachable.",
+  "impl_hash": "sha256:4a547234a99a824bf2238bd11487fe7536f7a644cbb2632d98245c59fd66bcd2",
+  "impl_hash_note": "sha256 over `git diff main...HEAD` at review time (HEAD 978e91186), before .review.json existed.",
+  "head_at_review": "978e911868c7eb339a7782cc07b27c8e1db84ff8",
+  "bless_hash": "sha256:1fdd1ac16b6db94b3381b618c4f88d0bce73d0d13e28598c14de978185f5c8da",
+  "rounds": 2,
+  "first_pass": {
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "findings": [
+      {
+        "severity": "minor",
+        "summary": "ProofHarness.otel existed only to be read through a dead-code workaround; OtelCollectorLifecycle already owns the Arc"
+      },
+      {
+        "severity": "minor",
+        "summary": "camel-otel CONTEXT.md did not document the public embedder provider sequence created by the two pub helpers"
+      },
+      {
+        "severity": "minor",
+        "summary": ".bless.json amendment reason claimed an exact Prometheus le set that the code does not assert"
+      },
+      {
+        "severity": "absurd-minor",
+        "summary": "optional: assert the full Prometheus le set equals the declared bounds (defence in depth; OTel exact bounds already prove it)"
+      }
+    ]
+  },
+  "second_pass": {
+    "verdict": "APPROVE",
+    "notes": "Findings 1-3 fixed in d1f08ae59 and 978e91186; finding 4 intentionally not applied because the OTel exact bounds, the non-default le=\"50\" line and the scoped le=\"0.001\" negative already prove the claim. Reviewer verified lint-context-citations OK (0 violations) and lint-doc-links OK (847 links / 154 pages)."
+  },
+  "review_objects": {
+    "diff": "git diff main...HEAD",
+    "plan": "openspec/changes/telemetry-emission-proof/{proposal,design,tasks}.md",
+    "spec_decision": "skip_specs: true (proved behaviour already normative in openspec/specs/user-telemetry-metrics)"
+  },
+  "verified_behaviour": [
+    "Prometheus gather() carries camel_orders_total{channel,outcome}, camel_order_value_usd buckets exactly the declared list +Inf, channel=other under camel_orders_total, route-labelled engine family",
+    "OTel in-memory export carries camel.orders.total, camel.order.value.usd with declared bounds, camel.exchanges.total with route.id, and no exchange-derived instrument names",
+    "route dimension: engine families carry route/route.id; a user instrument carries no automatic route label; a declared literal route label reaches both backends",
+    "no sleep, no #[ignore], no container, no live endpoint; 5 tests serialized by a tokio mutex around the process-global meter provider"
+  ],
+  "gates": {
+    "fmt_check": "PASS exit 0",
+    "build_workspace": "PASS exit 0 (cold 9m45s, sccache warm)",
+    "clippy_registry_4_legs": "PASS exit 0 (4/4)",
+    "new_suite": "PASS exit 0 — 5 passed (plain and --features integration-tests)",
+    "test_camel_prometheus": "PASS exit 0",
+    "test_camel_otel": "PASS exit 0",
+    "test_workspace_lib": "PASS exit 0 on rerun; first run hit a pre-existing camel-jms timing flake (rc-tlhv3, crate untouched, passes in isolation)",
+    "test_boundary": "PASS exit 0",
+    "gates_local": "PASS exit 0 — 31 passed, 0 failed, 4 CI-owned skips; lanes 5 passed, 0 failed, 2 docker skips (final-tree rerun required after the holistic fixes)",
+    "openspec_validate": "PASS exit 0"
+  },
+  "deferred_to_ci": "lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit; docker lanes; full integration suites",
+  "date": "2026-11-29"
+}

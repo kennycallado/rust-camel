@@ -1,0 +1,43 @@
+{
+  "verdict": "BLESSED",
+  "kind": "plan",
+  "change": "telemetry-emission-proof",
+  "expert": "@experts/e_opus",
+  "session": "ses_dd99f3364ffeTANrvR5dJa5K2H",
+  "date": "2026-11-29",
+  "hash": "sha256:1fdd1ac16b6db94b3381b618c4f88d0bce73d0d13e28598c14de978185f5c8da",
+  "rounds": 2,
+  "amendments": [
+    {
+      "date": "2026-11-29",
+      "hash_before": "sha256:6f383e6de8390e6d0b043c72f11497c6fe72598f7e19d223027e7ebf4e14588b",
+      "hash_after": "sha256:1fdd1ac16b6db94b3381b618c4f88d0bce73d0d13e28598c14de978185f5c8da",
+      "reason": "Task 1.3 was BLOCKED during implementation: the whole-capture negative assertion `no le=\"0.001\"` was unsatisfiable because the harness enables the production metrics pipeline, so the engine's own camel_exchange_duration_seconds family legitimately carries the default 0.001 boundary in the same registry. The plan was corrected to scope the negative assertion to `camel_order_value_usd_bucket` lines (tasks.md task 1.3 step 3, design.md test mapping item 2). No assertion was weakened: the declared family's exact `le=\"50\"`/`le=\"5\"` lines and scoped `le=\"0.001\"` absence, the OTel exact bounds and exact attribute maps remain.",
+      "adjudication": "e_opus review session ses_dd983029bffeElGCmUhIfZVkwL ruled the scope correction legitimate, not a weakening (review of tasks 1.3-1.4).",
+      "note": "Checkbox ticks do not move the hash (xtask hash-artifacts normalizes '- [x]' to '- [ ]')."
+    }
+  ],
+  "history": [
+    {
+      "kind": "plan",
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:c850e4bb543406ce28b9471cb4785e43b2c3bcc448d734db1acf8e9827a952f1",
+      "session": "ses_dd9a52eb2ffezKQoI1ov7NswA4"
+    },
+    {
+      "kind": "plan",
+      "round": 1,
+      "verdict": "BLESSED",
+      "hash": "sha256:6f383e6de8390e6d0b043c72f11497c6fe72598f7e19d223027e7ebf4e14588b",
+      "session": "ses_dd99f3364ffeTANrvR5dJa5K2H"
+    }
+  ],
+  "review": {
+    "reviewer": "@experts/e_opus (plan gate only)",
+    "verdict": "BLESSED",
+    "substitution": "GLM weekly quota exhausted until 2026-11-30T22:29Z; r_gpt usage-limited; no reviewer family reachable, so @experts/e_opus carried the plan gate and applied the openspec-task-authoring bar. The mission order allowed 1 plan dispatch; the BLESS-WITH-FIXES verdict required the confirming re-bless, so the gate used 2 of the 3 permitted rounds and 2 dispatches. Budget overrun recorded, no self-bless.",
+    "findings": "8 applied (F1-F8 from round 0), all verified in round 1"
+  },
+  "notes": "skip_specs: true (integration proof of already-normative behaviour). No spec blessing dispatch. Hash computed by scripts/bless-hash.sh after the fixes."
+}

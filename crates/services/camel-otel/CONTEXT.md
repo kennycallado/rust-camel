@@ -42,6 +42,16 @@ _Avoid_: tracing middleware, header copier
   the `OnceLock`s resolve from the real global provider and bind correctly. The
   service should still be started before metrics are expected to export, but a
   pre-start recording no longer causes silent permanent metric loss.
+- **Embedder provider sequence.** An embedder that installs its own provider
+  without `OtelService::start()` must follow this order: register the
+  `OtelMetrics` collector before adding routes; add the routes (their `metric`
+  steps declare histogram buckets); call
+  `OtelMetrics::seal_and_snapshot_declared_buckets`; build the provider with
+  `metrics::build_meter_provider` from that snapshot; call
+  `opentelemetry::global::set_meter_provider`; then call
+  `OtelMetrics::mark_started`. A provider built without the snapshot silently
+  falls back to the OTel default bucket bounds, and a declaration that arrives
+  after the seal is refused with one warning.
 - **Drop without stop is safe.** If an `OtelService` is dropped without
   `stop()`, its `Drop` impl best-effort flushes and shuts down the surviving
   providers and emits one `warn!`. Stopping explicitly is still preferred

@@ -227,13 +227,15 @@ impl OtelMetrics {
         }
     }
 
-    /// Seal the declared set and return a snapshot of it.
+    /// Seals the declared set and returns a snapshot of normalized instrument
+    /// names to boundaries.
     ///
     /// Sealing and cloning happen under one lock, so the snapshot is exactly
-    /// the set of declarations the provider will see. Consumed by
-    /// `OtelService::start()` to register the provider view before the meter
-    /// provider is built; anything declared afterwards is refused.
-    pub(crate) fn seal_and_snapshot_declared_buckets(&self) -> Vec<(String, Arc<[f64]>)> {
+    /// the set of declarations the provider will see. Declarations made after
+    /// the seal are refused. Consumed by `OtelService::start()` to register the
+    /// provider view before the meter provider is built, and available to
+    /// embedders that install their own provider before `mark_started()`.
+    pub fn seal_and_snapshot_declared_buckets(&self) -> Vec<(String, Arc<[f64]>)> {
         let mut state = self
             .declared_buckets
             .lock()
@@ -247,16 +249,18 @@ impl OtelMetrics {
     }
 }
 
-/// Builds the meter provider with the declared histogram boundaries applied.
+/// Builds the meter provider with the declared histogram boundaries applied as
+/// a view; an empty declaration list adds no view.
 ///
 /// The meter provider is immutable once built, so declarations must be turned
-/// into a view here; an empty declaration list adds no view.
+/// into a view here. Consumed by `OtelService::start()` and by embedders that
+/// install their own provider before `mark_started()`.
 ///
 /// Generic over the reader's exporter because `MetricReader` is not part of
 /// `opentelemetry_sdk`'s public API without the
 /// `experimental_metrics_custom_reader` feature; every production and test
 /// reader used here is a `PeriodicReader`.
-pub(crate) fn build_meter_provider<E: PushMetricExporter>(
+pub fn build_meter_provider<E: PushMetricExporter>(
     resource: Resource,
     reader: PeriodicReader<E>,
     declared: Vec<(String, Arc<[f64]>)>,
