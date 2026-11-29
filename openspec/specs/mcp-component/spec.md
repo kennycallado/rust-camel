@@ -945,7 +945,11 @@ route content, protocol metadata, or unrelated protocol errors. An exchange
 whose error was handled and cleared SHALL remain a successful result. The
 same projection SHALL apply to the tool path and the resource-read path. The
 envelope SHALL be produced by the shared `camel-api` projection helper — no
-component-local duplicate.
+component-local duplicate. Classification SHALL resolve a cleanup-context
+carry (`CamelError::WithCleanup`) through its `primary()` before selecting the
+projection: a carry whose primary is a business failure SHALL project to the
+business envelope, a carry whose primary is not SHALL project to the generic
+body, and the cleanup context SHALL NOT appear in the client-visible payload.
 
 #### Scenario: business failure projects to the envelope
 
@@ -991,6 +995,18 @@ component-local duplicate.
 - **THEN** the result is projected exactly like the corresponding failed
   exchange, while an exchange whose error was handled and cleared remains a
   successful result
+
+#### Scenario: cleanup-carry failure projects as its primary
+
+- **GIVEN** a tool or resource route whose transacted block fails with a
+  `CamelError::Business` wrapped in a cleanup-context carry
+  (`CamelError::WithCleanup`)
+- **WHEN** a host calls the tool or reads the resource
+- **THEN** the tool result has `isError: true` (a resource returns error
+  content) and its payload is exactly the business envelope for that
+  `code`/`kind` — the same payload as the bare business failure, with no
+  cleanup text, `message`, or `data` field; a carry whose primary is not a
+  business failure ships the generic body instead
 
 ### Requirement: Argument schema violation redaction
 
