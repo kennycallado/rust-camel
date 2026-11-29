@@ -1,0 +1,45 @@
+{
+  "kind": "plan",
+  "change": "telemetry-docs-guide",
+  "verdict": "BLESS-WITH-FIXES (fixes applied inline; no third dispatch)",
+  "expert": "experts/e_opus",
+  "session": "ses_dda7af722ffeEMRIJbBw9gcDj1",
+  "blessed_hash": "sha256:0549bfb99fec53e4890af2eb44b0cdc266c9d6c82c172fca58872be0515ee5de",
+  "final_hash": "sha256:461defced94febed63d8ac692e5313888be5da4c7f98cfe3859804405afc1a3b",
+  "date": "2026-11-29",
+  "hash_method": "scripts/bless-hash.sh (xtask hash-artifacts) over the change dir, recomputed before each plan dispatch. blessed_hash is the artifact set the expert reviewed. final_hash adds the two one-line wording fixes the expert directed (design.md verification-plan wording, tasks.md Task 1.2 proof-test wording); the expert stated these may go in during implementation without another dispatch. `.bless.json` is outside the hashed artifact set.",
+  "substitution": {
+    "ordered_gate_owner": "experts/e_opus (mission 652 order: 'Blessings: @experts/e_opus only (GLM weekly exhausted until 2026-11-30 22:29Z; r_gpt usage-limited)')",
+    "used": "experts/e_opus",
+    "separation_note": "Plan blessing and the later reviews are all by e_opus because no other expert/reviewer family is reachable. This is not claimed separation of duties; the mission order directs it and requires it to be recorded."
+  },
+  "history": {
+    "spec": [
+      "SKIPPED by mission order: skip_specs: true, docs-only change, '1 plan dispatch' (no spec gate). openspec validate: valid, INFO skip_specs accepted."
+    ],
+    "plan": [
+      "BLESS-WITH-FIXES (hash e6e5d817) - Important: route-label/name-forms block was wrong for metric step instruments and for bean instruments; Important: bean example missing #[handler]; Medium: missing opentelemetry 0.33 coupling; Minor: record value shape wording, claim 11 tracer evidence, proof-test coverage; nits: set-header label, per-signal timeout env. All applied.",
+      "BLESS-WITH-FIXES (hash 0549bfb9) - 7 of 8 findings fixed; residual finding 6 wording in design.md Verification plan and tasks.md Task 1.2. Both fixed inline per the expert's direction. No third dispatch."
+    ]
+  },
+  "budget_deviation": "Mission order says 1 plan dispatch; the gate used 2 dispatches (1 initial + 1 re-bless after BLESS-WITH-FIXES), still one blessing gate and within the conductor's 3-re-bless cap. No budget exhausted.",
+  "post_bless_corrections": [
+    {
+      "artifact": "tasks.md",
+      "finding": "Task 1.1 fence test `grep -nE '^```$'` also matches closing fences, so it can never pass. Implementer found it during Task 1.1.",
+      "correction": "Replaced with an awk opener check: every fence that opens a block must carry an info string. Task 1.1 review by e_opus judged the correction acceptable and stricter than the blessed test.",
+      "status": "accepted by reviewer; the Task 1.1 review verdict and this correction are recorded in the mission park and here; .review.json carries the holistic verdict"
+    },
+    {
+      "artifact": "design.md and tasks.md",
+      "finding": "Task 1.1 review Important finding: the histogram example used `order_value_usd` with `max: 1000000`, which the fixed 0.001..10 Prometheus buckets cannot resolve; the bucket statement implied a unit.",
+      "correction": "Example now uses `order_latency_seconds` with `max: 5`; bucket range stated as 0.001 to 10 with no unit. Example sentence ties the cap to the bucket range."
+    },
+    {
+      "artifact": "design.md",
+      "finding": "Task 1.1 review Minor findings: two-source-rule citations and the dual-backend fan-out statement.",
+      "correction": "Added claim rows 25 (MetricsCollector composition, ADR-0066 Decision 3) and 26 (trace-model spec); page cites both. Follow-up bd rc-uxrlb filed to add span naming to camel-core CONTEXT.md, which this mission cannot touch."
+    }
+  ],
+  "hash_reproduction_note": "The reviewing expert could not reproduce the xtask hash with ad-hoc methods and recorded the mismatch without treating it as blocking. The orchestrator recomputed with scripts/bless-hash.sh, the method named in the mission order."
+}

@@ -130,6 +130,7 @@
 - [Services & observability](services/index.md)
   - [Metrics](services/metrics.md)
   - [Tracing](services/tracing.md)
+  - [User telemetry guide](user-telemetry.md)
   - [Authentication and authorization](services/auth.md)
   - [Function runtime](services/function.md)
   - [Java bridge](services/bridge.md)

@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-11-29
+# skip_specs: documentation only (bd rc-0eev8). This change adds one user
+# guide page and its SUMMARY entry. It changes no requirement, scenario,
+# capability, public API, configuration key or runtime behaviour. Every
+# statement on the page describes the shipped code at commit 052e0b6f2.
+# The declarative surface it documents is already specified in
+# openspec/specs/user-telemetry-metrics/spec.md. See proposal.md "What Changes".
+skip_specs: true
