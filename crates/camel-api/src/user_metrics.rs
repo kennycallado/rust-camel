@@ -31,6 +31,15 @@ use crate::value::Value;
 /// The implicit label value for anything outside a label's declared set.
 const OTHER_LABEL: &str = "other";
 
+/// Upper bound on the explicit histogram bucket boundaries a `metric` step may
+/// declare.
+///
+/// Every series carries one sample per boundary plus the `_count` and `_sum`
+/// series, so the cap bounds both the per-series memory of a backend and the
+/// size of one scrape. The value matches the planned config instruments
+/// surface (`rc-mmyrc`).
+pub const MAX_HISTOGRAM_BUCKETS: usize = 20;
+
 /// Default counter increment: `by` omitted from the YAML means one.
 fn default_by() -> u64 {
     1
@@ -72,6 +81,11 @@ pub struct CounterSpec {
 pub struct HistogramSpec {
     /// Metric name; must match `^[a-zA-Z_][a-zA-Z0-9_]*$`.
     pub name: String,
+    /// Explicit upper boundaries for the histogram; absent means the backend
+    /// default. A declared list must be non-empty, strictly increasing, finite
+    /// and greater than zero, and at most [`MAX_HISTOGRAM_BUCKETS`] long.
+    #[serde(default)]
+    pub buckets: Option<Vec<f64>>,
     /// Bounded observation source (header key plus a positive finite bound).
     pub value: HistogramValueSpec,
     /// Labels declared for this histogram, keyed by label name.
@@ -223,6 +237,49 @@ pub enum MetricStepError {
         /// The instrument with the blank value header.
         instrument: String,
     },
+    /// A histogram declared an explicitly empty `buckets` list.
+    #[error(
+        "metric `{instrument}` declares an empty `buckets` list; omit the field to use the \
+         backend default"
+    )]
+    EmptyBucketList {
+        /// The instrument with the empty bucket list.
+        instrument: String,
+    },
+    /// A histogram bucket boundary is not finite and greater than zero.
+    #[error(
+        "metric `{instrument}` bucket {index} value `{value}` must be finite and greater than zero"
+    )]
+    InvalidBucket {
+        /// The instrument with the invalid boundary.
+        instrument: String,
+        /// Position of the boundary in the declared list.
+        index: usize,
+        /// The rejected boundary, rendered for diagnostics.
+        value: String,
+    },
+    /// A histogram bucket boundary does not exceed its predecessor, so the list
+    /// is not strictly increasing.
+    #[error(
+        "metric `{instrument}` buckets must be strictly increasing; bucket {index} is not \
+         greater than its predecessor"
+    )]
+    BucketsNotIncreasing {
+        /// The instrument with the non-increasing bucket list.
+        instrument: String,
+        /// Position of the boundary that fails the ordering rule.
+        index: usize,
+    },
+    /// A histogram declared more boundaries than [`MAX_HISTOGRAM_BUCKETS`].
+    #[error("metric `{instrument}` declares {count} buckets; the maximum is {max}")]
+    TooManyBuckets {
+        /// The instrument with the oversized bucket list.
+        instrument: String,
+        /// Number of declared boundaries.
+        count: usize,
+        /// The permitted maximum ([`MAX_HISTOGRAM_BUCKETS`]).
+        max: usize,
+    },
 }
 
 /// Where a projected label reads its value from; exactly one key, exact match.
@@ -309,6 +366,8 @@ struct HistogramInstrument {
     value_header: Arc<str>,
     /// Validated upper bound.
     max: f64,
+    /// Validated explicit bucket boundaries, or `None` for the backend default.
+    buckets: Option<Arc<[f64]>>,
     /// Resolved labels, sorted by label key.
     labels: Vec<(Arc<str>, LabelMap)>,
     /// True once a skipped observation has been warned about (one warn per
@@ -437,7 +496,16 @@ pub struct MetricProcessor {
 
 impl MetricProcessor {
     /// Build a processor that emits `instrument` through `collector`.
+    ///
+    /// A histogram instrument carrying an explicit bucket list declares it
+    /// through [`MetricsCollector::declare_histogram`] here, once, before any
+    /// observation; an absent list leaves aggregation to the backend default.
     pub fn new(instrument: MetricInstrument, collector: Arc<dyn MetricsCollector>) -> Self {
+        if let Some(histogram) = &instrument.histogram
+            && let Some(buckets) = histogram.buckets.as_deref()
+        {
+            collector.declare_histogram(&histogram.name, buckets);
+        }
         Self {
             instrument: Arc::new(instrument),
             collector,
@@ -503,13 +571,57 @@ fn build_histogram(spec: HistogramSpec) -> Result<HistogramInstrument, MetricSte
             instrument: spec.name,
         });
     }
+    let buckets = build_buckets(&spec.name, spec.buckets)?;
     Ok(HistogramInstrument {
         name: Arc::from(spec.name),
         value_header: Arc::from(spec.value.header),
         max: spec.value.max,
+        buckets,
         labels,
         warned: Arc::new(AtomicBool::new(false)),
     })
+}
+
+/// Validate the declared histogram bucket boundaries.
+///
+/// `None` means the backend default and builds nothing. A declared list must be
+/// non-empty, at most [`MAX_HISTOGRAM_BUCKETS`] long, finite, greater than
+/// zero, and strictly increasing, in that validation order.
+fn build_buckets(
+    instrument: &str,
+    buckets: Option<Vec<f64>>,
+) -> Result<Option<Arc<[f64]>>, MetricStepError> {
+    let Some(list) = buckets else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        return Err(MetricStepError::EmptyBucketList {
+            instrument: instrument.to_string(),
+        });
+    }
+    if list.len() > MAX_HISTOGRAM_BUCKETS {
+        return Err(MetricStepError::TooManyBuckets {
+            instrument: instrument.to_string(),
+            count: list.len(),
+            max: MAX_HISTOGRAM_BUCKETS,
+        });
+    }
+    for (index, value) in list.iter().copied().enumerate() {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(MetricStepError::InvalidBucket {
+                instrument: instrument.to_string(),
+                index,
+                value: value.to_string(),
+            });
+        }
+        if index > 0 && value <= list[index - 1] {
+            return Err(MetricStepError::BucketsNotIncreasing {
+                instrument: instrument.to_string(),
+                index,
+            });
+        }
+    }
+    Ok(Some(Arc::from(list)))
 }
 
 fn build_labels(

@@ -62,6 +62,16 @@ pub trait MetricsCollector: Send + Sync {
     /// Default: no-op (backward-compatible).
     fn record_histogram(&self, _name: &str, _value: f64, _labels: &[(&str, &str)]) {}
 
+    /// Declare the aggregation boundaries of a histogram instrument.
+    ///
+    /// Called once when a route instrument is built, before any observation.
+    /// Default: no-op (backward-compatible). A collector that creates
+    /// families or aggregation views lazily applies the list at creation; a
+    /// collector that cannot change aggregation after construction refuses
+    /// it. Declarations are not replayed to collectors registered after the
+    /// route was added.
+    fn declare_histogram(&self, _name: &str, _buckets: &[f64]) {}
+
     /// Record a monotonically-increasing counter (e.g. `foo_total`).
     /// Default: no-op (backward-compatible).
     fn record_counter(&self, _name: &str, _value: f64, _labels: &[(&str, &str)]) {}
@@ -256,6 +266,10 @@ impl MetricsCollector for MetricsHandle {
         self.inner.load().0.record_histogram(name, value, labels)
     }
 
+    fn declare_histogram(&self, name: &str, buckets: &[f64]) {
+        self.inner.load().0.declare_histogram(name, buckets)
+    }
+
     fn record_counter(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
         self.inner.load().0.record_counter(name, value, labels)
     }
@@ -391,6 +405,12 @@ impl MetricsCollector for CompositeMetricsCollector {
     fn record_histogram(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
         for collector in &self.collectors {
             collector.record_histogram(name, value, labels);
+        }
+    }
+
+    fn declare_histogram(&self, name: &str, buckets: &[f64]) {
+        for collector in &self.collectors {
+            collector.declare_histogram(name, buckets);
         }
     }
 

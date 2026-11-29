@@ -217,3 +217,61 @@ routes:
         "error must name the label: {message}"
     );
 }
+
+#[test]
+fn yaml_route_with_buckets_loads() {
+    let yaml = r#"
+routes:
+  - id: bucket-ok
+    from: direct:start
+    steps:
+      - metric:
+          record:
+            name: order_value_usd
+            buckets: [0.5, 5, 50, 500, 5000]
+            value:
+              header: order.value
+              max: 1000
+"#;
+
+    let definitions = camel_dsl::parse_yaml(yaml).expect("declared buckets must load");
+    assert_eq!(
+        definitions.len(),
+        1,
+        "the bucket route compiles to exactly one definition"
+    );
+}
+
+#[test]
+fn yaml_route_with_unsorted_buckets_fails_load() {
+    let yaml = r#"
+routes:
+  - id: bucket-unsorted
+    from: direct:start
+    steps:
+      - metric:
+          record:
+            name: order_value_usd
+            buckets: [5, 1]
+            value:
+              header: order.value
+              max: 1000
+"#;
+
+    let err = match camel_dsl::parse_yaml(yaml) {
+        Ok(_) => panic!("an unsorted bucket list must fail load"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    match err {
+        CamelError::UserMetric(MetricStepError::BucketsNotIncreasing { instrument, index }) => {
+            assert_eq!(instrument, "order_value_usd");
+            assert_eq!(index, 1, "the second declared boundary breaks the order");
+        }
+        other => panic!("expected BucketsNotIncreasing, got {other:?}"),
+    }
+    assert!(
+        message.contains("order_value_usd"),
+        "error must name the instrument: {message}"
+    );
+}

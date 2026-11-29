@@ -53,11 +53,28 @@ fn step_with_histogram(histogram: HistogramSpec) -> MetricStepSpec {
 fn histogram_with(header: &str, max: f64) -> HistogramSpec {
     HistogramSpec {
         name: "order_value_usd".to_string(),
+        buckets: None,
         value: HistogramValueSpec {
             header: header.to_string(),
             max,
         },
         labels: BTreeMap::new(),
+    }
+}
+
+/// A metric step carrying only a histogram with the given `buckets`.
+fn histogram_step(buckets: Option<Vec<f64>>) -> MetricStepSpec {
+    MetricStepSpec {
+        inc: None,
+        record: Some(HistogramSpec {
+            name: "order_value_usd".to_string(),
+            buckets,
+            value: HistogramValueSpec {
+                header: "value".to_string(),
+                max: 1000.0,
+            },
+            labels: BTreeMap::new(),
+        }),
     }
 }
 
@@ -241,6 +258,95 @@ fn histogram_bound_is_validated() {
 }
 
 #[test]
+fn bucket_list_must_be_strictly_increasing() {
+    for (buckets, expected_index) in [(vec![1.0, 5.0, 5.0], 2), (vec![5.0, 1.0], 1)] {
+        match MetricInstrument::from_spec(histogram_step(Some(buckets))) {
+            Err(MetricStepError::BucketsNotIncreasing { instrument, index }) => {
+                assert_eq!(instrument, "order_value_usd");
+                assert_eq!(index, expected_index);
+            }
+            other => panic!("expected BucketsNotIncreasing, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn bucket_list_rejects_non_positive_and_non_finite() {
+    for (buckets, expected_value) in [
+        (vec![0.0, 1.0], "0"),
+        (vec![-1.0, 1.0], "-1"),
+        (vec![f64::NAN], "NaN"),
+        (vec![f64::INFINITY], "inf"),
+    ] {
+        match MetricInstrument::from_spec(histogram_step(Some(buckets))) {
+            Err(MetricStepError::InvalidBucket {
+                instrument,
+                index,
+                value,
+            }) => {
+                assert_eq!(instrument, "order_value_usd");
+                assert_eq!(index, 0);
+                assert_eq!(value, expected_value);
+            }
+            other => panic!("expected InvalidBucket for {expected_value}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn bucket_count_is_capped() {
+    let twenty_one: Vec<f64> = (1..=21).map(f64::from).collect();
+    match MetricInstrument::from_spec(histogram_step(Some(twenty_one))) {
+        Err(MetricStepError::TooManyBuckets {
+            instrument,
+            count,
+            max,
+        }) => {
+            assert_eq!(instrument, "order_value_usd");
+            assert_eq!(count, 21);
+            assert_eq!(max, 20);
+        }
+        other => panic!("expected TooManyBuckets, got {other:?}"),
+    }
+
+    let twenty: Vec<f64> = (1..=20).map(f64::from).collect();
+    assert!(
+        MetricInstrument::from_spec(histogram_step(Some(twenty))).is_ok(),
+        "a bucket list at the cap is valid"
+    );
+}
+
+#[test]
+fn explicit_empty_bucket_list_is_rejected() {
+    match MetricInstrument::from_spec(histogram_step(Some(Vec::new()))) {
+        Err(MetricStepError::EmptyBucketList { instrument }) => {
+            assert_eq!(instrument, "order_value_usd");
+        }
+        other => panic!("expected EmptyBucketList, got {other:?}"),
+    }
+
+    assert!(
+        MetricInstrument::from_spec(histogram_step(None)).is_ok(),
+        "an omitted `buckets` field uses the backend default"
+    );
+}
+
+#[test]
+fn configured_buckets_are_kept_on_the_histogram_instrument() {
+    let instrument = MetricInstrument::from_spec(histogram_step(Some(vec![0.5, 5.0, 50.0])))
+        .expect("strictly increasing positive buckets must validate");
+    let histogram = instrument
+        .histogram
+        .as_ref()
+        .expect("histogram instrument present");
+    assert_eq!(
+        histogram.buckets.as_deref(),
+        Some(&[0.5, 5.0, 50.0][..]),
+        "the declared boundaries are stored on the instrument"
+    );
+}
+
+#[test]
 fn camel_error_variant_name_and_clone() {
     let err = CamelError::UserMetric(MetricStepError::InstrumentMissing);
 
@@ -268,6 +374,7 @@ struct Recorded {
 struct RecordingMetrics {
     counters: Mutex<Vec<Recorded>>,
     histograms: Mutex<Vec<Recorded>>,
+    declared: Mutex<Vec<(String, Vec<f64>)>>,
 }
 
 impl RecordingMetrics {
@@ -282,6 +389,13 @@ impl RecordingMetrics {
         self.histograms
             .lock()
             .expect("histogram recording mutex poisoned")
+            .clone()
+    }
+
+    fn declarations(&self) -> Vec<(String, Vec<f64>)> {
+        self.declared
+            .lock()
+            .expect("declaration recording mutex poisoned")
             .clone()
     }
 }
@@ -325,6 +439,13 @@ impl MetricsCollector for RecordingMetrics {
                 value,
                 labels: label_pairs(labels),
             });
+    }
+
+    fn declare_histogram(&self, name: &str, buckets: &[f64]) {
+        self.declared
+            .lock()
+            .expect("declaration recording mutex poisoned")
+            .push((name.to_string(), buckets.to_vec()));
     }
 }
 
@@ -613,4 +734,39 @@ fn empty_literal_label_is_rejected() {
         MetricInstrument::from_spec(spec),
         Err(MetricStepError::EmptyValue { .. })
     ));
+}
+
+#[test]
+fn configured_buckets_are_declared_when_the_processor_is_built() {
+    let collector = Arc::new(RecordingMetrics::default());
+    let instrument = MetricInstrument::from_spec(histogram_step(Some(vec![0.5, 5.0, 50.0])))
+        .expect("a configured histogram validates");
+
+    let _processor = MetricProcessor::new(
+        instrument,
+        Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+    );
+
+    assert_eq!(
+        collector.declarations(),
+        vec![("order_value_usd".to_string(), vec![0.5, 5.0, 50.0])],
+        "the configured bucket list is declared exactly once at build time"
+    );
+}
+
+#[test]
+fn unconfigured_histogram_declares_nothing() {
+    let collector = Arc::new(RecordingMetrics::default());
+    let instrument =
+        MetricInstrument::from_spec(histogram_step(None)).expect("a default histogram validates");
+
+    let _processor = MetricProcessor::new(
+        instrument,
+        Arc::clone(&collector) as Arc<dyn MetricsCollector>,
+    );
+
+    assert!(
+        collector.declarations().is_empty(),
+        "an absent bucket list leaves aggregation to the backend"
+    );
 }

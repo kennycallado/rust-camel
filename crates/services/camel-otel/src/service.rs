@@ -550,10 +550,13 @@ impl Lifecycle for OtelService {
                 .with_interval(Duration::from_millis(self.config.metrics_interval_ms))
                 .build();
 
-            let meter_provider = SdkMeterProvider::builder()
-                .with_resource(resource)
-                .with_reader(periodic_reader)
-                .build();
+            let declared = self
+                .metrics
+                .as_ref()
+                .map(|m| m.seal_and_snapshot_declared_buckets())
+                .unwrap_or_default();
+            let meter_provider =
+                crate::metrics::build_meter_provider(resource, periodic_reader, declared);
 
             global::set_meter_provider(meter_provider.clone());
             if let Some(m) = &self.metrics {

@@ -914,6 +914,18 @@
       "additionalProperties": false,
       "description": "A histogram instrument declaration.",
       "properties": {
+        "buckets": {
+          "default": null,
+          "description": "Explicit upper boundaries for the histogram; absent means the backend\ndefault. A declared list must be non-empty, strictly increasing, finite\nand greater than zero, and at most [`MAX_HISTOGRAM_BUCKETS`] long.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "labels": {
           "additionalProperties": {
             "$ref": "#/$defs/LabelExpr"

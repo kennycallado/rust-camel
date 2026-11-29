@@ -192,6 +192,7 @@ camel-component-api | local | cargo test -p camel-component-api
 # --- camel-integration-test: tier.rs BuilderStep walk touched (sqltrans-portmodel);
 #     own tests/ suite, local (no infra needed for the unit surface)
 camel-integration-test | local | cargo test -p camel-integration-test
+camel-otel | local | cargo test -p camel-otel
 # --- xtask: own tests/ (triggered by trustpub-registrations.toml edits)
 xtask | local | cargo test -p xtask
 camel-language-rhai | local | cargo test -p camel-language-rhai
@@ -199,6 +200,7 @@ camel-auth | local | cargo test -p camel-auth
 camel-bundles | local | cargo test -p camel-bundles
 # --- camel-config: own tests/ + integration surface (mission 603)
 camel-config | local | cargo test -p camel-config
+camel-prometheus | local | cargo test -p camel-prometheus
 # own tests/ (#[ignore] targets excluded by default)
 camel-component-wasm | local | cargo test -p camel-component-wasm
 # --- sqltrans-portmodel: crates with integration surfaces touched by the change

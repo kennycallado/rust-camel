@@ -14,6 +14,14 @@ use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
+use opentelemetry_sdk::metrics::Aggregation;
+use opentelemetry_sdk::metrics::Instrument;
+use opentelemetry_sdk::metrics::InstrumentKind;
+use opentelemetry_sdk::metrics::PeriodicReader;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::metrics::Stream;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::resource::Resource;
 
 /// Normalize a dynamic metric name for OTel: prepend `camel.` if missing,
 /// convert `_` to `.` to match the dotted convention (`camel.exchanges.total`).
@@ -85,8 +93,24 @@ pub struct OtelMetrics {
     dyn_counters: dashmap::DashMap<String, Option<Counter<u64>>>,
     /// Lazy cache for dynamic histograms keyed by normalized name.
     dyn_histograms: dashmap::DashMap<String, Option<Histogram<f64>>>,
+    /// Configured boundaries keyed by normalized name, shared with the single
+    /// provider-build seal. Recorded before the meter provider is built and
+    /// registered as a provider view; storage is deliberately NOT start-gated
+    /// so pre-start declarations are collected.
+    declared_buckets: std::sync::Mutex<DeclaredBuckets>,
     /// Names that have already emitted a `warn!` — dedup per D7.
     warned: dashmap::DashSet<String>,
+}
+
+/// Declared histogram boundaries plus the seal that closes the set.
+///
+/// Sealing and snapshotting happen under the same lock, so a declaration can
+/// never land between the provider's snapshot and the `started` flag: it either
+/// makes the snapshot or it is refused with a warning.
+#[derive(Default)]
+struct DeclaredBuckets {
+    sealed: bool,
+    by_name: HashMap<String, Arc<[f64]>>,
 }
 
 impl OtelMetrics {
@@ -100,6 +124,7 @@ impl OtelMetrics {
             cb_states: std::sync::Mutex::new(HashMap::new()),
             dyn_counters: dashmap::DashMap::new(),
             dyn_histograms: dashmap::DashMap::new(),
+            declared_buckets: std::sync::Mutex::new(DeclaredBuckets::default()),
             warned: dashmap::DashSet::new(),
         }
     }
@@ -108,8 +133,16 @@ impl OtelMetrics {
     /// immediately after the global `MeterProvider` is installed. Recording
     /// before this is a silent no-op (audit-fix-otel-lifecycle, task 1.1).
     /// Exposed `pub` so integration tests that install their own provider can
-    /// signal readiness without going through `OtelService::start()`.
+    /// signal readiness without going through `OtelService::start()`; sealing
+    /// here means such a caller has settled the configuration.
     pub fn mark_started(&self) {
+        {
+            let mut state = self
+                .declared_buckets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.sealed = true;
+        }
         self.started.store(true, Ordering::Release);
     }
 
@@ -168,6 +201,95 @@ impl OtelMetrics {
                 InstrumentationScope::builder(self.service_name.to_string()).build(),
             )
         })
+    }
+
+    /// Warn once (per normalized name) that a bucket declaration could not be
+    /// applied to the already-built meter provider.
+    fn warn_buckets_not_applied(&self, name: &str, normalized: &str) {
+        if self.warned.insert(format!("buckets:{normalized}")) {
+            tracing::warn!(
+                name,
+                "configured histogram buckets were not applied: the meter provider is already \
+                 built; observations use the provider aggregation"
+            );
+        }
+    }
+
+    /// Warn once (per normalized name) that a declaration conflicts with
+    /// boundaries already settled before the provider build.
+    fn warn_bucket_conflict(&self, name: &str, normalized: &str) {
+        if self.warned.insert(format!("buckets:{normalized}")) {
+            tracing::warn!(
+                name,
+                "histogram bucket declaration ignored: boundaries for this name were already \
+                 settled; restart to change buckets"
+            );
+        }
+    }
+
+    /// Seal the declared set and return a snapshot of it.
+    ///
+    /// Sealing and cloning happen under one lock, so the snapshot is exactly
+    /// the set of declarations the provider will see. Consumed by
+    /// `OtelService::start()` to register the provider view before the meter
+    /// provider is built; anything declared afterwards is refused.
+    pub(crate) fn seal_and_snapshot_declared_buckets(&self) -> Vec<(String, Arc<[f64]>)> {
+        let mut state = self
+            .declared_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.sealed = true;
+        state
+            .by_name
+            .iter()
+            .map(|(name, buckets)| (name.clone(), Arc::clone(buckets)))
+            .collect()
+    }
+}
+
+/// Builds the meter provider with the declared histogram boundaries applied.
+///
+/// The meter provider is immutable once built, so declarations must be turned
+/// into a view here; an empty declaration list adds no view.
+///
+/// Generic over the reader's exporter because `MetricReader` is not part of
+/// `opentelemetry_sdk`'s public API without the
+/// `experimental_metrics_custom_reader` feature; every production and test
+/// reader used here is a `PeriodicReader`.
+pub(crate) fn build_meter_provider<E: PushMetricExporter>(
+    resource: Resource,
+    reader: PeriodicReader<E>,
+    declared: Vec<(String, Arc<[f64]>)>,
+) -> SdkMeterProvider {
+    let mut builder = SdkMeterProvider::builder()
+        .with_resource(resource)
+        .with_reader(reader);
+    if !declared.is_empty() {
+        builder = builder.with_view(histogram_view(declared));
+    }
+    builder.build()
+}
+
+/// Builds the SDK view that applies declared boundaries to dynamic histograms.
+///
+/// The meter provider is immutable once built, so the view must be registered
+/// at construction time from the pre-start declarations.
+pub(crate) fn histogram_view(
+    declared: Vec<(String, Arc<[f64]>)>,
+) -> impl Fn(&Instrument) -> Option<Stream> + Send + Sync + 'static {
+    let declared: HashMap<String, Arc<[f64]>> = declared.into_iter().collect();
+    move |instrument: &Instrument| {
+        if instrument.kind() != InstrumentKind::Histogram {
+            return None;
+        }
+        let bounds = declared.get(instrument.name())?;
+        Stream::builder()
+            .with_aggregation(Aggregation::ExplicitBucketHistogram {
+                boundaries: bounds.to_vec(),
+                record_min_max: true,
+            })
+            .build()
+            .ok()
     }
 }
 
@@ -289,6 +411,44 @@ impl MetricsCollector for OtelMetrics {
                 v.insert(Some(counter));
             }
         }
+    }
+
+    /// Records configured boundaries for a dynamic histogram. A declaration
+    /// that races the provider build loses: the seal happens before the
+    /// snapshot.
+    fn declare_histogram(&self, name: &str, buckets: &[f64]) {
+        let normalized = normalize_otel_name(name);
+
+        // One lock covers the seal, the read and the insert, so the set the
+        // provider snapshots is exactly the set of declarations it sees.
+        let mut state = self
+            .declared_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if state.sealed {
+            // The provider is built (or its configuration is settled): only
+            // the declarations already in the snapshot were applied.
+            let identical = state
+                .by_name
+                .get(&normalized)
+                .is_some_and(|existing| existing.as_ref() == buckets);
+            if !identical {
+                self.warn_buckets_not_applied(name, &normalized);
+            }
+            return;
+        }
+
+        let stored = state.by_name.get(&normalized).map(Arc::clone);
+        if let Some(existing) = stored {
+            // First declaration wins; an identical re-declaration stays silent.
+            if existing.as_ref() != buckets {
+                self.warn_bucket_conflict(name, &normalized);
+            }
+            return;
+        }
+
+        state.by_name.insert(normalized, Arc::from(buckets));
     }
 
     fn record_histogram(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
@@ -652,6 +812,10 @@ mod tests {
         assert!(metrics.meter().is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "metrics_buckets_tests.rs"]
+mod buckets_tests;
 
 #[cfg(test)]
 mod helper_tests {

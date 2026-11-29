@@ -509,6 +509,25 @@ fn schema_publishes_the_metric_step() {
             value_properties.keys().collect::<Vec<_>>()
         );
     }
+
+    let histogram = defs
+        .get("HistogramSpec")
+        .expect("$defs.HistogramSpec must exist");
+    let histogram_properties = histogram["properties"]
+        .as_object()
+        .expect("HistogramSpec must publish a properties object");
+    let buckets = histogram_properties.get("buckets").unwrap_or_else(|| {
+        panic!(
+            "HistogramSpec.properties must define `buckets`, got keys: {:?}",
+            histogram_properties.keys().collect::<Vec<_>>()
+        )
+    });
+    assert!(
+        buckets["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "array")),
+        "buckets must be published as an array, got: {buckets}"
+    );
 }
 
 #[test]

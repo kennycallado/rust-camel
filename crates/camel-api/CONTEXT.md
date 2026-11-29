@@ -232,7 +232,9 @@ _Avoid_: URL sanitizer, endpoint redaction (that is `to_redacted_string`)
 **MetricsCollector**:
 The metrics emission contract (`metrics.rs`): five exchange-lifecycle methods
 (duration, errors, exchanges, queue depth, circuit-breaker transitions), two
-defaulted label-passing methods (histogram, counter), and seven defaulted
+defaulted label-passing methods (histogram, counter), a defaulted
+histogram-bucket declaration (`declare_histogram`, applied by backends at
+family/provider construction), and seven defaulted
 observability-semantics methods — retry attempts, breaker rejections, route
 state (set/clear), build info, uptime, component operations — all defaulting
 to no-op so out-of-tree implementations keep compiling. Implementations

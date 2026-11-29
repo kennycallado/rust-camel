@@ -11,6 +11,12 @@ export type HistogramSpec = {
  */
 name: string, 
 /**
+ * Explicit upper boundaries for the histogram; absent means the backend
+ * default. A declared list must be non-empty, strictly increasing, finite
+ * and greater than zero, and at most [`MAX_HISTOGRAM_BUCKETS`] long.
+ */
+buckets: Array<number> | null, 
+/**
  * Bounded observation source (header key plus a positive finite bound).
  */
 value: HistogramValueSpec, 

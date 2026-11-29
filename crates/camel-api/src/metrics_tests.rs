@@ -17,6 +17,7 @@ struct RecordingMetrics {
     pinned: Mutex<Vec<(&'static str, String, u64)>>,
     allocator: Mutex<Vec<(AllocatorStat, u64)>>,
     leadership: Mutex<Vec<(String, bool)>>,
+    declared: Mutex<Vec<(String, Vec<f64>)>>,
 }
 
 impl RecordingMetrics {
@@ -30,6 +31,7 @@ impl RecordingMetrics {
             pinned: Mutex::new(Vec::new()),
             allocator: Mutex::new(Vec::new()),
             leadership: Mutex::new(Vec::new()),
+            declared: Mutex::new(Vec::new()),
         }
     }
 }
@@ -110,6 +112,13 @@ impl MetricsCollector for RecordingMetrics {
             .lock()
             .expect("leadership lock")
             .push((lock.to_string(), leader));
+    }
+
+    fn declare_histogram(&self, name: &str, buckets: &[f64]) {
+        self.declared
+            .lock()
+            .expect("declared lock")
+            .push((name.to_string(), buckets.to_vec()));
     }
 }
 
@@ -567,4 +576,24 @@ fn handle_and_composite_forward_set_master_leadership() {
             .is_empty(),
         "unwired-handle emissions are dropped, not replayed"
     );
+}
+
+#[test]
+fn metrics_handle_forwards_histogram_declarations() {
+    let a = Arc::new(RecordingMetrics::new());
+    let b = Arc::new(RecordingMetrics::new());
+    let handle = MetricsHandle::new();
+    handle.register(a.clone());
+    handle.register(b.clone());
+
+    handle.declare_histogram("order_value_usd", &[1.0, 10.0]);
+
+    for member in [&a, &b] {
+        let declared = member.declared.lock().expect("declared lock").clone();
+        assert_eq!(
+            declared,
+            vec![("order_value_usd".to_string(), vec![1.0, 10.0])],
+            "every registered collector must see exactly one declaration"
+        );
+    }
 }

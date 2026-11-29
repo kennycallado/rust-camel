@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use camel_api::metrics::{AllocatorStat, MetricsCollector};
@@ -6,6 +7,12 @@ use prometheus::{CounterVec, HistogramVec, Opts, Registry};
 mod families;
 
 use families::StaticFamilies;
+
+/// The pre-change hardcoded histogram boundaries, kept as the fallback for
+/// histograms that never declared their own buckets.
+const DEFAULT_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
 
 /// Normalize a dynamic metric name for Prometheus: prepend `camel_` if missing,
 /// replace invalid chars with `_`, prefix `_` if it starts with a digit.
@@ -80,6 +87,9 @@ pub struct PrometheusMetrics {
     /// Lazy cache for dynamic histograms keyed by normalized name.
     /// `None` = tombstone (registration failed; skip silently on subsequent calls).
     dyn_histograms: dashmap::DashMap<String, Option<DynHistogram>>,
+    /// Boundaries declared before the histogram family is created, keyed by
+    /// normalized name.
+    declared_buckets: dashmap::DashMap<String, Arc<[f64]>>,
     /// Names that have already emitted a `warn!` — dedup so a bad metric
     /// logs once, not per-call (log-flood prevention).
     warned: dashmap::DashSet<String>,
@@ -107,6 +117,7 @@ impl PrometheusMetrics {
             families,
             dyn_counters: dashmap::DashMap::new(),
             dyn_histograms: dashmap::DashMap::new(),
+            declared_buckets: dashmap::DashMap::new(),
             warned: dashmap::DashSet::new(),
             max_dynamic_collectors: 1024,
         }
@@ -129,6 +140,18 @@ impl PrometheusMetrics {
     /// Returns a reference to the underlying Prometheus registry
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// Warn once per normalized name that a bucket declaration was refused
+    /// because the name's boundaries were already settled.
+    fn warn_bucket_conflict(&self, name: &str, normalized: &str) {
+        if self.warned.insert(format!("buckets:{normalized}")) {
+            tracing::warn!(
+                name,
+                "histogram bucket declaration ignored: boundaries for this name \
+                 were already settled; restart to change buckets"
+            );
+        }
     }
 
     /// Gathers all metrics and returns them in Prometheus text format
@@ -366,6 +389,59 @@ impl MetricsCollector for PrometheusMetrics {
         }
     }
 
+    fn declare_histogram(&self, name: &str, buckets: &[f64]) {
+        let normalized = normalize_prom_name(name);
+
+        // Read the stored list first, dropping the guard before touching the
+        // histogram map: no guard from one map may be held while reading the
+        // other. An identical re-declaration (e.g. a reload after
+        // observations) must stay silent.
+        let stored = self
+            .declared_buckets
+            .get(&normalized)
+            .map(|b| Arc::clone(b.value()));
+
+        if let Some(existing) = stored {
+            if existing.as_ref() != buckets {
+                self.warn_bucket_conflict(name, &normalized);
+            }
+            return;
+        }
+
+        // No declaration recorded: the family may already exist with the
+        // default boundaries (or be a tombstone) — either way the boundaries
+        // are settled.
+        if self.dyn_histograms.contains_key(&normalized) {
+            self.warn_bucket_conflict(name, &normalized);
+            return;
+        }
+
+        // Single atomic mutation point: the entry decides whether a
+        // concurrent declaration settled this name first.
+        use dashmap::mapref::entry::Entry;
+        let inserted = match self.declared_buckets.entry(normalized.clone()) {
+            Entry::Occupied(o) => {
+                if o.get().as_ref() != buckets {
+                    self.warn_bucket_conflict(name, &normalized);
+                }
+                false
+            }
+            Entry::Vacant(v) => {
+                v.insert(Arc::from(buckets));
+                true
+            }
+        };
+
+        // Close the race against `record_histogram`: the family may have been
+        // created (with the default boundaries) between the `contains_key`
+        // check above and this insert. Drop the declaration so the settled
+        // family is not misrepresented, and warn.
+        if inserted && self.dyn_histograms.contains_key(&normalized) {
+            self.declared_buckets.remove(&normalized);
+            self.warn_bucket_conflict(name, &normalized);
+        }
+    }
+
     fn record_histogram(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
         // Histograms only reject NaN (fractional values are legitimate).
         if value.is_nan() {
@@ -404,6 +480,12 @@ impl MetricsCollector for PrometheusMetrics {
         }
 
         use dashmap::mapref::entry::Entry;
+        // The declared-boundary lookup lives in the `Vacant` arm only: an
+        // existing family is already settled, so the `Occupied` path must not
+        // read `declared_buckets` or clone an `Arc`. Holding the
+        // `dyn_histograms` entry guard while reading `declared_buckets` is
+        // safe — `declare_histogram` never holds a declared guard while
+        // reading `dyn_histograms`.
         match self.dyn_histograms.entry(normalized.clone()) {
             Entry::Occupied(o) => match o.get() {
                 Some(dh) => {
@@ -419,14 +501,17 @@ impl MetricsCollector for PrometheusMetrics {
                 None => { /* tombstone — skip silently */ }
             },
             Entry::Vacant(v) => {
+                let buckets: Vec<f64> = self
+                    .declared_buckets
+                    .get(&normalized)
+                    .map(|b| b.value().as_ref().to_vec())
+                    .unwrap_or_else(|| DEFAULT_BUCKETS.to_vec());
                 let keys: Vec<String> = sorted.iter().map(|(k, _)| (*k).to_string()).collect();
                 let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
                 let hv = match HistogramVec::new(
                     prometheus::HistogramOpts {
                         common_opts: Opts::new(&normalized, "Dynamic histogram"),
-                        buckets: vec![
-                            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-                        ],
+                        buckets,
                     },
                     &key_refs,
                 ) {

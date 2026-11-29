@@ -1,0 +1,45 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "@experts/e_opus",
+  "session": "ses_dda33a55cffeHOXGx2sEr0FbJL",
+  "date": "2026-11-29",
+  "scope": "holistic-whole-change",
+  "impl_commits": [
+    "353be4885",
+    "4ca59ba40",
+    "dabe5ff7c",
+    "5c1ceff6c",
+    "05090c503",
+    "46c74a50c"
+  ],
+  "bless_hash": "sha256:4ee410fe95b37c467be1a27eb0e1c61a062fe377b22176e1553918a9a52b3ddb",
+  "substitution": "Only e_opus was reachable: GLM weekly quota exhausted until 2026-11-30T22:29Z and r_gpt usage-limited (mission 651 order). e_opus performed the holistic review; per-task reviews were e_opus as well, except Tasks 1.1+1.2 (combined) and 4.1/5.1/6.1 (combined).",
+  "findings": [
+    {
+      "severity": "important",
+      "summary": "OTel service wiring had no test: the provider-view block could be deleted with every test still green",
+      "resolution": "Extracted build_meter_provider into camel-otel/src/metrics.rs, called from service.rs; new test otel_service_provider_builder_applies_declared_buckets asserts the exported bounds and was proven red by removing the with_view line (SDK default bounds observed), then restored green. No new feature or dependency: sdk 0.33.1 exposes PushMetricExporter but not MetricReader, so the helper takes E: PushMetricExporter with PeriodicReader<E>, satisfied by both the OTLP and in-memory exporters."
+    },
+    {
+      "severity": "minor",
+      "summary": "Pre-start bucket conflict used the 'meter provider is already built' warning text",
+      "resolution": "Split warn_bucket_conflict ('boundaries ... already settled') from warn_buckets_not_applied (post-build); both dedup on buckets:<name>."
+    },
+    {
+      "severity": "minor",
+      "summary": "Prometheus read declared_buckets and cloned an Arc on every observation",
+      "resolution": "Lookup moved into the Entry::Vacant arm; the Occupied arm no longer touches declared_buckets."
+    },
+    {
+      "severity": "minor",
+      "summary": "Prometheus declare_histogram could store a declaration that a racing first observation renders inert, with no warning",
+      "resolution": "After the insert, re-check dyn_histograms; if a family won the race, remove the declaration and warn once. Residual narrow race now errs safe (declaration removed + warning) and was accepted by the reviewer."
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/camel-api/CONTEXT.md MetricsCollector entry did not name declare_histogram",
+      "resolution": "Entry updated with the defaulted histogram-bucket declaration and its backend-construction semantics."
+    }
+  ],
+  "notes": "Gate table on the final tree (46c74a50c): fmt 0; cargo build --workspace 0; clippy four legs 0; cargo test -p camel-api 0; cargo test -p camel-dsl 0; cargo test --workspace --lib 0; cargo xtask schema --check 0; cargo xtask lint-metric-labels 0; bash scripts/gates-local.sh 0 (component lanes 5/5, doc-build PASS); mdbook build 0; mdbook test 0; openspec validate --type change 0. Full sweep ran twice (before and after the holistic fix round); cold sweep ~38 min, warm re-run ~10 min, target 23G. Docs/examples: only docs/src/services/metrics.md changed; examples/ needs nothing because declare_histogram is defaulted; CONTEXT-MAP.md and GLOSSARY.md need nothing."
+}

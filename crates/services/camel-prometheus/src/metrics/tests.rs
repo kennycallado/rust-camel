@@ -724,3 +724,133 @@ mod helper_tests {
         assert!(!counter_value_ok(1.5));
     }
 }
+
+/// Task 2.1: declared boundaries replace the fallback list when the dynamic
+/// histogram family is created.
+#[test]
+fn configured_buckets_replace_the_default() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_histogram(
+        "order_value_usd",
+        &[0.5, 5.0, 50.0, 500.0, 5000.0, 50000.0, 500000.0, 1000000.0],
+    );
+    metrics.record_histogram("order_value_usd", 7.0, &[]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("camel_order_value_usd_bucket{le=\"50\"} 1"),
+        "le=50 must count the observation: {body}"
+    );
+    assert!(
+        body.contains("camel_order_value_usd_bucket{le=\"5\"} 0"),
+        "le=5 must stay empty: {body}"
+    );
+    assert!(
+        !body.contains("le=\"0.001\""),
+        "default bucket 0.001 must not be present: {body}"
+    );
+    assert!(
+        !body.contains("le=\"0.025\""),
+        "default bucket 0.025 must not be present: {body}"
+    );
+}
+
+/// Task 2.1: no declaration keeps the historical default boundaries.
+#[test]
+fn default_buckets_unchanged_when_unconfigured() {
+    let metrics = PrometheusMetrics::new();
+    metrics.record_histogram("legacy_value", 7.0, &[]);
+    let body = metrics.gather();
+    for le in [
+        "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+    ] {
+        assert!(
+            body.contains(&format!("le=\"{le}\"")),
+            "default bucket le={le} missing: {body}"
+        );
+    }
+    assert!(
+        body.contains("le=\"10\"} 1"),
+        "observation must land in le=10: {body}"
+    );
+    assert!(
+        !body.contains("le=\"0.0005\""),
+        "unknown bucket 0.0005 must not be present: {body}"
+    );
+}
+
+/// Task 2.1: a value above the old 10.0 ceiling is resolvable with declared
+/// boundaries instead of collapsing into +Inf.
+#[test]
+fn observation_above_the_old_ceiling_is_resolvable() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_histogram("order_value_usd", &[1000.0, 100000.0, 1000000.0]);
+    metrics.record_histogram("order_value_usd", 250000.0, &[]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("le=\"100000\"} 0"),
+        "250000 must not fall under le=100000: {body}"
+    );
+    assert!(
+        body.contains("le=\"1000000\"} 1"),
+        "250000 must fall under le=1000000: {body}"
+    );
+    assert!(
+        body.contains("le=\"+Inf\"} 1"),
+        "+Inf must count the observation: {body}"
+    );
+}
+
+/// Task 2.1: the first declaration wins; a conflicting one is refused with
+/// one warning.
+#[tracing_test::traced_test]
+#[test]
+fn first_bucket_declaration_wins_on_conflict() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_histogram("order_value_usd", &[1.0, 10.0]);
+    metrics.declare_histogram("order_value_usd", &[100.0, 1000.0]);
+    metrics.record_histogram("order_value_usd", 50.0, &[]);
+    let body = metrics.gather();
+    assert!(
+        body.contains("le=\"10\""),
+        "first declaration must be kept: {body}"
+    );
+    assert!(
+        !body.contains("le=\"100\""),
+        "conflicting declaration must be ignored: {body}"
+    );
+    assert!(logs_contain("bucket declaration ignored"));
+}
+
+/// Task 2.1: redeclaring identical boundaries is a silent no-op.
+#[tracing_test::traced_test]
+#[test]
+fn identical_bucket_redeclaration_is_silent() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_histogram("order_value_usd", &[1.0, 10.0]);
+    metrics.declare_histogram("order_value_usd", &[1.0, 10.0]);
+    metrics.record_histogram("order_value_usd", 5.0, &[]);
+    let body = metrics.gather();
+    assert!(!logs_contain("bucket declaration ignored"));
+    assert!(
+        body.contains("le=\"10\"} 1"),
+        "observation must land in le=10: {body}"
+    );
+}
+
+/// Task 2.1 regression: a reload re-declaring the same boundaries after the
+/// family already exists must stay silent — the stored list is compared
+/// before the "family already registered" check.
+#[tracing_test::traced_test]
+#[test]
+fn identical_bucket_redeclaration_after_observation_is_silent() {
+    let metrics = PrometheusMetrics::new();
+    metrics.declare_histogram("order_value_usd", &[1.0, 10.0]);
+    metrics.record_histogram("order_value_usd", 5.0, &[]);
+    metrics.declare_histogram("order_value_usd", &[1.0, 10.0]);
+    let body = metrics.gather();
+    assert!(!logs_contain("bucket declaration ignored"));
+    assert!(
+        body.contains("le=\"10\"} 1"),
+        "observation must land in le=10: {body}"
+    );
+}

@@ -176,8 +176,8 @@ pub use transaction::{
 };
 pub use unit_of_work::UnitOfWorkConfig;
 pub use user_metrics::{
-    CounterSpec, HistogramSpec, HistogramValueSpec, LabelExpr, MetricInstrument, MetricProcessor,
-    MetricStepError, MetricStepSpec, OpenLabel, ProjectedLabel,
+    CounterSpec, HistogramSpec, HistogramValueSpec, LabelExpr, MAX_HISTOGRAM_BUCKETS,
+    MetricInstrument, MetricProcessor, MetricStepError, MetricStepSpec, OpenLabel, ProjectedLabel,
 };
 pub use value::{Headers, Value, cmp_values, value_type_name};
 

@@ -128,6 +128,7 @@ steps:
             values: [web, mobile]
       record:
         name: order_value_usd
+        buckets: [0.5, 5, 50, 500, 5000, 50000, 500000, 1000000]
         value:
           header: order.value
           max: 1000000
@@ -162,13 +163,45 @@ Prometheus exporter caveats:
 
 - The exporter prepends `camel_` unless the name already starts with it.
   `orders_total` becomes `camel_orders_total`.
-- Histogram buckets are fixed at `0.001` to `10`. An observation above `10`
-  lands in the `+Inf` bucket. Configurable buckets are tracked in
-  `rc-rwhld`.
 - The first observation of a name freezes its label keys. A later
   observation with different keys is dropped with a log.
 - One name cannot be a counter in one step and a histogram in another. The
   registry rejects the second registration and tombstones the name.
+
+### Histogram buckets
+
+The Prometheus default boundaries are `0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10`.
+With the Prometheus default, an observation above `10` lands only in `+Inf`.
+Such a histogram cannot answer a size or latency question about a value above
+`10`: every larger observation shares one count. The OpenTelemetry collector
+keeps its provider's default aggregation unless the route declares buckets
+before the context starts.
+
+The example above sets `record.buckets`. The declared list replaces the
+default list for that histogram.
+
+The list must obey these rules. An invalid list fails load with a named
+`MetricStepError`:
+
+- The list holds at most 20 boundaries. A longer list fails with
+  `MetricStepError::TooManyBuckets`.
+- Every boundary is finite and greater than zero. A bad value fails with
+  `MetricStepError::InvalidBucket`.
+- Boundaries are strictly increasing. A repeated or descending value fails
+  with `MetricStepError::BucketsNotIncreasing`.
+- The list is not empty. An explicit empty list fails with
+  `MetricStepError::EmptyBucketList`.
+
+Backend timing differs:
+
+- Prometheus creates the family at the first observation, with the declared
+  list.
+- OpenTelemetry applies a list that is declared before the context starts,
+  through a provider view. A list declared after the provider is built logs
+  one warning, and observations keep the provider aggregation.
+
+Register the collector before you add the route. A declaration is not
+replayed to a collector that is registered later.
 
 ## Custom metrics collector
 
