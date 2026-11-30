@@ -53,7 +53,7 @@ or convenience code outside contract publication.
 
 ## Interface evolution
 
-The package is versioned at `camel:plugin@1.0.0` per ADR-0053. One SemVer
+The package is versioned at `camel:plugin@1.1.0` per ADR-0053. One SemVer
 covers all interfaces and worlds and is independent from the Rust crate
 version. Package identity, compatibility classification, and host support are
 the contract evolution mechanism.

@@ -280,6 +280,10 @@ impl crate::source_bindings::camel::plugin::source_host::Host for SourceHostStat
         // immediately so tight guest loops can poll cancellation cheaply.
         self.cancel_token.is_cancelled()
     }
+
+    fn domain_error(&mut self, code: String, kind: String, message: String) -> SourceWasmError {
+        SourceWasmError::ProcessorError(crate::error::encode_domain_error(&code, &kind, &message))
+    }
 }
 
 /// Async host imports. The guest's `run` (async) awaits these; each receives

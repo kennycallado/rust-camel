@@ -61,6 +61,17 @@ impl crate::bindings::camel::plugin::host::HostWithStore<WasmHostState>
     ) -> Result<Option<String>, crate::bindings::camel::plugin::types::WasmError> {
         WasmHostState::host_load_impl(store.get(), key)
     }
+
+    fn domain_error(
+        _store: Access<'_, WasmHostState, wasmtime::component::HasSelf<WasmHostState>>,
+        code: String,
+        kind: String,
+        message: String,
+    ) -> crate::bindings::camel::plugin::types::WasmError {
+        crate::bindings::camel::plugin::types::WasmError::ProcessorError(
+            crate::error::encode_domain_error(&code, &kind, &message),
+        )
+    }
 }
 
 pub fn add_to_linker(linker: &mut Linker<WasmHostState>) -> Result<(), wasmtime::Error> {
@@ -293,6 +304,17 @@ macro_rules! impl_host_for_binding {
                 key: String,
             ) -> Result<Option<String>, crate::$bindings_mod::camel::plugin::types::WasmError> {
                 WasmHostState::host_load_impl(store.get(), key).map_err(map_plugin_wasm_error_to)
+            }
+
+            fn domain_error(
+                _store: Access<'_, WasmHostState, wasmtime::component::HasSelf<WasmHostState>>,
+                code: String,
+                kind: String,
+                message: String,
+            ) -> crate::$bindings_mod::camel::plugin::types::WasmError {
+                crate::$bindings_mod::camel::plugin::types::WasmError::ProcessorError(
+                    crate::error::encode_domain_error(&code, &kind, &message),
+                )
             }
         }
     };

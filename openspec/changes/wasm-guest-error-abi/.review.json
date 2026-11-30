@@ -1,0 +1,40 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "experts/e_opus",
+  "impl_head": "2c657435d5fb506bce06adbcf8ac8a39d4c0b620",
+  "artifact_hash": "sha256:c616dba211d949e1a05a0f5e98f8e878c64a66f641edd880e0f650b7769d4495",
+  "substitution": "No other reviewer family was reachable: GLM weekly quota exhausted until 2026-11-30T22:29Z, r_gpt usage-limited. The holistic review was performed by @experts/e_opus per the mission order.",
+  "findings": [
+    {
+      "id": 1,
+      "severity": "minor",
+      "text": "design.md said non-domain cases keep the 'exact historical' rendering; the detail text now renders the variant payload instead of the generated WIT Display",
+      "status": "resolved: design.md wording synced to 'historical GuestPanic class and context prefix'"
+    },
+    {
+      "id": 2,
+      "severity": "minor",
+      "text": "WasmError is a public non-#[non_exhaustive] enum; adding Domain is semver-breaking for external exhaustive matches",
+      "status": "follow-up bd rc-zsbwh"
+    },
+    {
+      "id": 3,
+      "severity": "minor",
+      "text": "five near-identical match blocks across three binding namespaces",
+      "status": "accepted; cleanup only, no behaviour issue"
+    },
+    {
+      "id": 4,
+      "severity": "minor",
+      "text": "guest controls the message text/length (not new exposure; guests already controlled processor-error strings)",
+      "status": "accepted; spec states the payload is unauthenticated"
+    },
+    {
+      "id": 5,
+      "severity": "minor",
+      "text": "no end-to-end guest test that actually calls domain-error",
+      "status": "follow-up bd rc-iqtf0 (CI wasm32-wasip2 probe); local canaries are the prebuilt 1.0.0 guests"
+    }
+  ],
+  "scenario_coverage": "All scenarios in specs/component-error-semantics and specs/wit-versioning were walked and map to tests/error_abi.rs, the lib codec tests, the camel-processor no-redelivery/breaker tests, or the prebuilt-1.0.0 canary suites."
+}

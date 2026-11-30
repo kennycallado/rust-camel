@@ -5,6 +5,7 @@
 //! - Trap (guest panic, stack overflow, unreachable, etc.)
 //! - Out of memory (linear memory exceeded limit)
 //! - Unhealthy (consecutive failures, unable to re-instantiate)
+//! - Domain (application error raised through the `host.domain-error` ABI)
 //!
 //! All variants carry context (plugin name, timeout value, etc.) for debugging
 //! and error handler integration (dead letter channel, retry policies).
@@ -85,6 +86,19 @@ pub enum WasmError {
 
     #[error("WASM plugin '{plugin}' is unhealthy: {detail}")]
     Unhealthy { plugin: String, detail: String },
+
+    // ── Domain (application) errors ─────────────────────────────────────
+    /// A domain error the guest raised deliberately (WIT `domain-error`).
+    ///
+    /// Not a trap: this maps to [`CamelError::Business`], never to
+    /// `ProcessorError`. `message` is log-only diagnostics and is absent from
+    /// the `Display` rendering.
+    #[error("WASM guest domain error {code} ({kind})")]
+    Domain {
+        code: String,
+        kind: String,
+        message: String,
+    },
 }
 
 impl WasmError {
@@ -164,6 +178,16 @@ impl From<WasmError> for CamelError {
                 "WASM plugin '{}' is unhealthy: {}",
                 plugin, detail
             )),
+            WasmError::Domain {
+                code,
+                kind,
+                message,
+            } => CamelError::Business {
+                code: code.clone(),
+                kind: kind.clone(),
+                message: message.clone(),
+                data: None,
+            },
         }
     }
 }
@@ -186,17 +210,120 @@ impl From<crate::source_bindings::camel::plugin::types::WasmError> for CamelErro
     }
 }
 
+/// Reserved prefix marking a `processor-error` string that carries a domain
+/// error payload produced by the `host.domain-error` (plugin, bean,
+/// authorization-policy) or `source-host.domain-error` (source) host
+/// function.
+///
+/// The WIT `wasm-error` variant is frozen: `wasm-tools component
+/// semver-check` treats an added case as semver-incompatible ("expected 4
+/// cases, found 5") and existing compiled guests fail to link against a host
+/// that provides the wider type. A host function that yields a reserved
+/// `processor-error` value is an additive, semver-compatible ABI addition, and
+/// the encoding crosses every path (including streaming terminals) as an
+/// ordinary error string.
+const DOMAIN_ERROR_PREFIX: &str = "camel.domain-error/v1:";
+
+/// Encode a domain error as the reserved `processor-error` payload.
+///
+/// The host functions use this to build the value the guest returns from the
+/// world's exported function. Guests never parse it.
+#[must_use]
+pub fn encode_domain_error(code: &str, kind: &str, message: &str) -> String {
+    let payload = serde_json::json!({
+        "code": code,
+        "kind": kind,
+        "message": message,
+    });
+    format!("{DOMAIN_ERROR_PREFIX}{payload}")
+}
+
+/// Decode the reserved `processor-error` payload into [`WasmError::Domain`].
+///
+/// Returns `None` for any string that does not carry the reserved prefix or
+/// does not hold the three string fields, so ordinary `processor-error`
+/// values keep their existing mapping.
+fn decode_domain_error(payload: &str) -> Option<WasmError> {
+    let body = payload.strip_prefix(DOMAIN_ERROR_PREFIX)?;
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let code = value.get("code")?.as_str()?.to_owned();
+    let kind = value.get("kind")?.as_str()?.to_owned();
+    let message = value.get("message")?.as_str()?.to_owned();
+    // `CamelError::Business` is documented as carrying non-blank `code` and
+    // `kind` (camel-api/src/error.rs). A forged or malformed payload must not
+    // smuggle a blank pair past that contract; fall back to the trap mapping.
+    if code.trim().is_empty() || kind.trim().is_empty() {
+        return None;
+    }
+    Some(WasmError::Domain {
+        code,
+        kind,
+        message,
+    })
+}
+
+/// Map a guest error on the bean `invoke` path.
+///
+/// This path historically rendered **every** guest error as
+/// `GuestPanic("bean method '<m>' trapped: <err>")`. Only a decodable domain
+/// payload escapes as [`WasmError::Domain`]; every other case keeps the same
+/// `GuestPanic` class and context so an existing guest's error mapping does
+/// not change.
+pub fn map_bean_guest_error(
+    wasm_err: crate::bean_bindings::camel::plugin::types::WasmError,
+    method: &str,
+) -> WasmError {
+    use crate::bean_bindings::camel::plugin::types::WasmError as BeanWasmError;
+    let detail = match &wasm_err {
+        BeanWasmError::ProcessorError(s) => {
+            if let Some(domain) = decode_domain_error(s) {
+                return domain;
+            }
+            s.clone()
+        }
+        BeanWasmError::TypeConversion(s) | BeanWasmError::Io(s) => s.clone(),
+        BeanWasmError::Timeout => "guest timeout".to_string(),
+    };
+    WasmError::GuestPanic(format!("bean method '{method}' trapped: {detail}"))
+}
+
+/// Map a guest error on the streaming plugin path.
+///
+/// Like [`map_bean_guest_error`], this path historically rendered every guest
+/// error as `GuestPanic("plugin process trapped: <err>")`. Only a decodable
+/// domain payload escapes as [`WasmError::Domain`].
+pub fn map_plugin_guest_error(
+    wasm_err: crate::bindings::camel::plugin::types::WasmError,
+) -> WasmError {
+    use crate::bindings::camel::plugin::types::WasmError as PluginWasmError;
+    let detail = match &wasm_err {
+        PluginWasmError::ProcessorError(s) => {
+            if let Some(domain) = decode_domain_error(s) {
+                return domain;
+            }
+            s.clone()
+        }
+        PluginWasmError::TypeConversion(s) | PluginWasmError::Io(s) => s.clone(),
+        PluginWasmError::Timeout => "guest timeout".to_string(),
+    };
+    WasmError::GuestPanic(format!("plugin process trapped: {detail}"))
+}
+
 /// Map a WIT bindings [`plugin::WasmError`](crate::source_bindings::camel::plugin::types::WasmError) to the canonical crate-level [`WasmError`].
 ///
 /// Both the `call_process` and `process_streaming_exchange` paths encounter
 /// the WIT-level error type after [`peel_concurrent`] strips the wasmtime
-/// error layers. This remaps the four WIT variants to the crate's own
-/// error variants, collapsing `Timeout` into `GuestPanic` (the guest timed
-/// out — not a host-level epoch deadline).
+/// error layers. This remaps the WIT variants to the crate's own error
+/// variants, collapsing `Timeout` into `GuestPanic` (the guest timed out —
+/// not a host-level epoch deadline) and decoding a payload produced by
+/// `host.domain-error` into [`WasmError::Domain`], which becomes
+/// [`CamelError::Business`] downstream.
 pub fn map_plugin_error(wasm_err: crate::bindings::camel::plugin::types::WasmError) -> WasmError {
     use crate::bindings::camel::plugin::types::WasmError as PluginWasmError;
     match wasm_err {
-        PluginWasmError::ProcessorError(s) => WasmError::GuestPanic(s),
+        PluginWasmError::ProcessorError(s) => {
+            decode_domain_error(&s).unwrap_or(WasmError::GuestPanic(s))
+        }
         PluginWasmError::TypeConversion(s) => WasmError::TypeConversion(s),
         PluginWasmError::Io(s) => WasmError::Io(s),
         PluginWasmError::Timeout => WasmError::GuestPanic("guest timeout".into()),
@@ -211,7 +338,9 @@ pub fn map_bean_error(
 ) -> WasmError {
     use crate::bean_bindings::camel::plugin::types::WasmError as BeanWasmError;
     match wasm_err {
-        BeanWasmError::ProcessorError(s) => WasmError::GuestPanic(s),
+        BeanWasmError::ProcessorError(s) => {
+            decode_domain_error(&s).unwrap_or(WasmError::GuestPanic(s))
+        }
         BeanWasmError::TypeConversion(s) => WasmError::TypeConversion(s),
         BeanWasmError::Io(s) => WasmError::Io(s),
         BeanWasmError::Timeout => WasmError::GuestPanic("guest timeout".into()),
@@ -228,7 +357,9 @@ pub fn map_source_error(
 ) -> WasmError {
     use crate::source_bindings::camel::plugin::types::WasmError as SourceWasmError;
     match wasm_err {
-        SourceWasmError::ProcessorError(s) => WasmError::GuestPanic(s),
+        SourceWasmError::ProcessorError(s) => {
+            decode_domain_error(&s).unwrap_or(WasmError::GuestPanic(s))
+        }
         SourceWasmError::TypeConversion(s) => WasmError::TypeConversion(s),
         SourceWasmError::Io(s) => WasmError::Io(s),
         SourceWasmError::Timeout => WasmError::GuestPanic("guest timeout".into()),
@@ -472,5 +603,115 @@ mod tests {
         let r: Result<Result<i32, String>, wasmtime::Error> = Err(wt_err);
         let result = peel_concurrent(r, |_| "outer-mapped".to_string(), |_| "inner".to_string());
         assert_eq!(result, Err("outer-mapped".to_string()));
+    }
+
+    // ── domain-error codec (Task 1.2) ────────────────────────────────────
+
+    #[test]
+    fn domain_codec_roundtrip() {
+        let payload = encode_domain_error("ORDER_NOT_FOUND", "not-found", "m");
+        let mapped = map_plugin_error(
+            crate::bindings::camel::plugin::types::WasmError::ProcessorError(payload),
+        );
+        match mapped {
+            WasmError::Domain {
+                code,
+                kind,
+                message,
+            } => {
+                assert_eq!(code, "ORDER_NOT_FOUND");
+                assert_eq!(kind, "not-found");
+                assert_eq!(message, "m");
+            }
+            other => panic!("expected WasmError::Domain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn domain_codec_rejects_malformed_payloads() {
+        let payloads = [
+            // (a) bad JSON after the reserved prefix
+            "camel.domain-error/v1:not-json".to_string(),
+            // (b) missing `message`
+            r#"camel.domain-error/v1:{"code":"X","kind":"k"}"#.to_string(),
+            // (c) blank code
+            encode_domain_error("  ", "k", "m"),
+            // (d) blank kind
+            encode_domain_error("X", "", "m"),
+        ];
+        for payload in payloads {
+            let mapped = map_plugin_error(
+                crate::bindings::camel::plugin::types::WasmError::ProcessorError(payload.clone()),
+            );
+            assert!(
+                !matches!(&mapped, WasmError::Domain { .. }),
+                "payload {payload:?} must not decode into Domain"
+            );
+            assert!(
+                matches!(&mapped, WasmError::GuestPanic(_)),
+                "malformed domain payload {payload:?} must fall back to GuestPanic, got {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_error_domain_maps_to_business() {
+        let camel: CamelError = WasmError::Domain {
+            code: "ORDER_NOT_FOUND".to_string(),
+            kind: "not-found".to_string(),
+            message: "m".to_string(),
+        }
+        .into();
+        assert!(
+            matches!(&camel, CamelError::Business { data: None, .. }),
+            "expected Business with data: None, got {camel:?}"
+        );
+        let debug = format!("{camel:?}");
+        assert!(debug.contains("data: None"), "debug was {debug}");
+        assert!(!debug.contains("Some("), "debug was {debug}");
+    }
+
+    // ── domain host function payload (Task 1.3) ──────────────────────────
+
+    #[test]
+    fn domain_host_function_encodes_the_payload() {
+        // The three host impls are one line around the encoder; their
+        // `Access`/store parameter cannot be constructed in a unit test.
+        let bean_err = crate::bean_bindings::camel::plugin::types::WasmError::ProcessorError(
+            encode_domain_error("ORDER_NOT_FOUND", "not-found", "m"),
+        );
+        let plugin_err = crate::bindings::camel::plugin::types::WasmError::ProcessorError(
+            encode_domain_error("ORDER_NOT_FOUND", "not-found", "m"),
+        );
+
+        let bean_mapped = map_bean_guest_error(bean_err, "m");
+        let plugin_mapped = map_plugin_guest_error(plugin_err);
+
+        assert!(
+            matches!(&bean_mapped, WasmError::Domain { .. }),
+            "bean path must decode the host payload, got {bean_mapped:?}"
+        );
+        assert!(
+            matches!(&plugin_mapped, WasmError::Domain { .. }),
+            "plugin path must decode the host payload, got {plugin_mapped:?}"
+        );
+    }
+
+    // ── path wrappers keep the historical rendering (Task 1.4) ───────────
+
+    #[test]
+    fn map_bean_guest_error_keeps_historical_rendering() {
+        let err = crate::bean_bindings::camel::plugin::types::WasmError::ProcessorError(
+            "plain failure".to_string(),
+        );
+        let mapped = map_bean_guest_error(err, "fail");
+        assert!(
+            matches!(
+                &mapped,
+                WasmError::GuestPanic(msg)
+                    if msg == "bean method 'fail' trapped: plain failure"
+            ),
+            "expected the historical GuestPanic rendering, got {mapped:?}"
+        );
     }
 }

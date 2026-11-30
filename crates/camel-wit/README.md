@@ -24,7 +24,7 @@ let source: &str = camel_wit::SOURCE_WIT;
 - `wit/camel-bean.wit` — `bean` world standalone
 - `wit/camel-source.wit` — `source` world standalone
 
-All four files belong to `package camel:plugin@1.0.0;`.
+All four files belong to `package camel:plugin@1.1.0;`.
 
 ## Worlds
 
@@ -61,5 +61,5 @@ languages compile against the `camel:plugin` WIT package shipped in this crate.
 4. **Compile and deploy.** Build to `wasm32-wasip2` and register the component
    with the rust-camel host.
 
-The package follows ADR-0053: one SemVer (`camel:plugin@1.0.0`) covers every
+The package follows ADR-0053: one SemVer (`camel:plugin@1.1.0`) covers every
 interface and world and is independent of the Rust crate version.

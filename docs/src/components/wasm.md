@@ -139,6 +139,7 @@ WASM transform execution inside the pipeline logs at `warn!`. The route `ErrorHa
 | `WasmError::Trap` | Guest hit unreachable, stack overflow, or other trap. |
 | `WasmError::GuestPanic` | Guest panicked with a message. |
 | `WasmError::Unhealthy` | Plugin failed health check. |
+| `WasmError::Domain` | Guest domain error raised through `host.domain-error`; maps to `CamelError::Business` (not a trap). |
 
 After a `Timeout`, `Trap`, or `OutOfMemory`, the plugin runtime resets on the next call. The route does not need manual intervention.
 

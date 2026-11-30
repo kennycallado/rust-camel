@@ -1,4 +1,4 @@
-package camel:plugin@1.0.0;
+package camel:plugin@1.1.0;
 
 // TODO(WIT-001): This file is a canonical source; camel-all.wit duplicates its content.
 
@@ -65,6 +65,17 @@ interface source-host {
     /// Check if the host has cancelled the run loop. Stays sync — a quick
     /// peek that must not yield (called in tight guest loops).
     is-cancelled: func() -> bool;
+
+    /// Report a domain (application) error for the current invocation.
+    ///
+    /// The guest calls this and resolves a submitted stream's terminal future
+    /// with the yielded `wasm-error` value. The host decodes the payload at
+    /// the stream-terminal mapping boundary, so the guest's `code`, `kind` and
+    /// `message` become a business error instead of a trap. Additive ABI
+    /// change; real traps remain traps. `configure` and `run` failures keep
+    /// their existing processor-error mapping.
+    @since(version = 1.1.0)
+    domain-error: func(code: string, kind: string, message: string) -> wasm-error;
 }
 
 /// The guest source world.

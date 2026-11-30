@@ -1,0 +1,21 @@
+{
+  "verdict": "BLESS",
+  "hash": "sha256:c616dba211d949e1a05a0f5e98f8e878c64a66f641edd880e0f650b7769d4495",
+  "expert": "experts/e_opus",
+  "kind": "plan",
+  "dispatches": 2,
+  "budget": "max 2 plan dispatches (mission order 659): 1 combined review+bless (BLESS-WITH-FIXES), 1 re-bless (BLESS)",
+  "substitution": "GLM weekly quota exhausted until 2026-11-30T22:29Z and r_gpt usage-limited; @experts/e_opus used for the plan review and plan gate per explicit mission-order authorization. No other reviewer family was reachable.",
+  "approved_scope": "proposal.md, design.md, specs/component-error-semantics/spec.md, specs/wit-versioning/spec.md, tasks.md",
+  "spec_gate": {
+    "verdict": "APPROVE",
+    "hash": "sha256:ee0390aad5d39e2aee7eae60af86e6df2d369786635001fd636613929239ca9e",
+    "dispatches": 2
+  },
+  "plan_fixes_applied": [
+    "task 1.7 runs the camel-processor breaker-neutral suite",
+    "task 1.7 records the source-world compatibility gap and bd rc-iqtf0",
+    "unit tests name src/error.rs and their cargo test commands",
+    "task 1.6 leaves CONTEXT-MAP.md ADR history at 1.0.0"
+  ]
+}

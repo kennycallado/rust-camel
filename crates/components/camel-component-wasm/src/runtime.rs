@@ -390,7 +390,12 @@ impl WasmRuntime {
                 let result: Result<(), WasmError> = async {
                     let nested = store
                         .as_context_mut()
-                        .run_concurrent(async |accessor| {
+                        .run_concurrent(async |accessor| -> Result<(), WasmError> {
+                            // The trap context the pre-change path attached to every
+                            // wasmtime error inside this block.
+                            let trap_ctx = |e: wasmtime::Error| {
+                                WasmError::GuestPanic(format!("plugin process trapped: {e}"))
+                            };
                             let wasm_exchange = if let Some((stream_opt, metadata)) = stream_parts.take()
                             {
                                 let body = match stream_opt {
@@ -401,23 +406,35 @@ impl WasmRuntime {
                                         coord.cancel.clone(),
                                         max_bytes,
                                         coord.progress.clone(),
-                                    )?,
+                                    )
+                                    .map_err(trap_ctx)?,
                                     None => {
-                                        return Err(wasmtime::Error::msg(
-                                            "wasm: stream body already consumed before guest invocation",
+                                        return Err(WasmError::GuestPanic(
+                                            "plugin process trapped: wasm: stream body already \
+                                             consumed before guest invocation"
+                                                .into(),
                                         ));
                                     }
                                 };
                                 crate::serde_bridge::exchange_to_wasm_with_body(&exchange, body)
-                                    .map_err(|e| wasmtime::Error::msg(e.to_string()))?
+                                    .map_err(|e| {
+                                        WasmError::GuestPanic(format!("plugin process trapped: {e}"))
+                                    })?
                             } else {
                                 wx
                             };
-                            let wasm_exchange_result = plugin.call_process(accessor, wasm_exchange).await?;
+                            let wasm_exchange_result = plugin
+                                .call_process(accessor, wasm_exchange)
+                                .await
+                                .map_err(trap_ctx)?;
                             let mut wasm_exchange = match wasm_exchange_result {
                                 Ok(exchange) => exchange,
+                                // Keep the WIT error class instead of erasing it into
+                                // a wasmtime error string: a domain payload must reach
+                                // `WasmError::Domain` → `CamelError::Business`. Every
+                                // other case keeps this path's historical GuestPanic.
                                 Err(e) => {
-                                    return Err(wasmtime::Error::msg(format!("{e}")));
+                                    return Err(crate::error::map_plugin_guest_error(e));
                                 }
                             };
                             use crate::return_stream::StreamReturnable;
@@ -450,13 +467,14 @@ impl WasmRuntime {
                         .await;
                     // NEW-A: peel_concurrent takes 3 args (error.rs:221) — nested result +
                     // map_outer (wasmtime::Error → WasmError via hoisted classify_error) +
-                    // map_inner (binding WasmError → crate WasmError). Mirror bean.rs:71-73.
+                    // map_inner (already a crate WasmError; the guest WIT error was
+                    // mapped inside the block, keeping `domain-error` intact).
                     crate::error::peel_concurrent(
                         nested,
                         |e| {
                             crate::config::classify_error(&classify_config, &classify_module_path, e)
                         },
-                        |e| WasmError::GuestPanic(format!("plugin process trapped: {e}")),
+                        |e| e,
                     )
                 }
                 .await;

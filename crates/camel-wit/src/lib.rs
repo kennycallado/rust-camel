@@ -5,7 +5,7 @@
 //! the raw `.wit` files in the published crate package, so non-Rust guest
 //! authors can consume the contract with their own WIT toolchain. See the crate
 //! README for the multi-language guest quickstart. Package versioning follows
-//! ADR-0053 (`camel:plugin@1.0.0`).
+//! ADR-0053 (`camel:plugin@1.1.0`).
 
 /// WIT source for the `plugin` world (standalone file).
 pub const PLUGIN_WIT: &str = include_str!("../wit/camel-plugin.wit");
@@ -42,10 +42,10 @@ mod tests {
 
     #[test]
     fn test_wit_constants_contain_package_declaration() {
-        assert!(PLUGIN_WIT.contains("package camel:plugin@1.0.0"));
-        assert!(BEAN_WIT.contains("package camel:plugin@1.0.0"));
-        assert!(FULL_WIT.contains("package camel:plugin@1.0.0"));
-        assert!(SOURCE_WIT.contains("package camel:plugin@1.0.0"));
+        assert!(PLUGIN_WIT.contains("package camel:plugin@1.1.0"));
+        assert!(BEAN_WIT.contains("package camel:plugin@1.1.0"));
+        assert!(FULL_WIT.contains("package camel:plugin@1.1.0"));
+        assert!(SOURCE_WIT.contains("package camel:plugin@1.1.0"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-package camel:plugin@1.0.0;
+package camel:plugin@1.1.0;
 
 // TODO(WIT-001): This file duplicates content from camel-plugin.wit and camel-bean.wit.
 // Consider generating this at build time from the canonical source files instead.
@@ -52,6 +52,12 @@ interface types {
     }
 
     /// Error variants from guest processing.
+    ///
+    /// NOTE: this variant is frozen. `wasm-tools component semver-check`
+    /// rejects an added case as semver-incompatible ("expected 4 cases,
+    /// found 5"), and existing compiled guests fail to link because the host
+    /// provides the wider type. Domain errors travel through the
+    /// `host.domain-error` function instead.
     variant wasm-error {
         processor-error(string),
         type-conversion(string),
@@ -86,6 +92,16 @@ interface host {
 
     /// Load a previously stored value. Returns none if the key has not been stored.
     host-load: func(key: string) -> result<option<string>, wasm-error>;
+
+    /// Report a domain (application) error for the current invocation.
+    ///
+    /// The guest calls this and returns the yielded `wasm-error` value from
+    /// the world's exported function. The host decodes the payload at the
+    /// mapping boundary, so the guest's `code`, `kind` and `message` become a
+    /// business error instead of a trap. This function is an additive ABI
+    /// change (proven semver-compatible); real traps remain traps.
+    @since(version = 1.1.0)
+    domain-error: func(code: string, kind: string, message: string) -> wasm-error;
 }
 
 /// The guest (plugin) world.
@@ -198,6 +214,17 @@ interface source-host {
     /// Check if the host has cancelled the run loop. Stays sync — a quick
     /// peek that must not yield (called in tight guest loops).
     is-cancelled: func() -> bool;
+
+    /// Report a domain (application) error for the current invocation.
+    ///
+    /// The guest calls this and resolves a submitted stream's terminal future
+    /// with the yielded `wasm-error` value. The host decodes the payload at
+    /// the stream-terminal mapping boundary, so the guest's `code`, `kind` and
+    /// `message` become a business error instead of a trap. Additive ABI
+    /// change; real traps remain traps. `configure` and `run` failures keep
+    /// their existing processor-error mapping.
+    @since(version = 1.1.0)
+    domain-error: func(code: string, kind: string, message: string) -> wasm-error;
 }
 
 /// The guest source world.

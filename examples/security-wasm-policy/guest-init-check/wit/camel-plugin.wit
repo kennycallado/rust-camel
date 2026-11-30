@@ -1,4 +1,4 @@
-package camel:plugin@1.0.0;
+package camel:plugin@1.1.0;
 
 // TODO(WIT-001): This file is a canonical source; camel-all.wit duplicates its content.
 
@@ -51,6 +51,12 @@ interface types {
     }
 
     /// Error variants from guest processing.
+    ///
+    /// NOTE: this variant is frozen. `wasm-tools component semver-check`
+    /// rejects an added case as semver-incompatible ("expected 4 cases,
+    /// found 5"), and existing compiled guests fail to link because the host
+    /// provides the wider type. Domain errors travel through the
+    /// `host.domain-error` function instead.
     variant wasm-error {
         processor-error(string),
         type-conversion(string),
@@ -88,6 +94,16 @@ interface host {
 
     /// Load a previously stored value. Returns none if the key has not been stored.
     host-load: func(key: string) -> result<option<string>, wasm-error>;
+
+    /// Report a domain (application) error for the current invocation.
+    ///
+    /// The guest calls this and returns the yielded `wasm-error` value from
+    /// the world's exported function. The host decodes the payload at the
+    /// mapping boundary, so the guest's `code`, `kind` and `message` become a
+    /// business error instead of a trap. This function is an additive ABI
+    /// change (proven semver-compatible); real traps remain traps.
+    @since(version = 1.1.0)
+    domain-error: func(code: string, kind: string, message: string) -> wasm-error;
 }
 
 /// The guest (plugin) world.

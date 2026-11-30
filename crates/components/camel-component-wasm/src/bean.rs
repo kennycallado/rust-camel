@@ -161,10 +161,12 @@ impl BeanProcessor for WasmBean {
                 // assemble the input body (the only real difference between
                 // streaming and non-streaming input paths).
                 let result: Result<(), WasmError> = async {
-                    let method_for_peel = method_for_drain.clone();
                     let nested = store
                         .as_context_mut()
-                        .run_concurrent(async |accessor| {
+                        .run_concurrent(async |accessor| -> Result<(), WasmError> {
+                            // The trap context the pre-change path attached to every
+                            // wasmtime error inside this block.
+                            let method_ctx = method_for_drain.clone();
                             // Assemble the input body: streaming input gets the
                             // stream body assembled here; non-streaming uses the
                             // materialised exchange.
@@ -181,12 +183,18 @@ impl BeanProcessor for WasmBean {
                                             coord.cancel.clone(),
                                             max_bytes,
                                             coord.progress.clone(),
-                                        )?
+                                        )
+                                        .map_err(|e| {
+                                            WasmError::GuestPanic(format!(
+                                                "bean method '{method_ctx}' trapped: {e}"
+                                            ))
+                                        })?
                                     }
                                     None => {
-                                        return Err(wasmtime::Error::msg(
-                                            "wasm: stream body already consumed before bean invocation",
-                                        ));
+                                        return Err(WasmError::GuestPanic(format!(
+                                            "bean method '{method_ctx}' trapped: wasm: stream body \
+                                             already consumed before bean invocation"
+                                        )));
                                     }
                                 };
                                 wx
@@ -196,11 +204,20 @@ impl BeanProcessor for WasmBean {
 
                             let bean_result = plugin
                                 .call_invoke(accessor, method_for_drain, bean_exchange)
-                                .await?;
+                                .await
+                                .map_err(|e| {
+                                    WasmError::GuestPanic(format!(
+                                        "bean method '{method_ctx}' trapped: {e}"
+                                    ))
+                                })?;
                             let mut bean_exchange = match bean_result {
                                 Ok(exchange) => exchange,
+                                // Keep the WIT error class instead of erasing it into
+                                // a wasmtime error string: a domain payload must reach
+                                // `WasmError::Domain` → `CamelError::Business`. Every
+                                // other case keeps this path's historical GuestPanic.
                                 Err(e) => {
-                                    return Err(wasmtime::Error::msg(format!("{e}")));
+                                    return Err(crate::error::map_bean_guest_error(e, &method_ctx));
                                 }
                             };
 
@@ -250,7 +267,7 @@ impl BeanProcessor for WasmBean {
                                 e,
                             )
                         },
-                        |e| WasmError::GuestPanic(format!("bean method '{method_for_peel}' trapped: {e}")),
+                        |e| e,
                     )
                 }
                 .await;
