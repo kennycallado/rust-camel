@@ -594,9 +594,9 @@ impl CompiledValidator {
         let json_value = match body {
             Body::Json(v) => v.clone(),
             Body::Text(s) => serde_json::from_str(s)
-                .map_err(|e| CamelError::ProcessorError(format!("body is not valid JSON: {e}")))?,
+                .map_err(|e| CamelError::ValidationError(format!("body is not valid JSON: {e}")))?,
             Body::Bytes(b) => serde_json::from_slice(b).map_err(|e| {
-                CamelError::ProcessorError(format!("body bytes are not valid JSON: {e}"))
+                CamelError::ValidationError(format!("body bytes are not valid JSON: {e}"))
             })?,
             _ => {
                 return Err(CamelError::ProcessorError(
@@ -611,7 +611,7 @@ impl CompiledValidator {
         if messages.is_empty() {
             Ok(())
         } else {
-            Err(CamelError::ProcessorError(format!(
+            Err(CamelError::ValidationError(format!(
                 "JSON Schema validation failed:\n{}",
                 messages.join("\n")
             )))
@@ -629,17 +629,18 @@ impl CompiledValidator {
         };
 
         let yaml_value: serde_yml::Value = serde_yml::from_str(yaml_str)
-            .map_err(|e| CamelError::ProcessorError(format!("body is not valid YAML: {e}")))?;
+            .map_err(|e| CamelError::ValidationError(format!("body is not valid YAML: {e}")))?;
 
-        let json_value: serde_json::Value = serde_json::to_value(&yaml_value)
-            .map_err(|e| CamelError::ProcessorError(format!("YAML→JSON conversion failed: {e}")))?;
+        let json_value: serde_json::Value = serde_json::to_value(&yaml_value).map_err(|e| {
+            CamelError::ValidationError(format!("YAML→JSON conversion failed: {e}"))
+        })?;
 
         let messages = violation_messages(validator, &json_value);
 
         if messages.is_empty() {
             Ok(())
         } else {
-            Err(CamelError::ProcessorError(format!(
+            Err(CamelError::ValidationError(format!(
                 "YAML Schema validation failed:\n{}",
                 messages.join("\n")
             )))
@@ -703,6 +704,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct MockBridge {
         register_err: Option<ValidatorError>,
+        validate_err: Option<ValidatorError>,
     }
 
     #[async_trait]
@@ -723,6 +725,9 @@ mod tests {
             _schema_id: &str,
             _doc_bytes: Vec<u8>,
         ) -> Result<(), ValidatorError> {
+            if let Some(err) = &self.validate_err {
+                return Err(err.clone());
+            }
             Ok(())
         }
     }
@@ -751,6 +756,7 @@ mod tests {
                 message: "COMPILATION_FAILED".to_string(),
                 source: None,
             }),
+            validate_err: None,
         });
 
         // compile() is now sync and always succeeds for XSD (deferred registration)
@@ -775,7 +781,10 @@ mod tests {
     fn compile_temp_schema(path: &std::path::Path, validate_formats: bool) -> CompiledValidator {
         let mut cfg = ValidatorConfig::from_uri(&format!("validator:{}", path.display())).unwrap();
         cfg.validate_formats = validate_formats;
-        let bridge = Arc::new(MockBridge { register_err: None });
+        let bridge = Arc::new(MockBridge {
+            register_err: None,
+            validate_err: None,
+        });
         CompiledValidator::compile(&cfg, bridge).expect("compile should succeed")
     }
 
@@ -882,9 +891,14 @@ mod tests {
                 .expect("validator URI must parse");
         assert_eq!(cfg.schema_type, SchemaType::Yaml);
 
-        let compiled =
-            CompiledValidator::compile(&cfg, Arc::new(MockBridge { register_err: None }))
-                .expect("a YAML root with a .json extension must compile");
+        let compiled = CompiledValidator::compile(
+            &cfg,
+            Arc::new(MockBridge {
+                register_err: None,
+                validate_err: None,
+            }),
+        )
+        .expect("a YAML root with a .json extension must compile");
         assert!(matches!(compiled, CompiledValidator::Yaml { .. }));
         assert!(
             compiled.validate(&Body::Text("x: 1".into())).await.is_ok(),
@@ -915,9 +929,179 @@ mod tests {
         assert_eq!(
             err.to_string(),
             concat!(
-                "Processor error: JSON Schema validation failed:\n",
+                "Validation failed: JSON Schema validation failed:\n",
                 "\"s\" is not of type \"integer\" at /x"
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn json_schema_rejection_is_a_validation_error() {
+        let schema = write_temp_schema(
+            ".json",
+            r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#,
+        );
+        let compiled = compile_temp_schema(schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = compiled
+            .validate(&Body::Text(r#"{"x":"s"}"#.into()))
+            .await
+            .expect_err("a string must fail an integer schema");
+        assert!(
+            matches!(err, CamelError::ValidationError(_)),
+            "expected a validation error, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains(r#"is not of type "integer" at /x"#),
+            "message must carry the upstream violation: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_that_is_not_json_is_a_validation_error() {
+        let schema = write_temp_schema(
+            ".json",
+            r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#,
+        );
+        let compiled = compile_temp_schema(schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = compiled
+            .validate(&Body::Text("{oops".into()))
+            .await
+            .expect_err("a body that is not JSON must fail validation");
+        assert!(
+            matches!(err, CamelError::ValidationError(_)),
+            "expected a validation error, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("body is not valid JSON"),
+            "message must name the JSON decode failure: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_object_payload_against_object_schema_is_a_validation_error() {
+        let schema = write_temp_schema(".json", r#"{"type":"object"}"#);
+        let compiled = compile_temp_schema(schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = compiled
+            .validate(&Body::Text("[1,2]".into()))
+            .await
+            .expect_err("an array must fail an object schema");
+        assert!(
+            matches!(err, CamelError::ValidationError(_)),
+            "expected a validation error, got: {err}"
+        );
+        assert!(
+            err.to_string().contains(r#"is not of type "object""#),
+            "message must carry the upstream violation: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn yaml_schema_rejection_is_a_validation_error() {
+        let schema = write_temp_schema(
+            ".yaml",
+            "type: object\nproperties:\n  x:\n    type: integer\n",
+        );
+        let compiled = compile_temp_schema(schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = compiled
+            .validate(&Body::Text("x: s".into()))
+            .await
+            .expect_err("a string must fail an integer schema");
+        assert!(
+            matches!(err, CamelError::ValidationError(_)),
+            "expected a validation error, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains(r#"is not of type "integer" at /x"#),
+            "message must carry the upstream violation: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_that_is_not_yaml_is_a_validation_error() {
+        let schema = write_temp_schema(
+            ".yaml",
+            "type: object\nproperties:\n  x:\n    type: integer\n",
+        );
+        let compiled = compile_temp_schema(schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = compiled
+            .validate(&Body::Text("x: [unclosed".into()))
+            .await
+            .expect_err("a body that is not YAML must fail validation");
+        assert!(
+            matches!(err, CamelError::ValidationError(_)),
+            "expected a validation error, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("body is not valid YAML"),
+            "message must name the YAML decode failure: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_schema_fault_stays_a_processor_error() {
+        let schema = write_temp_schema(".xsd", "<xs:schema/>");
+        let cfg = ValidatorConfig::from_uri(&format!("validator:{}", schema.path().display()))
+            .expect("validator URI must parse");
+        assert_eq!(cfg.schema_type, SchemaType::Xml);
+
+        let bridge = Arc::new(MockBridge {
+            register_err: None,
+            validate_err: Some(ValidatorError::transport_with_source(
+                "bridge down",
+                std::io::Error::other("socket closed"),
+            )),
+        });
+        let compiled = CompiledValidator::compile(&cfg, bridge).expect("compile should succeed");
+
+        let err = compiled
+            .validate(&Body::Xml("<order/>".to_string()))
+            .await
+            .expect_err("a transport fault from the engine must fail validation");
+        assert!(
+            matches!(err, CamelError::ProcessorError(_)),
+            "an engine fault must not be reclassified as a validation error: {err}"
+        );
+        assert!(
+            err.to_string().contains("bridge down"),
+            "the processor error must carry the engine message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_body_variant_stays_a_processor_error() {
+        let json_schema = write_temp_schema(".json", r#"{"type":"object"}"#);
+        let json = compile_temp_schema(json_schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = json
+            .validate(&Body::Empty)
+            .await
+            .expect_err("an empty body is not a consumable JSON body");
+        assert!(
+            matches!(err, CamelError::ProcessorError(_)),
+            "an unconsumable JSON body must stay a processor error: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("Body::Json")
+                && message.contains("Body::Text")
+                && message.contains("Body::Bytes"),
+            "the JSON message must name the accepted variants: {message}"
+        );
+
+        let yaml_schema = write_temp_schema(".yaml", "type: object\n");
+        let yaml = compile_temp_schema(yaml_schema.path(), DEFAULT_VALIDATE_FORMATS);
+        let err = yaml
+            .validate(&Body::Json(serde_json::json!({})))
+            .await
+            .expect_err("a JSON body is not a consumable YAML body");
+        assert!(
+            matches!(err, CamelError::ProcessorError(_)),
+            "an unconsumable YAML body must stay a processor error: {err}"
+        );
+        assert!(
+            err.to_string().contains("Body::Text"),
+            "the YAML message must name Body::Text: {err}"
         );
     }
 
@@ -982,7 +1166,10 @@ message Person {
             schema_aliases: BTreeMap::new(),
         };
 
-        let bridge = Arc::new(MockBridge { register_err: None });
+        let bridge = Arc::new(MockBridge {
+            register_err: None,
+            validate_err: None,
+        });
         let compiled = CompiledValidator::compile(&cfg, bridge).expect("compile should succeed");
 
         assert!(
@@ -1087,7 +1274,13 @@ message Person {
 
     fn compile_embedded(uri: &str) -> Result<CompiledValidator, CamelError> {
         let cfg = ValidatorConfig::from_uri(uri).expect("embedded validator URI must parse");
-        CompiledValidator::compile(&cfg, Arc::new(MockBridge { register_err: None }))
+        CompiledValidator::compile(
+            &cfg,
+            Arc::new(MockBridge {
+                register_err: None,
+                validate_err: None,
+            }),
+        )
     }
 
     fn alias_query(aliases: &[(&str, &str)]) -> String {
@@ -1249,8 +1442,14 @@ message Person {
             cfg.schema_aliases
                 .insert(format!("urn:a{i}"), "root.xsd".to_string());
         }
-        let err = CompiledValidator::compile(&cfg, Arc::new(MockBridge { register_err: None }))
-            .expect_err("an over-cap alias map must fail");
+        let err = CompiledValidator::compile(
+            &cfg,
+            Arc::new(MockBridge {
+                register_err: None,
+                validate_err: None,
+            }),
+        )
+        .expect_err("an over-cap alias map must fail");
         let msg = err.to_string();
         assert!(msg.contains("128"), "must name the alias cap: {msg}");
     }

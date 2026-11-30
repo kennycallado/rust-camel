@@ -80,8 +80,8 @@ byte-identical, with no JSON normalization.
 
 Unknown fields, wrong scalar, enum, or oneof shapes, malformed JSON, and non-UTF-8 bytes are
 rejected with `CamelError::ValidationError`. The shared transport error mapping turns that into
-HTTP 400 (`validation_error`), the same mapping that REST schema failures use. This is new-path
-behavior and does not change how Xml, Json, or Yaml validator results are classified.
+HTTP 400 (`validation_error`), the same mapping that REST schema failures use. This is the same
+classification the JSON and YAML validators use; XSD keeps its existing mapping.
 
 JSON `null` and missing proto3 fields follow proto3 default semantics. They are accepted, and the
 fields fall back to their defaults.

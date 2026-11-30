@@ -2321,6 +2321,7 @@ dependencies = [
  "camel-bridge",
  "camel-component-api",
  "camel-component-direct",
+ "camel-component-http",
  "camel-core",
  "camel-dsl",
  "camel-json-schema",

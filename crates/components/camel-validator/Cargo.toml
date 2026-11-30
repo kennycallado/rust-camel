@@ -47,6 +47,9 @@ tempfile = { workspace = true }
 camel-core.workspace = true
 camel-dsl.workspace = true
 camel-component-direct.workspace = true
+# Test-only: the 400/500 status proof boots a real HttpConsumer (task 1.4).
+# A workspace crate, no production edge (lint-publish-cycles guards the graph).
+camel-component-http = { workspace = true }
 tokio-stream = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

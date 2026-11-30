@@ -72,6 +72,14 @@ JSON and YAML schemas compile when the endpoint is created. A malformed schema f
 
 XSD validation delegates to the `xml-bridge` gRPC backend. The bridge starts as a child process on the first XSD validation. The `XsdBridgeBackend` caches registered schemas up to `schemaCacheMaxEntries` and re-seeds them on reconnect. JSON and YAML validation never start the bridge.
 
+### JSON and YAML validation errors
+
+A JSON or YAML body that does not decode, or that the compiled schema rejects, fails with `CamelError::ValidationError`. The shared transport error mapping turns that into HTTP 400 (`validation_error`), with the upstream violation text and the offending instance path (for example `"s" is not of type "integer" at /x`).
+
+An unsupported body variant, a body over `maxPayloadBytes`, or a validator engine fault stays `CamelError::ProcessorError`, which the transport maps to HTTP 500. A missing or uncompilable schema still fails endpoint creation. XSD keeps its existing mapping in this release.
+
+The HTTP consumer delivers every request body as `Body::Stream`. Put `stream_cache: true` before the validator step to materialize the body as `Body::Bytes`, which the JSON validator accepts. The YAML validator accepts only `Body::Text`, so a YAML route also needs `convert_body_to: text` after `stream_cache`. `convert_body_to` alone cannot read a stream. Without these steps the validator reports an unsupported body variant and the request answers HTTP 500.
+
 Validation failure returns a `CamelError` to the route's error handler. Empty bodies, when `failOnNullBody=true` (default), also return an error. Pass `failOnNullBody=false` to let empty bodies flow through without validation. The same toggle exists for `headerName` mode via `failOnNullHeader`. The `validator` endpoint supports Producers only. Consumer creation returns an error.
 
 ### Schema diagnostics
@@ -90,7 +98,7 @@ The `message` parameter names the fully-qualified message to validate against. I
 
 The validator accepts JSON-shaped bodies. `Body::Json` is the primary input; `Body::Text` and `Body::Bytes` are parsed as UTF-8 JSON first. Other body variants are rejected. The body is never encoded or decoded as protobuf and never mutated: a body that passes validation passes through byte-identical, with no JSON normalization.
 
-Validation rejects unknown fields, wrong scalar, enum, or oneof shapes, malformed JSON, and non-UTF-8 bytes. These failures raise `CamelError::ValidationError`, which the shared transport error mapping turns into HTTP 400 (`validation_error`), the same mapping REST schema failures use. This is new-path behavior and does not change how Xml, Json, or Yaml validator results are classified. JSON `null` and missing proto3 fields follow proto3 default semantics: they are accepted and the fields fall back to their defaults.
+Validation rejects unknown fields, wrong scalar, enum, or oneof shapes, malformed JSON, and non-UTF-8 bytes. These failures raise `CamelError::ValidationError`, which the shared transport error mapping turns into HTTP 400 (`validation_error`), the same mapping REST schema failures use. This is the same classification the JSON and YAML validators use; XSD keeps its existing mapping. JSON `null` and missing proto3 fields follow proto3 default semantics: they are accepted and the fields fall back to their defaults.
 
 The descriptor compiles once at endpoint creation through the hermetic proto compiler (ADR-0084). The path may point at `.proto` source or at a precompiled descriptor set (`.binpb`, `.pb`, `.desc`, `.protoset`). Include paths are empty, and the existing path validation rejects `..` traversal. A missing schema file or an uncompilable schema fails endpoint creation. The compiled descriptor stays cached for the endpoint's lifetime.
 
