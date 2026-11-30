@@ -47,7 +47,7 @@ jobs:
           save-if: false
       - name: Install libclang for bindgen
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Build
         run: cargo build --workspace
       - name: Install cargo-nextest
@@ -102,7 +102,7 @@ jobs:
         with:
           save-if: false
       - name: Install libclang for bindgen
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Check workspace on the declared floor
         run: cargo check --workspace --locked
 
@@ -135,7 +135,7 @@ jobs:
         with:
           save-if: ${{ !startsWith(github.ref, 'refs/pull/') }}
       - name: Install libclang for bindgen
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Docker availability
         run: docker info
       - name: Pull container test images
@@ -313,7 +313,7 @@ jobs:
         with:
           save-if: false
       - name: Install musl-tools
-        run: sudo apt-get install -y musl-tools
+        run: bash .github/scripts/apt-install.sh musl-tools
       - name: Install target
         run: rustup target add x86_64-unknown-linux-musl
       - name: Build musl binary
@@ -380,7 +380,7 @@ jobs:
         with:
           save-if: ${{ !startsWith(github.ref, 'refs/pull/') }}
       - name: Install libclang for bindgen
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@eba66cc6f87204a1e73f96e528e759b6c1fcf573 # cargo-llvm-cov
         with:
@@ -411,7 +411,7 @@ jobs:
         with:
           save-if: false
       - name: Install libclang for bindgen
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: fmt check
         run: cargo fmt --check --all
       - name: lint-gate-parity
@@ -454,6 +454,9 @@ jobs:
         # bd rc-zy1qo: offline battery for the bridge musl download logic
         # (backoff, budget, SHA, cache-hit, jms/cxf/xml parity, ci key sync).
         run: bash scripts/tests/musl-fetch-retry-test.sh
+      - name: apt-install retry stub tests
+        # bd rc-agjqp: offline battery for the apt retry helper.
+        run: bash .github/scripts/apt-install-test.sh
       - name: lint-unwrap
         run: cargo xtask lint-unwrap
       - name: lint-glob-imports
@@ -556,7 +559,7 @@ jobs:
           save-if: false
       - name: Install libclang for bindgen
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Bench facade smoke (help)
         run: bash benchmarks/bench help
       - name: Bench facade smoke (dry-run, no JDK)
@@ -619,7 +622,7 @@ jobs:
         with:
           save-if: false
       - name: Install libclang for bindgen
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Build WASM guest crates
         run: |
           # Build all guest crates that produce .wasm components.

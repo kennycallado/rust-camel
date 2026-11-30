@@ -178,11 +178,11 @@ jobs:
 
       - name: Install build deps (Linux native)
         if: ${{ matrix.install-librdkafka == true && (!inputs.dev-profile || matrix.in-dev-profile) }}
-        run: sudo apt-get update && sudo apt-get install -y cmake libcurl4-openssl-dev libssl-dev libsasl2-dev
+        run: bash .github/scripts/apt-install.sh cmake libcurl4-openssl-dev libssl-dev libsasl2-dev
 
       - name: Install musl-tools
         if: ${{ matrix.install-musl-tools == true && (!inputs.dev-profile || matrix.in-dev-profile) }}
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash .github/scripts/apt-install.sh musl-tools
 
       - name: Install target
         if: ${{ matrix.use-cross == false && (!inputs.dev-profile || matrix.in-dev-profile) }}

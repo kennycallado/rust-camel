@@ -40,7 +40,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
       - name: Install libclang for bindgen
-        run: sudo apt-get install -y libclang-dev
+        run: bash .github/scripts/apt-install.sh libclang-dev
       - name: Integration-tier http scenarios (camel-integration-test)
         run: cargo test -p camel-integration-test --features http
       - name: Bundles with kafka feature (camel-bundles)

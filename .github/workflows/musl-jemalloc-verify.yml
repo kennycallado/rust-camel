@@ -41,7 +41,7 @@ jobs:
 
       - name: Install musl-tools
         if: matrix.install-musl-tools == true
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash .github/scripts/apt-install.sh musl-tools
 
       - name: Install target
         if: matrix.use-cross == false
@@ -97,7 +97,7 @@ jobs:
       - name: Boot smoke (QEMU aarch64)
         if: matrix.use-cross == true
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          bash .github/scripts/apt-install.sh qemu-user-static
           BIN="target/${{ matrix.target }}/release/camel"
           qemu-aarch64-static "$BIN" --version
         shell: bash
