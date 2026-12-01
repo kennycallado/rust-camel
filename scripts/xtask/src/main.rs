@@ -6326,6 +6326,17 @@ fn is_registry_index_lag(output: &str) -> bool {
         || output.contains("candidate versions found which didn't match")
 }
 
+/// Registry-index-lag retry budget for the publish loop (rc-c9jdw): during
+/// the v0.71.0 release the sparse index served by `index.crates.io` took
+/// longer than the old 5-attempt budget to serve `camel-bundles 0.71.0`,
+/// and the release aborted with a version-selection error. Ten attempts at
+/// [`INDEX_LAG_DELAY_SECS`] apart give index propagation up to ten minutes
+/// before the release fails.
+const INDEX_LAG_RETRIES: u32 = 10;
+
+/// Seconds between registry-index-lag retries in the publish loop.
+const INDEX_LAG_DELAY_SECS: u64 = 60;
+
 /// Publish all workspace crates to crates.io in topological order.
 /// Whether the workspace root `Cargo.toml` defines an inheritable
 /// `description` under `[workspace.package]`. When true, member crates may
@@ -6473,8 +6484,8 @@ fn publish_crates(workspace_root: &Path, dry_run: bool) -> Result<(), String> {
         // dependency that was published minutes ago, so a publish can fail
         // with a version-selection error that heals itself. Retry those
         // with backoff; abort on anything else.
-        let index_lag_retries = 5;
-        let index_lag_delay = std::time::Duration::from_secs(60);
+        let index_lag_retries = INDEX_LAG_RETRIES;
+        let index_lag_delay = std::time::Duration::from_secs(INDEX_LAG_DELAY_SECS);
 
         for attempt in 0..=index_lag_retries {
             let mut cmd = std::process::Command::new("cargo");
@@ -8437,6 +8448,18 @@ fn next_item() {}"#;
                 "error: api errors (status 403 Forbidden): this crate exists but you don't seem to be an owner"
             ));
             assert!(!is_registry_index_lag(""));
+        }
+
+        #[test]
+        fn index_lag_budget_is_ten_attempts() {
+            // rc-c9jdw: 5 attempts at 60 s aborted the v0.71.0 release while
+            // the sparse index was still serving a stale edge. The budget
+            // pins at 10 attempts (ten minutes at 60 s apart).
+            assert_eq!(INDEX_LAG_RETRIES, 10, "index-lag retry budget");
+            assert_eq!(
+                INDEX_LAG_DELAY_SECS, 60,
+                "seconds between index-lag retries"
+            );
         }
     }
 

@@ -28,6 +28,9 @@
 #
 # FAIL-CLOSED: any failure exits nonzero without a valid stdout
 # response. Token values are never written to stderr and never logged.
+# TRANSIENT-POLICY (rc-8u0m2): the token acquisition (OIDC mint + trustpub
+# exchange) is retried up to 3 times with short backoff on transport errors,
+# HTTP 5xx, or an empty/undeserializable body; a 4xx is never retried.
 
 set -euo pipefail
 
@@ -65,37 +68,117 @@ case "$mint_url" in
   *) mint_url="${mint_url}?audience=${AUDIENCE}" ;;
 esac
 
-# 3. Mint the job-scoped OIDC JWT for audience crates.io.
-#    The bearer credential is passed via a curl --config stream, not argv
-#    (argv is world-readable through /proc on shared runners).
-jwt_json="$(curl --silent --show-error --fail --max-time 30 --config - \
-  --request GET "$mint_url" <<EOF
+# 3. Acquire the token with retries on transient failures (rc-8u0m2): during
+#    the v0.71.0 release a single gateway 504 on the token exchange aborted
+#    the whole publish. 3 attempts, short backoff (2s, then 5s). A 4xx is
+#    FINAL — the server rejected the request itself (bad token, bad
+#    audience), and retrying would only turn an auth failure into a slow
+#    one. The battery shortens the backoff through TRUSTPUB_RETRY_DELAYS;
+#    production defaults to "2 5".
+readonly RETRY_ATTEMPTS=3
+readonly RETRY_DELAYS_DEFAULT='2 5'
+read -r -a RETRY_DELAYS <<<"${TRUSTPUB_RETRY_DELAYS:-$RETRY_DELAYS_DEFAULT}"
+
+# run_with_retries <label> <fetch-fn>: call <fetch-fn> up to $RETRY_ATTEMPTS
+# times. On success <fetch-fn> sets RESP_FIELD and returns 0. On failure it
+# returns 1 and must set:
+#   RESP_RETRYABLE=1  transient — transport error, HTTP 5xx, or an
+#                     empty/undeserializable body (worth another attempt)
+#   RESP_RETRYABLE=0  final — HTTP 4xx (never retried)
+#   RESP_DETAIL       human-readable reason naming the HTTP status
+run_with_retries() {
+  local label="$1" fn="$2" attempt=1 delay
+  while :; do
+    RESP_RETRYABLE=0
+    RESP_DETAIL=''
+    RESP_FIELD=''
+    if "$fn"; then
+      return 0
+    fi
+    if [ "$attempt" -ge "$RETRY_ATTEMPTS" ] || [ "$RESP_RETRYABLE" != 1 ]; then
+      log "ERROR: ${label} failed after attempt ${attempt}/${RETRY_ATTEMPTS} (${RESP_DETAIL})"
+      return 1
+    fi
+    delay="${RETRY_DELAYS[$((attempt - 1))]:-0}"
+    log "${label}: transient failure (attempt ${attempt}/${RETRY_ATTEMPTS}, ${RESP_DETAIL}); retrying in ${delay}s"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
+# classify_response <curl-output> <token-jq-filter>: shared classifier for
+# the two calls below. Splits curl's `--write-out '\n%{http_code}'` output,
+# applies the transient-vs-final policy, and extracts the token field into
+# RESP_FIELD. Returns 0 only on a usable 2xx body.
+classify_response() {
+  local out="$1" filter="$2" field code body detail
+  code="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  case "$code" in
+    2*) ;;
+    4*)
+      detail="$(printf '%s' "$body" | jq -r '.errors[0].detail // empty' 2>/dev/null || true)"
+      RESP_DETAIL="HTTP ${code:-none}${detail:+: $detail}"
+      return 1
+      ;;
+    *)
+      RESP_RETRYABLE=1
+      RESP_DETAIL="HTTP ${code:-none} (server or gateway error)"
+      return 1
+      ;;
+  esac
+  field="$(printf '%s' "$body" | jq -r "${filter} // empty" 2>/dev/null || true)"
+  [ -n "$field" ] || {
+    RESP_RETRYABLE=1
+    RESP_DETAIL='empty or undeserializable response body'
+    return 1
+  }
+  RESP_FIELD="$field"
+}
+
+# mint_jwt — GET the job-scoped OIDC JWT for audience crates.io. The bearer
+# credential is passed via a curl --config stream, not argv (argv is
+# world-readable through /proc on shared runners).
+mint_jwt() {
+  local out
+  if ! out="$(curl --silent --show-error --max-time 30 --config - \
+    --request GET "$mint_url" --write-out '\n%{http_code}' <<EOF
 header = "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}"
 EOF
-)" || die 'OIDC JWT request failed'
-jwt="$(printf '%s' "$jwt_json" | jq -r '.value // empty')"
-[ -n "$jwt" ] || die 'OIDC JWT response missing .value'
+  )"; then
+    RESP_RETRYABLE=1
+    RESP_DETAIL='transport error'
+    return 1
+  fi
+  classify_response "$out" '.value'
+}
 
-# 4. Exchange the JWT for a short-lived crates.io registry token.
-#    Secrets travel via stdin only (jq -Rs / --data-binary @-). On HTTP
-#    failure the server-authored error detail (if any) goes to stderr —
-#    error bodies never contain the token, and we never print a success
-#    body outside this variable.
-exchange_body="$(printf '%s' "$jwt" | jq -Rs '{jwt: .}')"
-exchange_raw="$(printf '%s' "$exchange_body" | curl --silent --show-error --max-time 30 \
-  --header "Content-Type: application/json" \
-  --header "User-Agent: ${USER_AGENT}" \
-  --request POST --data-binary @- --write-out '\n%{http_code}' "$EXCHANGE_URL")" || die 'crates.io trustpub exchange failed (transport)'
-http_code="${exchange_raw##*$'\n'}"
-exchange_json="${exchange_raw%$'\n'*}"
-if [ "$http_code" -lt 200 ] 2>/dev/null || [ "$http_code" -ge 300 ] 2>/dev/null || [ -z "$http_code" ]; then
-  detail="$(printf '%s' "$exchange_json" | jq -r '.errors[0].detail // empty' 2>/dev/null || true)"
-  die "crates.io trustpub exchange failed (HTTP ${http_code:-none})${detail:+: $detail}"
-fi
-token="$(printf '%s' "$exchange_json" | jq -r '.token // empty')"
-[ -n "$token" ] || die 'exchange response missing .token'
+# exchange_jwt — POST the JWT for a short-lived crates.io registry token.
+# Secrets travel via stdin only (jq -Rs / --data-binary @-). On HTTP failure
+# the server-authored error detail (if any) is surfaced in RESP_DETAIL —
+# error bodies never contain the token, and we never print a success body
+# outside RESP_FIELD.
+exchange_jwt() {
+  local out exchange_body
+  exchange_body="$(printf '%s' "$jwt" | jq -Rs '{jwt: .}')"
+  if ! out="$(printf '%s' "$exchange_body" | curl --silent --show-error --max-time 30 \
+    --header "Content-Type: application/json" \
+    --header "User-Agent: ${USER_AGENT}" \
+    --request POST --data-binary @- --write-out '\n%{http_code}' "$EXCHANGE_URL")"; then
+    RESP_RETRYABLE=1
+    RESP_DETAIL='transport error'
+    return 1
+  fi
+  classify_response "$out" '.token'
+}
 
-# 5. Emit the credential response for cargo — stdout ONLY, via stdin
+run_with_retries 'OIDC JWT request' mint_jwt || exit 1
+jwt="$RESP_FIELD"
+
+run_with_retries 'crates.io trustpub exchange' exchange_jwt || exit 1
+token="$RESP_FIELD"
+
+# 4. Emit the credential response for cargo — stdout ONLY, via stdin
 #    (not argv). operation_independent:false + cache:"never" => cargo
 #    must request a fresh token for every publish operation.
 #    jq -c is LOAD-BEARING: without it jq pretty-prints multi-line and
