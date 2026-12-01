@@ -199,6 +199,7 @@ camel-otel | local | cargo test -p camel-otel
 # --- xtask: own tests/ (triggered by trustpub-registrations.toml edits)
 xtask | local | cargo test -p xtask
 camel-language-rhai | local | cargo test -p camel-language-rhai
+camel-language-js | local | cargo test -p camel-language-js
 camel-auth | local | cargo test -p camel-auth
 camel-bundles | local | cargo test -p camel-bundles
 # --- camel-config: own tests/ + integration surface (mission 603)
