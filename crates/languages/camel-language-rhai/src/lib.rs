@@ -6131,4 +6131,83 @@ mod tests {
             "both paths together must take exactly 20 copies over 5 evaluations each"
         );
     }
+
+    // ── mission 664 probe (bd rc-m01r9): conversions per evaluation at scale ──
+
+    /// Exact per-evaluation node-visit counts at two map sizes, W and D shapes.
+    ///
+    /// Documents today's eager contract (bd rc-m01r9 probe evidence): ONE
+    /// mutating evaluation converts EVERY property node even though the probe
+    /// script touches a single entry. W: N scalar top-level properties map to
+    /// exactly N node visits. D: one `buffer` property holding an N-entry map
+    /// maps to exactly N + 1 (the buffer root counts once). The script reads
+    /// and writes exactly one entry in both shapes. If a lazy-binding fix
+    /// ever lands, these assertions must be REWRITTEN to the lazy contract —
+    /// they pin the O(total-buffer)-per-evaluation cost the mission reported.
+    #[test]
+    fn probe_conversions_per_evaluation_scale_with_total_buffer() {
+        const N_SMALL: usize = 100;
+        const N_LARGE: usize = 1000;
+
+        fn text_exchange() -> Exchange {
+            Exchange::new(Message::new(camel_language_api::Body::Text(String::new())))
+        }
+
+        fn wide_exchange(n: usize) -> Exchange {
+            let mut ex = text_exchange();
+            for i in 0..n {
+                ex.set_property(format!("k{i}"), Value::from(i as i64));
+            }
+            ex
+        }
+
+        fn deep_exchange(n: usize) -> Exchange {
+            let mut ex = text_exchange();
+            let mut buffer = serde_json::Map::new();
+            for i in 0..n {
+                buffer.insert(format!("k{i}"), Value::from(i as i64));
+            }
+            ex.set_property("buffer", Value::Object(buffer));
+            ex
+        }
+
+        let limits = RhaiLimitsConfig::default();
+        let engine = RhaiLanguage::create_base_engine(&limits);
+        let wide_ast = engine
+            .compile(r#"let x = properties["k0"]; properties["k0"] = x + 1; x"#)
+            .expect("wide probe script compiles");
+        let deep_ast = engine
+            .compile(r#"let x = properties["buffer"]["k0"]; properties["buffer"]["k0"] = x + 1; x"#)
+            .expect("deep probe script compiles");
+
+        let eval_once = |ast: &rhai::AST, ex: &Exchange| {
+            let before = crate::converter::convert_node_visits();
+            RhaiLanguage::eval_mut_sync(
+                ast,
+                &limits,
+                ex.input.body.clone(),
+                ex.input.headers.clone(),
+                ex.properties.clone(),
+            )
+            .expect("probe evaluation succeeds");
+            crate::converter::convert_node_visits() - before
+        };
+
+        let w_small = eval_once(&wide_ast, &wide_exchange(N_SMALL));
+        let w_large = eval_once(&wide_ast, &wide_exchange(N_LARGE));
+        let d_small = eval_once(&deep_ast, &deep_exchange(N_SMALL));
+        let d_large = eval_once(&deep_ast, &deep_exchange(N_LARGE));
+
+        println!("PROBE W N={N_SMALL} node_visits_per_eval={w_small}");
+        println!("PROBE W N={N_LARGE} node_visits_per_eval={w_large}");
+        println!("PROBE D N={N_SMALL} node_visits_per_eval={d_small}");
+        println!("PROBE D N={N_LARGE} node_visits_per_eval={d_large}");
+
+        // W: every scalar property converts on every evaluation, touched or not.
+        assert_eq!(w_small, N_SMALL, "W: one node visit per property per eval");
+        assert_eq!(w_large, N_LARGE, "W: visits scale with property count");
+        // D: the buffer root plus every leaf, touched or not.
+        assert_eq!(d_small, N_SMALL + 1, "D: buffer root + one visit per leaf");
+        assert_eq!(d_large, N_LARGE + 1, "D: buffer root + one visit per leaf");
+    }
 }
