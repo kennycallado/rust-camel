@@ -80,8 +80,11 @@ into the compile seam, so everything listed here is live.
     a `seda:` escape reaching a joined SQL step;
   - a SQL step on a datasource other than the block's, or without a named
     datasource (a bare `sql:` step included);
-  - a nested `transacted` block;
-  - a block on a datasource with no registered manager (`ManagerMissing`).
+  - a nested `transacted` block.
+
+The datasource manager's existence is not a parse check: it is decided at
+route build by the registry's phase, and a block whose datasource has no
+registered manager fails there with `ManagerMissing`. Parse defers that gate.
 
 Blocks are found wherever they are authored: the route body, every
 `error_handler.on_exceptions` clause, and `circuit_breaker.fallback`.

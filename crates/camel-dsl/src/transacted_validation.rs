@@ -27,10 +27,11 @@
 //!
 //! Manager resolution is NOT a gate check: it runs as the tail of the ONE
 //! lowering walk (`camel_core::transacted_walk::walk_transacted_block_deferred`,
-//! which takes the resolver), after the per-arm SQL checks — the frozen walk
-//! precedence (per-arm BEFORE manager). Keeping resolution in this AST gate
-//! instead would let `ManagerMissing` (always-absent resolver in production)
-//! mask a per-arm rejection of the same block.
+//! which takes the optional resolver), after the per-arm SQL checks — the
+//! frozen walk precedence (per-arm BEFORE manager). Production parse passes
+//! `None` and defers the manager gate to route build; keeping resolution in
+//! this AST gate instead would let `ManagerMissing` mask a per-arm rejection
+//! of the same block on the resolver-parameterized seam.
 //!
 //! Membership in step 3 is Managed-keyed (sql-managed-join): a sql step joins
 //! only when [`camel_core::transacted_walk::joins_block`] admits it — `sql:`
@@ -556,9 +557,10 @@ mod tests {
     #[test]
     fn validation_passes_clean_block_regardless_of_manager_presence() {
         // Manager resolution is NOT a gate check: a structurally clean block
-        // passes the gate with or without a registered manager — the
-        // lowering walk's tail owns `ManagerMissing` (per-arm BEFORE
-        // manager, one visitor).
+        // passes the gate with or without a registered manager. Production
+        // parse defers the manager gate to route build (the registry phase);
+        // on the resolver-parameterized seam the lowering walk's tail raises
+        // `ManagerMissing` (per-arm BEFORE manager, one visitor).
         let steps = vec![block(
             "pg",
             vec![

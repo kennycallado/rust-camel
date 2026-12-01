@@ -1,18 +1,18 @@
-//! Dark-landing proof and authoring equivalence for the `transacted:` block
+//! Deferral proof and authoring equivalence for the `transacted:` block
 //! (sqltrans, slice 1, task 5.1).
 //!
-//! Slice 1 lands the block surface dark: production loading never registers a
-//! `TransactionManager`, so a route carrying a `transacted:` block always fails
-//! at load with the typed `ManagerMissing` error. This file pins that contract
-//! (`transacted_block_fails_at_load_dark`) and proves that the three authoring
+//! The dark contract is resolved: parse defers the manager check and route
+//! build gates it. A production load runs the structural + per-arm rules with
+//! no registry in scope and accepts a structurally clean block
+//! (`transacted_block_defers_while_dark`); the typed `ManagerMissing` is the
+//! registration seam's phase. This file also proves that the three authoring
 //! legs — YAML, canonical round-trip, and builder — lower to the same compiled
 //! step model (`authoring_equivalence_under_fake_manager`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use camel_api::CamelError;
-use camel_api::transaction::{OpenSessionFuture, TransactionError, TransactionManager};
+use camel_api::transaction::{OpenSessionFuture, TransactionManager};
 use camel_builder::RouteBuilder;
 use camel_core::route::BuilderStep;
 use camel_dsl::{
@@ -60,21 +60,15 @@ fn test_resolver() -> impl Fn(&str) -> Option<Arc<dyn TransactionManager>> {
 }
 
 #[test]
-fn transacted_block_fails_at_load_dark() {
+fn transacted_block_defers_while_dark() {
     let routes = parse_yaml_to_declarative(TRANSACTED_YAML).expect("fixture YAML must parse");
     assert_eq!(routes.len(), 1, "fixture must author exactly one route");
     let route = routes.into_iter().next().expect("one route");
 
-    match compile_declarative_route(route) {
-        Ok(_) => panic!("a transacted block must not load while dark"),
-        Err(CamelError::Transaction(TransactionError::ManagerMissing { datasource })) => {
-            assert_eq!(
-                datasource, "pg",
-                "the typed error must name the block datasource"
-            );
-        }
-        Err(other) => panic!("expected CamelError::Transaction(ManagerMissing), got {other:?}"),
-    }
+    // Parse defers the manager gate: the production entry passes `None`, so a
+    // structurally clean block compiles. Route build resolves the manager
+    // against the registry and owns the typed `ManagerMissing`.
+    compile_declarative_route(route).expect("parse must defer the manager gate");
 }
 
 #[test]

@@ -533,9 +533,10 @@ pub struct MulticastStepDef {
 /// Authoring form of a `transacted:` database block.
 ///
 /// The block scopes one database transaction, resolved by `datasource`, over
-/// its child steps. Dark in slice 1: the DSL load path fails with
-/// `TransactionError::ManagerMissing` because nothing registers a transaction
-/// manager yet; execution lands in slice 2 (`rc-qv2iz.6`).
+/// its child steps. Parse defers the manager check: the DSL load path runs
+/// the structural + per-arm rules and the `datasource` manager is resolved at
+/// route build by the registration seam, which fails
+/// `TransactionError::ManagerMissing` when no manager is registered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransactedStepDef {
     /// Datasource whose transaction manager scopes the block.

@@ -51,10 +51,17 @@ use crate::model::{
 
 /// The manager-resolution seam threaded from the load entry to the lowering
 /// fan-in: answers "is a [`camel_api::TransactionManager`] registered for
-/// this datasource?". Production loads pass the always-absent resolver, so
-/// `ManagerMissing` comes from the walk tail AFTER the per-arm checks (the
-/// frozen walk precedence, one visitor).
-type ResolveManager<'a> = &'a dyn Fn(&str) -> Option<Arc<dyn camel_api::TransactionManager>>;
+/// this datasource?".
+///
+/// Production loads pass `None`: no registry is in scope at parse time, so
+/// the walk runs its structural + per-arm checks and the manager gate defers
+/// to route build (the camel-core registration seam, which resolves against
+/// the registry). The resolver-parameterized test seam passes `Some(resolver)`;
+/// there a supplied-but-missing datasource still fails `ManagerMissing` from
+/// the walk tail AFTER the per-arm checks (the frozen walk precedence, one
+/// visitor).
+type ResolveManager<'a> =
+    Option<&'a dyn Fn(&str) -> Option<Arc<dyn camel_api::TransactionManager>>>;
 
 fn require_authenticator(
     ctx: &SecurityCompileContext,
@@ -259,8 +266,11 @@ pub fn compile_declarative_route(route: DeclarativeRoute) -> Result<RouteDefinit
 /// lowering fan-in, where the ONE walk resolves the manager AFTER the
 /// per-arm checks (frozen walk precedence). This entry is the
 /// resolver-parameterized test seam — production loads go through
-/// [`compile_declarative_route_with_stream_cache_threshold`], which supplies
-/// the always-absent resolver.
+/// [`compile_declarative_route_with_stream_cache_threshold`], which passes
+/// `None` and defers the manager gate to route build.
+///
+/// The supplied resolver is wrapped in `Some` for the internal seam: a
+/// supplied-but-missing datasource still fails `ManagerMissing` here.
 ///
 /// [`validate_transacted_blocks`]: crate::transacted_validation::validate_transacted_blocks
 pub fn compile_declarative_route_with(
@@ -269,7 +279,7 @@ pub fn compile_declarative_route_with(
 ) -> Result<RouteDefinition, CamelError> {
     compile_declarative_route_with_resolver(
         route,
-        resolve_manager,
+        Some(resolve_manager),
         camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
         SecurityCompileContext::default(),
     )
@@ -284,7 +294,7 @@ pub fn compile_declarative_route_with(
 /// defaults.
 fn compile_declarative_route_with_resolver(
     route: DeclarativeRoute,
-    resolve_manager: &dyn Fn(&str) -> Option<Arc<dyn camel_api::TransactionManager>>,
+    resolve_manager: ResolveManager<'_>,
     stream_cache_threshold: usize,
     security_ctx: SecurityCompileContext,
 ) -> Result<RouteDefinition, CamelError> {
@@ -297,21 +307,20 @@ fn compile_declarative_route_with_resolver(
 /// This is the production YAML/JSON/template load choke point (`yaml.rs`,
 /// `json.rs`, `template/materializer.rs`, and bundle boot through
 /// `camel_dsl::parse_yaml_with_threshold_and_security`). It delegates through
-/// the resolver seam with an always-absent resolver.
+/// the resolver seam with `None`: no registry is in scope at parse time.
 ///
-/// Dark contract (sqltrans, slice 1): no transaction manager is registered in
-/// production, so every structurally clean `transacted:` block fails here
-/// with the typed [`camel_api::TransactionError::ManagerMissing`] — from the
-/// lowering walk's tail, AFTER the per-arm checks (a per-arm rejection such
-/// as transaction-control text is never masked by `ManagerMissing`). Slice 2
-/// registers managers; this entry then starts accepting blocks without
-/// changing the load graph.
+/// Deferral contract (sqltrans, the dark contract is resolved): production
+/// loads run the structural + per-arm checks here and DEFER the manager gate
+/// to route build (the camel-core registration seam, which resolves against
+/// the registry). A per-arm rejection such as transaction-control text is
+/// still raised at parse and is never masked by `ManagerMissing`; a missing
+/// manager is the registry's phase, not the parser's.
 pub fn compile_declarative_route_with_stream_cache_threshold(
     route: DeclarativeRoute,
     stream_cache_threshold: usize,
     security_ctx: SecurityCompileContext,
 ) -> Result<RouteDefinition, CamelError> {
-    compile_declarative_route_with_resolver(route, &|_| None, stream_cache_threshold, security_ctx)
+    compile_declarative_route_with_resolver(route, None, stream_cache_threshold, security_ctx)
 }
 
 fn compile_declarative_route_body(
@@ -920,11 +929,11 @@ fn compile_canonical_aggregate(config: CanonicalAggregateSpec) -> Result<Builder
     Ok(BuilderStep::Aggregate { config: agg_config })
 }
 
-/// Test-only wrapper: the always-absent default of
+/// Test-only wrapper: the deferring default of
 /// [`compile_error_handler_with`].
 #[cfg(test)]
 fn compile_error_handler(def: DeclarativeErrorHandler) -> Result<ErrorHandlerConfig, CamelError> {
-    compile_error_handler_with(def, &|_| None)
+    compile_error_handler_with(def, None)
 }
 
 /// [`compile_error_handler`] with the manager-resolution seam: the
@@ -1002,6 +1011,22 @@ fn compile_error_handler_with(
             let has_steps = !clause.steps.is_empty();
             if has_steps {
                 let compiled_steps = compile_declarative_steps(clause.steps, 0, resolve_manager)?;
+                // A transacted block cannot run inline: the filter below keeps
+                // only `Processor` steps, so without this scan the block would
+                // be dropped silently at load. The scan runs on the COMPILED
+                // steps, so a per-arm rejection inside the block (e.g.
+                // `TransactionControlSql`) still wins first.
+                // On the resolver test seam (`compile_declarative_route_with`) a
+                // clean block fails `ManagerMissing` before this scan runs — the
+                // frozen precedence — while production parse entries pass `None`,
+                // so this scan is the clause's only guard there.
+                if lowered_steps_contain_transacted(&compiled_steps) {
+                    return Err(CamelError::RouteError(
+                        "error_handler.on_exceptions: a transacted block is not supported \
+                         inline — use handled_by instead"
+                            .into(),
+                    ));
+                }
                 let total = compiled_steps.len();
                 let processors: Vec<camel_api::BoxProcessor> = compiled_steps
                     .into_iter()
@@ -1074,6 +1099,94 @@ fn compile_error_handler_with(
     // Copy the declarative flag once after all policy branches.
     config.use_original_message = def.use_original_message;
     Ok(config)
+}
+
+/// Whether any step in `steps` is a transacted block, at any depth.
+///
+/// Mirrors `camel_core::transacted_walk`'s walker style: the container
+/// enumeration lives in [`lowered_child_steps`], so every variant that can
+/// own a nested subtree contributes its children and leaf variants fall
+/// through to `false`.
+fn lowered_steps_contain_transacted(steps: &[BuilderStep]) -> bool {
+    steps.iter().any(|step| {
+        matches!(step, BuilderStep::Transacted { .. })
+            || lowered_child_steps(step)
+                .iter()
+                .any(|child| lowered_steps_contain_transacted(child))
+    })
+}
+
+/// The nested sub-pipelines a step owns, if any.
+///
+/// Enumerates today's container variants, mirroring
+/// `camel_core::transacted_walk::child_steps`; the `_` arm covers leaves —
+/// extend both walkers when a container variant is added.
+fn lowered_child_steps(step: &BuilderStep) -> Vec<&[BuilderStep]> {
+    match step {
+        BuilderStep::DeclarativeFilter { steps, .. }
+        | BuilderStep::Filter { steps, .. }
+        | BuilderStep::DeclarativeSplit { steps, .. }
+        | BuilderStep::DeclarativeStreamSplit { steps, .. }
+        | BuilderStep::StreamSplit { steps, .. }
+        | BuilderStep::Split { steps, .. }
+        | BuilderStep::Multicast { steps, .. }
+        | BuilderStep::Throttle { steps, .. }
+        | BuilderStep::LoadBalance { steps, .. }
+        | BuilderStep::Loop { steps, .. }
+        | BuilderStep::DeclarativeLoop { steps, .. }
+        | BuilderStep::IdempotentConsumer { steps, .. }
+        | BuilderStep::Layered { steps, .. } => vec![steps.as_slice()],
+        BuilderStep::DeclarativeChoice { whens, otherwise } => {
+            let mut children: Vec<&[BuilderStep]> = Vec::new();
+            for when in whens {
+                children.push(when.steps.as_slice());
+            }
+            if let Some(otherwise) = otherwise {
+                children.push(otherwise.as_slice());
+            }
+            children
+        }
+        BuilderStep::Choice { whens, otherwise } => {
+            let mut children: Vec<&[BuilderStep]> = Vec::new();
+            for when in whens {
+                children.push(when.steps.as_slice());
+            }
+            if let Some(otherwise) = otherwise {
+                children.push(otherwise.as_slice());
+            }
+            children
+        }
+        BuilderStep::Cache { on_miss, .. } => vec![on_miss.as_slice()],
+        BuilderStep::DeclarativeDoTry {
+            try_steps,
+            catch,
+            finally,
+        } => {
+            let mut children: Vec<&[BuilderStep]> = vec![try_steps.as_slice()];
+            for clause in catch {
+                children.push(clause.steps.as_slice());
+            }
+            if let Some(finally) = finally {
+                children.push(finally.steps.as_slice());
+            }
+            children
+        }
+        BuilderStep::DoTry {
+            try_steps,
+            catches,
+            finally,
+        } => {
+            let mut children: Vec<&[BuilderStep]> = vec![try_steps.as_slice()];
+            for clause in catches {
+                children.push(clause.steps.as_slice());
+            }
+            if let Some(finally) = finally {
+                children.push(finally.steps.as_slice());
+            }
+            children
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn ensure_known_exception_kind(kind: &str) -> Result<(), CamelError> {
@@ -1237,7 +1350,7 @@ pub fn compile_declarative_step(step: DeclarativeStep) -> Result<BuilderStep, Ca
     compile_declarative_step_with_threshold(
         step,
         camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
-        &|_| None,
+        None,
     )
 }
 
@@ -1442,11 +1555,12 @@ fn compile_declarative_step_with_threshold(
         DeclarativeStep::Transacted(def) => {
             // Parse-seam fan-in (sqltrans-exec step 3): the ONE load walk runs
             // deferred on the lowered block with the resolver threaded from
-            // the load entry (production: always-absent) — structural →
-            // per-arm → manager IN ONE VISITOR, the frozen walk precedence.
-            // The S1 AST gate no longer resolves managers: a per-arm
-            // rejection (transaction-control text, runtime SQL source) must
-            // not be masked by `ManagerMissing`. Depth gating dependency:
+            // the load entry (production: `None` — the manager gate defers to
+            // route build) — structural → per-arm → manager IN ONE VISITOR,
+            // the frozen walk precedence. The S1 AST gate no longer resolves
+            // managers: a per-arm rejection (transaction-control text, runtime
+            // SQL source) must not be masked by `ManagerMissing`. Depth
+            // gating dependency:
             // this arm walks at EVERY depth (no depth tracking here), which
             // is sound only because the S1 gate rejects nested blocks first —
             // a nested block can never reach the lowered walk on a route load
@@ -3226,7 +3340,7 @@ mod tests {
         );
         assert!(supported_exception_kinds().contains(&"Transaction"));
         assert!(!DEFERRED_VARIANTS.contains(&"Transaction"));
-        // ManagerMissing fires at load today; the same kind must match it too.
+        // ManagerMissing is raised at route build; the same kind must match it too.
         let load_err =
             CamelError::Transaction(camel_api::transaction::TransactionError::ManagerMissing {
                 datasource: "pg".into(),

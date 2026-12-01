@@ -3,14 +3,17 @@
 //! One fixture per rejection kind, each authored as a MINIMAL YAML route —
 //! only the offending construct plus, where the rule needs it, a joined sql
 //! step on the block datasource. Every fixture goes through the production
-//! entry point `compile_declarative_route` (the YAML loader's lowering call,
-//! which delegates to the validating path with the always-absent production
-//! resolver), so the assertions pin the load-time contract rather than the
-//! internal validator.
+//! entry point `compile_declarative_route` (the YAML loader's lowering call),
+//! so the assertions pin the load-time contract rather than the internal
+//! validator.
 //!
-//! The last fixture (`unregistered_datasource_fails_at_load`) proves the
-//! structural pass is reachable and that the manager lookup is typed: a clean
-//! block falls through every structural rule and fails on `ManagerMissing`.
+//! Parse defers the manager check: the production entry passes `None` to the
+//! lowering walk, which runs the structural + per-arm rules and leaves the
+//! datasource manager to route build (the camel-core registration seam, which
+//! resolves against the registry). Tests that need the manager gate to fire at
+//! compile use the resolver-parameterized seam `compile_declarative_route_with`.
+//! Structurally clean blocks therefore compile Ok here; the route-build proofs
+//! live in `transacted_load_wiring_test.rs` (prescribed tests 3–4).
 
 use camel_api::CamelError;
 use camel_api::transaction::TransactionError;
@@ -30,6 +33,32 @@ fn compile_error(yaml: &str) -> TransactionError {
         Ok(_) => panic!("expected a typed transaction error at load, got Ok"),
         Err(CamelError::Transaction(error)) => error,
         Err(other) => panic!("expected CamelError::Transaction, got {other:?}"),
+    }
+}
+
+/// Author one YAML route, compile it through the production entry, and unwrap
+/// the typed route error (rejections that are not transaction errors).
+fn compile_route_error(yaml: &str) -> CamelError {
+    let routes = parse_yaml_to_declarative(yaml).expect("fixture YAML must author-parse");
+    assert_eq!(routes.len(), 1, "fixture must author exactly one route");
+    let route = routes.into_iter().next().expect("one route");
+
+    match compile_declarative_route(route) {
+        Ok(_) => panic!("expected a typed route error at load, got Ok"),
+        Err(error @ CamelError::RouteError(_)) => error,
+        Err(other) => panic!("expected CamelError::RouteError, got {other:?}"),
+    }
+}
+
+/// Author one YAML route, compile it through the production entry, and assert
+/// the parse stage accepts it — the manager gate belongs to route build.
+fn compile_ok(yaml: &str) {
+    let routes = parse_yaml_to_declarative(yaml).expect("fixture YAML must author-parse");
+    assert_eq!(routes.len(), 1, "fixture must author exactly one route");
+    let route = routes.into_iter().next().expect("one route");
+
+    if let Err(error) = compile_declarative_route(route) {
+        panic!("parse must defer the manager gate to route build, got {error:?}");
     }
 }
 
@@ -268,10 +297,11 @@ routes:
 }
 
 #[test]
-fn on_exception_clause_transacted_rejected() {
+fn on_exception_clause_transacted_rejected_typed_inline() {
     // The block lives in an `on_exceptions` clause, not in `route.steps`. Error
-    // handler lowering keeps only `Processor` steps, so without the route-wide
-    // walk this block would be dropped silently at load.
+    // handler lowering keeps only `Processor` steps, so without the explicit
+    // scan this block would be dropped silently at load. The rejection is a
+    // typed route error pointing at `handled_by`.
     let yaml = r#"
 routes:
   - id: tx-on-exception-block
@@ -286,18 +316,28 @@ routes:
                   - to: "sql:select 1?datasource=pg"
 "#;
 
-    let error = compile_error(yaml);
+    let error = compile_route_error(yaml);
+    let rendered = format!("{error}");
     assert!(
-        matches!(
-            &error,
-            TransactionError::ManagerMissing { datasource } if datasource == "pg"
-        ),
-        "expected ManagerMissing {{ datasource: \"pg\" }} from the clause block, got {error:?}"
+        matches!(&error, CamelError::RouteError(message) if message.contains("not supported inline")),
+        "expected CamelError::RouteError(\"… not supported inline …\"), got {error:?}"
+    );
+    assert!(
+        rendered.contains("error_handler.on_exceptions"),
+        "the rejection must name the clause: {rendered}"
+    );
+    assert!(
+        rendered.contains("handled_by"),
+        "the rejection must point at handled_by: {rendered}"
     );
 }
 
 #[test]
-fn circuit_breaker_fallback_transacted_rejected() {
+fn circuit_breaker_fallback_block_defers_manager_gate_to_route_build() {
+    // Parse defers the manager gate: the fallback block lowers and walks with
+    // `None`, so a structurally clean block compiles Ok here. The registration
+    // seam keeps the gate — camel-core's route-add walk (commands.rs) resolves
+    // the manager against the registry at route build.
     let yaml = r#"
 routes:
   - id: tx-circuit-breaker-fallback
@@ -312,14 +352,7 @@ routes:
               - to: "sql:select 1?datasource=pg"
 "#;
 
-    let error = compile_error(yaml);
-    assert!(
-        matches!(
-            &error,
-            TransactionError::ManagerMissing { datasource } if datasource == "pg"
-        ),
-        "expected ManagerMissing {{ datasource: \"pg\" }} from the fallback block, got {error:?}"
-    );
+    compile_ok(yaml);
 }
 
 #[test]
@@ -439,9 +472,11 @@ routes:
 }
 
 #[test]
-fn unregistered_datasource_fails_at_load() {
-    // Structurally clean block: every structural rule passes and the failure
-    // comes from the manager lookup, typed and naming the datasource.
+fn unregistered_datasource_defers_to_route_build() {
+    // Structurally clean block: every structural rule passes and the manager
+    // lookup is deferred, so parse accepts it. Route-build proofs (the typed
+    // `ManagerMissing`) live in `transacted_load_wiring_test.rs` (prescribed
+    // tests 3–4).
     let yaml = r#"
 routes:
   - id: tx-unregistered
@@ -453,23 +488,17 @@ routes:
             - to: "sql:select 1?datasource=pg"
 "#;
 
-    let error = compile_error(yaml);
-    assert!(
-        matches!(
-            &error,
-            TransactionError::ManagerMissing { datasource } if datasource == "pg"
-        ),
-        "expected ManagerMissing {{ datasource: \"pg\" }}, got {error:?}"
-    );
+    compile_ok(yaml);
 }
 
 #[test]
 fn walk_per_arm_rejection_not_masked_by_manager_missing() {
     // Frozen walk precedence (per-arm BEFORE manager, resolved by ONE
-    // visitor): with the always-absent production resolver, a COMMIT-text
-    // block fails `TransactionControlSql` — the per-arm check — never
+    // visitor): with the production `None` resolver, a COMMIT-text block
+    // fails `TransactionControlSql` — the per-arm check — never
     // `ManagerMissing`. The S1 AST gate judges structure only; manager
-    // resolution is the lowering walk's tail.
+    // resolution is the lowering walk's tail (and only when a resolver is
+    // supplied).
     let yaml = r#"
 routes:
   - id: tx-per-arm-precedence
@@ -709,20 +738,13 @@ routes:
 }
 
 #[test]
-fn walk_rejects_unregistered_datasource_nested() {
-    // Clean-SQL block nested in a loop, loaded through the PRODUCTION entry
-    // (always-absent resolvers): the manager lookup is the resolution gate
-    // and runs before any dialect stage, so the failure is typed
-    // ManagerMissing naming the datasource.
+fn nested_block_defers_manager_gate() {
+    // Clean-SQL block nested in a loop, loaded through the PRODUCTION entry:
+    // parse passes `None`, so only the structural + per-arm checks run and
+    // the manager lookup is deferred to route build. The nested block compiles
+    // Ok at parse.
     let yaml = &nested_yaml("- to: \"sql:select 1?datasource=pg\"")[3];
-    let error = compile_error(yaml);
-    assert!(
-        matches!(
-            &error,
-            TransactionError::ManagerMissing { datasource } if datasource == "pg"
-        ),
-        "expected ManagerMissing {{ datasource: \"pg\" }}, got {error:?}"
-    );
+    compile_ok(yaml);
 }
 
 #[test]
@@ -863,8 +885,9 @@ routes:
 #[test]
 fn dsl_allows_managed_inside_a_block_at_load() {
     // Regression guard for the acceptance path: the outside scan must skip
-    // block subtrees, so the in-block Managed step reaches the manager tail
-    // (always-absent in production) instead of being reported as outside.
+    // block subtrees, so an in-block Managed step is not reported as outside.
+    // Parse passes `None`, so the step reaches route build ungated; the
+    // manager gate is the registry's phase.
     let yaml = r#"
 routes:
   - id: tx-managed-inside
@@ -876,14 +899,7 @@ routes:
             - to: "sql:select 1?datasource=pg&transactionMode=Managed"
 "#;
 
-    let error = compile_error(yaml);
-    assert!(
-        matches!(
-            &error,
-            TransactionError::ManagerMissing { datasource } if datasource == "pg"
-        ),
-        "expected ManagerMissing from the manager tail, got {error:?}"
-    );
+    compile_ok(yaml);
 }
 
 #[test]

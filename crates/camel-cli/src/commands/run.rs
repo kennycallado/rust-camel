@@ -240,6 +240,43 @@ pub(crate) enum LifecycleFailure {
     Boot(camel_api::CamelError),
 }
 
+/// Fail-closed route registration (rc-n6jre): a discovered route that
+/// cannot be added (unknown component scheme, duplicate id, ...) aborts
+/// startup with a non-zero exit. Starting the context anyway would run
+/// an empty application forever while reporting success — fail-open,
+/// unlike every other path here. This is the INITIAL load in both
+/// non-watch and watch modes (the reload watcher starts only after it);
+/// routes added by hot-reload mid-run keep the reload watcher's existing
+/// error handling — a failed reload logs and leaves the RUNNING context
+/// untouched. Only initial startup is fail-closed.
+///
+/// The transacted-block load gate rejects a route with a typed
+/// [`camel_api::CamelError::Transaction`]; that variant passes through
+/// unwrapped so callers can tell the load gate from an unrelated
+/// registration failure (transacted-load-gate task 1.6). Every other
+/// failure keeps the legacy wrapped `RouteError` text.
+pub(crate) async fn add_routes_fail_closed(
+    ctx: &camel_core::CamelContext,
+    defs: Vec<camel_core::RouteDefinition>,
+) -> Result<Vec<String>, LifecycleFailure> {
+    let mut deployed_route_ids: Vec<String> = Vec::with_capacity(defs.len());
+    for def in defs {
+        let id = def.route_id().to_string();
+        if let Err(e) = ctx.add_route_definition(def).await {
+            // log-policy: system-broken
+            tracing::error!("Failed to add route '{}': {}", id, e);
+            return Err(match e {
+                e @ camel_api::CamelError::Transaction(_) => LifecycleFailure::Boot(e),
+                e => LifecycleFailure::Boot(camel_api::CamelError::RouteError(format!(
+                    "Failed to add route '{id}': {e}"
+                ))),
+            });
+        }
+        deployed_route_ids.push(id);
+    }
+    Ok(deployed_route_ids)
+}
+
 /// Drive the full runtime lifecycle: arm stop signals, build the context,
 /// run the shared boot cascade, load and register routes, start the
 /// context, optionally watch, wait for the first stop signal, and tear
@@ -540,27 +577,7 @@ pub(crate) async fn drive_lifecycle(spec: LifecycleSpec) -> Result<(), Lifecycle
         defs
     };
 
-    // Fail-closed route registration (rc-n6jre): a discovered route that
-    // cannot be added (unknown component scheme, duplicate id, ...) aborts
-    // startup with a non-zero exit. Starting the context anyway would run
-    // an empty application forever while reporting success — fail-open,
-    // unlike every other path here. This loop is the INITIAL load in both
-    // non-watch and watch modes (the reload watcher starts only after it);
-    // routes added by hot-reload mid-run keep the reload watcher's existing
-    // error handling — a failed reload logs and leaves the RUNNING context
-    // untouched. Only initial startup is fail-closed.
-    let mut deployed_route_ids: Vec<String> = Vec::with_capacity(defs.len());
-    for def in defs {
-        let id = def.route_id().to_string();
-        if let Err(e) = ctx.add_route_definition(def).await {
-            // log-policy: system-broken
-            tracing::error!("Failed to add route '{}': {}", id, e);
-            return Err(LifecycleFailure::Boot(camel_api::CamelError::RouteError(
-                format!("Failed to add route '{id}': {e}"),
-            )));
-        }
-        deployed_route_ids.push(id);
-    }
+    let deployed_route_ids = add_routes_fail_closed(&ctx, defs).await?;
 
     // 6. Start context
     if let Err(e) = ctx.start().await {

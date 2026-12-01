@@ -738,15 +738,18 @@ routes:
         );
     }
 
-    /// A route carrying a `transacted:` block must fail at bundle boot load,
-    /// not at pipeline build: boot funnels route YAML through
-    /// `parse_yaml_with_threshold_and_security`, which validates every block
-    /// before lowering and fails closed with the typed, named rejection.
+    /// A route carrying a `transacted:` block loads cleanly at bundle boot.
+    ///
+    /// Boot funnels route YAML through
+    /// `parse_yaml_with_threshold_and_security`, which defers the manager
+    /// gate: parsing alone returns the definitions untouched. The manager
+    /// gate lives at route build on the registration seam, where adding the
+    /// definition to a context resolves the block datasource. The fail-closed
+    /// unknown-datasource proof lives in camel-dsl's
+    /// `route_build_fails_closed_for_a_datasource_without_a_manager`; the
+    /// registration-seam tests live in camel-core.
     #[test]
-    fn bundle_boot_rejects_block() {
-        use camel_api::CamelError;
-        use camel_api::transaction::TransactionError;
-
+    fn bundle_boot_loads_clean_block() {
         let yaml = r#"
 routes:
   - id: route-transacted
@@ -757,23 +760,15 @@ routes:
           steps:
             - to: "sql:select 1?datasource=pg"
 "#;
-        let error = match camel_dsl::parse_yaml_with_threshold_and_security(
+        let defs = camel_dsl::parse_yaml_with_threshold_and_security(
             yaml,
             1024,
             camel_dsl::SecurityCompileContext::default(),
-        ) {
-            Ok(_) => panic!("boot must reject a block with no registered manager"),
-            Err(error) => error,
-        };
+        )
+        .expect("boot load defers the manager gate to route build");
 
-        assert!(
-            matches!(
-                &error,
-                CamelError::Transaction(TransactionError::ManagerMissing { datasource })
-                    if datasource == "pg"
-            ),
-            "expected ManagerMissing {{ datasource: \"pg\" }} at boot load, got {error:?}"
-        );
+        assert_eq!(defs.len(), 1, "fixture authors exactly one route");
+        assert_eq!(defs[0].route_id(), "route-transacted");
     }
 
     /// Wasm-backed `[security.policies]` must be rejected with a Config

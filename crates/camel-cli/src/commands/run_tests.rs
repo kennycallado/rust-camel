@@ -965,3 +965,82 @@ async fn startup_publish_seeds_watch_sources() {
         "startup publication must seed {canonical:?}, got {published:?}"
     );
 }
+
+/// The `camel run` seam must not flatten the transacted load gate: a route
+/// rejected because its block datasource has no registered manager surfaces
+/// as the typed [`camel_api::CamelError::Transaction`] unchanged, while an
+/// unrelated registration failure keeps the legacy wrapped `RouteError` text
+/// (transacted-load-gate task 1.6).
+#[tokio::test]
+async fn run_seam_preserves_the_typed_manager_missing_error() {
+    // Transacted leg: a clean block on `pg`, parse defers the manager gate,
+    // and a bare context owns an empty transaction registry.
+    const TRANSACTED_YAML: &str = r#"
+routes:
+  - id: tx-route
+    from: direct:start
+    steps:
+      - transacted:
+          datasource: pg
+          steps:
+            - to: "sql:select 1?datasource=pg"
+"#;
+    let ctx = camel_core::CamelContext::builder()
+        .build()
+        .await
+        .expect("test context must build"); // allow-unwrap
+    let defs = camel_dsl::parse_yaml_with_threshold_and_security(
+        TRANSACTED_YAML,
+        1024,
+        camel_dsl::SecurityCompileContext::default(),
+    )
+    .expect("parse must defer the manager gate to route build"); // allow-unwrap
+    assert_eq!(defs.len(), 1, "fixture authors exactly one route");
+
+    // `LifecycleFailure` derives neither `Debug` nor `Display`: match only.
+    match add_routes_fail_closed(&ctx, defs).await {
+        Err(LifecycleFailure::Boot(
+            ref
+            e @ camel_api::CamelError::Transaction(camel_api::TransactionError::ManagerMissing {
+                ref datasource,
+            }),
+        )) => {
+            assert_eq!(
+                datasource.as_str(),
+                "pg",
+                "the typed error must name the fixture datasource"
+            );
+            assert!(
+                e.to_string().contains("pg"),
+                "the rendered error must name the datasource: {e}"
+            );
+        }
+        Err(_) => panic!("expected the typed ManagerMissing rejection"),
+        Ok(ids) => panic!("route build must fail closed, registered {ids:?}"),
+    }
+
+    // Non-transaction leg: the transacted walk fires before the duplicate
+    // check, so a transacted re-add never reaches AlreadyExists — hence a
+    // plain route.
+    let mut ctx = camel_core::CamelContext::builder()
+        .build()
+        .await
+        .expect("test context must build"); // allow-unwrap
+    ctx.register_component(camel_component_direct::DirectComponent::new());
+    let dup = || camel_core::RouteDefinition::new("direct:start", Vec::new()).with_route_id("dup");
+    match add_routes_fail_closed(&ctx, vec![dup()]).await {
+        Ok(ids) => assert_eq!(ids, vec!["dup".to_string()], "first add must register"),
+        Err(_) => panic!("the first add must succeed"),
+    }
+
+    match add_routes_fail_closed(&ctx, vec![dup()]).await {
+        Err(LifecycleFailure::Boot(camel_api::CamelError::RouteError(msg))) => {
+            assert!(
+                msg.contains("Failed to add route"),
+                "an unrelated failure keeps the wrapped message: {msg}"
+            );
+        }
+        Err(_) => panic!("expected the wrapped RouteError for a duplicate id"),
+        Ok(ids) => panic!("the duplicate add must fail, registered {ids:?}"),
+    }
+}

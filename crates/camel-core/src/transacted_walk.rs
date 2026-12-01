@@ -71,7 +71,7 @@
 //! [`TransactionError::DialectUnprovable`] naming the DATASOURCE in the scheme
 //! field (no scheme exists to name).
 //!
-//! Resolver modes: the camel-core canonical boundary owns the transaction
+//! Resolver modes: the camel-core registration seam owns the transaction
 //! registry and calls [`walk_transacted_block`] with registry-backed
 //! resolvers; its URL resolver is backed by the boot-installed datasource
 //! catalog (bundle boot registers one manager per catalog datasource and
@@ -79,11 +79,13 @@
 //! tests, embedded callers — the URL resolver stays always-absent and the
 //! dialect stage fails closed naming the datasource. DSL parse seams receive
 //! raw text — no `CamelConfig`, no registry — and call
-//! [`walk_transacted_block_deferred`] with the manager resolver threaded
-//! from the load entry (production: always-absent): structural + per-arm
-//! checks run and the manager tail decides IN ONE VISITOR (per-arm BEFORE
-//! manager — the frozen precedence); the dialect stage defers to the
-//! boundary that owns the catalog.
+//! [`walk_transacted_block_deferred`] with `None`: structural + per-arm
+//! checks run and the manager tail never runs, so the manager gate defers to
+//! route build (`add_route_definition` through the registration seam, which
+//! resolves against the registry). A caller that DOES supply a manager
+//! resolver resolves it in the same visitor (per-arm BEFORE manager — the
+//! frozen precedence). The dialect stage defers to the boundary that owns the
+//! catalog.
 
 use std::sync::Arc;
 
@@ -95,6 +97,9 @@ use crate::lifecycle::application::route_definition::RouteDefinition;
 
 /// Answers "what is the configured JDBC/DB URL for this datasource?".
 type ResolveUrl<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Answers "is a [`TransactionManager`] registered for this datasource?".
+type ResolveManager<'a> = &'a dyn Fn(&str) -> Option<Arc<dyn TransactionManager>>;
 
 /// Resolvers the walk consults after the structural + per-arm pass.
 ///
@@ -111,11 +116,13 @@ struct WalkResolvers<'a> {
 
 /// Walk one lowered `BuilderStep::Transacted` block with full resolution.
 ///
-/// Called from the camel-core canonical lowering arm (registry-backed
-/// manager resolver) and from direct-call test seams. `resolve_manager` /
-/// `resolve_url` are the fixture seams: production resolves zero managers
-/// today, so every block still fails [`TransactionError::ManagerMissing`]
-/// after the structural + per-arm checks pass.
+/// Called from the camel-core registration seam (registry-backed manager
+/// resolver) and from direct-call test seams. `resolve_manager` /
+/// `resolve_url` are the fixture seams; production route build resolves both
+/// against the registry and the boot-installed datasource catalog, so a block
+/// whose datasource has no registered manager fails
+/// [`TransactionError::ManagerMissing`] after the structural + per-arm checks
+/// pass.
 ///
 /// Non-`Transacted` input is a caller contract violation and validates to
 /// `Ok`; only transacted blocks carry block rules.
@@ -134,22 +141,28 @@ pub fn walk_transacted_block(
 }
 
 /// Walk one lowered `BuilderStep::Transacted` block: structural + per-arm
-/// checks first, manager resolution LAST, in one visitor.
+/// checks first, manager resolution LAST when the caller supplies a resolver.
 ///
 /// Declarative fan-in entry (`camel-dsl::compile`'s `DeclarativeStep::Transacted`
-/// arm and the `on_exceptions` clause lowering): `resolve_manager` is threaded
-/// from the load entry (production: always-absent). The frozen walk precedence
-/// (per-arm BEFORE manager) needs the tail in the SAME visitor: a clean block
-/// with the always-absent resolver fails [`TransactionError::ManagerMissing`]
-/// from the walk tail, while a per-arm rejection (transaction-control text,
-/// runtime SQL source) is never masked by it.
+/// arm and the `on_exceptions` clause lowering). `None` is the production parse
+/// contract: no registry is in scope at parse time, so only the structural +
+/// per-arm checks run and the manager gate defers to route build (the
+/// registration seam, which resolves against the registry). `Some(resolver)`
+/// resolves in the SAME visitor — the frozen walk precedence (per-arm BEFORE
+/// manager) needs the tail here: a clean block with a missing manager fails
+/// [`TransactionError::ManagerMissing`] from the walk tail, while a per-arm
+/// rejection (transaction-control text, runtime SQL source) is never masked by
+/// it.
 ///
 /// The dialect stage stays at the boundary that owns a datasource catalog
 /// (probe R2-3) — parse seams resolve no URLs.
 pub fn walk_transacted_block_deferred(
     step: &BuilderStep,
-    resolve_manager: &dyn Fn(&str) -> Option<Arc<dyn TransactionManager>>,
+    resolve_manager: Option<ResolveManager<'_>>,
 ) -> Result<(), CamelError> {
+    let Some(resolve_manager) = resolve_manager else {
+        return walk_block(step, None);
+    };
     walk_block(
         step,
         Some(WalkResolvers {
@@ -1786,27 +1799,33 @@ mod tests {
 
     #[test]
     fn walk_ignores_non_transacted_input() {
-        assert!(
-            walk_transacted_block_deferred(&sql("sql:select 1?datasource=x"), &|_datasource| None)
-                .is_ok()
-        );
+        assert!(walk_transacted_block_deferred(&sql("sql:select 1?datasource=x"), None).is_ok());
     }
 
-    /// Frozen walk precedence (per-arm BEFORE manager, one visitor): the
-    /// deferred entry with an ABSENT resolver reports `ManagerMissing` for a
-    /// clean block — the walk tail — while transaction-control text and a
-    /// percent-encoded runtime SQL source (the decoded-path scan) reject at
-    /// per-arm BEFORE the manager is ever consulted.
+    /// Frozen walk precedence (per-arm BEFORE manager, one visitor): `None`
+    /// defers a clean block to route build (no manager tail), a supplied absent
+    /// resolver reports `ManagerMissing` from the walk tail, and
+    /// transaction-control text / a percent-encoded runtime SQL source (the
+    /// decoded-path scan) reject at per-arm BEFORE the manager is ever
+    /// consulted.
     #[test]
     fn deferred_walk_per_arm_precedes_manager_resolution() {
-        let absent = &|_datasource: &str| -> Option<Arc<dyn TransactionManager>> { None };
+        let absent: &dyn Fn(&str) -> Option<Arc<dyn TransactionManager>> = &|_datasource| None;
         let clean = block("pg", vec![sql("sql:select 1?datasource=pg")]);
+        assert!(
+            walk_transacted_block_deferred(&clean, None).is_ok(),
+            "clean block + None: structural + per-arm only, manager defers to route build"
+        );
+        let clean_error = match walk_transacted_block_deferred(&clean, Some(absent)) {
+            Err(CamelError::Transaction(error)) => error,
+            other => panic!("expected ManagerMissing, got {other:?}"),
+        };
         assert_eq!(
-            transaction_error(&clean),
+            clean_error,
             TransactionError::ManagerMissing {
                 datasource: "pg".to_string(),
             },
-            "clean block + absent resolver: ManagerMissing from the walk tail"
+            "clean block + supplied absent resolver: ManagerMissing from the walk tail"
         );
 
         let commit_text = block(
@@ -1817,7 +1836,7 @@ mod tests {
         );
         assert!(
             matches!(
-                walk_transacted_block_deferred(&commit_text, absent),
+                walk_transacted_block_deferred(&commit_text, Some(absent)),
                 Err(CamelError::Transaction(
                     TransactionError::TransactionControlSql { .. }
                 ))
@@ -1836,7 +1855,7 @@ mod tests {
         );
         assert!(
             matches!(
-                walk_transacted_block_deferred(&encoded_file, absent),
+                walk_transacted_block_deferred(&encoded_file, Some(absent)),
                 Err(CamelError::Transaction(
                     TransactionError::RuntimeSqlInJoinedStep { .. }
                 ))
