@@ -1,0 +1,42 @@
+{
+  "kind": "holistic-review",
+  "change": "rhai-binding-plan",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer_agent": "reviewers/r_glm",
+  "reviewer_session": "ses_dc78ebd03ffePAWoNt20MYfEKJ",
+  "impl_head": "22442ea0c",
+  "diff_base": "20f01650a9ead7bc533146f7362994aa6b96d556",
+  "findings": [
+    {
+      "severity": "important",
+      "finding": "crates/languages/camel-language-rhai/CONTEXT.md (Mutation model, ~113-121) still described the old unconditional model (all three containers always bound; compare always runs; binding plan absent) — the crate's mutation-model authority doc was conditionally wrong after the change",
+      "disposition": "FIXED in 22442ea0c: new ~15-line binding-plan paragraph (three inputs; Skip = not converted/bound/compared and absent from scope; Pruned = literal first-link keys only, read-only by construction; compare gated by may_mutate), existing paragraphs made conditional-accurate (bound containers only, per-bound-container snapshot note), reader paragraph states JSON-backed pre-run readers are not binding inputs, stale has_header/has_property 'deferred' line corrected"
+    },
+    {
+      "severity": "minor",
+      "finding": "docs/src/languages/rhai.md:91 leaked AST jargon ('no Expr::Variable reaches') into user-facing mdbook prose",
+      "disposition": "FIXED in 22442ea0c: replaced with operator language ('a variable that the script never reads as a variable')"
+    },
+    {
+      "severity": "minor",
+      "finding": "binding_plan.rs for_in_source_keeps_may_mutate pinned only the may_mutate half of the enumeration row, not the Full half (design.md table-parity)",
+      "disposition": "FIXED in 22442ea0c: assert_eq!(plan.properties, ContainerPlan::Full) added"
+    },
+    {
+      "severity": "minor",
+      "finding": "binding_plan.rs crossed the 1k-line threshold (1109 lines; ReaderView is a self-contained second concept)",
+      "disposition": "NOTED, non-blocking per the reviewer ('do not block the park on this'); follow-up: lift ReaderView into reader_view.rs if the file is touched again (recorded in the park follow-ups)"
+    }
+  ],
+  "verified_non_issues": [
+    "coerced-string is_def_var dispatch hole hunted and closed (rhai KEYWORD_IS_DEF_VAR only on the direct FnCall path; FnPtr/call()/map('is_def_var') fail identically under any plan)",
+    "spec delta row-by-row vs code: three binding inputs, JSON-backed pre-run readers, body Skip/Full clamp, unknown-shape Full, walk monotone; all 13 delta scenarios map to passing tests",
+    "json_to_dynamic infallibility (unreachable Err arm for serde_json values)",
+    "write-back equivalence machinery (pruned diff key set, payload-blind defensive arm, recovered-original commit base, public-path rollback on the size-limit refusal)",
+    "read-only/predicate path untouched",
+    "MISS classes (A 0.162 / C 0.150) correctly documented with the caller-side-clone diagnosis, not absorbed"
+  ],
+  "post_review_fix_commit": "22442ea0c",
+  "gates_at_review": "fmt 0; build --workspace 0; clippy 4 legs 0; cargo test -p camel-language-rhai 0 (347); test --workspace --lib 0; hexagonal 0; mdbook build 0; lint-doc-links 0; openspec validate true; gates-local.sh exit 0 (CI-owned skips: lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit)",
+  "date": "2026-12-02"
+}

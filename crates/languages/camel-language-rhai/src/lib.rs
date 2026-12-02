@@ -127,12 +127,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::debug;
 
+mod binding_plan;
 mod converter;
 mod json;
 mod stream_body;
 mod string_shadow;
 mod transaction;
 
+use binding_plan::{BindingPlan, Container, ContainerPlan, ReaderView};
 use converter::{dynamic_to_value, json_to_dynamic};
 use stream_body::{StreamBodyRef, StreamCounters};
 use transaction::{EntryDelta, map_deltas, rhai_values_differ, value_to_body};
@@ -809,6 +811,65 @@ impl RhaiLanguage {
         });
     }
 
+    /// Register the JSON-backed readers used by the mutating path.
+    ///
+    /// `property()`/`header()` answer from a per-container [`ReaderView`]:
+    /// materialised pre-run values first, then retained on-demand conversions,
+    /// never from the post-write scope. `has_property()`/`has_header()` test
+    /// pre-run containment on the JSON map and never convert.
+    ///
+    /// Error direction: [`eval_error`] maps rhai errors to [`LanguageError`],
+    /// not the inverse, so the value readers register with rhai's native
+    /// fallible signature (`Result<Dynamic, Box<EvalAltResult>>`). `lookup`'s
+    /// `Err` arm is a converter failure (unreachable for `serde_json` values
+    /// under the current JSON model) and collapses to a payload-blind
+    /// `ErrorRuntime` with a unit payload — no value or key text reaches the
+    /// error.
+    fn register_mutating_readers(
+        engine: &mut Engine,
+        headers: Arc<ReaderView>,
+        properties: Arc<ReaderView>,
+    ) {
+        let header_values = Arc::clone(&headers);
+        let property_values = Arc::clone(&properties);
+
+        engine.register_fn(
+            "header",
+            move |name: String| -> Result<rhai::Dynamic, Box<rhai::EvalAltResult>> {
+                header_values
+                    .lookup(name.as_str(), "header entry")
+                    .map_err(|_| {
+                        Box::new(rhai::EvalAltResult::ErrorRuntime(
+                            rhai::Dynamic::UNIT,
+                            rhai::Position::NONE,
+                        ))
+                    })
+            },
+        );
+
+        engine.register_fn(
+            "property",
+            move |name: String| -> Result<rhai::Dynamic, Box<rhai::EvalAltResult>> {
+                property_values
+                    .lookup(name.as_str(), "property entry")
+                    .map_err(|_| {
+                        Box::new(rhai::EvalAltResult::ErrorRuntime(
+                            rhai::Dynamic::UNIT,
+                            rhai::Position::NONE,
+                        ))
+                    })
+            },
+        );
+
+        engine.register_fn("has_header", move |name: String| -> bool {
+            headers.contains(name.as_str())
+        });
+
+        engine.register_fn("has_property", move |name: String| -> bool {
+            properties.contains(name.as_str())
+        });
+    }
+
     /// Compile a read-only expression or predicate under the two-AST
     /// discipline (change `language-value-boundary`, B4):
     ///
@@ -919,126 +980,303 @@ impl RhaiLanguage {
         dynamic_to_value(result, "value")
     }
 
-    /// Sync eval for mutating expressions. Takes owned exchange fields, runs
-    /// the pre-compiled AST, and returns the result value + committed fields.
+    /// Test-only: evaluate with an explicit plan override.
     ///
-    /// The write-back is a validate-all-then-commit transaction (task 2.3,
-    /// B2 + B3): the pre-eval native snapshots are compared with the post-eval
-    /// scope values using [`rhai_values_differ`] (type-sensitive). Only
-    /// added/changed/removed entries are converted (generic targets) and
-    /// committed; the body is written only when it was assigned, so a
-    /// header-only script leaves every body variant bit-identical. A
-    /// conversion failure returns `Err` with no mutation applied.
-    ///
-    /// A stream body binds as the access-aware marker; the post-eval rule
-    /// (task 2.2) refuses the evaluation when the script materialized the
-    /// stream without a forgiving registered guard hit. A still-marker body is
-    /// classified unassigned without cloning or counting it.
-    fn eval_mut_sync(
+    /// `None` computes the plan from the AST (the same decision
+    /// `create_mutating_expression` caches); `Some(plan)` runs that plan, which
+    /// the equivalence oracle uses to force [`BindingPlan::all_full`] or a
+    /// single forced container.
+    #[cfg(test)]
+    pub(crate) fn eval_mut_sync_with_plan(
         ast: &rhai::AST,
+        plan_override: Option<&BindingPlan>,
         limits: &RhaiLimitsConfig,
         body: Body,
         headers: HashMap<String, Value>,
         properties: HashMap<String, Value>,
     ) -> EvalMutResult {
-        // 1. Pre-eval snapshots: native rhai values built from the exchange.
-        let mut pre_headers = rhai::Map::new();
-        for (k, v) in &headers {
-            pre_headers.insert(k.clone().into(), json_to_dynamic(v, "header entry")?);
+        match plan_override {
+            Some(plan) => Self::eval_mut_sync(ast, plan, limits, body, headers, properties),
+            None => {
+                let computed = BindingPlan::compute(ast);
+                Self::eval_mut_sync(ast, &computed, limits, body, headers, properties)
+            }
         }
-        let mut pre_properties = rhai::Map::new();
-        for (k, v) in &properties {
-            pre_properties.insert(k.clone().into(), json_to_dynamic(v, "property entry")?);
-        }
+    }
 
-        // A stream marker must not be cloned for snapshotting (a clone counts
-        // as a read and would wrongly trip the refusal rule). Eager bodies are
-        // cloned once so the post-eval comparison can detect an assignment.
-        let (body_dyn, stream) = Self::bind_body(&body)?;
-        let pre_body = if stream.is_none() {
-            Some(body_dyn.clone())
+    /// Sync eval for mutating expressions: owns the exchange fields, runs the
+    /// pre-compiled AST under the script's [`BindingPlan`], and returns the
+    /// result value plus the committed fields.
+    ///
+    /// The plan bounds inbound conversion, scope binding, and the write-back
+    /// diff to what the script can reach. The write-back stays a
+    /// validate-all-then-commit transaction (task 2.3, B2 + B3): pre-eval native
+    /// snapshots are compared with the post-eval scope values through
+    /// [`rhai_values_differ`] (type-sensitive), and only added/changed/removed
+    /// entries are converted (generic targets) and committed. A stream body
+    /// binds as the access-aware marker, and the post-eval rule (task 2.2)
+    /// refuses a materialized stream without a forgiving guard hit; a
+    /// still-marker body is unassigned without clone or count.
+    ///
+    /// Ownership protocol: the owned pre-run JSON maps are wrapped in `Arc`s
+    /// and SHARED with the reader views — one clone at the caller, no copy
+    /// here. The pre-eval rhai map of a `Full`/`Pruned` container is held as an
+    /// `Arc<rhai::Map>` borrowed by both the reader view and the diff, and the
+    /// scope is seeded through exactly one [`Self::working_copy`] per bound
+    /// container. After evaluation the engine and views are dropped and the
+    /// owned JSON maps are recovered with `Arc::unwrap_or_clone` (its
+    /// `try_unwrap` fast path; the clone branch is unreachable by design).
+    ///
+    /// Per-container application:
+    /// - `Skip`: no conversion, no scope binding, no post-eval borrow, no diff;
+    ///   the commit base is the recovered original map.
+    /// - `Pruned(keys)`: only `keys` are converted, bound, and compared; the
+    ///   deltas are committed onto the recovered original map. A pruned key the
+    ///   pre map did not hold cannot appear post-eval (writes force `Full` by
+    ///   construction); if it does, the defensive arm refuses payload-blind.
+    /// - `Full`: the previous eager path, unchanged.
+    ///
+    /// `may_mutate` gates the compare: a bound container whose flag is `false`
+    /// borrows no scope map and runs no diff. The flag is the strict proof from
+    /// [`BindingPlan::compute`] (no binder, write, method call, call argument,
+    /// iteration source, or `is_def_var` touching the container); the compare
+    /// runs whenever the walk cannot rule those out.
+    fn eval_mut_sync(
+        ast: &rhai::AST,
+        plan: &BindingPlan,
+        limits: &RhaiLimitsConfig,
+        body: Body,
+        headers: HashMap<String, Value>,
+        properties: HashMap<String, Value>,
+    ) -> EvalMutResult {
+        // 0. The owned JSON maps are the single shared pre-run representation.
+        let headers_json = Arc::new(headers);
+        let properties_json = Arc::new(properties);
+
+        // 1. Pre-eval native maps, HEADERS then PROPERTIES (today's inbound
+        //    order); a skipped container is not converted at all.
+        let pre_headers = Self::pre_container_map(&headers_json, &plan.headers, "header entry")?;
+        let pre_properties =
+            Self::pre_container_map(&properties_json, &plan.properties, "property entry")?;
+
+        // 2. Body next. A skipped body is never bound: no marker, no counters,
+        //    no pre-eval clone — the script cannot touch it. A stream marker
+        //    must not be cloned for snapshotting (a clone counts as a read and
+        //    would wrongly trip the refusal rule); eager bodies are cloned once
+        //    so the post-eval comparison can detect an assignment. The clone is
+        //    skipped when `may_mutate` rules the compare out: `body_change` is
+        //    its only consumer.
+        let body_bound = !matches!(plan.body, ContainerPlan::Skip);
+        let (body_dyn, stream) = if body_bound {
+            let (value, counters) = Self::bind_body(&body)?;
+            (Some(value), counters)
         } else {
-            None
+            (None, None)
+        };
+        let pre_body = match (&body_dyn, &stream) {
+            (Some(value), None) if plan.may_mutate.get(Container::Body) => Some(value.clone()),
+            _ => None,
         };
 
-        // 2. One `Arc` snapshot per container, shared by the pre/post diff and
-        // the readers; the scope gets the single per-eval working copy.
-        let pre_headers = Arc::new(pre_headers);
-        let pre_properties = Arc::new(pre_properties);
-        let mut scope = Scope::new();
-        scope.push("headers", Self::working_copy(&pre_headers));
-        scope.push("properties", Self::working_copy(&pre_properties));
-        scope.push_dynamic("body", body_dyn);
-
-        // 3. Run the pre-compiled AST (no re-parse per eval). The engine is
-        // used only for the AST evaluation and the snapshot-reader
-        // registration. Register the snapshot readers so script steps get
-        // `header()`/`property()` backed by the PRE-eval snapshot maps
-        // (task 3.3): an in-script map assignment does not change what the
-        // readers return.
-        let mut engine = RhaiLanguage::create_base_engine(limits);
-        RhaiLanguage::register_snapshot_readers(
-            &mut engine,
+        // 3. Reader views for EVERY container. A skipped container keeps an
+        //    empty materialised map plus the real JSON map, so its value
+        //    readers answer from the retained on-demand fallback and its
+        //    presence readers from JSON containment.
+        let headers_view = Arc::new(ReaderView::new(
+            Arc::clone(&headers_json),
             Arc::clone(&pre_headers),
+        ));
+        let properties_view = Arc::new(ReaderView::new(
+            Arc::clone(&properties_json),
             Arc::clone(&pre_properties),
+        ));
+        let mut engine = RhaiLanguage::create_base_engine(limits);
+        RhaiLanguage::register_mutating_readers(
+            &mut engine,
+            Arc::clone(&headers_view),
+            Arc::clone(&properties_view),
         );
+
+        // 4. Scope: one working copy per BOUND container, seeded from the same
+        //    snapshot the readers and the diff hold.
+        let mut scope = Scope::new();
+        if !matches!(plan.headers, ContainerPlan::Skip) {
+            scope.push("headers", Self::working_copy(&pre_headers));
+        }
+        if !matches!(plan.properties, ContainerPlan::Skip) {
+            scope.push("properties", Self::working_copy(&pre_properties));
+        }
+        if let Some(body_dyn) = body_dyn {
+            scope.push_dynamic("body", body_dyn);
+        }
+
         let resolved = resolve_rhai_limits(limits);
         let result: rhai::Dynamic = engine
             .eval_ast_with_scope(&mut scope, ast)
             .map_err(|e| eval_error(&e, "value", &resolved))?;
 
-        // POST-EVAL RULE: an unforgiven stream materialization refuses
-        // before any write-back — no partial mutation.
+        // POST-EVAL RULE: an unforgiven stream materialization refuses before
+        // any write-back — no partial mutation. A skipped body bound no marker,
+        // so it cannot have been read.
         if let Some(counters) = &stream {
             counters.refuse_if_unforgiven("value")?;
         }
 
-        // 4. Post-eval maps. A whole-variable reassignment to a non-map is a
-        // typed boundary violation, never a silent fallback: reusing the
-        // pre-eval snapshot would drop every mutation the script made to that
-        // container before the invalid assignment while still committing
-        // unrelated body/other-map changes. Borrow the scope value (never
-        // clone it) and refuse a wrong type with a payload-blind error naming
-        // the generic container; the transaction commits nothing.
-        let post_headers = Self::scope_map(&scope, "headers")?;
-        let post_properties = Self::scope_map(&scope, "properties")?;
+        // 5. Post-eval maps. Both BOUND scope map types are validated before
+        // either diff (task 2.3 parity). A `Skip` container or a compare gated
+        // off by `may_mutate` borrows nothing. A whole-variable reassignment to
+        // a non-map is a typed boundary violation, never a silent fallback.
+        let post_headers = Self::post_container_map(
+            &scope,
+            &plan.headers,
+            plan.may_mutate.get(Container::Headers),
+            "headers",
+        )?;
+        let post_properties = Self::post_container_map(
+            &scope,
+            &plan.properties,
+            plan.may_mutate.get(Container::Properties),
+            "properties",
+        )?;
 
-        // 5. Validate every pending change BEFORE committing any of it —
+        // 6. Validate every pending change BEFORE committing any of it —
         // generic entry targets only, runtime keys never enter diagnostics.
-        // `&Arc<rhai::Map>` derefs to `&rhai::Map`: the diff reads the same
-        // snapshot the readers hold, while the scope copy is the separate
-        // working copy that the script may mutate.
-        let header_deltas = map_deltas(&pre_headers, &post_headers, "header entry")?;
-        let property_deltas = map_deltas(&pre_properties, &post_properties, "property entry")?;
-        let body_change = Self::body_change(&scope, pre_body.as_ref(), stream.as_ref())?;
+        let header_deltas = match &post_headers {
+            Some(post) => Some(Self::container_deltas(
+                &pre_headers,
+                post,
+                &plan.headers,
+                "headers",
+                "header entry",
+            )?),
+            None => None,
+        };
+        let property_deltas = match &post_properties {
+            Some(post) => Some(Self::container_deltas(
+                &pre_properties,
+                post,
+                &plan.properties,
+                "properties",
+                "property entry",
+            )?),
+            None => None,
+        };
+        let body_change = if body_bound && plan.may_mutate.get(Container::Body) {
+            Self::body_change(&scope, pre_body.as_ref(), stream.as_ref())?
+        } else {
+            None
+        };
         let result_value = dynamic_to_value(result, "value")?;
 
-        // 6. Commit: start from the original owned maps so untouched entries
-        // keep their original value handle.
-        let mut out_headers = headers;
-        for (k, delta) in header_deltas {
-            match delta {
-                EntryDelta::Set(v) => {
-                    out_headers.insert(k, v);
-                }
-                EntryDelta::Remove => {
-                    out_headers.remove(&k);
+        // 7. Drop the engine (which owns the reader closures) and the local
+        //    view handles, then recover the owned JSON maps. They are uniquely
+        //    owned by then, so `Arc::unwrap_or_clone` returns them without a
+        //    deep copy; the clone branch is a defensive fallback that cannot
+        //    run once every reader handle is dropped.
+        drop(engine);
+        drop(headers_view);
+        drop(properties_view);
+        let mut out_headers = Arc::unwrap_or_clone(headers_json);
+        let mut out_properties = Arc::unwrap_or_clone(properties_json);
+
+        // 8. Commit: start from the recovered original maps so untouched
+        //    entries keep their original value handle.
+        if let Some(header_deltas) = header_deltas {
+            for (k, delta) in header_deltas {
+                match delta {
+                    EntryDelta::Set(v) => {
+                        out_headers.insert(k, v);
+                    }
+                    EntryDelta::Remove => {
+                        out_headers.remove(&k);
+                    }
                 }
             }
         }
-        let mut out_properties = properties;
-        for (k, delta) in property_deltas {
-            match delta {
-                EntryDelta::Set(v) => {
-                    out_properties.insert(k, v);
-                }
-                EntryDelta::Remove => {
-                    out_properties.remove(&k);
+        if let Some(property_deltas) = property_deltas {
+            for (k, delta) in property_deltas {
+                match delta {
+                    EntryDelta::Set(v) => {
+                        out_properties.insert(k, v);
+                    }
+                    EntryDelta::Remove => {
+                        out_properties.remove(&k);
+                    }
                 }
             }
         }
 
         Ok((result_value, body_change, out_headers, out_properties))
+    }
+
+    /// Build the pre-eval rhai map a container plan binds.
+    ///
+    /// `Skip` produces the empty map (the reader view's materialised side; the
+    /// JSON map still answers on-demand), `Pruned` converts exactly the literal
+    /// keys present in the JSON map, and `Full` converts every entry. Conversion
+    /// labels stay generic; runtime keys never enter diagnostics.
+    fn pre_container_map(
+        json: &HashMap<String, Value>,
+        plan: &ContainerPlan,
+        target: &str,
+    ) -> Result<Arc<rhai::Map>, LanguageError> {
+        let mut map = rhai::Map::new();
+        match plan {
+            ContainerPlan::Skip => {}
+            ContainerPlan::Pruned(keys) => {
+                for key in keys {
+                    if let Some(value) = json.get(key) {
+                        map.insert(key.clone().into(), json_to_dynamic(value, target)?);
+                    }
+                }
+            }
+            ContainerPlan::Full => {
+                for (key, value) in json {
+                    map.insert(key.clone().into(), json_to_dynamic(value, target)?);
+                }
+            }
+        }
+        Ok(Arc::new(map))
+    }
+
+    /// Borrow the post-eval scope map for a container whose compare will run.
+    ///
+    /// Returns `None` for a `Skip` container (never bound) and for a bound
+    /// container whose `may_mutate` flag is `false` (Task 2.1). Both borrows in
+    /// [`Self::eval_mut_sync`] happen before either diff.
+    fn post_container_map<'a>(
+        scope: &'a Scope<'_>,
+        plan: &ContainerPlan,
+        may_mutate: bool,
+        container: &'static str,
+    ) -> Result<Option<rhai::DynamicReadLock<'a, rhai::Map>>, LanguageError> {
+        if matches!(plan, ContainerPlan::Skip) || !may_mutate {
+            return Ok(None);
+        }
+        Self::scope_map(scope, container).map(Some)
+    }
+
+    /// Compute the deltas for one bound container.
+    ///
+    /// A pruned scope map can never gain a key (writes force `Full` by
+    /// construction), so an unexpected post-eval key is a defensive
+    /// payload-blind [`LanguageError::ConversionError`] naming only the
+    /// container, never the key.
+    fn container_deltas(
+        pre: &rhai::Map,
+        post: &rhai::Map,
+        plan: &ContainerPlan,
+        container: &'static str,
+        target: &str,
+    ) -> Result<Vec<(String, EntryDelta)>, LanguageError> {
+        if matches!(plan, ContainerPlan::Pruned(_)) && post.keys().any(|key| !pre.contains_key(key))
+        {
+            return Err(LanguageError::ConversionError {
+                source_type: "unexpected key".to_string(),
+                target: container.to_string(),
+            });
+        }
+        map_deltas(pre, post, target)
     }
 
     /// Classify the post-eval `body` as assigned (converted) or unassigned.
@@ -1375,6 +1613,7 @@ impl PredicateGroup for RhaiPredicateGroup {
 /// ```
 struct RhaiMutatingExpression {
     ast: Arc<AST>,
+    plan: BindingPlan,
     limits: RhaiLimitsConfig,
 }
 
@@ -1396,10 +1635,11 @@ impl MutatingExpression for RhaiMutatingExpression {
         crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
         let body = exchange.input.body.clone();
         let ast = self.ast.clone();
+        let plan = self.plan.clone();
         let limits = self.limits.clone();
 
         let join = tokio::task::spawn_blocking(move || {
-            RhaiLanguage::eval_mut_sync(&ast, &limits, body, headers, properties)
+            RhaiLanguage::eval_mut_sync(&ast, &plan, &limits, body, headers, properties)
         });
 
         // spawn_blocking gives Result<Result<..., JoinErr>, timeout gives Result<Result<..., JoinErr>, Elapsed>
@@ -1509,9 +1749,14 @@ impl Language for RhaiLanguage {
         })?;
         #[cfg(test)]
         COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+        // The binding decision is computed once from the cached exec AST: the
+        // same AST the evaluation runs, so the plan describes exactly the
+        // surfaces that execute.
+        let plan = BindingPlan::compute(&ast);
         debug!("rhai expression compiled");
         Ok(Box::new(RhaiMutatingExpression {
             ast: Arc::new(ast),
+            plan,
             limits: self.limits.clone(),
         }))
     }
@@ -1537,6 +1782,7 @@ mod tests {
 
     use super::{
         RhaiExpression, RhaiLanguage, RhaiMutatingExpression, RhaiPredicate, RhaiPredicateGroup,
+        binding_plan::{BindingPlan, ContainerFlags, ContainerPlan},
         snapshot_working_copies,
     };
 
@@ -5913,6 +6159,7 @@ mod tests {
         let ast = engine
             .compile("properties.big.k0 = 42;")
             .expect("mutating script compiles");
+        let plan = BindingPlan::compute(&ast);
 
         let original = wide_property_fixture();
         let mut properties = std::collections::HashMap::new();
@@ -5921,6 +6168,7 @@ mod tests {
         let before = crate::transaction::diff_engine_evals();
         let outcome = RhaiLanguage::eval_mut_sync(
             &ast,
+            &plan,
             &limits,
             camel_language_api::Body::Text("body".to_string()),
             std::collections::HashMap::new(),
@@ -6010,10 +6258,57 @@ mod tests {
         exchange
     }
 
-    /// One read-path evaluation converts each bound value exactly once, and so
-    /// does one mutating evaluation. Conversion stays in `snapshot` on the
-    /// caller thread (it must not move inside `eval_sync`/`spawn_blocking`), so
-    /// both deltas cover the full conversion pass.
+    /// Compile a mutating script like the mutating path and compute its plan
+    /// from the same exec AST.
+    fn compile_planned(script: &str, limits: &RhaiLimitsConfig) -> (rhai::AST, BindingPlan) {
+        let engine = RhaiLanguage::create_base_engine(limits);
+        let ast = engine
+            .compile(script)
+            .expect("binding-plan test script compiles");
+        let plan = BindingPlan::compute(&ast);
+        (ast, plan)
+    }
+
+    /// Sync-eval owned field clones of `exchange` under an explicit plan.
+    ///
+    /// Counter tests must call this (not the async `evaluate`) because the
+    /// convert/diff counters are thread-local.
+    fn eval_planned(
+        ast: &rhai::AST,
+        plan: &BindingPlan,
+        limits: &RhaiLimitsConfig,
+        exchange: &Exchange,
+    ) -> super::EvalMutResult {
+        RhaiLanguage::eval_mut_sync(
+            ast,
+            plan,
+            limits,
+            exchange.input.body.clone(),
+            exchange.input.headers.clone(),
+            exchange.properties.clone(),
+        )
+    }
+
+    /// Sync-eval under the conservative `all_full()` plan (the forced leg of
+    /// the computed-vs-forced oracle).
+    fn eval_forced_full(
+        ast: &rhai::AST,
+        limits: &RhaiLimitsConfig,
+        exchange: &Exchange,
+    ) -> super::EvalMutResult {
+        RhaiLanguage::eval_mut_sync_with_plan(
+            ast,
+            Some(&BindingPlan::all_full()),
+            limits,
+            exchange.input.body.clone(),
+            exchange.input.headers.clone(),
+            exchange.properties.clone(),
+        )
+    }
+
+    /// One read-path evaluation converts each bound value exactly once. The
+    /// forced all-`Full` mutating leg keeps that full-pass pin; the
+    /// computed-plan leg converts only the pruned key the script reads.
     #[test]
     fn each_eval_converts_each_bound_value_exactly_once() {
         let limits = RhaiLimitsConfig::default();
@@ -6021,9 +6316,9 @@ mod tests {
         let read_ast = engine
             .compile("1 + 1")
             .expect("read-only expression compiles");
-        let mut_ast = engine
-            .compile("properties.small.k1 = 42;")
-            .expect("mutating script compiles");
+        let (mut_ast, _) = compile_planned("properties.small.k1 = 42;", &limits);
+        let (planned_ast, planned_plan) =
+            compile_planned("let v = properties.small.k1; v", &limits);
         let expected = fixture_nodes();
         let exchange = conversion_fixture();
 
@@ -6040,17 +6335,22 @@ mod tests {
         .expect("read evaluation succeeds");
         let read_delta = crate::converter::convert_node_visits() - before;
 
-        // MUTATING path: the pre-eval snapshots convert inline.
+        // MUTATING path, forced all-`Full`: the pre-eval snapshots convert
+        // inline, exactly one full pass.
         let before = crate::converter::convert_node_visits();
-        RhaiLanguage::eval_mut_sync(
-            &mut_ast,
-            &limits,
-            exchange.input.body.clone(),
-            exchange.input.headers.clone(),
-            exchange.properties.clone(),
-        )
-        .expect("mutating evaluation succeeds");
+        let copies_before = snapshot_working_copies();
+        eval_forced_full(&mut_ast, &limits, &exchange).expect("mutating evaluation succeeds");
         let mut_delta = crate::converter::convert_node_visits() - before;
+        let full_copies = snapshot_working_copies() - copies_before;
+
+        // MUTATING path, computed plan: only the read key's value converts and
+        // only `properties` is bound.
+        let before = crate::converter::convert_node_visits();
+        let copies_before = snapshot_working_copies();
+        eval_planned(&planned_ast, &planned_plan, &limits, &exchange)
+            .expect("planned evaluation succeeds");
+        let planned_delta = crate::converter::convert_node_visits() - before;
+        let planned_copies = snapshot_working_copies() - copies_before;
 
         assert_eq!(
             read_delta, expected,
@@ -6058,14 +6358,28 @@ mod tests {
         );
         assert_eq!(
             mut_delta, expected,
-            "one mutating evaluation must convert each JSON node exactly once"
+            "the forced all-Full mutating leg must convert each JSON node exactly once"
+        );
+        assert_eq!(
+            planned_delta,
+            1 + FIXTURE_SMALL_PROP_KEYS,
+            "the computed plan converts exactly the read key's value"
+        );
+        assert_eq!(
+            full_copies, 2,
+            "the all-Full leg takes one working copy per container (headers + properties)"
+        );
+        assert_eq!(
+            planned_copies, 1,
+            "skipped containers add no working copy; only properties is bound"
         );
     }
 
     /// Repeated evaluations of the same unchanged exchange neither accumulate
-    /// conversion work nor deep container copies: node visits scale linearly
-    /// with the evaluation count and each evaluation performs exactly one
-    /// working copy per container (`headers` + `properties`) on both paths.
+    /// conversion work nor deep container copies. The read path and the forced
+    /// all-`Full` mutating leg pin one full pass per evaluation; the
+    /// computed-plan leg pins the pruned conversion and one working copy, with
+    /// skipped containers adding none.
     #[test]
     fn repeated_evaluations_do_not_accumulate_copies() {
         const EVALUATIONS: usize = 5;
@@ -6074,9 +6388,9 @@ mod tests {
         let read_ast = engine
             .compile("1 + 1")
             .expect("read-only expression compiles");
-        let mut_ast = engine
-            .compile("properties.small.k1 = 42;")
-            .expect("mutating script compiles");
+        let (mut_ast, _) = compile_planned("properties.small.k1 = 42;", &limits);
+        let (planned_ast, planned_plan) =
+            compile_planned("let v = properties.small.k1; v", &limits);
         let exchange = conversion_fixture();
 
         // READ path: 5 × snapshot + eval_sync.
@@ -6096,21 +6410,25 @@ mod tests {
         let read_nodes = crate::converter::convert_node_visits() - nodes_before;
         let read_copies = snapshot_working_copies() - copies_before;
 
-        // MUTATING path: 5 × eval_mut_sync.
+        // MUTATING path, forced all-`Full`: 5 × eval.
         let nodes_before = crate::converter::convert_node_visits();
         let copies_before = snapshot_working_copies();
         for _ in 0..EVALUATIONS {
-            RhaiLanguage::eval_mut_sync(
-                &mut_ast,
-                &limits,
-                exchange.input.body.clone(),
-                exchange.input.headers.clone(),
-                exchange.properties.clone(),
-            )
-            .expect("mutating evaluation succeeds");
+            eval_forced_full(&mut_ast, &limits, &exchange).expect("mutating evaluation succeeds");
         }
         let mut_nodes = crate::converter::convert_node_visits() - nodes_before;
         let mut_copies = snapshot_working_copies() - copies_before;
+
+        // MUTATING path, computed plan: 5 × eval.
+        let nodes_before = crate::converter::convert_node_visits();
+        let copies_before = snapshot_working_copies();
+        for _ in 0..EVALUATIONS {
+            let plan = &planned_plan;
+            eval_planned(&planned_ast, plan, &limits, &exchange)
+                .expect("planned evaluation succeeds");
+        }
+        let planned_nodes = crate::converter::convert_node_visits() - nodes_before;
+        let planned_copies = snapshot_working_copies() - copies_before;
 
         let expected_nodes = fixture_nodes() * EVALUATIONS;
         assert_eq!(
@@ -6119,7 +6437,12 @@ mod tests {
         );
         assert_eq!(
             mut_nodes, expected_nodes,
-            "mutating-path node visits must stay exactly one conversion pass per evaluation"
+            "the all-Full mutating leg must stay exactly one conversion pass per evaluation"
+        );
+        assert_eq!(
+            planned_nodes,
+            (1 + FIXTURE_SMALL_PROP_KEYS) * EVALUATIONS,
+            "the computed plan must convert only the pruned key, once per evaluation"
         );
         assert_eq!(
             read_copies,
@@ -6129,12 +6452,16 @@ mod tests {
         assert_eq!(
             mut_copies,
             2 * EVALUATIONS,
-            "the mutating path takes one working copy per container (headers + properties) per evaluation"
+            "the all-Full mutating leg takes one working copy per container per evaluation"
+        );
+        assert_eq!(
+            planned_copies, EVALUATIONS,
+            "the computed plan binds only properties; skipped containers add no working copy"
         );
         assert_eq!(
             read_copies + mut_copies,
             4 * EVALUATIONS,
-            "both paths together must take exactly 20 copies over 5 evaluations each"
+            "the read path and the all-Full mutating leg together take exactly 20 copies"
         );
     }
 
@@ -6185,11 +6512,14 @@ mod tests {
         let deep_ast = engine
             .compile(r#"let x = properties["buffer"]["k0"]; properties["buffer"]["k0"] = x + 1; x"#)
             .expect("deep probe script compiles");
+        let wide_plan = BindingPlan::compute(&wide_ast);
+        let deep_plan = BindingPlan::compute(&deep_ast);
 
-        let eval_once = |ast: &rhai::AST, ex: &Exchange| {
+        let eval_once = |ast: &rhai::AST, plan: &BindingPlan, ex: &Exchange| {
             let before = crate::converter::convert_node_visits();
             RhaiLanguage::eval_mut_sync(
                 ast,
+                plan,
                 &limits,
                 ex.input.body.clone(),
                 ex.input.headers.clone(),
@@ -6199,10 +6529,10 @@ mod tests {
             crate::converter::convert_node_visits() - before
         };
 
-        let w_small = eval_once(&wide_ast, &wide_exchange(N_SMALL));
-        let w_large = eval_once(&wide_ast, &wide_exchange(N_LARGE));
-        let d_small = eval_once(&deep_ast, &deep_exchange(N_SMALL));
-        let d_large = eval_once(&deep_ast, &deep_exchange(N_LARGE));
+        let w_small = eval_once(&wide_ast, &wide_plan, &wide_exchange(N_SMALL));
+        let w_large = eval_once(&wide_ast, &wide_plan, &wide_exchange(N_LARGE));
+        let d_small = eval_once(&deep_ast, &deep_plan, &deep_exchange(N_SMALL));
+        let d_large = eval_once(&deep_ast, &deep_plan, &deep_exchange(N_LARGE));
 
         println!("PROBE W N={N_SMALL} node_visits_per_eval={w_small}");
         println!("PROBE W N={N_LARGE} node_visits_per_eval={w_large}");
@@ -6284,6 +6614,7 @@ mod tests {
         let ast = engine
             .compile("properties.buf.k999 = 42;")
             .expect("mutating script compiles");
+        let plan = BindingPlan::compute(&ast);
         let exchange = flat_buf_exchange(N);
         let (pre_map, post_map) = flat_buf_diff_pair(&exchange);
 
@@ -6294,18 +6625,12 @@ mod tests {
             .expect("map deltas convert");
         let map_deltas_outbound = crate::converter::outbound_node_visits() - before;
 
-        // One full mutating evaluation: write-back again (N + 1) plus the
-        // scalar eval result (+1).
+        // One mutating evaluation under the computed plan (properties Full,
+        // body and headers skipped): write-back again (N + 1) plus the scalar
+        // eval result (+1).
         let before_inbound = crate::converter::convert_node_visits();
         let before_outbound = crate::converter::outbound_node_visits();
-        RhaiLanguage::eval_mut_sync(
-            &ast,
-            &limits,
-            exchange.input.body.clone(),
-            exchange.input.headers.clone(),
-            exchange.properties.clone(),
-        )
-        .expect("mutating evaluation succeeds");
+        eval_planned(&ast, &plan, &limits, &exchange).expect("mutating evaluation succeeds");
         let eval_inbound = crate::converter::convert_node_visits() - before_inbound;
         let eval_outbound = crate::converter::outbound_node_visits() - before_outbound;
 
@@ -6331,8 +6656,9 @@ mod tests {
     /// children because `k999` is lexicographically last, so no early exit:
     /// the properties-level `map_deltas` delta is `N + 1`.
     ///
-    /// A full `eval_mut_sync` adds one more comparison for the unchanged text
-    /// body, hence `N + 2`.
+    /// The computed plan leaves the body unbound, so its evaluation walks only
+    /// the properties (`N + 1`). The forced all-`Full` leg adds one more
+    /// comparison for the unchanged text body, hence `N + 2`.
     #[test]
     fn diff_counter_counts_the_full_walk_today() {
         const N: usize = 1000;
@@ -6341,6 +6667,7 @@ mod tests {
         let ast = engine
             .compile("properties.buf.k999 = 42;")
             .expect("mutating script compiles");
+        let plan = BindingPlan::compute(&ast);
         let exchange = flat_buf_exchange(N);
         let (pre_map, post_map) = flat_buf_diff_pair(&exchange);
 
@@ -6351,18 +6678,17 @@ mod tests {
             .expect("map deltas convert");
         let map_deltas_diff = crate::transaction::diff_node_visits() - before;
 
-        // One full evaluation: the same properties walk (N + 1) plus one
-        // comparison of the unchanged text body (+1).
+        // Computed plan: body and headers are unbound, so only the properties
+        // walk (N + 1) runs.
         let before = crate::transaction::diff_node_visits();
-        RhaiLanguage::eval_mut_sync(
-            &ast,
-            &limits,
-            exchange.input.body.clone(),
-            exchange.input.headers.clone(),
-            exchange.properties.clone(),
-        )
-        .expect("mutating evaluation succeeds");
-        let eval_diff = crate::transaction::diff_node_visits() - before;
+        eval_planned(&ast, &plan, &limits, &exchange).expect("mutating evaluation succeeds");
+        let computed_diff = crate::transaction::diff_node_visits() - before;
+
+        // Forced all-Full: the same properties walk plus one comparison of the
+        // unchanged text body.
+        let before = crate::transaction::diff_node_visits();
+        eval_forced_full(&ast, &limits, &exchange).expect("all-Full evaluation succeeds");
+        let forced_diff = crate::transaction::diff_node_visits() - before;
 
         assert_eq!(
             map_deltas_diff,
@@ -6370,9 +6696,859 @@ mod tests {
             "properties-level diff: 1 buf container + N child comparisons"
         );
         assert_eq!(
-            eval_diff,
+            computed_diff,
+            N + 1,
+            "the computed plan walks only the properties (body unbound): N + 1"
+        );
+        assert_eq!(
+            forced_diff,
             N + 2,
-            "one mutating eval: properties walk (N + 1) + unchanged body (+1)"
+            "the all-Full leg adds the unchanged body comparison: N + 2"
+        );
+    }
+
+    // ── rhai-binding-plan task 1.2: plan application + JSON-backed readers ──
+
+    /// Assert a failed evaluation is the contracted map-size limit error.
+    fn assert_map_size_limit(err: &LanguageError) {
+        match err {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Limit,
+                detail: Some(detail),
+                ..
+            } => assert_eq!(detail, "max-map-size 4 exceeded"),
+            other => panic!("expected max-map-size limit failure, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreferenced_property_is_not_converted() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(r#"headers["h"] = 1; 7"#, &limits);
+        assert_eq!(plan.properties, ContainerPlan::Skip);
+
+        fn exchange_with_big(big: bool) -> Exchange {
+            let mut exchange = Exchange::new(Message::default());
+            if big {
+                let mut inner = serde_json::Map::new();
+                for i in 0..5000_u64 {
+                    inner.insert(format!("k{i}"), Value::from(i));
+                }
+                exchange
+                    .properties
+                    .insert("big".to_string(), Value::Object(inner));
+            }
+            exchange
+                .properties
+                .insert("other".to_string(), Value::from(1));
+            exchange
+        }
+
+        let big = exchange_with_big(true);
+        let small = exchange_with_big(false);
+
+        let before = crate::converter::convert_node_visits();
+        let big_out = eval_planned(&ast, &plan, &limits, &big).expect("big fixture evaluates");
+        let big_delta = crate::converter::convert_node_visits() - before;
+
+        // The `None` override recomputes the same plan from the AST and
+        // produces the identical transaction.
+        let recomputed = RhaiLanguage::eval_mut_sync_with_plan(
+            &ast,
+            None,
+            &limits,
+            big.input.body.clone(),
+            big.input.headers.clone(),
+            big.properties.clone(),
+        )
+        .expect("computed-plan override evaluates");
+        assert_eq!(
+            recomputed, big_out,
+            "the None override must equal the cached plan"
+        );
+
+        let before = crate::converter::convert_node_visits();
+        let small_out =
+            eval_planned(&ast, &plan, &limits, &small).expect("small fixture evaluates");
+        let small_delta = crate::converter::convert_node_visits() - before;
+
+        assert_eq!(
+            big_delta, 0,
+            "skipped properties, skipped body, and empty headers convert nothing"
+        );
+        assert_eq!(
+            big_delta, small_delta,
+            "the big fixture's inbound cost must match the fixture without it"
+        );
+        assert_eq!(
+            big_out.3, big.properties,
+            "the returned properties map must stay bit-identical"
+        );
+        assert_eq!(small_out.3, small.properties);
+
+        // Control: forcing the same container to `Full` converts its whole
+        // buffer.
+        let mut forced = plan.clone();
+        forced.properties = ContainerPlan::Full;
+        forced.may_mutate.properties = true;
+        let before = crate::converter::convert_node_visits();
+        let forced_out = eval_planned(&ast, &forced, &limits, &big).expect("forced evaluation");
+        let forced_delta = crate::converter::convert_node_visits() - before;
+        assert!(
+            forced_delta > 0,
+            "the forced Full control must convert the buffer"
+        );
+        assert_eq!(forced_out.3, big.properties);
+    }
+
+    #[test]
+    fn pruned_property_map_converts_only_the_literal_keys() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(
+            r#"let s = [properties.a.x, properties["b"]["y"]]; s"#,
+            &limits,
+        );
+
+        fn fixture() -> Exchange {
+            let mut exchange = Exchange::new(Message::default());
+            for (key, base) in [("a", 1_i64), ("b", 3_i64)] {
+                let mut object = serde_json::Map::new();
+                object.insert("x".to_string(), Value::from(base));
+                object.insert("y".to_string(), Value::from(base + 1));
+                exchange
+                    .properties
+                    .insert(key.to_string(), Value::Object(object));
+            }
+            for i in 0..100_i64 {
+                exchange
+                    .properties
+                    .insert(format!("filler_{i}"), Value::from(i));
+            }
+            exchange
+        }
+
+        let exchange = fixture();
+        let before = crate::converter::convert_node_visits();
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("pruned evaluation");
+        let computed_delta = crate::converter::convert_node_visits() - before;
+
+        assert_eq!(
+            computed_delta, 6,
+            "two `{{x, y}}` objects: map node + two scalars each"
+        );
+        assert_eq!(
+            computed.0,
+            Value::Array(vec![Value::from(1), Value::from(4)]),
+            "the pruned keys read their stored values"
+        );
+        assert_eq!(
+            computed.3, exchange.properties,
+            "a read-only pruned map commits nothing"
+        );
+
+        let mut forced = plan.clone();
+        forced.properties = ContainerPlan::Full;
+        forced.may_mutate.properties = true;
+        let before = crate::converter::convert_node_visits();
+        eval_planned(&ast, &forced, &limits, &exchange).expect("forced evaluation");
+        let forced_delta = crate::converter::convert_node_visits() - before;
+        assert_eq!(
+            forced_delta, 106,
+            "Full converts the 100 filler scalars too"
+        );
+    }
+
+    #[test]
+    fn skipped_container_write_back_does_not_run() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(r#"headers["h"] = 1; 7"#, &limits);
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange
+            .properties
+            .insert("keep".to_string(), Value::String("v".to_string()));
+
+        let before = crate::transaction::diff_node_visits();
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("skipped evaluation");
+        let computed_delta = crate::transaction::diff_node_visits() - before;
+
+        assert_eq!(
+            computed_delta, 0,
+            "a skipped container runs no write-back diff"
+        );
+        assert_eq!(computed.3, exchange.properties);
+
+        let mut forced = plan.clone();
+        forced.properties = ContainerPlan::Full;
+        forced.may_mutate.properties = true;
+        let before = crate::transaction::diff_node_visits();
+        let forced_out =
+            eval_planned(&ast, &forced, &limits, &exchange).expect("forced evaluation");
+        let forced_delta = crate::transaction::diff_node_visits() - before;
+        assert!(
+            forced_delta > 0,
+            "the forced Full control walks the properties map"
+        );
+        assert_eq!(forced_out.3, exchange.properties);
+    }
+
+    // ── rhai-binding-plan task 2.1: may_mutate skips the compare ──
+
+    #[test]
+    fn mutated_rebinding_keeps_compare() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned("let properties = #{replaced: 12}; 7", &limits);
+        assert!(
+            plan.may_mutate.properties,
+            "a binder may mutate the scope binding even with a pruned plan"
+        );
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("a".to_string(), Value::from(1));
+
+        let out = eval_planned(&ast, &plan, &limits, &exchange).expect("rebinding eval");
+
+        let mut expected = std::collections::HashMap::new();
+        expected.insert("replaced".to_string(), Value::from(12));
+        assert_eq!(
+            out.3, expected,
+            "the replacement map is committed exactly (the round-3 hole)"
+        );
+    }
+
+    #[test]
+    fn unmutated_literal_read_skips_compare() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned("let v = properties.a; v", &limits);
+        assert!(
+            matches!(plan.properties, ContainerPlan::Pruned(_)),
+            "a literal read binds only its key"
+        );
+        assert!(
+            !plan.may_mutate.properties,
+            "a literal read cannot mutate the container"
+        );
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("a".to_string(), Value::from(1));
+
+        let before = crate::transaction::diff_node_visits();
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("computed leg");
+        let computed_delta = crate::transaction::diff_node_visits() - before;
+
+        // Same pruned plan, only the flag forced back to the conservative
+        // value: the single pruned-key comparison must run.
+        let mut forced = plan.clone();
+        forced.may_mutate = ContainerFlags::ALL_TRUE;
+        let before = crate::transaction::diff_node_visits();
+        let all_true = eval_planned(&ast, &forced, &limits, &exchange).expect("all-true leg");
+        let all_true_delta = crate::transaction::diff_node_visits() - before;
+
+        assert_eq!(
+            computed_delta, 0,
+            "may_mutate == false must skip the pruned-key comparison"
+        );
+        assert_eq!(
+            all_true_delta, 1,
+            "forcing ALL_TRUE runs the single pruned-key comparison"
+        );
+        assert_eq!(
+            computed.3, all_true.3,
+            "the returned properties are identical either way"
+        );
+        assert_eq!(computed.3, exchange.properties);
+    }
+
+    #[test]
+    fn call_argument_mutation_commits_through_the_shared_handle() {
+        let limits = RhaiLimitsConfig::default();
+
+        // A script function receives its argument by value (rhai's copy-on-call
+        // semantics): the callee's local write does not reach the caller. The
+        // call-argument clause still keeps the compare on, and this pin fails
+        // if the plan ever claims the container is unmutated (delta 0) or if
+        // rhai starts sharing on plain call arguments.
+        let (ast, plan) =
+            compile_planned("fn f(m) { m.x = 1; } f(properties); properties.x", &limits);
+        assert!(
+            plan.may_mutate.properties,
+            "a container passed to a call may mutate it"
+        );
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("x".to_string(), Value::from(0));
+        let before = crate::transaction::diff_node_visits();
+        let out = eval_planned(&ast, &plan, &limits, &exchange).expect("call-arg eval");
+        let compared = crate::transaction::diff_node_visits() - before;
+        let mut original = std::collections::HashMap::new();
+        original.insert("x".to_string(), Value::from(0));
+        assert_eq!(
+            out.3, original,
+            "rhai passes script-fn arguments by value, so nothing commits"
+        );
+        assert_eq!(
+            compared, 1,
+            "the consumer must still run the compare for the call argument"
+        );
+
+        // The same binding clause over a native `&mut` receiver: the argument
+        // is the scope variable itself, so the in-place write commits.
+        let (ast, plan) = compile_planned(
+            "call(Fn(\"set\"), properties, \"x\", 1); properties.x",
+            &limits,
+        );
+        assert!(
+            plan.may_mutate.properties,
+            "a container passed to a call may mutate it"
+        );
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("x".to_string(), Value::from(0));
+        let out = eval_planned(&ast, &plan, &limits, &exchange).expect("native call-arg eval");
+        let mut expected = std::collections::HashMap::new();
+        expected.insert("x".to_string(), Value::from(1));
+        assert_eq!(
+            out.3, expected,
+            "the in-place mutation through the shared call-arg handle commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_observable_result_planned_or_forced_full() {
+        let limits = RhaiLimitsConfig::default();
+
+        fn fixture() -> Exchange {
+            let mut exchange = Exchange::new(Message::default());
+            exchange.properties.insert("a".to_string(), Value::from(1));
+            exchange
+                .properties
+                .insert("kept".to_string(), Value::String("old".to_string()));
+            exchange.properties.insert("b".to_string(), Value::from(1));
+            exchange
+        }
+
+        let rows = [
+            r#"let v = properties.a; headers["h"] = 1; v"#,
+            r#"properties.b += 1; 7"#,
+        ];
+        for script in rows {
+            let (ast, plan) = compile_planned(script, &limits);
+            let exchange = fixture();
+            let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("computed leg");
+            let forced = eval_forced_full(&ast, &limits, &exchange).expect("forced leg");
+            assert_eq!(computed.0, forced.0, "result differs for: {script}");
+            assert_eq!(computed.1, forced.1, "body differs for: {script}");
+            assert_eq!(computed.2, forced.2, "headers differ for: {script}");
+            assert_eq!(computed.3, forced.3, "properties differ for: {script}");
+            if script.contains("+=") {
+                assert_eq!(
+                    computed.3.get("kept"),
+                    Some(&Value::String("old".to_string())),
+                    "retained key must keep its stored value"
+                );
+                assert_eq!(computed.3.get("b"), Some(&Value::from(2)));
+            }
+        }
+
+        // The computed plan exercised through the public async wrapper and
+        // materialized onto an input clone.
+        let script = r#"let v = properties.a; headers["h"] = 1; v"#;
+        let (ast, plan) = compile_planned(script, &limits);
+        let exchange = fixture();
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("computed leg");
+        let lang = RhaiLanguage::new();
+        let expr = lang
+            .create_mutating_expression(script)
+            .expect("mutating script compiles");
+        let mut wrapper_exchange = fixture();
+        let value = expr
+            .evaluate(&mut wrapper_exchange)
+            .await
+            .expect("wrapper evaluation succeeds");
+        assert_eq!(value, computed.0);
+        assert_eq!(wrapper_exchange.input.headers, computed.2);
+        assert_eq!(wrapper_exchange.properties, computed.3);
+        assert!(computed.1.is_none(), "the body was never referenced");
+        assert!(matches!(wrapper_exchange.input.body, Body::Empty));
+    }
+
+    #[test]
+    fn computed_and_forced_full_agree_per_surface() {
+        let limits = RhaiLimitsConfig::default();
+
+        fn fixture() -> Exchange {
+            let mut exchange = Exchange::new(Message::default());
+            exchange.properties.insert("a".to_string(), Value::from(1));
+            exchange
+                .properties
+                .insert("kept".to_string(), Value::String("old".to_string()));
+            exchange.properties.insert("b".to_string(), Value::from(1));
+            exchange
+                .properties
+                .insert("k".to_string(), Value::String("stored".to_string()));
+            exchange
+        }
+
+        fn properties_with_b(b: i64) -> std::collections::HashMap<String, Value> {
+            let mut map = std::collections::HashMap::new();
+            map.insert("a".to_string(), Value::from(1));
+            map.insert("kept".to_string(), Value::String("old".to_string()));
+            map.insert("b".to_string(), Value::from(b));
+            map.insert("k".to_string(), Value::String("stored".to_string()));
+            map
+        }
+
+        struct SurfaceRow {
+            script: &'static str,
+            expected_result: Option<Value>,
+            expected_properties: std::collections::HashMap<String, Value>,
+            reader_only: bool,
+        }
+
+        let mut replaced = std::collections::HashMap::new();
+        replaced.insert("r".to_string(), Value::from(1));
+
+        let rows = vec![
+            SurfaceRow {
+                script: "properties.b = 2;",
+                expected_result: None,
+                expected_properties: properties_with_b(2),
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: r#"properties["b"] = 2;"#,
+                expected_result: None,
+                expected_properties: properties_with_b(2),
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: "properties.b += 1;",
+                expected_result: None,
+                expected_properties: properties_with_b(2),
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: "let n = properties.keys().len(); n",
+                expected_result: Some(Value::from(4)),
+                expected_properties: properties_with_b(1),
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: "let s = to_string(properties.a); s",
+                expected_result: Some(Value::String("1".to_string())),
+                expected_properties: properties_with_b(1),
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: r#"let d = is_def_var("properties"); d"#,
+                expected_result: Some(Value::Bool(true)),
+                expected_properties: properties_with_b(1),
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: "let properties = #{r: 1}; 7",
+                expected_result: Some(Value::from(7)),
+                expected_properties: replaced,
+                reader_only: false,
+            },
+            SurfaceRow {
+                script: r#"call(Fn("property"), "k")"#,
+                expected_result: Some(Value::String("stored".to_string())),
+                expected_properties: properties_with_b(1),
+                reader_only: true,
+            },
+            SurfaceRow {
+                script: r#"Fn("property").call("k")"#,
+                expected_result: Some(Value::String("stored".to_string())),
+                expected_properties: properties_with_b(1),
+                reader_only: true,
+            },
+            SurfaceRow {
+                script: r#"let f = Fn("property"); call(f, "k")"#,
+                expected_result: Some(Value::String("stored".to_string())),
+                expected_properties: properties_with_b(1),
+                reader_only: true,
+            },
+            SurfaceRow {
+                script: r#"let n = "property"; ["k"].map(Fn(n))"#,
+                expected_result: Some(Value::Array(vec![Value::String("stored".to_string())])),
+                expected_properties: properties_with_b(1),
+                reader_only: true,
+            },
+            SurfaceRow {
+                script: r#"["k"].map(Fn("property"))"#,
+                expected_result: Some(Value::Array(vec![Value::String("stored".to_string())])),
+                expected_properties: properties_with_b(1),
+                reader_only: true,
+            },
+        ];
+
+        for row in rows {
+            let (ast, plan) = compile_planned(row.script, &limits);
+            if row.reader_only {
+                assert_eq!(plan.properties, ContainerPlan::Skip, "{}", row.script);
+                assert_eq!(plan.headers, ContainerPlan::Skip, "{}", row.script);
+                assert_eq!(plan.body, ContainerPlan::Skip, "{}", row.script);
+            }
+            let exchange = fixture();
+            let computed =
+                eval_planned(&ast, &plan, &limits, &exchange).expect("computed leg evaluates");
+            let forced = eval_forced_full(&ast, &limits, &exchange).expect("forced leg evaluates");
+            assert_eq!(computed.0, forced.0, "result differs for: {}", row.script);
+            assert_eq!(computed.1, forced.1, "body differs for: {}", row.script);
+            assert_eq!(computed.2, forced.2, "headers differ for: {}", row.script);
+            assert_eq!(
+                computed.3, forced.3,
+                "properties differ for: {}",
+                row.script
+            );
+            if let Some(expected) = &row.expected_result {
+                assert_eq!(&computed.0, expected, "unexpected result: {}", row.script);
+            }
+            assert_eq!(
+                computed.3, row.expected_properties,
+                "unexpected outgoing properties: {}",
+                row.script
+            );
+        }
+    }
+
+    #[test]
+    fn two_key_read_matches_full_binding() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(
+            "let x = properties.p0; let y = properties.p5000; [x, y]",
+            &limits,
+        );
+        assert!(matches!(plan.properties, ContainerPlan::Pruned(_)));
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("p0".to_string(), Value::from(1));
+        exchange
+            .properties
+            .insert("p5000".to_string(), Value::from(4));
+        for i in 1..5000_i64 {
+            exchange.properties.insert(format!("p{i}"), Value::from(i));
+        }
+
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("computed leg");
+        let forced = eval_forced_full(&ast, &limits, &exchange).expect("forced leg");
+
+        assert_eq!(
+            computed.0,
+            Value::Array(vec![Value::from(1), Value::from(4)])
+        );
+        assert_eq!(computed.0, forced.0);
+        assert_eq!(computed.1, forced.1);
+        assert_eq!(computed.2, forced.2);
+        assert_eq!(computed.3, forced.3);
+        assert_eq!(computed.2, exchange.input.headers, "headers unchanged");
+        assert_eq!(computed.3, exchange.properties, "properties unchanged");
+        assert!(computed.1.is_none(), "body untouched");
+    }
+
+    #[tokio::test]
+    async fn written_container_size_limit_matches_full_binding() {
+        let limits = RhaiLimitsConfig {
+            max_map_size: Some(4),
+            ..Default::default()
+        };
+        let script = "properties.b = 2; 7";
+        let (ast, plan) = compile_planned(script, &limits);
+        assert_eq!(
+            plan.properties,
+            ContainerPlan::Full,
+            "a write binds in full"
+        );
+
+        fn fixture() -> Exchange {
+            let mut exchange = Exchange::new(Message::default());
+            let mut nested = serde_json::Map::new();
+            for i in 1..=4 {
+                nested.insert(format!("n{i}"), Value::from(1));
+            }
+            exchange
+                .properties
+                .insert("nested".to_string(), Value::Object(nested));
+            exchange
+        }
+
+        let exchange = fixture();
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect_err("computed fails");
+        let forced = eval_forced_full(&ast, &limits, &exchange).expect_err("forced fails");
+        assert_map_size_limit(&computed);
+        assert_map_size_limit(&forced);
+        assert_eq!(
+            format!("{computed:?}"),
+            format!("{forced:?}"),
+            "computed and forced runs must fail identically"
+        );
+
+        // Rollback through the PUBLIC error path: the real exchange must be
+        // bit-identical after the refused evaluation.
+        let lang = RhaiLanguage::with_limits(limits);
+        let expr = lang
+            .create_mutating_expression(script)
+            .expect("mutating script compiles");
+        let mut public_exchange = fixture();
+        let headers_before = public_exchange.input.headers.clone();
+        let properties_before = public_exchange.properties.clone();
+        let body_before = public_exchange.input.body.clone();
+        let err = expr
+            .evaluate(&mut public_exchange)
+            .await
+            .expect_err("public evaluation must fail");
+        assert_map_size_limit(&err);
+        assert_eq!(public_exchange.input.headers, headers_before);
+        assert_eq!(public_exchange.properties, properties_before);
+        assert_eq!(public_exchange.input.body, body_before);
+    }
+
+    #[tokio::test]
+    async fn skipped_stream_body_stays_unbound() {
+        let lang = RhaiLanguage::new();
+        let expr = lang
+            .create_mutating_expression(r#"headers["h"] = 1; 7"#)
+            .expect("mutating script compiles");
+        let (mut exchange, handle) = stream_exchange();
+        let value = expr
+            .evaluate(&mut exchange)
+            .await
+            .expect("a skipped body must not refuse");
+        assert_eq!(value, Value::from(7));
+        assert_eq!(
+            exchange.input.headers.get("h"),
+            Some(&Value::from(1)),
+            "the headers write still lands"
+        );
+        assert_body_still_stream(&exchange, &handle);
+    }
+
+    #[tokio::test]
+    async fn bound_stream_body_refusal_still_enforced() {
+        let lang = RhaiLanguage::new();
+        let expr = lang
+            .create_mutating_expression("let x = body.len(); 7")
+            .expect("mutating script compiles");
+        let (mut exchange, _handle) = stream_exchange();
+        let err = expr
+            .evaluate(&mut exchange)
+            .await
+            .expect_err("reading a bound stream body must refuse");
+        assert_stream_body_conversion(&err);
+    }
+
+    #[test]
+    fn has_only_skip_reads_json_containment() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(
+            r#"[has_property("absent"), has_property("nullkey"), has_header("absent"), has_header("nullkey")]"#,
+            &limits,
+        );
+        assert_eq!(plan.properties, ContainerPlan::Skip);
+        assert_eq!(plan.headers, ContainerPlan::Skip);
+        assert_eq!(plan.body, ContainerPlan::Skip);
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange
+            .properties
+            .insert("nullkey".to_string(), Value::Null);
+        exchange
+            .input
+            .headers
+            .insert("nullkey".to_string(), Value::Null);
+
+        let out = eval_planned(&ast, &plan, &limits, &exchange).expect("presence-only evaluation");
+        assert_eq!(
+            out.0,
+            Value::Array(vec![
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(true),
+            ]),
+            "presence readers answer from the pre-run JSON map while nothing is bound"
+        );
+        assert_eq!(out.3, exchange.properties);
+        assert_eq!(out.2, exchange.input.headers);
+    }
+
+    #[test]
+    fn pruned_container_mixed_presence_uses_json() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(
+            r#"let v = properties.a; [v, has_property("nullkey")]"#,
+            &limits,
+        );
+        assert!(matches!(plan.properties, ContainerPlan::Pruned(_)));
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("a".to_string(), Value::from(1));
+        exchange
+            .properties
+            .insert("nullkey".to_string(), Value::Null);
+
+        let out = eval_planned(&ast, &plan, &limits, &exchange).expect("mixed presence evaluation");
+        assert_eq!(out.0, Value::Array(vec![Value::from(1), Value::Bool(true)]));
+    }
+
+    #[test]
+    fn reader_converts_only_the_requested_entry() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(r#"let v = property("k999"); v"#, &limits);
+        assert_eq!(
+            plan.properties,
+            ContainerPlan::Skip,
+            "readers are not binding inputs"
+        );
+
+        fn fixture(fillers: usize) -> Exchange {
+            let mut exchange = Exchange::new(Message::default());
+            exchange
+                .properties
+                .insert("k999".to_string(), Value::String("v".to_string()));
+            for i in 0..fillers {
+                let mut object = serde_json::Map::new();
+                object.insert("x".to_string(), Value::from(1));
+                object.insert("y".to_string(), Value::from(2));
+                exchange
+                    .properties
+                    .insert(format!("filler_{i}"), Value::Object(object));
+            }
+            exchange
+        }
+
+        let exchange = fixture(999);
+        let before = crate::converter::convert_node_visits();
+        let computed = eval_planned(&ast, &plan, &limits, &exchange).expect("reader evaluation");
+        let computed_delta = crate::converter::convert_node_visits() - before;
+        assert_eq!(
+            computed_delta, 1,
+            "just the requested scalar entry converts"
+        );
+        assert_eq!(computed.0, Value::String("v".to_string()));
+
+        let before = crate::converter::convert_node_visits();
+        eval_forced_full(&ast, &limits, &exchange).expect("forced evaluation");
+        let forced_delta = crate::converter::convert_node_visits() - before;
+        assert_eq!(
+            forced_delta,
+            1 + 999 * 3,
+            "the all-Full leg converts every filler object (map + two scalars each)"
+        );
+
+        let doubled = fixture(2000);
+        let before = crate::converter::convert_node_visits();
+        eval_planned(&ast, &plan, &limits, &doubled).expect("doubled reader evaluation");
+        let doubled_delta = crate::converter::convert_node_visits() - before;
+        assert_eq!(
+            doubled_delta, 1,
+            "the retained view conversion does not grow with the fixture"
+        );
+    }
+
+    #[test]
+    fn reader_reachable_from_a_coerced_string_reads_a_skipped_container() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(r#"["k"].map("property")"#, &limits);
+        assert_eq!(plan.properties, ContainerPlan::Skip);
+        assert_eq!(plan.headers, ContainerPlan::Skip);
+        assert_eq!(plan.body, ContainerPlan::Skip);
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange
+            .properties
+            .insert("k".to_string(), Value::from(100));
+
+        let before = crate::converter::convert_node_visits();
+        let out = eval_planned(&ast, &plan, &limits, &exchange).expect("coerced reader evaluation");
+        let delta = crate::converter::convert_node_visits() - before;
+
+        assert_eq!(
+            out.0,
+            Value::Array(vec![Value::from(100)]),
+            "the coerced reader answers from the pre-run JSON map"
+        );
+        assert_eq!(out.3, exchange.properties);
+        assert_eq!(delta, 1, "one conversion answers the reader");
+
+        // Twin: `some` coerces its argument like `map`.
+        let (twin_ast, twin_plan) = compile_planned(r#"["k"].some("has_property")"#, &limits);
+        assert_eq!(twin_plan.properties, ContainerPlan::Skip);
+        assert_eq!(twin_plan.headers, ContainerPlan::Skip);
+        assert_eq!(twin_plan.body, ContainerPlan::Skip);
+
+        let before = crate::converter::convert_node_visits();
+        let twin = eval_planned(&twin_ast, &twin_plan, &limits, &exchange)
+            .expect("coerced presence evaluation");
+        let twin_delta = crate::converter::convert_node_visits() - before;
+        assert_eq!(twin.0, Value::Bool(true));
+        assert_eq!(twin_delta, 0, "containment converts nothing");
+
+        let forced = eval_forced_full(&twin_ast, &limits, &exchange).expect("forced twin");
+        assert_eq!(twin.0, forced.0, "presence result matches the all-Full leg");
+    }
+
+    #[test]
+    fn reader_repeated_reads_convert_once_under_skip() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(
+            r#"let a = ["k"].map("property"); let b = ["k"].map("property"); [a, b]"#,
+            &limits,
+        );
+        assert_eq!(plan.properties, ContainerPlan::Skip);
+
+        let mut object = serde_json::Map::new();
+        object.insert("x".to_string(), Value::from(1));
+        object.insert("y".to_string(), Value::from(2));
+        object.insert("z".to_string(), Value::from(3));
+        let stored = Value::Object(object);
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange.properties.insert("k".to_string(), stored.clone());
+
+        let before = crate::converter::convert_node_visits();
+        let out =
+            eval_planned(&ast, &plan, &limits, &exchange).expect("repeated reader evaluation");
+        let delta = crate::converter::convert_node_visits() - before;
+
+        let expected = Value::Array(vec![
+            Value::Array(vec![stored.clone()]),
+            Value::Array(vec![stored]),
+        ]);
+        assert_eq!(out.0, expected, "both reads return the stored object");
+        assert_eq!(
+            delta, 4,
+            "one retained conversion (map node + three scalars) serves both reads"
+        );
+    }
+
+    #[test]
+    fn script_reader_sees_pre_run_snapshot() {
+        let limits = RhaiLimitsConfig::default();
+        let (ast, plan) = compile_planned(
+            r#"properties.k0 = 1; let old = property("k0"); [old, has_property("k0"), has_property("absent")]"#,
+            &limits,
+        );
+
+        let mut exchange = Exchange::new(Message::default());
+        exchange
+            .properties
+            .insert("k0".to_string(), Value::from(100));
+
+        let out =
+            eval_planned(&ast, &plan, &limits, &exchange).expect("snapshot reader evaluation");
+        assert_eq!(
+            out.0,
+            Value::Array(vec![
+                Value::from(100),
+                Value::Bool(true),
+                Value::Bool(false),
+            ]),
+            "the reader observes the pre-run value, not the in-script write"
+        );
+        assert_eq!(
+            out.3.get("k0"),
+            Some(&Value::from(1)),
+            "the write still commits"
         );
     }
 }

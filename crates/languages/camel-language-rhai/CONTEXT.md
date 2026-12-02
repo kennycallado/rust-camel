@@ -72,9 +72,9 @@ The inbound converter binds a JSON integer in `(i64::MAX, u64::MAX]` as the
 through unchanged.
 
 Authority: bd rc-qka42. `rc-m01r9`'s eager-per-call overhead is resolved by
-`rhai-lazy-property-binding` (native write-back comparison, one snapshot and
-one working copy per container per evaluation); subtree-level laziness stays
-deferred to bd rc-telbk.
+`rhai-lazy-property-binding` (native write-back comparison gated by the plan's
+`may_mutate`, one snapshot and one working copy per bound container per
+evaluation); subtree-level laziness stays deferred to bd rc-telbk.
 `rc-141om` is resolved by the `json number` inbound binding, refining owner
 decision 2026-10-02 (sealed Q4) without reversing it.
 
@@ -112,20 +112,34 @@ analysis runs, so a local that shadows one of those names is rejected too. The
 read-only engine never registers the setters, so a dynamic call cannot slip
 through.
 
-A `MutatingExpression` exposes `body`, `headers`, and `properties` as mutable
-scope variables and also provides `header()`/`property()`. Its write-back is a
-validate-all-then-commit transaction: the post-eval scope is compared with the
-pre-eval snapshot, only changed entries and an assigned body are converted, and
-the Exchange is untouched unless the whole evaluation succeeds. An error leaves
-the Exchange unchanged.
+A `MutatingExpression` exposes only the **bound** containers as mutable scope
+variables and also provides `header()`/`property()`. The binding plan is
+computed once per mutating expression from the exec AST and has three inputs:
+`Expr::Variable` uses of a container name, binders of a container name
+(`let`/`const`, loop variables and counters, function and closure parameters,
+captures, `share`, and `catch`), and any `is_def_var` call. `Skip` means the
+container is not converted, not bound into the scope, and not compared — it is
+absent from the scope. `Pruned` binds only the literal first-link keys the
+script reads and is read-only by construction (any write forces `Full`). When
+a container is bound, its write-back is a validate-all-then-commit transaction:
+the post-eval scope is compared with the pre-eval snapshot only when the
+container's `may_mutate` gate is on (the compare is skipped for provably
+unmutated containers); only changed entries and an assigned body are converted,
+and the Exchange is untouched unless the whole evaluation succeeds. An error
+leaves the Exchange unchanged.
 
 The script-step `header()`/`property()` readers are backed by the **pre-run**
 snapshot: after `headers["k"] = "new"` a reader still returns the pre-run value,
-while the mutated map propagates back. JavaScript differs: `camel.headers.get`
-observes the live mutated map.
+while the mutated map propagates back. All four script-step readers —
+`property()`, `header()`, `has_property()`, `has_header()` — are JSON-backed on
+the pre-run state, retain each on-demand conversion for the rest of the
+evaluation, and are not binding inputs: a reader-only script keeps its
+containers unbound. JavaScript differs: `camel.headers.get` observes the live
+mutated map.
 
-`has_header()`/`has_property()` (rc-w1mds) and method-call mutations on the
-read-only roots (rc-qpjps) are deferred.
+`has_header()`/`has_property()` are implemented as JSON-backed presence readers
+over the pre-run map (rc-w1mds). Method-call mutations on the read-only roots
+(rc-qpjps) are deferred.
 
 ## Literal `${...}`
 

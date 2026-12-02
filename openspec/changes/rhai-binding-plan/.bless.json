@@ -1,0 +1,35 @@
+{
+  "kind": "spec+plan",
+  "change": "rhai-binding-plan",
+  "spec": {
+    "kind": "spec",
+    "verdict": "BLESSED",
+    "expert": "@experts/e_gpt",
+    "dispatches": "5/5",
+    "blessed_hash": "sha256:789e47b628ca770d35ffa2721a5643c9673605aceed4504b5f88b258d3bfea74",
+    "blessed_commit": "380e13684",
+    "rounds": [
+      {"round": 1, "hash": "sha256:ef2f202f0bae0c41f866942cc2236a1db58a878cd4ce5bc4216cca77775fbc2c", "verdict": "BLESS-WITH-FIXES"},
+      {"round": 2, "hash": "sha256:e99ace162d090985e4a98832165cfd09a7df1f0d6404b70492d10222448d0906", "verdict": "REJECTED", "outcome": "ORDER AMENDMENT 1"},
+      {"round": 3, "hash": "sha256:7f9bff5d62d933dba510b24882372b0d6cc6ba917053e2aa77f0c3432a52dd43", "verdict": "REJECTED", "outcome": "ORDER AMENDMENT 2"},
+      {"round": 4, "hash": "sha256:25fa9535b17d67d19bacc10948b5cea6ae78cfd2b1638b2bfffe1124d4cde625", "verdict": "BLESS-WITH-FIXES", "outcome": "blessed, fixes carried"},
+      {"round": 5, "hash": "sha256:789e47b628ca770d35ffa2721a5643c9673605aceed4504b5f88b258d3bfea74", "verdict": "BLESS-WITH-FIXES", "outcome": "AMENDMENT-4 removal blessed; fixes carried (commit 380e13684)"}
+    ]
+  },
+  "plan": {
+    "kind": "plan",
+    "verdict": "BLESSED",
+    "expert": "@experts/e_gpt (session ses_dc83f08b8ffeSp18wYrbgN7xTW)",
+    "dispatches": "4/4",
+    "blessed_commit": "34e413052",
+    "carried_fixes_commit": "bdb89a40e",
+    "rounds": [
+      {"round": 1, "commit": "436388394", "verdict": "REJECTED", "outcome": "all fixes applied (11d02fdf8)"},
+      {"round": 2, "commit": "11d02fdf8", "verdict": "REJECTED", "outcome": "computed-Fn hole -> ORDER AMENDMENT 4; all fixes applied (a9b6b6d98)"},
+      {"round": 3, "commit": "a9b6b6d98", "verdict": "REJECTED", "outcome": "string-coercion hole -> AMENDMENT 4 architectural closure; detail fixes applied (a18fa94e9)"},
+      {"round": 4, "commit": "34e413052", "verdict": "BLESS-WITH-FIXES", "outcome": "blessed; executable-test fixes carried (bdb89a40e)"}
+    ]
+  },
+  "date": "2026-12-02",
+  "note": "Recorded at the conductor's merge-gate fixup so the archive carries the verdicts. Full round evidence also in /home/kenny/dev/rust-camel/.opencode/fleet/inbox/rhai-binding-plan-parked.json and /home/shared/tmp/rhai-binding-plan/plan-bless-round-*.md."
+}

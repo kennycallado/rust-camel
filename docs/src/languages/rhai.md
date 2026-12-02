@@ -84,9 +84,19 @@ The rejection is conservative. No scope analysis runs, so a local that shadows o
 
 ## Evaluation cost
 
-Every evaluation of a Rhai expression, predicate, or `script:` step binds `body`, `headers`, and `properties`. Today the cost of that binding is proportional to the size of those maps, not to what the script touches. A script that reads one key still pays the conversion of every key in the bound maps. An evaluation is not free, so one route step per iteration over a large map is quadratic in the number of entries.
+The cost of a `script:` step is proportional to what its script can reach. Inbound conversion, scope binding, and the write-back diff all follow a binding plan computed from the script AST once, at create time. Caller-side exchange field clones are unchanged; every evaluation pays them.
 
-The readers work the same way for the same reason: `header()` and `property()` return values from the maps as bound at evaluation start. A value the script writes into `headers` or `properties` during an evaluation is not visible through those readers in that evaluation.
+The plan reads three inputs.
+
+- **Container variables.** A `properties`, `headers`, or `body` variable that the script never reads as a variable is not converted, bound, or compared (`Skip`). A map container whose every use is a literal-key read binds only those keys (`Pruned`). That holds only with no assignment rooted at the container, no method call on a chain rooted at it, no chain rooted at it passed to a call, and no `for`-in source chain rooted at it. Every other use binds the full container: any write, any method call, any chain passed as a call argument, any dynamic first-link index, any iteration source.
+- **Binders.** A `let` or `const` of a container name binds it in full. So do a loop variable or loop counter of that name, a function or closure parameter of that name, a closure capture, a `share`, and a `catch` binder.
+- **`is_def_var`.** Any call to it, with any argument shape, binds every container in full. The argument can be computed, and the answer depends on the scope contents.
+
+Any node shape the analysis does not recognise binds in full.
+
+Reader calls are not binding inputs. `property()`, `header()`, `has_property()`, and `has_header()` read the pre-run state through on-demand conversions retained for the rest of the evaluation. They answer the same way whatever the plan says. A script that only calls readers keeps its containers unbound. That holds for a literal name, an aliased name, a computed name, and a name reached through Rhai's string-to-`FnPtr` coercion, as in `["k"].map("property")`. `has_property()` and `has_header()` test containment on the pre-run map and need no binding at all. A value the script writes into `headers` or `properties` during an evaluation is not visible through those readers in that evaluation.
+
+Read-only expressions and predicates keep full binding on every evaluation. The plan applies to `script:` steps only.
 
 ### Move the loop into the script
 
@@ -125,6 +135,8 @@ One step whose script iterates internally (fast):
 
 At thousands of entries the difference is orders of magnitude. The loop-in-script shape converts the bound maps once; the step-per-element shape converts them once per element and multiplies by the iteration count.
 
+Splitting steps by reach also pays. A step whose script never mentions the big buffer avoids the buffer's inbound conversion, scope binding, and write-back diff. The caller-side exchange field clones are still paid; the saving covers conversion, binding, and diff only.
+
 ### Limits a loop script needs
 
 A script that iterates over a large map usually needs both limits raised. Set them in `[languages.rhai.limits]`:
@@ -136,17 +148,39 @@ Raising a limit lets one evaluation run longer. Move work out of the route loop 
 
 ### Measured cost
 
-The numbers below come from a measurement harness, not a production workload. Published binaries v0.56.0, v0.57.0, and v0.71.0 ran on the same machine. Each evaluation performed one read and one write of a single key in a `properties` map, and the map size was the only variable. Milliseconds per evaluation:
+The numbers below come from a measurement harness, not a production workload. One message stays in one exchange for every iteration of a fixed-count `loop: { count: R }`, so each row measures persistent-exchange evaluation. Every row except the first carries 5001 bound entries. Published binaries v0.56.0, v0.57.0, and v0.71.0 ran on the same machine. Milliseconds per evaluation:
 
-| Version | 1000 keys | 5001 keys |
-|---|---|---|
-| v0.56.0 | 1.17 | 6.06 |
-| v0.57.0 | 1.28 | 6.22 |
-| v0.71.0 | 1.26 | 6.95 |
+#### Historical baseline
 
-This is one shape, not a general benchmark. The pattern is stable across the three versions: the cost of one evaluation is linear in the size of the bound maps.
+| Shape | v0.56.0 | v0.57.0 | v0.71.0 |
+|---|---|---|---|
+| no payload | 0.143 | 0.177 | 0.015 |
+| 5001-key map present, script never references `properties` | 0.158 | 5.94 | 1.71 |
+| one 5001-key map, read and write one key | — | — | 3.04 |
+| one 5001-element array, untouched | — | — | 0.43 |
+| 5001 separate properties, one touched | — | — | 3.52 |
 
-The linear binding cost described here is what the integration does today. A leaner binding is being designed; no release ships it. Nothing in this section assumes it.
+Each row is a different shape. The first is the fixed per-evaluation overhead with no payload. The second binds a large map the script never mentions: the releases above convert, bind, and compare it anyway, so the row tracks map size. The third is the same full binding plus one key read and one key written. The fourth measures an untouched 5001-element array. The fifth puts the 5001 entries at the top level of `properties`, as separate properties, and touches one.
+
+The previous table measured a different shape: the script built its map inside the script on every message, so its numbers tracked map construction rather than evaluation over a persistent exchange. The rows above are not comparable to those numbers.
+
+This is a family of shapes, not a general benchmark. The pattern is stable across the three versions: cost tracks how many entries are bound, not what the script does with them.
+
+#### Plan build
+
+The plan build is the work-in-progress binding plan (proportional binding plus the unmutated-container skip), not a published release. It ran the same harness as v0.71.0 on the same machine, interleaved. Each endpoint is the median of three valid runs; `n_small = 4` and `n_big = 12` run against the same fixture, so the fixture build cancels. Milliseconds per evaluation:
+
+| Shape | v0.71.0 (rerun) | Plan build | Target | Verdict |
+|---|---|---|---|---|
+| A: 5001-key map present, loop body `1 + 1` | 1.68 | 0.16 | ≤0.05 | miss |
+| B: 5001-key map, loop body reads one key | 1.72 | 1.17 | ≤1.90 | pass |
+| C: 5001 separate properties, loop body reads two keys | 2.19 | 0.15 | ≤0.06 | miss |
+| C': 5001 separate properties, loop body writes two keys | 2.21 | 2.30 | no target | recorded |
+| D: 5001-key map, loop body reads and writes one key | 1.90 | 1.93 | ≤3.40 | pass |
+
+The plan rows use different loop bodies from the historical table (B and C read without a property write), so compare rows only within one table. A and C miss their targets. Their residual is about the same 0.15 ms in both rows, although A skips the binding entirely and C binds two keys. That residual is the unconditional pre-evaluation deep clone of the whole `properties` map in the mutating-expression transaction wrapper, taken before the binding plan is consulted. The targets assumed this clone was not charged. The skip still removes the conversion: 1.68 to 0.16 on A and 2.19 to 0.15 on C. D stays within its no-regression target, and C' is recorded without a target.
+
+The proportional binding is not in a published release. The historical table is the pre-change baseline; the plan-build table is the release-candidate measurement.
 
 ## Wall clock
 
