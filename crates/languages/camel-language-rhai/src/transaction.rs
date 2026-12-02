@@ -35,6 +35,9 @@ pub(crate) enum EntryDelta {
 /// union of keys and arrays recurse pairwise by position. An exotic type is
 /// conservatively reported as a change.
 pub(crate) fn rhai_values_differ(pre: &Dynamic, post: &Dynamic) -> bool {
+    // Every node compared (including the root) counts once per visit.
+    #[cfg(test)]
+    DIFF_NODE_VISITS.with(|c| c.set(c.get() + 1));
     let (pre_kind, post_kind) = (kind(pre), kind(post));
     if pre_kind != post_kind {
         return true;
@@ -252,6 +255,46 @@ pub(crate) fn diff_engine_evals() -> usize {
     DIFF_ENGINE_EVALS.with(std::cell::Cell::get)
 }
 
+// Test-only differ-walk counter. Per-thread for the same reason as
+// `DIFF_ENGINE_EVALS`: parallel tests must not perturb the delta a single
+// test observes. Incremented once per `rhai_values_differ` invocation (every
+// node compared, including the root), so a test can pin how much of the map
+// one write-back diff actually walks.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIFF_NODE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: number of `rhai_values_differ` node visits on this thread.
+#[cfg(test)]
+pub(crate) fn diff_node_visits() -> usize {
+    DIFF_NODE_VISITS.with(std::cell::Cell::get)
+}
+
+// Test-only guard-fallback clone counter. Unit = ONE whole-container deep
+// clone event on the mutating handoff path. The increment site runs on the
+// caller thread BEFORE `spawn_blocking`, so a single-threaded test reads its
+// own delta. These clones are the ones the phase-2 drop guard eliminates with
+// `mem::take` (a phase-2 fallback clone happens only when `Arc::try_unwrap`
+// fails).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GUARD_FALLBACK_CLONES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: number of whole-container deep clones on the mutating handoff
+/// path this thread performed.
+///
+/// Inert in phase 1 — no prescribed test reads it (reading requires the async
+/// `evaluate` path); the phase-2 guard tests pin it.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn guard_fallback_clones() -> usize {
+    GUARD_FALLBACK_CLONES.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod tests {
     use super::rhai_values_differ;
@@ -279,3 +322,13 @@ mod tests {
         );
     }
 }
+/// Test-only lean-transaction prototype (phase-1 spike, bd rc-k5yum).
+/// Extracted to keep transaction.rs under the repo's file-size bar;
+/// phase 2 rewrites or deletes this module wholesale. Signed-zero
+/// divergence rows: sibling test `signed_zero_diverges_from_the_differ`.
+/// The `_tests.rs` suffix + `#[path]` wiring is the repo's extraction
+/// pattern for test-only files (camel-api metrics_tests.rs precedent) —
+/// it also marks the file as test scope for the line-based lints.
+#[cfg(test)]
+#[path = "transaction/lean_prototype_tests.rs"]
+mod lean_prototype;

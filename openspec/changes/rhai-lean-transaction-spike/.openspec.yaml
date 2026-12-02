@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-02
+# skip_specs: phase-1 spike, no behaviour change — test-only counters + #[cfg(test)]
+# prototype; no requirement, scenario, or capability surface moves. See
+# design.md "Spec impact" and proposal.md "What Changes".
+skip_specs: true

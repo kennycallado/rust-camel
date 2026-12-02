@@ -28,6 +28,22 @@ pub(crate) fn convert_node_visits() -> usize {
     CONVERT_NODE_VISITS.with(std::cell::Cell::get)
 }
 
+// Test-only outbound conversion-node counter. Per-thread for the same reason
+// as `CONVERT_NODE_VISITS`: parallel tests must not perturb the delta a
+// single test observes. Incremented once per `dynamic_to_value` invocation
+// (every rhai node including the root), mirroring the inbound counter.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OUTBOUND_NODE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: number of `dynamic_to_value` node visits on this thread.
+#[cfg(test)]
+pub(crate) fn outbound_node_visits() -> usize {
+    OUTBOUND_NODE_VISITS.with(std::cell::Cell::get)
+}
+
 /// Convert a serde_json Value into a rhai::Dynamic — the single, fallible
 /// inbound boundary conversion (change `language-value-boundary`, task 2.1).
 ///
@@ -95,6 +111,9 @@ pub(crate) fn json_to_dynamic(v: &Value, target: &str) -> Result<rhai::Dynamic, 
 /// recursion passes it through UNCHANGED because nested keys are runtime data
 /// and must never be appended to the trusted target.
 pub(crate) fn dynamic_to_value(d: rhai::Dynamic, target: &str) -> Result<Value, LanguageError> {
+    // Every rhai node (including the root) counts exactly once per visit.
+    #[cfg(test)]
+    OUTBOUND_NODE_VISITS.with(|c| c.set(c.get() + 1));
     let refused = |source_type: &str| LanguageError::ConversionError {
         source_type: source_type.to_string(),
         target: target.to_string(),

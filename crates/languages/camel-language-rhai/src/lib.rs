@@ -1386,8 +1386,14 @@ impl MutatingExpression for RhaiMutatingExpression {
 
         // Snapshot owned fields — the script mutates inside spawn_blocking;
         // original exchange is untouched until success.
+        #[cfg(test)]
+        crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
         let headers = exchange.input.headers.clone();
+        #[cfg(test)]
+        crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
         let properties = exchange.properties.clone();
+        #[cfg(test)]
+        crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
         let body = exchange.input.body.clone();
         let ast = self.ast.clone();
         let limits = self.limits.clone();
@@ -6209,5 +6215,164 @@ mod tests {
         // D: the buffer root plus every leaf, touched or not.
         assert_eq!(d_small, N_SMALL + 1, "D: buffer root + one visit per leaf");
         assert_eq!(d_large, N_LARGE + 1, "D: buffer root + one visit per leaf");
+    }
+
+    // ── rhai-lean-transaction-spike pins: counters phase 2 rewrites ──
+
+    /// Text-body exchange carrying one `buf` property: a flat object of `n`
+    /// zero-padded scalar keys `k000..k{n-1}`. Zero padding makes the
+    /// lexicographic map order equal the numeric order, so `k999` is the
+    /// LAST key and the differ walk has no early exit.
+    fn flat_buf_exchange(n: usize) -> Exchange {
+        let mut exchange =
+            Exchange::new(Message::new(camel_language_api::Body::Text(String::new())));
+        let mut buf = serde_json::Map::new();
+        for i in 0..n {
+            buf.insert(format!("k{i:03}"), Value::from(i as i64));
+        }
+        exchange.set_property("buf", Value::Object(buf));
+        exchange
+    }
+
+    /// The PROPERTIES-LEVEL diff pair the transaction itself works with: one
+    /// `buf` key holding the whole nested N-entry object, built through the
+    /// single inbound converter, then deep-cloned with the nested `k999`
+    /// entry mutated.
+    fn flat_buf_diff_pair(exchange: &Exchange) -> (rhai::Map, rhai::Map) {
+        let mut pre_map = rhai::Map::new();
+        for (k, v) in &exchange.properties {
+            pre_map.insert(
+                k.clone().into(),
+                crate::converter::json_to_dynamic(v, "property entry")
+                    .expect("property entry converts"),
+            );
+        }
+        let mut post_map = pre_map.clone();
+        let mut buf = post_map
+            .get("buf")
+            .expect("buf entry present")
+            .clone()
+            .cast::<rhai::Map>();
+        buf.insert("k999".into(), rhai::Dynamic::from(42_i64));
+        post_map.insert("buf".into(), rhai::Dynamic::from(buf));
+        (pre_map, post_map)
+    }
+
+    /// The phase-2 TARGET is "zero EXTRA full-map write-back conversions
+    /// beyond the touched entry" (consultation target: outbound 1). This name
+    /// states that target; the assertions pin TODAY's eager reality so phase 2
+    /// rewrites them deliberately.
+    ///
+    /// Two measurement levels are pinned separately and must never be
+    /// conflated:
+    /// - PROPERTIES-LEVEL `map_deltas` on a map holding the `buf` key with the
+    ///   nested N-entry object. The changed `buf` entry is converted as ONE
+    ///   whole container, so the outbound delta is `N + 1`: 1 visit for the
+    ///   `buf` container + N child visits. Buf-level numbers would differ
+    ///   (N changed entries / 1 outbound) and are NOT a design discrepancy.
+    /// - A full `eval_mut_sync` adds exactly one more outbound visit for the
+    ///   scalar eval result, hence `N + 2`.
+    ///
+    /// Inbound stays `N + 1` around the same evaluation: the pre-eval
+    /// snapshot converts the `buf` container and its N children. That pinned
+    /// contract is what hides the outbound work phase 2 removes.
+    #[test]
+    fn outbound_counter_is_zero_today() {
+        const N: usize = 1000;
+        let limits = RhaiLimitsConfig::default();
+        let engine = RhaiLanguage::create_base_engine(&limits);
+        let ast = engine
+            .compile("properties.buf.k999 = 42;")
+            .expect("mutating script compiles");
+        let exchange = flat_buf_exchange(N);
+        let (pre_map, post_map) = flat_buf_diff_pair(&exchange);
+
+        // PROPERTIES-LEVEL write-back: the `buf` container converts as one
+        // changed entry, so 1 container visit + N child visits.
+        let before = crate::converter::outbound_node_visits();
+        crate::transaction::map_deltas(&pre_map, &post_map, "property entry")
+            .expect("map deltas convert");
+        let map_deltas_outbound = crate::converter::outbound_node_visits() - before;
+
+        // One full mutating evaluation: write-back again (N + 1) plus the
+        // scalar eval result (+1).
+        let before_inbound = crate::converter::convert_node_visits();
+        let before_outbound = crate::converter::outbound_node_visits();
+        RhaiLanguage::eval_mut_sync(
+            &ast,
+            &limits,
+            exchange.input.body.clone(),
+            exchange.input.headers.clone(),
+            exchange.properties.clone(),
+        )
+        .expect("mutating evaluation succeeds");
+        let eval_inbound = crate::converter::convert_node_visits() - before_inbound;
+        let eval_outbound = crate::converter::outbound_node_visits() - before_outbound;
+
+        assert_eq!(
+            map_deltas_outbound,
+            N + 1,
+            "properties-level write-back: 1 buf container + N child outbound visits"
+        );
+        assert_eq!(
+            eval_outbound,
+            N + 2,
+            "one mutating eval: write-back (N + 1) + scalar eval result (+1)"
+        );
+        assert_eq!(
+            eval_inbound,
+            N + 1,
+            "inbound pre-eval snapshot: 1 buf container + N child visits"
+        );
+    }
+
+    /// Same fixture and script as [`outbound_counter_is_zero_today`], but for
+    /// the differ-walk counter. The walk visits the `buf` container and all N
+    /// children because `k999` is lexicographically last, so no early exit:
+    /// the properties-level `map_deltas` delta is `N + 1`.
+    ///
+    /// A full `eval_mut_sync` adds one more comparison for the unchanged text
+    /// body, hence `N + 2`.
+    #[test]
+    fn diff_counter_counts_the_full_walk_today() {
+        const N: usize = 1000;
+        let limits = RhaiLimitsConfig::default();
+        let engine = RhaiLanguage::create_base_engine(&limits);
+        let ast = engine
+            .compile("properties.buf.k999 = 42;")
+            .expect("mutating script compiles");
+        let exchange = flat_buf_exchange(N);
+        let (pre_map, post_map) = flat_buf_diff_pair(&exchange);
+
+        // PROPERTIES-LEVEL: 1 `buf` container comparison + N child
+        // comparisons (no early exit before the last key).
+        let before = crate::transaction::diff_node_visits();
+        crate::transaction::map_deltas(&pre_map, &post_map, "property entry")
+            .expect("map deltas convert");
+        let map_deltas_diff = crate::transaction::diff_node_visits() - before;
+
+        // One full evaluation: the same properties walk (N + 1) plus one
+        // comparison of the unchanged text body (+1).
+        let before = crate::transaction::diff_node_visits();
+        RhaiLanguage::eval_mut_sync(
+            &ast,
+            &limits,
+            exchange.input.body.clone(),
+            exchange.input.headers.clone(),
+            exchange.properties.clone(),
+        )
+        .expect("mutating evaluation succeeds");
+        let eval_diff = crate::transaction::diff_node_visits() - before;
+
+        assert_eq!(
+            map_deltas_diff,
+            N + 1,
+            "properties-level diff: 1 buf container + N child comparisons"
+        );
+        assert_eq!(
+            eval_diff,
+            N + 2,
+            "one mutating eval: properties walk (N + 1) + unchanged body (+1)"
+        );
     }
 }

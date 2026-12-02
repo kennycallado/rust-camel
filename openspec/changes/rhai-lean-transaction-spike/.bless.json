@@ -1,0 +1,23 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVED",
+  "hash": "sha256:dca59f504e005b22a27744914c3fd0d471ee94994f7b87b2a38071cf8822c7f9",
+  "expert": "experts/e_gpt",
+  "session": "ses_dca64dbfcffecL1oYojAFVK4hF",
+  "rounds": 2,
+  "budget": "max 2 plan dispatches (mission 666)",
+  "round1": {
+    "verdict": "BLESS-WITH-FIXES",
+    "session": "ses_dca68357affeP8JY3UI21JyX7C",
+    "findings_applied": 4
+  },
+  "residual_nonblocking": [
+    "minor: cumulative LOC measurement must scope to changed .rs files under camel-language-rhai (repo-wide diff counts planning artifacts)",
+    "minor: design.md:42-43 lists char/blob as refusal values — errata deferred to park note (they convert outbound; tasks.md already excludes them)"
+  ],
+  "spec_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:7454de87bc1e09df71695d2bf379e96ecadefb8a64df482ed28fd9a8bae379d1",
+    "session": "ses_dca723b0cffeui4Q0ZTIEv8S0e"
+  }
+}

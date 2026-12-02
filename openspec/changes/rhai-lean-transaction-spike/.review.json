@@ -1,0 +1,39 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_dca14d9c5ffeHyXMon3qGfyewY",
+  "impl_head": "8f38ff994",
+  "diff_base": "f26533c7a",
+  "blessed_spec_hash": "sha256:7454de87bc1e09df71695d2bf379e96ecadefb8a64df482ed28fd9a8bae379d1",
+  "blessed_plan_hash": "sha256:dca59f504e005b22a27744914c3fd0d471ee94994f7b87b2a38071cf8822c7f9",
+  "bless_drift": "none — bless-hash reproduces dca59f50 exactly on the change dir at review time",
+  "findings": [
+    {
+      "severity": "important",
+      "id": 1,
+      "summary": "size-gate stop rules tripped (added .rs LOC 913 numstat vs 450 stop; generator 80 code lines vs comparator 55/73) — landed past them",
+      "disposition": "ADJUDICATED: reviewer line-by-line audit found no unjustified bloat; the blessed plan itself mandates content that cannot fit ~300 LOC (18-row + 12-row tables, 256-case oracle + 3 pins, five named tests, 1000-entry fixture). Park records the numbers; phase 2 owns the rewrite. Reporting obligation honored via this park."
+    },
+    {
+      "severity": "minor",
+      "id": 2,
+      "summary": "signed-zero divergence rows live in a sixth test fn instead of inside the prescribed scalar table",
+      "disposition": "RESOLVED structurally: coverage equal-or-better (both directions, both assertions), documented in module doc line 10; five prescribed names intact and passing."
+    },
+    {
+      "severity": "minor",
+      "id": 3,
+      "summary": "FnPtr/Instant/stream-marker/JsonValue branch row has no test row (plan's prescribed rows omit it too)",
+      "disposition": "PHASE-2 NOTE: cheap row to add in phase 2's test pass; branch is the same false fallthrough as char/blob which are tested."
+    },
+    {
+      "severity": "minor",
+      "id": 4,
+      "summary": "apply_patch Set creates missing intermediates (create=true) while Remove no-ops on missing",
+      "disposition": "MATCHES THE BLESSED PLAN (Set navigates/creates; Remove no-ops); unreachable in oracle use; PHASE-2 NOTE: do not copy create=true blindly."
+    }
+  ],
+  "gates": "all green — see park rhai-lean-transaction-spike-parked.json",
+  "spec_delta": "skip_specs: true — no delta specs by design; openspec validate passes"
+}
