@@ -65,12 +65,12 @@ When a Choice has two or more `when` clauses that all use Rhai, rust-camel compi
 
 ## Read surface
 
-Read-only expressions and predicates expose `body`, `headers`, and `properties` variables plus the `header()`, `property()`, `has_header()`, and `has_property()` readers. A `MutatingExpression` (a `script:` step) exposes `body`, `headers`, and `properties` as mutable scope variables and also provides the same four readers. Its write-back is a validate-all-then-commit transaction: only changed entries and an assigned body are written, and the Exchange is untouched unless the whole evaluation succeeds. Each evaluation converts each bound value once; per-evaluation cost is proportional to the values the script binds, not to how many times the same exchange is evaluated.
+Read-only expressions and predicates expose `body`, `headers`, and `properties` variables plus the `header()`, `property()`, `has_header()`, and `has_property()` readers. A `MutatingExpression` (a `script:` step) exposes `body`, `headers`, and `properties` as mutable scope variables and also provides the same four readers. Its write-back is a validate-all-then-commit transaction: only changed entries and an assigned body are written, and the Exchange is untouched unless the whole evaluation succeeds. Each evaluation converts each bound value once; per-evaluation cost is proportional to the values the script binds, not to how many times the same exchange is evaluated. See [Evaluation cost](#evaluation-cost) for the measured cost of that binding.
 
 Both modes expose the same names. The `script:` readers differ in freshness:
 
 - Read-only mode rejects mutation at create time (see [Read-only mutation rejection](#read-only-mutation-rejection)).
-- Script-step `header(name)` and `property(name)` read the **pre-run snapshot** of the maps. After `headers["k"] = "new"`, a later `header("k")` still returns the pre-run value, while the mutated map propagates back to the Exchange. JavaScript is different: `camel.headers.get("k")` observes the live mutated map.
+- Script-step `header(name)` and `property(name)` read the **pre-run snapshot** of the maps. After `headers["k"] = "new"`, a later `header("k")` still returns the pre-run value, while the mutated map propagates back to the Exchange. The same holds for `properties`: after `properties["k"] = "v"`, a later `property("k")` in the same evaluation still returns the pre-run value. JavaScript is different: `camel.headers.get("k")` observes the live mutated map.
 - `has_header(name)` and `has_property(name)` test key containment, not value truthiness: a key whose stored value is `null` is present. In a script step they read the same pre-run snapshot as `header(name)` and `property(name)`; in read-only mode they read the current Exchange.
 
 ### Read-only mutation rejection
@@ -81,6 +81,72 @@ A read-only expression or predicate rejects mutation at create time, before the 
 - Any assignment whose root variable is `body`, `headers`, or `properties`, including index and dot targets and compound operators: `headers["x"] = "1"`, `body = "changed"`, `properties["a"]["b"] = "c"`, `headers["x"] += 1`, `headers.foo = "1"`.
 
 The rejection is conservative. No scope analysis runs, so a local that shadows one of those names is rejected too: `let headers = #{}; headers["x"] = 1` fails at create time. A read-only local cannot affect the Exchange, so this is a documented false positive. Reading is unrestricted: `headers["x"]`, `body.len`, and `let x = headers; x` all compile. The read-only engine never registers `set_header()`/`set_property()`, so a dynamic call cannot slip through; the rhai hint names the working map-assignment surface for a `script:` step. Method-call mutations on those roots (`headers.clear()`, `headers.remove(x)`) are a known remaining gap (rc-qpjps), not caught by the create-time walk.
+
+## Evaluation cost
+
+Every evaluation of a Rhai expression, predicate, or `script:` step binds `body`, `headers`, and `properties`. Today the cost of that binding is proportional to the size of those maps, not to what the script touches. A script that reads one key still pays the conversion of every key in the bound maps. An evaluation is not free, so one route step per iteration over a large map is quadratic in the number of entries.
+
+The readers work the same way for the same reason: `header()` and `property()` return values from the maps as bound at evaluation start. A value the script writes into `headers` or `properties` during an evaluation is not visible through those readers in that evaluation.
+
+### Move the loop into the script
+
+The two routes below compute the same total. The first runs one Rhai evaluation per element (plus one for each `while` check). The second runs one evaluation in total. The example assumes `properties.buf` holds the map, `properties.cursor` starts at 0, `properties.size` holds its length, and `properties.total` starts at 0.
+
+One route step per iteration (slow):
+
+```yaml
+- loop:
+    while:
+      rhai: 'property("cursor") < property("size")'
+    steps:
+      - script:
+          language: rhai
+          source: |
+            let buf = properties["buf"];
+            let i = properties["cursor"];
+            let key = buf.keys()[i];
+            properties["total"] = properties["total"] + buf[key];
+            properties["cursor"] = i + 1;
+```
+
+One step whose script iterates internally (fast):
+
+```yaml
+- script:
+    language: rhai
+    source: |
+      let buf = properties["buf"];
+      let total = 0;
+      for k in buf.keys() {
+          total += buf[k];
+      }
+      properties["total"] = total;
+```
+
+At thousands of entries the difference is orders of magnitude. The loop-in-script shape converts the bound maps once; the step-per-element shape converts them once per element and multiplies by the iteration count.
+
+### Limits a loop script needs
+
+A script that iterates over a large map usually needs both limits raised. Set them in `[languages.rhai.limits]`:
+
+- `max_operations` (default 100,000). A loop over thousands of entries exceeds the default operation budget. The step fails with a `limit` error whose detail names the configured bound, for example `max-operations 100000 exceeded`.
+- `execution_timeout_ms` (default 5,000). One evaluation gets five seconds of wall time. The timeout fails the step with a `timeout` error (`execution-timeout 5000 exceeded`). Control returns to the route at the timeout, but the engine cannot cancel the blocking task.
+
+Raising a limit lets one evaluation run longer. Move work out of the route loop before raising limits far.
+
+### Measured cost
+
+The numbers below come from a measurement harness, not a production workload. Published binaries v0.56.0, v0.57.0, and v0.71.0 ran on the same machine. Each evaluation performed one read and one write of a single key in a `properties` map, and the map size was the only variable. Milliseconds per evaluation:
+
+| Version | 1000 keys | 5001 keys |
+|---|---|---|
+| v0.56.0 | 1.17 | 6.06 |
+| v0.57.0 | 1.28 | 6.22 |
+| v0.71.0 | 1.26 | 6.95 |
+
+This is one shape, not a general benchmark. The pattern is stable across the three versions: the cost of one evaluation is linear in the size of the bound maps.
+
+The linear binding cost described here is what the integration does today. A leaner binding is being designed; no release ships it. Nothing in this section assumes it.
 
 ## Wall clock
 
