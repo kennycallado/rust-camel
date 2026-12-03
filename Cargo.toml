@@ -208,7 +208,7 @@ async-stream = "0.3"
 dirs = "7"
 regex = "1"
 moka = { version = "0.12", features = ["future"] }
-redb = "4"
+redb = "5"
 redis = "1"
 rumqttc = { version = "0.34", package = "rumqttc-v4-next", default-features = false }
 # RabbitMQ AMQP client. Feature list verified against lapin 4.12.0's feature
