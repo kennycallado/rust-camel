@@ -23,16 +23,16 @@ ambient-authority v0.0.2
 amq-protocol feature "rustls--ring"
 amq-protocol feature "rustls-native-certs"
 amq-protocol feature "tokio"
-amq-protocol v10.6.3
+amq-protocol v10.9.0
 amq-protocol-tcp feature "rustls--ring"
 amq-protocol-tcp feature "rustls-common"
 amq-protocol-tcp feature "rustls-native-certs"
 amq-protocol-tcp feature "tokio"
-amq-protocol-tcp v10.6.3
+amq-protocol-tcp v10.9.0
 amq-protocol-types feature "default"
-amq-protocol-types v10.6.3
+amq-protocol-types v10.9.0
 amq-protocol-uri feature "default"
-amq-protocol-uri v10.6.3
+amq-protocol-uri v10.9.0
 annotate-snippets feature "default"
 annotate-snippets feature "std"
 annotate-snippets v0.12.16
@@ -50,11 +50,11 @@ anstyle-query feature "default"
 anstyle-query v1.1.5
 anyhow feature "default"
 anyhow feature "std"
-anyhow v1.0.104
+anyhow v1.0.105
 arbitrary feature "default"
 arbitrary v1.4.2
 arc-swap feature "default"
-arc-swap v1.9.3
+arc-swap v1.9.5
 arcstr feature "default"
 arcstr feature "substr"
 arcstr v1.2.0
@@ -141,7 +141,7 @@ axum-server feature "rustls-pki-types"
 axum-server feature "tls-rustls"
 axum-server feature "tls-rustls-no-provider"
 axum-server feature "tokio-rustls"
-axum-server v0.8.0
+axum-server v0.9.2
 backon feature "default"
 backon feature "gloo-timers-sleep"
 backon feature "std"
@@ -172,7 +172,7 @@ bitflags v1.3.2
 bitflags v2.13.1
 blake3 feature "default"
 blake3 feature "std"
-blake3 v1.8.7
+blake3 v1.8.9
 block-buffer feature "default"
 block-buffer v0.10.4
 block-buffer v0.12.1
@@ -216,144 +216,144 @@ byteorder feature "std"
 byteorder v1.5.0
 bytes feature "default"
 bytes feature "std"
-bytes v1.12.1
+bytes v1.12.2
 calendrical_calculations feature "default"
 calendrical_calculations v0.2.4
 camel-api feature "default"
-camel-api v0.69.0
+camel-api v0.72.0
 camel-auth feature "default"
-camel-auth v0.69.0
+camel-auth v0.72.0
 camel-bean feature "default"
-camel-bean v0.69.0
+camel-bean v0.72.0
 camel-bean-macros feature "default"
-camel-bean-macros v0.69.0 (proc-macro)
+camel-bean-macros v0.72.0 (proc-macro)
 camel-bridge feature "default"
-camel-bridge v0.69.0
-camel-bundles v0.69.0
-camel-cli v0.69.0
+camel-bridge v0.72.0
+camel-bundles v0.72.0
+camel-cli v0.72.0
 camel-component-api feature "default"
-camel-component-api v0.69.0
+camel-component-api v0.72.0
 camel-component-controlbus feature "default"
-camel-component-controlbus v0.69.0
+camel-component-controlbus v0.72.0
 camel-component-cron feature "default"
-camel-component-cron v0.69.0
+camel-component-cron v0.72.0
 camel-component-cxf feature "default"
-camel-component-cxf v0.69.0
+camel-component-cxf v0.72.0
 camel-component-direct feature "default"
-camel-component-direct v0.69.0
+camel-component-direct v0.72.0
 camel-component-exec feature "default"
-camel-component-exec v0.69.0
+camel-component-exec v0.72.0
 camel-component-file feature "default"
-camel-component-file v0.69.0
+camel-component-file v0.72.0
 camel-component-grpc feature "default"
-camel-component-grpc v0.69.0
+camel-component-grpc v0.72.0
 camel-component-http feature "default"
-camel-component-http v0.69.0
+camel-component-http v0.72.0
 camel-component-jms feature "default"
-camel-component-jms v0.69.0
+camel-component-jms v0.72.0
 camel-component-keycloak feature "default"
-camel-component-keycloak v0.69.0
+camel-component-keycloak v0.72.0
 camel-component-llm feature "default"
 camel-component-llm feature "mock"
-camel-component-llm v0.69.0
+camel-component-llm v0.72.0
 camel-component-log feature "default"
-camel-component-log v0.69.0
+camel-component-log v0.72.0
 camel-component-mail feature "default"
-camel-component-mail v0.69.0
+camel-component-mail v0.72.0
 camel-component-mcp feature "default"
-camel-component-mcp v0.69.0
+camel-component-mcp v0.72.0
 camel-component-mock feature "default"
-camel-component-mock v0.69.0
+camel-component-mock v0.72.0
 camel-component-mqtt feature "default"
 camel-component-mqtt feature "tls"
-camel-component-mqtt v0.69.0
+camel-component-mqtt v0.72.0
 camel-component-opensearch feature "default"
-camel-component-opensearch v0.69.0
+camel-component-opensearch v0.72.0
 camel-component-rabbitmq feature "default"
-camel-component-rabbitmq v0.69.0
+camel-component-rabbitmq v0.72.0
 camel-component-redis feature "default"
 camel-component-redis feature "sentinel"
-camel-component-redis v0.69.0
+camel-component-redis v0.72.0
 camel-component-seda feature "default"
-camel-component-seda v0.69.0
+camel-component-seda v0.72.0
 camel-component-sql feature "default"
 camel-component-sql feature "mysql"
 camel-component-sql feature "postgres"
 camel-component-sql feature "sqlite"
 camel-component-sql feature "tls"
-camel-component-sql v0.69.0
+camel-component-sql v0.72.0
 camel-component-stream feature "default"
-camel-component-stream v0.69.0
+camel-component-stream v0.72.0
 camel-component-timer feature "default"
-camel-component-timer v0.69.0
+camel-component-timer v0.72.0
 camel-component-validator feature "default"
-camel-component-validator v0.69.0
+camel-component-validator v0.72.0
 camel-component-wasm feature "default"
-camel-component-wasm v0.69.0
+camel-component-wasm v0.72.0
 camel-component-ws feature "default"
-camel-component-ws v0.69.0
+camel-component-ws v0.72.0
 camel-config feature "default"
 camel-config feature "otel"
-camel-config v0.69.0
+camel-config v0.72.0
 camel-core feature "default"
 camel-core feature "export-internal-adapters"
-camel-core v0.69.0
+camel-core v0.72.0
 camel-dataformat-protobuf feature "default"
-camel-dataformat-protobuf v0.69.0
+camel-dataformat-protobuf v0.72.0
 camel-dsl feature "default"
-camel-dsl v0.69.0
+camel-dsl v0.72.0
 camel-endpoint feature "default"
-camel-endpoint v0.69.0
+camel-endpoint v0.72.0
 camel-endpoint-macros feature "default"
-camel-endpoint-macros v0.69.0 (proc-macro)
+camel-endpoint-macros v0.72.0 (proc-macro)
 camel-health feature "default"
-camel-health v0.69.0
+camel-health v0.72.0
 camel-integration-test feature "default"
-camel-integration-test v0.69.0
+camel-integration-test v0.72.0
 camel-json-schema feature "default"
-camel-json-schema v0.69.0
+camel-json-schema v0.72.0
 camel-language-api feature "default"
-camel-language-api v0.69.0
+camel-language-api v0.72.0
 camel-language-js feature "default"
-camel-language-js v0.69.0
+camel-language-js v0.72.0
 camel-language-jsonpath feature "default"
-camel-language-jsonpath v0.69.0
+camel-language-jsonpath v0.72.0
 camel-language-minijinja feature "default"
-camel-language-minijinja v0.69.0
+camel-language-minijinja v0.72.0
 camel-language-rhai feature "default"
-camel-language-rhai v0.69.0
+camel-language-rhai v0.72.0
 camel-language-simple feature "default"
-camel-language-simple v0.69.0
+camel-language-simple v0.72.0
 camel-language-xpath feature "default"
-camel-language-xpath v0.69.0
+camel-language-xpath v0.72.0
 camel-lint feature "default"
-camel-lint v0.69.0
+camel-lint v0.72.0
 camel-lsp feature "default"
-camel-lsp v0.69.0
+camel-lsp v0.72.0
 camel-master feature "default"
-camel-master v0.69.0
+camel-master v0.72.0
 camel-matchers feature "default"
-camel-matchers v0.69.0
+camel-matchers v0.72.0
 camel-otel feature "default"
-camel-otel v0.69.0
+camel-otel v0.72.0
 camel-platform-kubernetes feature "default"
-camel-platform-kubernetes v0.69.0
+camel-platform-kubernetes v0.72.0
 camel-processor feature "default"
-camel-processor v0.69.0
+camel-processor v0.72.0
 camel-prometheus feature "default"
-camel-prometheus v0.69.0
+camel-prometheus v0.72.0
 camel-proto-compiler feature "default"
-camel-proto-compiler v0.69.0
+camel-proto-compiler v0.72.0
 camel-redis-repo feature "default"
-camel-redis-repo v0.69.0
+camel-redis-repo v0.72.0
 camel-template feature "default"
-camel-template v0.69.0
+camel-template v0.72.0
 camel-wit feature "default"
-camel-wit v0.69.0
+camel-wit v0.72.0
 camel-xj feature "default"
-camel-xj v0.69.0
+camel-xj v0.72.0
 camel-xslt feature "default"
-camel-xslt v0.69.0
+camel-xslt v0.72.0
 cap-primitives feature "default"
 cap-primitives v4.0.3
 cbc feature "alloc"
@@ -398,7 +398,7 @@ clap feature "std"
 clap feature "string"
 clap feature "suggestions"
 clap feature "usage"
-clap v4.6.7
+clap v4.6.10
 clap_builder feature "color"
 clap_builder feature "env"
 clap_builder feature "error-context"
@@ -407,9 +407,9 @@ clap_builder feature "std"
 clap_builder feature "string"
 clap_builder feature "suggestions"
 clap_builder feature "usage"
-clap_builder v4.6.7
+clap_builder v4.6.10
 clap_derive feature "default"
-clap_derive v4.6.7 (proc-macro)
+clap_derive v4.6.9 (proc-macro)
 clap_lex feature "default"
 clap_lex v1.1.0
 cmake feature "default"
@@ -463,8 +463,9 @@ const-random feature "default"
 const-random v0.1.18
 const-random-macro feature "default"
 const-random-macro v0.1.16 (proc-macro)
+constant_time_eq feature "default"
 constant_time_eq feature "std"
-constant_time_eq v0.4.2
+constant_time_eq v0.6.2
 convert_case feature "default"
 convert_case v0.10.0
 convert_case v0.6.0
@@ -481,14 +482,14 @@ cpufeatures feature "default"
 cpufeatures v0.2.17
 cpufeatures v0.3.1
 cranelift-assembler-x64 feature "default"
-cranelift-assembler-x64 v0.136.5
+cranelift-assembler-x64 v0.136.7
 cranelift-assembler-x64-meta feature "default"
-cranelift-assembler-x64-meta v0.136.5
+cranelift-assembler-x64-meta v0.136.7
 cranelift-bforest feature "default"
-cranelift-bforest v0.136.5
+cranelift-bforest v0.136.7
 cranelift-bitset feature "default"
 cranelift-bitset feature "enable-serde"
-cranelift-bitset v0.136.5
+cranelift-bitset v0.136.7
 cranelift-codegen feature "enable-serde"
 cranelift-codegen feature "gimli"
 cranelift-codegen feature "host-arch"
@@ -502,29 +503,29 @@ cranelift-codegen feature "sha2"
 cranelift-codegen feature "std"
 cranelift-codegen feature "timing"
 cranelift-codegen feature "unwind"
-cranelift-codegen v0.136.5
+cranelift-codegen v0.136.7
 cranelift-codegen-meta feature "default"
 cranelift-codegen-meta feature "pulley"
-cranelift-codegen-meta v0.136.5
+cranelift-codegen-meta v0.136.7
 cranelift-codegen-shared feature "default"
-cranelift-codegen-shared v0.136.5
+cranelift-codegen-shared v0.136.7
 cranelift-control feature "fuzz"
-cranelift-control v0.136.5
+cranelift-control v0.136.7
 cranelift-entity feature "default"
 cranelift-entity feature "enable-serde"
 cranelift-entity feature "serde"
 cranelift-entity feature "serde_derive"
-cranelift-entity v0.136.5
+cranelift-entity v0.136.7
 cranelift-frontend feature "default"
 cranelift-frontend feature "std"
-cranelift-frontend v0.136.5
+cranelift-frontend v0.136.7
 cranelift-isle feature "default"
-cranelift-isle v0.136.5
+cranelift-isle v0.136.7
 cranelift-native feature "default"
 cranelift-native feature "std"
-cranelift-native v0.136.5
+cranelift-native v0.136.7
 cranelift-srcgen feature "default"
-cranelift-srcgen v0.136.5
+cranelift-srcgen v0.136.7
 crc feature "default"
 crc v3.4.0
 crc-catalog feature "default"
@@ -567,7 +568,7 @@ ctutils v0.4.7
 curve25519-dalek feature "digest"
 curve25519-dalek feature "precomputed-tables"
 curve25519-dalek feature "zeroize"
-curve25519-dalek v5.0.0
+curve25519-dalek v5.1.0
 curve25519-dalek-derive feature "default"
 curve25519-dalek-derive v0.1.1 (proc-macro)
 darling feature "default"
@@ -671,7 +672,7 @@ either feature "use_std"
 either v1.18.0
 email-encoding feature "default"
 email-encoding feature "std"
-email-encoding v0.4.2
+email-encoding v0.4.3
 email_address feature "default"
 email_address feature "serde"
 email_address feature "serde_support"
@@ -720,7 +721,7 @@ fastrand feature "default"
 fastrand feature "std"
 fastrand v2.5.0
 filetime feature "default"
-filetime v0.2.29
+filetime v0.2.30
 find-msvc-tools feature "default"
 find-msvc-tools v0.1.11
 fixedbitset feature "default"
@@ -736,7 +737,7 @@ flate2 feature "miniz_oxide"
 flate2 feature "runtime_detection"
 flate2 feature "rust_backend"
 flate2 feature "zlib-rs"
-flate2 v1.1.10
+flate2 v1.1.11
 float16 feature "default"
 float16 feature "std"
 float16 v0.1.7
@@ -758,7 +759,7 @@ foldhash v0.2.0
 form_urlencoded feature "alloc"
 form_urlencoded feature "default"
 form_urlencoded feature "std"
-form_urlencoded v1.2.2
+form_urlencoded v1.2.3
 fraction feature "num-bigint"
 fraction feature "with-bigint"
 fraction v0.17.0
@@ -917,7 +918,7 @@ hyper feature "default"
 hyper feature "http1"
 hyper feature "http2"
 hyper feature "server"
-hyper v1.12.0
+hyper v1.13.0
 hyper-rustls feature "aws-lc-rs"
 hyper-rustls feature "http1"
 hyper-rustls feature "http2"
@@ -1008,7 +1009,6 @@ is_terminal_polyfill v1.70.2
 itertools feature "default"
 itertools feature "use_alloc"
 itertools feature "use_std"
-itertools v0.13.0
 itertools v0.14.0
 itertools v0.15.0
 itoa feature "default"
@@ -1024,9 +1024,11 @@ jiff feature "alloc"
 jiff feature "serde"
 jiff feature "std"
 jiff v0.2.35
+jiff v1.0.3
 jiff-core feature "alloc"
 jiff-core feature "std"
 jiff-core v0.1.0
+jiff-core v1.0.2
 jobserver v0.1.35
 json-patch feature "default"
 json-patch feature "diff"
@@ -1034,7 +1036,7 @@ json-patch v4.2.0
 json5 feature "default"
 json5 v1.3.1
 jsonpath-rust feature "default"
-jsonpath-rust v1.0.12
+jsonpath-rust v1.0.13
 jsonptr feature "assign"
 jsonptr feature "default"
 jsonptr feature "delete"
@@ -1067,7 +1069,7 @@ kube feature "kube-runtime"
 kube feature "ring"
 kube feature "runtime"
 kube feature "rustls-tls"
-kube v5.0.0
+kube v5.2.0
 kube-client feature "__non_core"
 kube-client feature "base64"
 kube-client feature "bytes"
@@ -1094,21 +1096,21 @@ kube-client feature "tokio-util"
 kube-client feature "tower"
 kube-client feature "tower-http"
 kube-client feature "tracing"
-kube-client v5.0.0
+kube-client v5.2.0
 kube-core feature "default"
 kube-core feature "json-patch"
 kube-core feature "jsonpatch"
 kube-core feature "schema"
 kube-core feature "schemars"
-kube-core v5.0.0
+kube-core v5.2.0
 kube-derive feature "default"
-kube-derive v5.0.0 (proc-macro)
+kube-derive v5.2.0 (proc-macro)
 kube-runtime feature "default"
-kube-runtime v5.0.0
+kube-runtime v5.2.0
 lapin feature "rustls--ring"
 lapin feature "rustls-native-certs"
 lapin feature "tokio"
-lapin v4.12.3
+lapin v4.13.0
 lazy_static feature "default"
 lazy_static v1.5.0
 leb128 feature "default"
@@ -1123,7 +1125,7 @@ lettre feature "smtp-transport"
 lettre feature "tokio1"
 lettre feature "tokio1-rustls"
 lettre feature "webpki-roots"
-lettre v0.11.23
+lettre v0.11.24
 libc feature "default"
 libc feature "std"
 libc v0.2.191
@@ -1154,6 +1156,7 @@ litemap v0.8.3
 lock_api feature "atomic_usize"
 lock_api feature "default"
 lock_api v0.4.14
+lock_api v0.5.0
 log feature "alloc"
 log feature "default"
 log feature "std"
@@ -1211,7 +1214,7 @@ minijinja feature "percent-encoding"
 minijinja feature "serde"
 minijinja feature "std_collections"
 minijinja feature "urlencode"
-minijinja v3.0.5
+minijinja v3.1.0
 minimal-lexical feature "std"
 minimal-lexical v0.2.1
 miniz_oxide feature "default"
@@ -1407,7 +1410,9 @@ parking feature "default"
 parking v2.2.1
 parking_lot feature "default"
 parking_lot v0.12.5
+parking_lot v0.13.0
 parking_lot_core feature "default"
+parking_lot_core v0.10.0
 parking_lot_core v0.9.12
 paste feature "default"
 paste v1.0.15 (proc-macro)
@@ -1510,13 +1515,13 @@ prometheus v0.14.0
 prost feature "default"
 prost feature "derive"
 prost feature "std"
-prost v0.14.4
+prost v0.14.6
 prost-build feature "cleanup-markdown"
 prost-build feature "default"
 prost-build feature "format"
 prost-build v0.14.4
 prost-derive feature "default"
-prost-derive v0.14.4 (proc-macro)
+prost-derive v0.14.6 (proc-macro)
 prost-reflect feature "default"
 prost-reflect feature "miette"
 prost-reflect feature "serde"
@@ -1542,9 +1547,9 @@ pulley-interpreter feature "disas"
 pulley-interpreter feature "encode"
 pulley-interpreter feature "interp"
 pulley-interpreter feature "std"
-pulley-interpreter v49.0.5
+pulley-interpreter v49.0.7
 pulley-macros feature "default"
-pulley-macros v49.0.5 (proc-macro)
+pulley-macros v49.0.7 (proc-macro)
 quick-error feature "default"
 quick-error v1.2.3
 quick-xml feature "default"
@@ -1589,7 +1594,7 @@ rcgen feature "x509-parser"
 rcgen v0.14.10
 redb feature "default"
 redb feature "std"
-redb v4.4.0
+redb v5.0.1
 redis feature "acl"
 redis feature "aio"
 redis feature "bytes"
@@ -1602,7 +1607,7 @@ redis feature "streams"
 redis feature "tokio"
 redis feature "tokio-comp"
 redis feature "tokio-util"
-redis v1.8.1
+redis v1.8.3
 ref-cast feature "default"
 ref-cast v1.0.27
 ref-cast-impl feature "default"
@@ -1632,7 +1637,7 @@ regex feature "unicode-gencat"
 regex feature "unicode-perl"
 regex feature "unicode-script"
 regex feature "unicode-segment"
-regex v1.13.1
+regex v1.13.2
 regex-automata feature "alloc"
 regex-automata feature "default"
 regex-automata feature "dfa"
@@ -1661,7 +1666,7 @@ regex-automata feature "unicode-perl"
 regex-automata feature "unicode-script"
 regex-automata feature "unicode-segment"
 regex-automata feature "unicode-word-boundary"
-regex-automata v0.4.18
+regex-automata v0.4.19
 regex-syntax feature "default"
 regex-syntax feature "std"
 regex-syntax feature "unicode"
@@ -1672,7 +1677,7 @@ regex-syntax feature "unicode-gencat"
 regex-syntax feature "unicode-perl"
 regex-syntax feature "unicode-script"
 regex-syntax feature "unicode-segment"
-regex-syntax v0.8.11
+regex-syntax v0.8.12
 regress feature "backend-pikevm"
 regress feature "default"
 regress feature "std"
@@ -1707,6 +1712,7 @@ ring feature "dev_urandom_fallback"
 ring v0.17.14
 rmcp feature "__reqwest"
 rmcp feature "base64"
+rmcp feature "chrono"
 rmcp feature "client"
 rmcp feature "client-side-sse"
 rmcp feature "default"
@@ -1722,9 +1728,9 @@ rmcp feature "transport-streamable-http-server"
 rmcp feature "transport-streamable-http-server-session"
 rmcp feature "transport-worker"
 rmcp feature "uuid"
-rmcp v3.9.0
+rmcp v3.12.0
 rmcp-macros feature "default"
-rmcp-macros v3.9.0 (proc-macro)
+rmcp-macros v3.12.0 (proc-macro)
 ron feature "default"
 ron feature "std"
 ron v0.12.3
@@ -1779,7 +1785,7 @@ rustls v0.23.46
 rustls-connector feature "futures"
 rustls-connector feature "native-certs"
 rustls-connector feature "rustls--ring"
-rustls-connector v0.23.9
+rustls-connector v0.23.12
 rustls-native-certs feature "default"
 rustls-native-certs v0.8.4
 rustls-pemfile feature "default"
@@ -1788,7 +1794,7 @@ rustls-pemfile v2.2.0
 rustls-pki-types feature "alloc"
 rustls-pki-types feature "default"
 rustls-pki-types feature "std"
-rustls-pki-types v1.15.1
+rustls-pki-types v1.16.0
 rustls-platform-verifier feature "default"
 rustls-platform-verifier v0.7.0
 rustls-webpki feature "alloc"
@@ -1796,7 +1802,7 @@ rustls-webpki feature "aws-lc-rs"
 rustls-webpki feature "default"
 rustls-webpki feature "ring"
 rustls-webpki feature "std"
-rustls-webpki v0.103.16
+rustls-webpki v0.103.17
 rustversion feature "default"
 rustversion v1.0.23 (proc-macro)
 ryu feature "default"
@@ -1890,7 +1896,7 @@ sha2 feature "default"
 sha2 feature "oid"
 sha2 feature "std"
 sha2 v0.10.9
-sha2 v0.11.1
+sha2 v0.11.2
 sharded-slab feature "default"
 sharded-slab v0.1.7
 shlex feature "default"
@@ -1965,7 +1971,7 @@ sqlx feature "sqlx-sqlite"
 sqlx feature "tls-rustls"
 sqlx feature "tls-rustls-ring"
 sqlx feature "tls-rustls-ring-webpki"
-sqlx v0.9.0
+sqlx v0.9.1
 sqlx-core feature "_rt-tokio"
 sqlx-core feature "_tls-rustls"
 sqlx-core feature "_tls-rustls-ring-webpki"
@@ -1983,7 +1989,7 @@ sqlx-core feature "sha2"
 sqlx-core feature "tokio"
 sqlx-core feature "tokio-stream"
 sqlx-core feature "webpki-roots"
-sqlx-core v0.9.0
+sqlx-core v0.9.1
 sqlx-macros feature "_rt-tokio"
 sqlx-macros feature "_tls-rustls-ring-webpki"
 sqlx-macros feature "chrono"
@@ -1996,7 +2002,7 @@ sqlx-macros feature "mysql"
 sqlx-macros feature "postgres"
 sqlx-macros feature "sqlite"
 sqlx-macros feature "sqlite-load-extension"
-sqlx-macros v0.9.0 (proc-macro)
+sqlx-macros v0.9.1 (proc-macro)
 sqlx-macros-core feature "_rt-tokio"
 sqlx-macros-core feature "_sqlite"
 sqlx-macros-core feature "_tls-rustls-ring-webpki"
@@ -2015,21 +2021,21 @@ sqlx-macros-core feature "sqlx-postgres"
 sqlx-macros-core feature "sqlx-sqlite"
 sqlx-macros-core feature "thiserror"
 sqlx-macros-core feature "tokio"
-sqlx-macros-core v0.9.0
+sqlx-macros-core v0.9.1
 sqlx-mysql feature "any"
 sqlx-mysql feature "chrono"
 sqlx-mysql feature "json"
 sqlx-mysql feature "migrate"
 sqlx-mysql feature "offline"
 sqlx-mysql feature "serde"
-sqlx-mysql v0.9.0
+sqlx-mysql v0.9.1
 sqlx-postgres feature "any"
 sqlx-postgres feature "chrono"
 sqlx-postgres feature "default"
 sqlx-postgres feature "json"
 sqlx-postgres feature "migrate"
 sqlx-postgres feature "offline"
-sqlx-postgres v0.9.0
+sqlx-postgres v0.9.1
 sqlx-sqlite feature "any"
 sqlx-sqlite feature "bundled"
 sqlx-sqlite feature "chrono"
@@ -2041,7 +2047,7 @@ sqlx-sqlite feature "migrate"
 sqlx-sqlite feature "offline"
 sqlx-sqlite feature "serde"
 sqlx-sqlite feature "unlock-notify"
-sqlx-sqlite v0.9.0
+sqlx-sqlite v0.9.1
 sse-stream feature "default"
 sse-stream v0.2.6
 stable_deref_trait feature "alloc"
@@ -2079,7 +2085,7 @@ syn feature "proc-macro"
 syn feature "visit"
 syn feature "visit-mut"
 syn v2.0.119
-syn v3.0.9
+syn v3.0.10
 sync_wrapper feature "default"
 sync_wrapper feature "futures"
 sync_wrapper feature "futures-core"
@@ -2105,7 +2111,7 @@ tcp-stream feature "rustls--ring"
 tcp-stream feature "rustls-connector"
 tcp-stream feature "rustls-futures"
 tcp-stream feature "rustls-native-certs"
-tcp-stream v0.34.14
+tcp-stream v0.34.19
 tempfile feature "default"
 tempfile feature "getrandom"
 tempfile v3.27.0
@@ -2221,7 +2227,7 @@ toml feature "display"
 toml feature "parse"
 toml feature "serde"
 toml feature "std"
-toml v1.1.8+spec-1.1.0
+toml v1.2.0+spec-1.1.0
 toml_datetime feature "alloc"
 toml_datetime feature "default"
 toml_datetime feature "serde"
@@ -2235,7 +2241,7 @@ toml_parser feature "std"
 toml_parser v1.1.5+spec-1.1.0
 toml_writer feature "alloc"
 toml_writer feature "std"
-toml_writer v1.1.3+spec-1.1.0
+toml_writer v1.2.0+spec-1.1.0
 tonic feature "_tls-any"
 tonic feature "channel"
 tonic feature "codegen"
@@ -2422,7 +2428,7 @@ untrusted v0.9.0
 url feature "default"
 url feature "serde"
 url feature "std"
-url v2.5.8
+url v2.5.9
 utf16_iter v1.0.5
 utf8_iter feature "default"
 utf8_iter v1.0.4
@@ -2433,7 +2439,7 @@ uuid feature "rng"
 uuid feature "serde"
 uuid feature "std"
 uuid feature "v4"
-uuid v1.29.0
+uuid v1.29.3
 uuid-simd feature "alloc"
 uuid-simd feature "detect"
 uuid-simd feature "std"
@@ -2453,7 +2459,7 @@ vsimd feature "detect"
 vsimd feature "std"
 vsimd v0.8.0
 walkdir feature "default"
-walkdir v2.5.0
+walkdir v2.5.1
 want feature "default"
 want v0.3.2
 wasm-compose v0.258.3
@@ -2507,7 +2513,7 @@ wasmtime feature "wasmtime-jit-icache-coherence"
 wasmtime feature "wasmtime-unwinder"
 wasmtime feature "wat"
 wasmtime feature "wit-parser"
-wasmtime v49.0.5
+wasmtime v49.0.7
 wasmtime-environ feature "anyhow"
 wasmtime-environ feature "backtrace"
 wasmtime-environ feature "compile"
@@ -2521,50 +2527,50 @@ wasmtime-environ feature "gc-null"
 wasmtime-environ feature "stack-switching"
 wasmtime-environ feature "std"
 wasmtime-environ feature "threads"
-wasmtime-environ v49.0.5
+wasmtime-environ v49.0.7
 wasmtime-internal-component-macro feature "async"
 wasmtime-internal-component-macro feature "component-model-async"
 wasmtime-internal-component-macro feature "default"
-wasmtime-internal-component-macro v49.0.5 (proc-macro)
+wasmtime-internal-component-macro v49.0.7 (proc-macro)
 wasmtime-internal-component-util feature "default"
-wasmtime-internal-component-util v49.0.5
+wasmtime-internal-component-util v49.0.7
 wasmtime-internal-core feature "anyhow"
 wasmtime-internal-core feature "backtrace"
 wasmtime-internal-core feature "default"
 wasmtime-internal-core feature "serde"
 wasmtime-internal-core feature "std"
-wasmtime-internal-core v49.0.5
+wasmtime-internal-core v49.0.7
 wasmtime-internal-cranelift feature "default"
 wasmtime-internal-cranelift feature "pulley"
-wasmtime-internal-cranelift v49.0.5
+wasmtime-internal-cranelift v49.0.7
 wasmtime-internal-fiber feature "default"
 wasmtime-internal-fiber feature "std"
-wasmtime-internal-fiber v49.0.5
+wasmtime-internal-fiber v49.0.7
 wasmtime-internal-jit-debug feature "default"
 wasmtime-internal-jit-debug feature "gdb_jit_int"
 wasmtime-internal-jit-debug feature "object"
 wasmtime-internal-jit-debug feature "perf_jitdump"
 wasmtime-internal-jit-debug feature "rustix"
 wasmtime-internal-jit-debug feature "std"
-wasmtime-internal-jit-debug v49.0.5
+wasmtime-internal-jit-debug v49.0.7
 wasmtime-internal-jit-icache-coherence feature "default"
-wasmtime-internal-jit-icache-coherence v49.0.5
+wasmtime-internal-jit-icache-coherence v49.0.7
 wasmtime-internal-unwinder feature "cranelift"
 wasmtime-internal-unwinder feature "default"
-wasmtime-internal-unwinder v49.0.5
+wasmtime-internal-unwinder v49.0.7
 wasmtime-internal-versioned-export-macros feature "default"
-wasmtime-internal-versioned-export-macros v49.0.5 (proc-macro)
+wasmtime-internal-versioned-export-macros v49.0.7 (proc-macro)
 wasmtime-internal-wit-bindgen feature "async"
 wasmtime-internal-wit-bindgen feature "component-model-async"
 wasmtime-internal-wit-bindgen feature "default"
-wasmtime-internal-wit-bindgen v49.0.5
+wasmtime-internal-wit-bindgen v49.0.7
 wasmtime-wasi feature "default"
 wasmtime-wasi feature "p1"
 wasmtime-wasi feature "p2"
 wasmtime-wasi feature "p3"
-wasmtime-wasi v49.0.5
+wasmtime-wasi v49.0.7
 wasmtime-wasi-io feature "std"
-wasmtime-wasi-io v49.0.5
+wasmtime-wasi-io v49.0.7
 wast feature "component-model"
 wast feature "wasm-module"
 wast v263.0.0
@@ -2573,14 +2579,15 @@ wat feature "component-model"
 wat feature "default"
 wat v1.263.0
 webpki-roots feature "default"
-webpki-roots v1.0.11
+webpki-roots v1.0.12
+whoami feature "std"
 whoami v2.1.3
 wiggle feature "wasmtime"
-wiggle v49.0.5
+wiggle v49.0.7
 wiggle-generate feature "default"
-wiggle-generate v49.0.5
+wiggle-generate v49.0.7
 wiggle-macro feature "default"
-wiggle-macro v49.0.5 (proc-macro)
+wiggle-macro v49.0.7 (proc-macro)
 winnow feature "alloc"
 winnow feature "ascii"
 winnow feature "binary"
@@ -2646,7 +2653,7 @@ zeroize feature "alloc"
 zeroize feature "default"
 zeroize feature "derive"
 zeroize feature "zeroize_derive"
-zeroize v1.9.1
+zeroize v1.9.2
 zeroize_derive feature "default"
 zeroize_derive v1.5.0 (proc-macro)
 zerotrie feature "alloc"
@@ -2666,7 +2673,7 @@ zip feature "deflate-flate2"
 zip feature "deflate-flate2-zlib-rs"
 zip feature "deflate-zopfli"
 zip feature "flate2"
-zip v9.2.2
+zip v9.9.0
 zlib-rs feature "rust-allocator"
 zlib-rs feature "std"
 zlib-rs v0.6.7
