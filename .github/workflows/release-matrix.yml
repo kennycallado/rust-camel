@@ -167,7 +167,7 @@ jobs:
       # Save only on release tags and manual dispatch. Dev builds run on
       # every main push and would spend the shared 10 GB quota on a cache
       # that is only read by the next dev build (bd rc-ve2ba).
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         if: ${{ !inputs.dev-profile || matrix.in-dev-profile }}
         with:
           save-if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
@@ -361,7 +361,7 @@ jobs:
         with:
           toolchain: stable
       # Release notes only need xtask; same quota rule as the build job (bd rc-ve2ba).
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
 
@@ -447,7 +447,7 @@ jobs:
           [ "$ok" -eq 1 ] || exit 1
 
       - name: Create release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/camel-*
           body: ${{ steps.notes.outputs.body }}
@@ -593,7 +593,7 @@ jobs:
 
       - name: Login to GHCR
         if: ${{ inputs.publish && (!inputs.dev-profile || matrix.in-dev) }}
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY_GHCR }}
           username: ${{ github.actor }}
@@ -601,7 +601,7 @@ jobs:
 
       - name: Login to Docker Hub
         if: ${{ inputs.publish && (!inputs.dev-profile || matrix.in-dev) }}
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY_DOCKERHUB }}
           username: ${{ secrets.DOCKERHUB_USERNAME }}

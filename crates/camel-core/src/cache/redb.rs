@@ -561,6 +561,9 @@ impl CacheRepository for RedbCacheRepository {
                     .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
                 // `successor_bound` yields an owned bound; redb's range needs
                 // `&str` bounds for `&str` keys (`String` is not `Borrow<&str>`).
+                // The tuple bounds and the scan semantics are unchanged from
+                // the redb 4 call: the successor-bound upper limit still
+                // excludes every key at or after the next scalar.
                 let upper: Bound<String> = successor_bound(&prefix);
                 let upper_ref: Bound<&str> = match &upper {
                     Bound::Included(s) => Bound::Included(s.as_str()),
@@ -569,7 +572,7 @@ impl CacheRepository for RedbCacheRepository {
                 };
                 let mut keys = Vec::new();
                 for row in table
-                    .range::<&str>((Bound::Included(prefix.as_str()), upper_ref))
+                    .range((Bound::Included(prefix.as_str()), upper_ref))
                     .map_err(|e| CamelError::Io(format!("redb range: {e}")))?
                 {
                     let (k, _v) =
@@ -1317,6 +1320,38 @@ mod tests {
         assert_eq!(
             successor_bound("\u{10FFFF}\u{10FFFF}"),
             std::ops::Bound::Unbounded
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_redb_range_semantics_unchanged() {
+        let dir = tempdir().expect("tempdir");
+        let token = CancellationToken::new();
+        let repo = new_repo(&dir, token).await;
+        repo.set("ns:", entry(), None).await.expect("set ns:");
+        repo.set("ns:a", entry(), None).await.expect("set ns:a");
+        repo.set("ns;", entry(), None).await.expect("set ns;");
+
+        let removed = repo
+            .invalidate_prefix("ns:")
+            .await
+            .expect("invalidate_prefix");
+
+        // The successor-bound upper limit is unchanged from the redb 4 call:
+        // "ns;" is the exclusive upper limit, so it survives while "ns:" and
+        // "ns:a" fall inside the scanned range.
+        assert_eq!(removed, 2, "only keys under the ns: prefix are removed");
+        assert!(
+            repo.get("ns:").await.expect("get").is_none(),
+            "ns: must be gone"
+        );
+        assert!(
+            repo.get("ns:a").await.expect("get").is_none(),
+            "ns:a must be gone"
+        );
+        assert!(
+            repo.get("ns;").await.expect("get").is_some(),
+            "successor key ns; must survive"
         );
     }
 

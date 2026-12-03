@@ -249,3 +249,29 @@ fn is_valid_ordinal(ordinal: &str) -> bool {
         Err(_) => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{RUN_ID_HEX_LEN, generate_run_id, is_valid_run_id, mint_namespace};
+
+    #[test]
+    fn getrandom_fill_still_yields_four_bytes() {
+        let first = generate_run_id();
+        let second = generate_run_id();
+        let third = generate_run_id();
+        for run_id in [&first, &second, &third] {
+            assert_eq!(
+                run_id.len(),
+                RUN_ID_HEX_LEN,
+                "run id must be eight hex characters, got {run_id:?}"
+            );
+            assert!(
+                is_valid_run_id(run_id),
+                "run id must be lowercase hex, got {run_id:?}"
+            );
+        }
+        if let Err(err) = mint_namespace("it", &first, 1) {
+            panic!("mint_namespace must accept the generated run id: {err}");
+        }
+    }
+}

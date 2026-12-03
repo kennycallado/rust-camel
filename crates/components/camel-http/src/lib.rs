@@ -1,3 +1,28 @@
+//! HTTP consumer component: route registry, plain and TLS listeners, health
+//! surface, and server configuration.
+//!
+//! # TLS and graceful shutdown
+//!
+//! Stopping the camel process shuts HTTP servers down through the CLI settle
+//! path, [`ServerRegistry::settle_all`]: each listener closes first, before the
+//! wait for its connections begins.
+//!
+//! Connections that completed the TLS handshake have their in-flight requests
+//! drained. axum sets no drain deadline of its own; camel-cli bounds the settle
+//! wait, so a response may be truncated when that budget expires.
+//!
+//! Idle keep-alive connections and connections still in a TLS handshake are
+//! closed. Since axum-server 0.9, a handshake cancelled by shutdown fails at
+//! connect, which proxies can safely retry.
+//!
+//! Removing one of several routes on a shared listener does not close that
+//! listener; only the route deregisters. For rolling updates, operators should
+//! use a Kubernetes `preStop` delay to reduce rollout risk.
+//!
+//! The axum-server 0.9 shutdown behavior change (handshake cancellation at
+//! connect instead of a post-request drop) is upstream-deliberate and accepted
+//! in this release.
+
 pub mod bundle;
 pub(crate) mod client_cache;
 pub mod config;

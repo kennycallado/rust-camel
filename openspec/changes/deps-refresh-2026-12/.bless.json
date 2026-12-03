@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVE-WITH-FIXES (round 2) — all 6 round-1 findings + 2 round-2 residuals applied post-verdict; proceeding to implementation (plan dispatch budget exhausted; residuals are mechanical artifact corrections, no behavioural findings)",
+  "expert": "experts/e_gpt",
+  "round": 2,
+  "hash_at_verdict": "sha256:dc476f45c7533743bce8c0ccdcb624c544ad835a4553d3bbce66303289d56236",
+  "hash_after_fixes": "sha256:dc6f58427cc23b9e6528462ceede9c65e65c6a14255641a5eb964f503765c72c",
+  "date": "2026-12-03",
+  "review_loop": "r_glm round-1 APPROVE-WITH-FINDINGS (4 findings applied) -> r_glm round-2 APPROVE; e_gpt round-1 APPROVE-WITH-FIXES (6 findings applied) -> e_gpt round-2 APPROVE-WITH-FIXES (2 residuals + 1 guard scoping applied)",
+  "residuals_applied": [
+    "rand-fully-restored test scans ALL rand package blocks (rand 0.8.8 exists; do not stop at first)",
+    "design.md contract: shutdown attempts to drain in-flight requests — completion promise removed",
+    "1.7 duplicate guard scoped to the three manually bumped crates; pr-79 coexistence (jiff family) reported separately as expected"
+  ],
+  "dispatch_budget": "plan 2 of 2 used; spec 4 of 4 used",
+  "deferrals": {"pr_83": "rc-6yspc (MSRV floor)", "pr_82": "ACCEPTED per amendment 2 / e_opus (rc-36rjy)"}
+}

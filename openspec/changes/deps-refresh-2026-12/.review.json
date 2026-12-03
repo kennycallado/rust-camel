@@ -1,0 +1,15 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:dc6f58427cc23b9e6528462ceede9c65e65c6a14255641a5eb964f503765c72c",
+  "date": "2026-12-03",
+  "scope": "five Dependabot PRs (78-82); pr-83 deferred (rc-6yspc); wasmtime 49 everywhere verified",
+  "code_findings": "none",
+  "process_findings": [
+    "important: durable park note + bd record (resolved by conductor at park)",
+    "minor: stale # v2 comment on action-gh-release v3.0.5 SHA in cxf/jms/xml-bridge-release.yml (Dependabot pr-78 output; cosmetic follow-up, cherry-pick left pure)",
+    "minor: wip planning commits on branch — resolved by squash-merge; changelog note goes in landing commit body"
+  ],
+  "gate_evidence": "gates-local.sh exit 0 (lanes 0 failed, 4 docker rows skipped); cargo build --workspace exit 0; cargo test --workspace --lib exit 0; cargo test -p camel-core full 1315 passed; workspace check --all-targets exit 0; MSRV static audit 1267 pkgs 0 flagged; camel-http rustdoc -D warnings clean"
+}

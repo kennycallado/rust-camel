@@ -86,6 +86,32 @@ impl RedbIdempotentRepository {
             JournalDurability::Eventual => Durability::None,
         }
     }
+
+    /// Test-only range probe: collects the keys in `[start, end)` in table
+    /// order. Pins the range semantics the production code relies on.
+    #[cfg(test)]
+    fn test_range_keys(
+        &self,
+        start: std::ops::Bound<&str>,
+        end: std::ops::Bound<&str>,
+    ) -> Result<Vec<String>, CamelError> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| CamelError::Io(format!("redb begin_read: {e}")))?;
+        let table = rtx
+            .open_table(KEYS_TABLE)
+            .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+        let mut keys = Vec::new();
+        for row in table
+            .range((start, end))
+            .map_err(|e| CamelError::Io(format!("redb range: {e}")))?
+        {
+            let (k, _v) = row.map_err(|e| CamelError::Io(format!("redb range item: {e}")))?;
+            keys.push(k.value().to_string());
+        }
+        Ok(keys)
+    }
 }
 
 // ── IdempotentRepository impl ─────────────────────────────────────────────────
@@ -338,6 +364,26 @@ mod tests {
             let present = repo.contains(k).await.expect("contains after clear");
             assert!(!present, "key {k} must be gone after clear");
         }
+    }
+
+    #[tokio::test]
+    async fn redb_repository_range_semantics_unchanged() {
+        let dir = tempdir().expect("tempdir");
+        let repo = new_repo(&dir).await;
+        repo.add("a").await.expect("add a");
+        repo.add("b").await.expect("add b");
+        repo.add("c").await.expect("add c");
+
+        let keys = repo
+            .test_range_keys(
+                std::ops::Bound::Included("a"),
+                std::ops::Bound::Excluded("c"),
+            )
+            .expect("range");
+
+        // Pins redb 5's inclusive-lower/exclusive-upper tuple-`KeyRange`
+        // semantics: identical to the redb 4 `range::<&str>` call.
+        assert_eq!(keys, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[tokio::test]

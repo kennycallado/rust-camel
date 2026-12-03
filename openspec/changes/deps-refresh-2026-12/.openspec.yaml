@@ -1,0 +1,5 @@
+schema: expert-gated
+created: 2026-12-03
+# skip_specs: dependency refresh; no requirement, scenario, or capability
+# surface changes — see proposal.md "Spec impact".
+skip_specs: true
