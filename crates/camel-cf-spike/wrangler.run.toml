@@ -1,0 +1,3 @@
+name = "camel-cf-spike"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"

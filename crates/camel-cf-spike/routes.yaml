@@ -1,0 +1,96 @@
+routes:
+  - id: "classify"
+    from: "direct:classify"
+    steps:
+      - set_header:
+          key: "seen-by"
+          value: "camel"
+      - choice:
+          when:
+            - simple: "${header.kind} == 'vip'"
+              steps:
+                - set_body:
+                    value: "vip-path"
+            - simple: "${body} contains 'hello'"
+              steps:
+                - set_body:
+                    value: "greeting-path"
+          otherwise:
+            - set_body:
+                value: "default-path"
+
+  - id: "filtered"
+    from: "direct:filtered"
+    steps:
+      - filter:
+          simple: "${header.allow} == 'yes'"
+          steps:
+            - set_body:
+                value: "passed-filter"
+
+  - id: "split"
+    from: "direct:split"
+    steps:
+      - split:
+          expression: "body_lines"
+          aggregation: "last_wins"
+          steps:
+            - set_body:
+                value: "item"
+
+  - id: "parse"
+    from: "direct:parse"
+    steps:
+      - unmarshal: json
+      - marshal: json
+
+  - id: "delay"
+    from: "direct:delay"
+    steps:
+      - delay:
+          delay_ms: 10
+      - set_body:
+          value: "after-delay"
+
+  - id: "throttle"
+    from: "direct:throttle"
+    steps:
+      - throttle:
+          max_requests: 5
+          period_secs: 1
+          strategy: "delay"
+          steps:
+            - set_body:
+                value: "throttled-ok"
+
+  - id: "multicast-seq"
+    from: "direct:mseq"
+    steps:
+      - multicast:
+          steps:
+            - set_body:
+                value: "m1"
+            - set_body:
+                value: "m2"
+
+  - id: "multicast-par"
+    from: "direct:mpar"
+    steps:
+      - multicast:
+          parallel: true
+          steps:
+            - set_body:
+                value: "p1"
+            - set_body:
+                value: "p2"
+
+  - id: "split-par"
+    from: "direct:splitpar"
+    steps:
+      - split:
+          expression: "body_lines"
+          parallel: true
+          aggregation: "last_wins"
+          steps:
+            - set_body:
+                value: "item"

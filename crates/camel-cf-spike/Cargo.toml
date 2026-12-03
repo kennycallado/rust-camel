@@ -1,0 +1,25 @@
+[package]
+name = "camel-cf-spike"
+description = "SPIKE ONLY: Cloudflare Workers feasibility prototype (not for merge or publish)"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.9"
+camel-api.workspace = true
+camel-core.workspace = true
+camel-dsl.workspace = true
+camel-language-api.workspace = true
+camel-language-simple.workspace = true
+tower.workspace = true
+serde_json.workspace = true
+getrandom = { version = "0.4", features = ["wasm_js"] }
+console_error_panic_hook = "0.1"
+
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
