@@ -100,7 +100,7 @@ jobs:
       - name: cargo-fuzz on PATH
         run: echo "$RUNNER_TEMP/cargo-fuzz-root/bin" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # Registry/git only: a restored ./target would break the cold-check
           # assertion and the wrapper's worktree isolation model.
@@ -217,7 +217,7 @@ jobs:
           export PATH="$RUNNER_TEMP/cargo-mutants-root/bin:$PATH"
           cargo mutants --version | grep -q "${CARGO_MUTANTS_VERSION}"
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # Registry/git only. The mutants scratch tree (target-mutants/) is
           # deliberately NOT cached: a multi-GB entry would blow the 10GB
@@ -303,7 +303,7 @@ jobs:
           export PATH="$RUNNER_TEMP/cargo-mutants-root/bin:$PATH"
           cargo mutants --version | grep -q "${CARGO_MUTANTS_VERSION}"
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           cache-targets: false
 
