@@ -70,6 +70,7 @@ impl CachedToken {
 }
 
 /// ADR-0051 credential boundary: manual-redaction
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ClientCredentialsProvider {
     token_endpoint: String,
     client_id: String,
@@ -81,6 +82,7 @@ pub struct ClientCredentialsProvider {
     http: reqwest::Client,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for ClientCredentialsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientCredentialsProvider")
@@ -92,6 +94,7 @@ impl std::fmt::Debug for ClientCredentialsProvider {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ClientCredentialsProvider {
     /// Creates a production OAuth2 provider with HTTPS enforcement,
     /// SSRF guard, DNS-rebinding protection, and hardened timeouts.
@@ -202,6 +205,7 @@ impl ClientCredentialsProvider {
 }
 
 #[async_trait]
+#[cfg(not(target_arch = "wasm32"))]
 impl TokenProvider for ClientCredentialsProvider {
     async fn get_token(&self) -> Result<String, AuthError> {
         {

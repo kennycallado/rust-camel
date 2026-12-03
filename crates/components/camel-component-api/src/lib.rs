@@ -25,6 +25,7 @@ pub mod registrar;
 pub mod template_reload;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tls_source;
 
 pub use bundle::ComponentBundle;

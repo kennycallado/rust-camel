@@ -46,6 +46,19 @@ impl SsrfClientOptions {
 ///
 /// The returned client also has `.no_proxy()`, hardened timeouts, and
 /// redirect disabled.
+#[cfg(target_arch = "wasm32")]
+pub async fn build_ssrf_pinned_client(
+    _uri: &str,
+    label: &str,
+    _options: &SsrfClientOptions,
+) -> Result<reqwest::Client, AuthError> {
+    // SPIKE: DNS pinning is impossible over Workers fetch; fail explicitly.
+    Err(AuthError::ConfigError(format!(
+        "{label}: SSRF-pinned HTTP client is unsupported on wasm32"
+    )))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn build_ssrf_pinned_client(
     uri: &str,
     label: &str,
