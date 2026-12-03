@@ -228,7 +228,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "camel-api"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "camel-auth"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "camel-bean"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "camel-bean-macros"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "camel-component-api"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "camel-core"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "camel-dsl"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "camel-api",
  "camel-auth",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "camel-endpoint"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "camel-endpoint-macros"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "camel-json-schema"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "jsonschema",
  "noyalib",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "camel-language-api"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "camel-language-simple"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "camel-processor"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2014,9 +2014,9 @@ dependencies = [
 
 [[package]]
 name = "redb"
-version = "4.1.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e925444704b5f17d32bf42f5b6e2df050bceebc3dcd6e71cc73dafe8092e839"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]
