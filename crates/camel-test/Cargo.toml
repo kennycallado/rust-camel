@@ -57,7 +57,7 @@ sqlx = { workspace = true, features = ["runtime-tokio", "any", "postgres"], opti
 camel-config.workspace = true
 camel-matchers.workspace = true
 camel-redis-repo = { workspace = true, optional = true }
-camel-auth.workspace = true
+camel-auth = { workspace = true, features = ["remote"] }
 serde_json.workspace = true
 # Normal (not dev) dependency: the jms_crash_probe binary is a fresh process
 # that must install the process-level rustls CryptoProvider itself. Tests

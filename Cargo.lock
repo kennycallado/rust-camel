@@ -1379,6 +1379,7 @@ dependencies = [
  "chrono",
  "criterion",
  "futures",
+ "getrandom 0.4.3",
  "opentelemetry",
  "quick-xml 0.42.0",
  "rand 0.10.3",
@@ -1403,8 +1404,10 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "camel-api",
+ "camel-auth",
  "chrono",
  "dashmap 6.2.1",
+ "getrandom 0.2.17",
  "hex",
  "http",
  "jsonwebtoken 11.1.0",
@@ -7229,11 +7232,18 @@ checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
+ "hmac 0.12.1",
  "js-sys",
+ "p256",
+ "p384",
  "pem 3.0.6",
+ "rand 0.8.8",
+ "rsa",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "signature 2.2.0",
  "simple_asn1",
  "zeroize",
@@ -14187,7 +14197,17 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "uuid-rng-internal",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "uuid-rng-internal"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "891a3375e8b02e4d8c6f211681910001fdca919f8ab73a3484d2342741cd9c45"
+dependencies = [
+ "getrandom 0.4.3",
 ]
 
 [[package]]

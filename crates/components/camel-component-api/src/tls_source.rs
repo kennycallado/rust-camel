@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use camel_api::CamelError;
+#[cfg(feature = "tls")]
 use rustls::ServerConfig;
 
 /// File-based TLS source for rustls server-side configuration.
@@ -28,6 +29,7 @@ pub struct ServerTlsSource {
     pub client_ca_path: Option<PathBuf>,
 }
 
+#[cfg(feature = "tls")]
 impl ServerTlsSource {
     /// Build a [`rustls::ServerConfig`] from the PEM files.
     ///
@@ -206,7 +208,7 @@ impl TlsReloadRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 mod tests {
     use super::*;
 
