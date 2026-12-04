@@ -1,7 +1,7 @@
+use camel_api::clock::Instant;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use camel_api::clock::Instant;
 
 use tower::Service;
 use tower::ServiceExt;

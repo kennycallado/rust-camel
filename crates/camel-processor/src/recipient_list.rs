@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::task::JoinSet;
+use crate::branch_set::BranchSet;
 use tower::Service;
 use tower::ServiceExt;
 
@@ -80,7 +80,7 @@ impl Service<Exchange> for RecipientListService {
                 }
 
                 let mut results: Vec<Exchange> = Vec::with_capacity(endpoints_to_call.len());
-                let mut join_set = JoinSet::new();
+                let mut join_set = BranchSet::new();
                 let mut iter = endpoints_to_call.into_iter();
                 let raw_limit = config.parallel_limit.unwrap_or(results.capacity());
                 let limit = raw_limit.max(1).min(results.capacity().max(1));
