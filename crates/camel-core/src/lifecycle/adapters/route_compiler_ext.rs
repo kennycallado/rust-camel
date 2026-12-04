@@ -346,6 +346,7 @@ pub(crate) struct RouteCompilerExt<'a> {
     pub(crate) transaction_managers: Arc<crate::TransactionManagerRegistry>,
     /// Route send-point interception rules captured at compile time.
     pub(crate) intercept: &'a InterceptRules,
+    pub(crate) execution_profile: &'a crate::route_capability::ExecutionProfile,
     /// Context-global accepted-not-completed gauge (drainclaim): the
     /// controller's `in_flight_total` — every `ControllerComponentContext`
     /// this extension builds (step resolution, error handler, UoW hooks)
@@ -720,6 +721,14 @@ impl RouteCompilerExt<'_> {
         staging_mode: &super::step_resolution::FunctionStagingMode,
     ) -> Result<crate::lifecycle::domain::CompiledPipeline, CamelError> {
         let route_id = def.route_id().to_string();
+        crate::route_capability::validate_route_capabilities(&def, self.execution_profile)?;
+        if let Some(handler) = self.global_error_handler {
+            crate::route_capability::validate_error_handler_capabilities(
+                handler,
+                &route_id,
+                self.execution_profile,
+            )?;
+        }
         let transport = transport_from_uri(def.from_uri());
         // Reply ownership (bd rc-c3vds) is keyed on the consumer SCHEME, not
         // on the mapping: an HTTP consumer finalizes every reply (plain and

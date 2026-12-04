@@ -107,6 +107,8 @@ pub struct DefaultRouteController {
     pub(super) bind_acks: super::route_controller_trait::BindExposureAcks,
     /// Route send-point interception rules captured by step compilation.
     pub(super) intercept: InterceptRules,
+    /// What the host provides; routes needing more are rejected at compile.
+    pub(super) execution_profile: crate::route_capability::ExecutionProfile,
     /// Intercept-rules freeze. Trips on `add_route` success and on the
     /// `MarkStarted` actor command; never reset (stop/restart included),
     /// because compiled pipelines capture the rules at compile time.
@@ -194,6 +196,7 @@ impl DefaultRouteController {
             endpoint_index: super::endpoint_index::EndpointIndex::new(),
             bind_acks: Default::default(),
             intercept: InterceptRules::default(),
+            execution_profile: crate::route_capability::ExecutionProfile::native(),
             frozen: false,
             cohort: Arc::new(CohortActivationGate::new_closed()),
             in_flight_total: Arc::new(InFlightGauge::new()),
@@ -228,6 +231,7 @@ impl DefaultRouteController {
             endpoint_index: super::endpoint_index::EndpointIndex::new(),
             bind_acks: Default::default(),
             intercept: InterceptRules::default(),
+            execution_profile: crate::route_capability::ExecutionProfile::native(),
             frozen: false,
             cohort: Arc::new(CohortActivationGate::new_closed()),
             in_flight_total: Arc::new(InFlightGauge::new()),
@@ -262,6 +266,7 @@ impl DefaultRouteController {
             endpoint_index: super::endpoint_index::EndpointIndex::new(),
             bind_acks: Default::default(),
             intercept: InterceptRules::default(),
+            execution_profile: crate::route_capability::ExecutionProfile::native(),
             frozen: false,
             cohort: Arc::new(CohortActivationGate::new_closed()),
             in_flight_total: Arc::new(InFlightGauge::new()),
@@ -351,6 +356,17 @@ impl DefaultRouteController {
     /// is never frozen); mirrors `with_function_invoker`.
     pub fn with_intercept_rules(mut self, rules: InterceptRules) -> Self {
         self.intercept = rules;
+        self
+    }
+
+    /// Declare what the host provides. Routes that need more fail to compile
+    /// with a [`crate::route_capability::CapabilityError`]. The default is the
+    /// native profile, which accepts every route.
+    pub fn with_execution_profile(
+        mut self,
+        profile: crate::route_capability::ExecutionProfile,
+    ) -> Self {
+        self.execution_profile = profile;
         self
     }
 
@@ -497,6 +513,7 @@ impl DefaultRouteController {
             cache_repositories: Arc::clone(&self.cache_repositories),
             transaction_managers: Arc::clone(&self.transaction_managers),
             intercept: &self.intercept,
+            execution_profile: &self.execution_profile,
             in_flight_total: Arc::clone(&self.in_flight_total),
         }
     }

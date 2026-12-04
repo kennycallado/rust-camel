@@ -80,6 +80,7 @@ pub use registry::{RegistryError, TransactionManagerRegistry, resolve_transactio
 #[cfg(test)]
 pub(crate) use registry::test_support;
 pub mod intercept;
+pub mod route_capability;
 pub(crate) mod shared;
 pub mod startup_validation;
 pub mod step;
