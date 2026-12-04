@@ -11,6 +11,7 @@ pub mod body;
 pub mod body_converter;
 pub mod cache;
 pub mod circuit_breaker;
+pub mod clock;
 pub mod claim_check;
 pub mod component_metadata;
 pub mod component_metrics;

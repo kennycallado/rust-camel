@@ -1394,6 +1394,8 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
+ "wasmtimer",
+ "web-time",
 ]
 
 [[package]]

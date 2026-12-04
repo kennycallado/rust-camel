@@ -3,10 +3,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tower::{Layer, Service};
 
+use camel_api::clock::Instant;
 use camel_api::metrics::MetricsCollector;
 use camel_api::{BoxProcessor, CamelError, CircuitBreakerConfig, Exchange};
 

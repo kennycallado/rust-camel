@@ -62,4 +62,6 @@ workspace = true
 # platform adapter that builds for this target, not by this crate.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+web-time = "1"
+wasmtimer = { version = "0.4", default-features = false, features = ["tokio"] }
 uuid = { workspace = true, features = ["rng-getrandom"] }
