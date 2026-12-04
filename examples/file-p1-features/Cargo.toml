@@ -12,7 +12,7 @@ camel-builder.workspace = true
 camel-component-file.workspace = true
 camel-component-log.workspace = true
 camel-core.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

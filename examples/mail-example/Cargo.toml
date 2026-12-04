@@ -13,7 +13,7 @@ camel-builder.workspace = true
 camel-component-mail = { workspace = true }
 camel-component-timer.workspace = true
 camel-component-log.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "full"] }
 tracing-subscriber.workspace = true
 
 [lints]

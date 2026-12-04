@@ -13,7 +13,7 @@ camel-builder.workspace = true
 camel-component-http.workspace = true
 camel-component-log.workspace = true
 camel-component-timer.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

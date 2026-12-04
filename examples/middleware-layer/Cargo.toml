@@ -14,7 +14,7 @@ camel-component-direct.workspace = true
 camel-component-mock.workspace = true
 camel-component-timer.workspace = true
 tower.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 
 [lints]

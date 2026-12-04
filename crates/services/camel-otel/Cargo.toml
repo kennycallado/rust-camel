@@ -33,7 +33,7 @@ camel-core.workspace = true
 camel-builder.workspace = true
 camel-component-timer = { workspace = true }
 camel-processor = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tower = { workspace = true }
 serial_test = "4"
