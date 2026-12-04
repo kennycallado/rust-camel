@@ -447,7 +447,7 @@ All numbers are from **local workerd under `wrangler dev --local`** on a develop
 | Official size limit [DOC] | 64 MiB uncompressed (both plans) | same |
 | wasm32 dependency closure of the Worker crate | 290 crates | 298 crates (adds `futures`, `gloo-timers`, `wasm-bindgen-futures`, jsonpath...) |
 | Native/ring/aws-lc/rustls/reqwest/hyper/mio in that closure | present in the engine closure at baseline | none |
-| First request after process start (instantiate + parse YAML + compile 7 routes + build gateway + run) | 28 ms (first `classify`, 8 routes, no auth) | **40-61 ms**, 5 fresh processes (61, 45, 42, 42, 40 ms) |
+| First request after process start (instantiate + parse YAML + compile 6 routes + build gateway + run) | 28 ms (first `classify`, lazy per-route compile, no auth) | **40-61 ms**, 5 fresh processes (61, 45, 42, 42, 40 ms) |
 | Second `/health` | n/a | 7-25 ms (loopback + wrangler noise) |
 | First authenticated `/orders` (with service-binding call) | n/a | 17-28 ms |
 | Startup limit [DOC] | 1 s | 1 s: well within, **[needs deployment]** |
@@ -544,7 +544,7 @@ npx wrangler dev --local -c fixture/wrangler.toml --port 8788 &
 npx wrangler dev --local -c wrangler.run.toml --port 8787 &      # needs .dev.vars (see below)
 npx wrangler dev --local -c wrangler.throttle.toml --port 8789 &
 node probes/e2e.mjs; node probes/eips.mjs; node probes/perf.mjs
-# .dev.vars (git-ignored): CREDENTIALS=[{"token":"writer-token","subject":"alice","roles":["order-writer"]},...]
+# .dev.vars (git-ignored; copy .dev.vars.example): CREDENTIALS=[{"token":"writer-token","subject":"alice","roles":["order-writer"]},...]
 ```
 
 Evidence files copied under `evidence/phase2/` (platform map, execution-primitive audit, Send audit, storage semantics, egress security, hygiene script, probe logs).
