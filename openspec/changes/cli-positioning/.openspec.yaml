@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-12-04
+# skip_specs: metadata/doc accuracy fix (strings in Cargo.toml descriptions,
+# clap `about`, crate README taglines, root README trademark note) plus one
+# regression test. No requirement, scenario, or capability surface changes —
+# see proposal.md "Spec impact".
+skip_specs: true

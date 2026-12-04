@@ -1,0 +1,51 @@
+{
+  "kind": "plan",
+  "change": "cli-positioning",
+  "verdict": "BLESS",
+  "expert": "experts/e_glm",
+  "hash_blessed": "sha256:f9c194f2424a46ab744951d25789efca51cbbc811fe5b0e65fa56c35c70302ad",
+  "dispatches": 1,
+  "sessions": [
+    "ses_dbdf2690affeFEHedW2PIevR14"
+  ],
+  "expert_substitution": {
+    "ordered_expert": "experts/e_gpt",
+    "actual_expert": "experts/e_glm",
+    "reason": "e_gpt usage-limit exhausted — owner-approved amendment to order 673 (2026-12-04): while e_gpt is rate-limited, experts/e_glm blesses both gates",
+    "failed_e_gpt_attempts": [
+      {
+        "gate": "spec",
+        "attempt": 1,
+        "error": "The usage limit has been reached",
+        "session": "ses_dbe23713fffeGXt505JBBtv7vq"
+      },
+      {
+        "gate": "spec",
+        "attempt": 2,
+        "error": "The usage limit has been reached",
+        "session": "ses_dbe231509ffe0S1H3ibNpvAGxz"
+      }
+    ],
+    "glm_quota_at_dispatch": "fleet/quota.log 2026-12-04T16:02:35Z: glm_5h_pct=7, glm_wk_pct=18 (gpt lane: token-expired)"
+  },
+  "prior_gate": {
+    "kind": "spec",
+    "verdict": "BLESS-WITH-FIXES (round 1, F1-F8 applied) → BLESS (round 2)",
+    "expert": "experts/e_glm",
+    "hash_blessed": "sha256:3531d0a66b31bdf8c689c0db74faaa7ae503a92fe93951b56fdfbe58edf76556",
+    "sessions": [
+      "ses_dbe1929ccffeS7bTNJJxt4Ynfk",
+      "ses_dbe08b7f6ffeqCoFaHrgugLOe0"
+    ]
+  },
+  "reviewer_loop": [
+    "r_glm plan review: APPROVE-WITH-FINDINGS (1 Important: unsatisfiable git-diff acceptance → fixed to git status --porcelain --untracked-files=all six-entry expectation; session ses_dbdf7b7ebffedUI5UEC3KQ68oA)"
+  ],
+  "minor_worker_notes": [
+    "mkdir -p evidence dir before the red run",
+    "capture camel new --help through a pipe (no pty — ANSI styling breaks byte-exact diff)",
+    "git grep -c prints path:1 (count is 1)",
+    "six-entry git status expectation assumes plan-bless commit landed and checkbox not yet flipped"
+  ],
+  "blessed_at": "2026-12-04"
+}

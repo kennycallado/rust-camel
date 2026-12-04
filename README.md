@@ -17,6 +17,8 @@ segments inside it.
 > **Status:** Pre-release. APIs may change.
 > Requires **Rust 1.89** or newer (stable).
 
+rust-camel is an independent project; Apache Camel is a trademark of the Apache Software Foundation, and this project is not affiliated with or endorsed by the ASF.
+
 ---
 
 ## Table of Contents

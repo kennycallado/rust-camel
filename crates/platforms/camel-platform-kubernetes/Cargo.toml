@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Kubernetes platform integration for Apache Camel Rust"
+description = "Kubernetes platform integration for rust-camel"
 readme = "README.md"
 repository.workspace = true
 

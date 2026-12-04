@@ -35,7 +35,7 @@ fn version_line() -> &'static str {
 #[command(
     name = "camel",
     version = version_line(),
-    about = "Command-line interface for Apache Camel in Rust"
+    about = "Command-line interface for the rust-camel runtime"
 )]
 struct Cli {
     #[command(subcommand)]

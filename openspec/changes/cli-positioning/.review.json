@@ -1,0 +1,13 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_dbd797f1affeuwk3k6LCawZqtE",
+  "date": "2026-12-04",
+  "scope": "holistic-whole-change",
+  "impl_commits": ["3e1036cb0"],
+  "bless_hash": "sha256:f9c194f2424a46ab744951d25789efca51cbbc811fe5b0e65fa56c35c70302ad",
+  "spec_bless_hash": "sha256:3531d0a66b31bdf8c689c0db74faaa7ae503a92fe93951b56fdfbe58edf76556",
+  "findings": [],
+  "expert_substitution": "experts/e_gpt → experts/e_glm on both gates (owner-approved amendment; e_gpt usage-limit exhausted, two failed attempts recorded in .bless.json)",
+  "verification": "All seven order requirements re-verified firsthand in the worktree: six edits byte-match design D1; excerpt byte-identity diff exit 0 (post-fix lane-profile binary); test file byte-identical to the blessed source; red-before FAILED / green-after ok evidence checked; in-scope grep sweep clean; openspec artifacts consistent; no extra scope."
+}

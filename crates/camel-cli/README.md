@@ -1,6 +1,6 @@
 # camel-cli
 
-Command-line interface for Apache Camel in Rust.
+Command-line interface for the rust-camel runtime.
 
 ## Installation
 
@@ -31,17 +31,18 @@ Options:
 Scaffolds a new project directory with a `Camel.toml`, `routes/hello.yaml`, `README.md`, and `.gitignore`.
 
 ```bash
-camel new <NAME>
+Scaffold a new Camel project
+
+Usage: camel new [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  Project name and directory to create
 
-Command-line interface for Apache Camel in Rust.
-
 Options:
-  --template <TEMPLATE>       Template to use (default: basic)
-  --profile-layout <LAYOUT>   Profile layout: simple or env (default: env)
-  --force                     Overwrite files if the directory already exists
+      --template <TEMPLATE>      Template to use (available: basic) [default: basic]
+      --force                    Overwrite files if the directory already exists
+      --profile-layout <LAYOUT>  Profile layout: simple (`default` only) or env (`default`, `development`, `production`) [default: env] [possible values: simple, env]
+  -h, --help                     Print help
 ```
 
 ### Examples
