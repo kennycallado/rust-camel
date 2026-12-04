@@ -1,3 +1,11 @@
 name = "camel-cf-spike"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-12-01"
+compatibility_flags = ["enable_request_signal", "request_signal_passthrough"]
+
+[vars]
+UPSTREAM_BINDINGS = "UPSTREAM"
+
+[[services]]
+binding = "UPSTREAM"
+service = "upstream-fixture"

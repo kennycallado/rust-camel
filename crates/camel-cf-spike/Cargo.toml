@@ -6,20 +6,34 @@ edition.workspace = true
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-worker = "0.9"
+async-trait.workspace = true
 camel-api.workspace = true
-camel-core.workspace = true
+camel-auth.workspace = true
+camel-component-api.workspace = true
+camel-core = { workspace = true, features = ["lang-jsonpath"] }
 camel-dsl.workspace = true
 camel-language-api.workspace = true
-camel-language-simple.workspace = true
-tower.workspace = true
+futures.workspace = true
+http.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-getrandom = { version = "0.4", features = ["wasm_js"] }
-console_error_panic_hook = "0.1"
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+tower.workspace = true
+url.workspace = true
+zeroize.workspace = true
 
+# The Worker-only adapter. Native builds never see `worker` or its
+# dependency-provided `unsafe impl Send`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+worker = "0.9"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

@@ -1,0 +1,11 @@
+routes:
+  - id: throttle
+    from: "http://worker/throttle"
+    steps:
+      - throttle:
+          max_requests: 2
+          period_secs: 1
+          strategy: delay
+          steps:
+            - set_body:
+                value: ok
