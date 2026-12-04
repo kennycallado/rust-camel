@@ -1379,6 +1379,7 @@ dependencies = [
  "criterion",
  "futures",
  "getrandom 0.4.3",
+ "gloo-timers",
  "opentelemetry",
  "quick-xml 0.42.0",
  "rand 0.10.3",
@@ -1394,7 +1395,7 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
- "wasmtimer",
+ "wasm-bindgen-futures",
  "web-time",
 ]
 
@@ -1585,16 +1586,24 @@ dependencies = [
 name = "camel-cf-spike"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "camel-api",
+ "camel-auth",
+ "camel-component-api",
  "camel-core",
  "camel-dsl",
  "camel-language-api",
- "camel-language-simple",
  "console_error_panic_hook",
+ "futures",
  "getrandom 0.4.3",
+ "http",
+ "serde",
  "serde_json",
+ "tokio",
  "tower 0.5.3",
+ "url",
  "worker",
+ "zeroize",
 ]
 
 [[package]]
