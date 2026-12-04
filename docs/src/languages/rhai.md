@@ -84,7 +84,7 @@ The rejection is conservative. No scope analysis runs, so a local that shadows o
 
 ## Evaluation cost
 
-The cost of a `script:` step is proportional to what its script can reach. Inbound conversion, scope binding, and the write-back diff all follow a binding plan computed from the script AST once, at create time. Caller-side exchange field clones are unchanged; every evaluation pays them.
+The cost of a `script:` step is proportional to what its script can reach. Inbound conversion, scope binding, and the write-back diff all follow a binding plan computed from the script AST once, at create time. A script step moves the exchange containers into the evaluation dispatch rather than cloning them at the call site, and restores or commits them without a whole-container copy on the completed path. A timeout or cancellation restore can still deep-clone a container from its `Arc` while the evaluation worker holds a handle.
 
 The plan reads three inputs.
 
@@ -135,7 +135,7 @@ One step whose script iterates internally (fast):
 
 At thousands of entries the difference is orders of magnitude. The loop-in-script shape converts the bound maps once; the step-per-element shape converts them once per element and multiplies by the iteration count.
 
-Splitting steps by reach also pays. A step whose script never mentions the big buffer avoids the buffer's inbound conversion, scope binding, and write-back diff. The caller-side exchange field clones are still paid; the saving covers conversion, binding, and diff only.
+Splitting steps by reach also pays. A step whose script never mentions the big buffer avoids the buffer's inbound conversion, scope binding, and write-back diff. The step now moves the exchange containers into the evaluation dispatch and restores or commits them without a whole-container copy on the completed path, so the saving covers the caller-side clone as well as conversion, binding, and diff. A timeout or cancellation restore can still deep-clone a container from its `Arc` while the evaluation worker holds a handle.
 
 ### Limits a loop script needs
 
@@ -178,7 +178,7 @@ The plan build is the work-in-progress binding plan (proportional binding plus t
 | C': 5001 separate properties, loop body writes two keys | 2.21 | 2.30 | no target | recorded |
 | D: 5001-key map, loop body reads and writes one key | 1.90 | 1.93 | ≤3.40 | pass |
 
-The plan rows use different loop bodies from the historical table (B and C read without a property write), so compare rows only within one table. A and C miss their targets. Their residual is about the same 0.15 ms in both rows, although A skips the binding entirely and C binds two keys. That residual is the unconditional pre-evaluation deep clone of the whole `properties` map in the mutating-expression transaction wrapper, taken before the binding plan is consulted. The targets assumed this clone was not charged. The skip still removes the conversion: 1.68 to 0.16 on A and 2.19 to 0.15 on C. D stays within its no-regression target, and C' is recorded without a target.
+The plan rows use different loop bodies from the historical table (B and C read without a property write), so compare rows only within one table. A and C miss their targets. Their residual is about the same 0.15 ms in both rows, although A skips the binding entirely and C binds two keys. That residual was the unconditional pre-evaluation deep clone of the whole `properties` map in the mutating-expression transaction wrapper, taken before the binding plan was consulted; the targets assumed the clone was not charged. The completed path no longer charges it: a script step moves the containers into the dispatch and restores or commits them without a whole-container copy. The deep clone now happens only on the timeout or cancellation restore path, while the evaluation worker still holds a handle. The skip still removes the conversion: 1.68 to 0.16 on A and 2.19 to 0.15 on C. D stays within its no-regression target, and C' is recorded without a target.
 
 The proportional binding is not in a published release. The historical table is the pre-change baseline; the plan-build table is the release-candidate measurement.
 

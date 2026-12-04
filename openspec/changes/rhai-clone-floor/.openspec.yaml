@@ -1,0 +1,13 @@
+schema: expert-gated
+created: 2026-12-04
+# skip_specs: no requirement moves — the ownership guard makes the already
+# spec'd transactional write-back promise (rhai-engine-reuse) and the binding
+# refinement with AMENDMENT 4 reader semantics (language-value-boundary)
+# structurally true instead of clone-true for every caller that awaits or
+# drops the evaluating future: identical commit values, reader answers, and
+# Skip/Pruned/Full decisions; error behaviour identical except for the
+# documented µs-scale application window after validation (design.md "Known
+# caveats", owner-accepted amendment 2). The acceptance table is mission
+# measurement, not capability surface, and the performance targets are NOT
+# waived by the blessing (a miss parks). openspec validate stays clean.
+skip_specs: true

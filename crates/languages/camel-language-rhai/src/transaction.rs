@@ -273,22 +273,22 @@ pub(crate) fn diff_node_visits() -> usize {
 }
 
 // Test-only guard-fallback clone counter. Unit = ONE whole-container deep
-// clone event on the mutating handoff path. The increment site runs on the
-// caller thread BEFORE `spawn_blocking`, so a single-threaded test reads its
-// own delta. These clones are the ones the phase-2 drop guard eliminates with
-// `mem::take` (a phase-2 fallback clone happens only when `Arc::try_unwrap`
-// fails).
+// clone at `unwrap_or_clone_arc` (lib.rs), the sole increment site: it stays at
+// zero on a clean handoff (the worker consumed its clone before Ready) and
+// increments once per container while the dispatch worker provably still holds
+// its `Arc` handle (timeout / dropped-future paths).
 #[cfg(test)]
 thread_local! {
     pub(crate) static GUARD_FALLBACK_CLONES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
-/// Test-only: number of whole-container deep clones on the mutating handoff
-/// path this thread performed.
+/// Test-only: number of whole-container deep clones at `unwrap_or_clone_arc`
+/// on the mutating handoff path this thread performed.
 ///
-/// Inert in phase 1 — no prescribed test reads it (reading requires the async
-/// `evaluate` path); the phase-2 guard tests pin it.
+/// Read by the seven guard tests: the handoff, skip, eval-error and panic pins
+/// assert 0; the gated timeout and drop pins assert 3. Inert in production
+/// builds (`#[cfg(test)]`).
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn guard_fallback_clones() -> usize {

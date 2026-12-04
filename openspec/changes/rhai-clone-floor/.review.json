@@ -1,0 +1,33 @@
+{
+  "kind": "holistic-review",
+  "change": "rhai-clone-floor",
+  "verdict": "APPROVE-WITH-FINDINGS-ALL-FOLDED",
+  "reviewer": "reviewers/r_glm",
+  "reviewer_session": "ses_dbda869f0ffeHsUXOD4l77nyCP",
+  "impl_hash_at_review": "sha256:9ffe4465095e4938e4dc4db0e8dcfa4c7f16019a790363039985137882703a96",
+  "date": "2026-12-04",
+  "scope": "complete diff main(9e7aca6c1)...HEAD: camel-language-rhai lib.rs +1027, transaction.rs +17, docs/src/languages/rhai.md +6, openspec change dir",
+  "findings_and_disposition": [
+    {
+      "finding": "transaction.rs guard-counter comments still described the pre-guard phase-1 world (future tense, 'inert')",
+      "severity": "minor",
+      "disposition": "FIXED IN-TREE commit 627b7f6809: both comments rewritten present-tense (unit = unwrap_or_clone_arc fallback, read by the seven guard tests, cfg(test)-inert in production)"
+    },
+    {
+      "finding": "test helper commit_deltas duplicated the delta-applier loops instead of reusing apply_entry_deltas",
+      "severity": "minor",
+      "disposition": "FIXED IN-TREE commit 627b7f6809: commit_deltas now calls super::apply_entry_deltas for both containers; zero behaviour change; 354 tests green"
+    },
+    {
+      "finding": "rustdoc leak caveat is a superset of design.md caveat 1's mandated verbatim text (adds guard-custody precondition, alive-future unobservability, clone-based contrast)",
+      "severity": "minor",
+      "disposition": "RECORDED: wording-deviation note added to design.md caveat 1 (all mandated claims present; accepted as improvement)"
+    }
+  ],
+  "cross_task_seams": "verified clean (gate thread-through, five call sites through commit_deltas, guard ordering overrides in final tree, counter single-site, 32->39 test fns, zero deleted tests, no new pub items, MutatingExpression trait untouched)",
+  "residual_notes": [
+    "transaction.rs TestGate rustdoc understates production cost by one uncontended Mutex lock per eval (negligible; noted, not a finding)",
+    "docs/src/languages/rhai.md L183 'release-candidate measurement' label for the plan-build table is half-stale now that 0.72.0 includes the guard — flagged for the NEXT docs pass per the 1.5 scope adjudication (tables frozen as historical records)",
+    "destructor-panic (take-then-drop invariant) has no executable regression test — a panicking-Drop Body variant is not constructible without touching camel-api (mission-forbidden); filed as bd follow-up"
+  ]
+}

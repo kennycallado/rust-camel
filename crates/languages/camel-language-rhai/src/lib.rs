@@ -119,11 +119,12 @@ use rhai::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(test)]
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::debug;
 
@@ -215,16 +216,21 @@ pub(crate) fn snapshot_working_copies() -> usize {
     SNAPSHOT_WORKING_COPIES.with(std::cell::Cell::get)
 }
 
-/// Result type for mutating eval (returns value + modified exchange fields).
+/// Result type for mutating eval (value + validated container deltas).
+///
+/// The two `Option<Vec<(String, EntryDelta)>>` slots are the validated header
+/// and property deltas. `None` means the container is unmutated (skipped or
+/// ruled out by `may_mutate`), so the caller leaves its original untouched;
+/// otherwise the caller applies the deltas onto its recovered originals.
 ///
 /// The body is `Option<Body>`: `None` means the script never assigned it, so
 /// the caller must leave the original body (variant included) untouched.
 type EvalMutResult = Result<
     (
         Value,
+        Option<Vec<(String, EntryDelta)>>,
+        Option<Vec<(String, EntryDelta)>>,
         Option<Body>,
-        std::collections::HashMap<String, Value>,
-        std::collections::HashMap<String, Value>,
     ),
     LanguageError,
 >;
@@ -870,6 +876,61 @@ impl RhaiLanguage {
         });
     }
 
+    /// Register the test-only eval hooks on the mutating engine.
+    ///
+    /// A no-op unless the [`TestGate`] slot carries channels — production
+    /// always holds `TestGate::disabled()`. The registered closures are
+    /// `Send + Sync` (the workspace `rhai` build enables `sync`):
+    /// `__eval_gate()` TAKES the channels out of the mutex before waiting, so
+    /// no non-`Sync` receiver is captured across the rhai boundary. `entered`
+    /// is set first, then the worker blocks on a bounded release wait.
+    /// Watchdog expiry is a runtime FAILURE, never normal completion; a
+    /// dropped sender is the unwind path and releases the worker cleanly.
+    /// `__test_panic()` is registered alongside it as a deterministic way to
+    /// unwind the worker.
+    fn register_test_gate(engine: &mut Engine, gate: &TestGate) {
+        let slot = Arc::clone(&gate.0);
+        let has_channels = match slot.lock() {
+            Ok(slot) => slot.is_some(),
+            Err(_) => false,
+        };
+        if !has_channels {
+            return;
+        }
+        engine.register_fn(
+            "__eval_gate",
+            move || -> Result<(), Box<rhai::EvalAltResult>> {
+                let taken = match slot.lock() {
+                    Ok(mut slot) => slot.take(),
+                    Err(_) => None,
+                };
+                let Some(GateChannels {
+                    entered,
+                    release_rx,
+                }) = taken
+                else {
+                    return Ok(());
+                };
+                entered.store(true, Ordering::SeqCst);
+                match release_rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                            rhai::Dynamic::from("eval gate watchdog expired".to_string()),
+                            rhai::Position::NONE,
+                        )))
+                    }
+                }
+            },
+        );
+        engine.register_fn(
+            "__test_panic",
+            move || -> Result<(), Box<rhai::EvalAltResult>> {
+                panic!("test-requested worker panic")
+            },
+        );
+    }
+
     /// Compile a read-only expression or predicate under the two-AST
     /// discipline (change `language-value-boundary`, B4):
     ///
@@ -996,44 +1057,61 @@ impl RhaiLanguage {
         properties: HashMap<String, Value>,
     ) -> EvalMutResult {
         match plan_override {
-            Some(plan) => Self::eval_mut_sync(ast, plan, limits, body, headers, properties),
+            Some(plan) => Self::eval_mut_sync(
+                ast,
+                plan,
+                limits,
+                &body,
+                &Arc::new(headers),
+                &Arc::new(properties),
+                &TestGate::disabled(),
+            ),
             None => {
                 let computed = BindingPlan::compute(ast);
-                Self::eval_mut_sync(ast, &computed, limits, body, headers, properties)
+                Self::eval_mut_sync(
+                    ast,
+                    &computed,
+                    limits,
+                    &body,
+                    &Arc::new(headers),
+                    &Arc::new(properties),
+                    &TestGate::disabled(),
+                )
             }
         }
     }
 
-    /// Sync eval for mutating expressions: owns the exchange fields, runs the
-    /// pre-compiled AST under the script's [`BindingPlan`], and returns the
-    /// result value plus the committed fields.
+    /// Sync eval for mutating expressions: borrows the exchange containers,
+    /// runs the pre-compiled AST under the script's [`BindingPlan`], and
+    /// returns the result value plus the validated deltas.
     ///
     /// The plan bounds inbound conversion, scope binding, and the write-back
     /// diff to what the script can reach. The write-back stays a
     /// validate-all-then-commit transaction (task 2.3, B2 + B3): pre-eval native
     /// snapshots are compared with the post-eval scope values through
     /// [`rhai_values_differ`] (type-sensitive), and only added/changed/removed
-    /// entries are converted (generic targets) and committed. A stream body
+    /// entries are converted (generic targets) and validated. A stream body
     /// binds as the access-aware marker, and the post-eval rule (task 2.2)
     /// refuses a materialized stream without a forgiving guard hit; a
     /// still-marker body is unassigned without clone or count.
     ///
-    /// Ownership protocol: the owned pre-run JSON maps are wrapped in `Arc`s
-    /// and SHARED with the reader views — one clone at the caller, no copy
-    /// here. The pre-eval rhai map of a `Full`/`Pruned` container is held as an
+    /// Ownership protocol: the caller-side guard owns the original JSON maps
+    /// behind `Arc`s; this function clones only HANDLES, never recovers the
+    /// maps. The pre-eval rhai map of a `Full`/`Pruned` container is held as an
     /// `Arc<rhai::Map>` borrowed by both the reader view and the diff, and the
     /// scope is seeded through exactly one [`Self::working_copy`] per bound
-    /// container. After evaluation the engine and views are dropped and the
-    /// owned JSON maps are recovered with `Arc::unwrap_or_clone` (its
-    /// `try_unwrap` fast path; the clone branch is unreachable by design).
+    /// container. The caller applies the returned validated deltas onto its
+    /// recovered originals — infallibly, since insert/remove only touch
+    /// validated `serde_json` values.
     ///
     /// Per-container application:
     /// - `Skip`: no conversion, no scope binding, no post-eval borrow, no diff;
-    ///   the commit base is the recovered original map.
+    ///   no deltas are returned and the caller keeps the original map.
     /// - `Pruned(keys)`: only `keys` are converted, bound, and compared; the
-    ///   deltas are committed onto the recovered original map. A pruned key the
-    ///   pre map did not hold cannot appear post-eval (writes force `Full` by
-    ///   construction); if it does, the defensive arm refuses payload-blind.
+    ///   validated deltas are returned for the caller to apply onto the
+    ///   original map. A pruned key the pre map did not hold cannot appear
+    ///   post-eval (writes force `Full` by construction); if it does, the
+    ///   defensive arm refuses payload-blind.
     /// - `Full`: the previous eager path, unchanged.
     ///
     /// `may_mutate` gates the compare: a bound container whose flag is `false`
@@ -1045,13 +1123,15 @@ impl RhaiLanguage {
         ast: &rhai::AST,
         plan: &BindingPlan,
         limits: &RhaiLimitsConfig,
-        body: Body,
-        headers: HashMap<String, Value>,
-        properties: HashMap<String, Value>,
+        body: &Body,
+        headers: &Arc<HashMap<String, Value>>,
+        properties: &Arc<HashMap<String, Value>>,
+        gate: &TestGate,
     ) -> EvalMutResult {
-        // 0. The owned JSON maps are the single shared pre-run representation.
-        let headers_json = Arc::new(headers);
-        let properties_json = Arc::new(properties);
+        // 0. The caller-owned JSON maps are the single shared pre-run
+        //    representation; clone handles only, never deep-copy the maps.
+        let headers_json = Arc::clone(headers);
+        let properties_json = Arc::clone(properties);
 
         // 1. Pre-eval native maps, HEADERS then PROPERTIES (today's inbound
         //    order); a skipped container is not converted at all.
@@ -1068,7 +1148,7 @@ impl RhaiLanguage {
         //    its only consumer.
         let body_bound = !matches!(plan.body, ContainerPlan::Skip);
         let (body_dyn, stream) = if body_bound {
-            let (value, counters) = Self::bind_body(&body)?;
+            let (value, counters) = Self::bind_body(body)?;
             (Some(value), counters)
         } else {
             (None, None)
@@ -1096,6 +1176,7 @@ impl RhaiLanguage {
             Arc::clone(&headers_view),
             Arc::clone(&properties_view),
         );
+        RhaiLanguage::register_test_gate(&mut engine, gate);
 
         // 4. Scope: one working copy per BOUND container, seeded from the same
         //    snapshot the readers and the diff hold.
@@ -1169,44 +1250,15 @@ impl RhaiLanguage {
         let result_value = dynamic_to_value(result, "value")?;
 
         // 7. Drop the engine (which owns the reader closures) and the local
-        //    view handles, then recover the owned JSON maps. They are uniquely
-        //    owned by then, so `Arc::unwrap_or_clone` returns them without a
-        //    deep copy; the clone branch is a defensive fallback that cannot
-        //    run once every reader handle is dropped.
+        //    view handles. The caller-side guard keeps the originals; this
+        //    function never recovers them — it only releases its handles.
         drop(engine);
         drop(headers_view);
         drop(properties_view);
-        let mut out_headers = Arc::unwrap_or_clone(headers_json);
-        let mut out_properties = Arc::unwrap_or_clone(properties_json);
 
-        // 8. Commit: start from the recovered original maps so untouched
-        //    entries keep their original value handle.
-        if let Some(header_deltas) = header_deltas {
-            for (k, delta) in header_deltas {
-                match delta {
-                    EntryDelta::Set(v) => {
-                        out_headers.insert(k, v);
-                    }
-                    EntryDelta::Remove => {
-                        out_headers.remove(&k);
-                    }
-                }
-            }
-        }
-        if let Some(property_deltas) = property_deltas {
-            for (k, delta) in property_deltas {
-                match delta {
-                    EntryDelta::Set(v) => {
-                        out_properties.insert(k, v);
-                    }
-                    EntryDelta::Remove => {
-                        out_properties.remove(&k);
-                    }
-                }
-            }
-        }
-
-        Ok((result_value, body_change, out_headers, out_properties))
+        // 8. Return the validated deltas; the caller applies them onto its
+        //    recovered originals (insert/remove on validated values only).
+        Ok((result_value, header_deltas, property_deltas, body_change))
     }
 
     /// Build the pre-eval rhai map a container plan binds.
@@ -1584,6 +1636,204 @@ impl PredicateGroup for RhaiPredicateGroup {
     }
 }
 
+/// One-shot test gate shared between a test and the blocking eval worker.
+///
+/// The worker runs on a different thread, so caller-thread TLS cannot reach
+/// it; the channels travel inside the expression instead.
+pub(crate) struct GateChannels {
+    /// Set by the worker once the script reaches `__eval_gate()`.
+    entered: Arc<AtomicBool>,
+    /// Bounded release channel; dropped by the test on unwind.
+    release_rx: std::sync::mpsc::Receiver<()>,
+}
+
+/// Test-only gate slot owned by a [`RhaiMutatingExpression`].
+///
+/// The type compiles in EVERY build so `evaluate` needs no `cfg`; production
+/// always passes `TestGate::disabled()` — an empty slot — costing one `Arc`
+/// clone plus one `Option` check per evaluation. Channels are installed only
+/// through the `#[cfg(test)]` constructor, and `__eval_gate()` is registered
+/// on the mutating engine only when the slot is occupied.
+#[derive(Clone, Default)]
+pub(crate) struct TestGate(Arc<Mutex<Option<GateChannels>>>);
+
+impl TestGate {
+    /// An empty slot: no channels, so `__eval_gate()` is never registered.
+    fn disabled() -> TestGate {
+        TestGate::default()
+    }
+
+    /// Install live channels into a fresh slot so the next evaluation
+    /// registers `__eval_gate()`/`__test_panic()` and the worker can be
+    /// parked mid-script.
+    #[cfg(test)]
+    fn install(channels: GateChannels) -> TestGate {
+        TestGate(Arc::new(Mutex::new(Some(channels))))
+    }
+}
+
+/// Test-only handle to a parked eval worker.
+///
+/// `entered` is set by the worker inside `__eval_gate()`; `release_tx`
+/// unblocks it. Dropping the sender is also a release: the worker's
+/// `Disconnected` arm completes cleanly.
+#[cfg(test)]
+pub(crate) struct GateHandle {
+    entered: Arc<AtomicBool>,
+    release_tx: std::sync::mpsc::Sender<()>,
+}
+
+/// Recover the owned value from an `Arc`, counting a fallback clone when a
+/// late `Arc` handle (the dispatch worker) is still alive.
+///
+/// THE sole fallback site: zero on a clean handoff, one per container while
+/// the dispatch worker provably still holds the handle. The increment lives
+/// here so a test can pin the ownership mechanism.
+fn unwrap_or_clone_arc<T: Clone>(arc: Arc<T>) -> T {
+    match Arc::try_unwrap(arc) {
+        Ok(owned) => owned,
+        Err(arc) => {
+            #[cfg(test)]
+            crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
+            (*arc).clone()
+        }
+    }
+}
+
+/// Apply validated entry deltas onto a recovered container.
+///
+/// PANIC-FREE BY CONSTRUCTION: every delta value is a validated
+/// `serde_json` value produced by the outbound converter, and this only does
+/// `HashMap` insert / remove — no user code, no indexing.
+fn apply_entry_deltas(map: &mut HashMap<String, Value>, deltas: Option<Vec<(String, EntryDelta)>>) {
+    if let Some(deltas) = deltas {
+        for (key, delta) in deltas {
+            match delta {
+                EntryDelta::Set(value) => {
+                    map.insert(key, value);
+                }
+                EntryDelta::Remove => {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Owns the exchange's `headers`/`properties`/`body` originals across a
+/// mutating dispatch and restores them on EVERY exit path.
+///
+/// `take` replaces each field with its `Default` placeholder and keeps the
+/// original behind an `Arc`; the dispatch closure receives only `Arc` clones.
+/// `commit` applies the validated deltas to the recovered originals; `Drop`
+/// moves the untouched originals back. The guard is therefore structurally
+/// unable to lose a container: success, eval error, panic, timeout and future
+/// drop all converge on either the fully applied deltas or the as-of-dispatch
+/// state.
+struct MutatingEvalGuard<'a> {
+    exchange: &'a mut Exchange,
+    headers: Option<Arc<HashMap<String, Value>>>,
+    properties: Option<Arc<HashMap<String, Value>>>,
+    body: Option<Arc<Body>>,
+}
+
+impl<'a> MutatingEvalGuard<'a> {
+    /// Detach the exchange containers for the dispatch, leaving defaults.
+    fn take(exchange: &'a mut Exchange) -> Self {
+        let headers = Arc::new(std::mem::take(&mut exchange.input.headers));
+        let properties = Arc::new(std::mem::take(&mut exchange.properties));
+        let body = Arc::new(std::mem::take(&mut exchange.input.body));
+        Self {
+            exchange,
+            headers: Some(headers),
+            properties: Some(properties),
+            body: Some(body),
+        }
+    }
+
+    /// Apply the validated deltas and hand the containers back to the exchange.
+    ///
+    /// Destructor-panic ordering (design.md, overriding the 667 branch). A
+    /// `Body` value can carry a custom owner in ANY variant (`Stream`'s boxed
+    /// user stream, `Bytes`' custom owner), so its teardown can run foreign
+    /// code. When the script assigned a body, recover/apply/assign headers,
+    /// then properties, then assign the replacement body (dropping the
+    /// `Default` placeholder — trivial), and drop the ORIGINAL body `Arc`
+    /// LAST via `take`-then-`drop`: `take` clears the field first, so the
+    /// teardown runs with the guard already holding `None` and a panicking
+    /// destructor cannot re-enter it. Assigning `None` to the field instead is
+    /// drop-then-write: a panic mid-drop leaves a zombie `Some(Arc<Body>)`
+    /// whose strong count is already 0, and the guard's `Drop` would then fail
+    /// `try_unwrap` and clone partially destroyed data over the committed NEW
+    /// body. A panicking destructor of any variant therefore leaves the
+    /// complete NEW state on all three containers, never a mix. When the body
+    /// is unassigned, move the original back FIRST (`try_unwrap` is a move —
+    /// no destructor runs; a clone-fallback's leftover `Arc` drop would panic
+    /// after the assignment, leaving complete as-of-dispatch state), then
+    /// headers, then properties.
+    ///
+    /// The applier is panic-free: only `HashMap` insert/remove on validated
+    /// `serde_json` values, so a recovered container local cannot be dropped
+    /// before it is assigned back.
+    fn commit(
+        &mut self,
+        header_deltas: Option<Vec<(String, EntryDelta)>>,
+        property_deltas: Option<Vec<(String, EntryDelta)>>,
+        body_change: Option<Body>,
+    ) {
+        if body_change.is_none() {
+            // Unassigned body: restore the original FIRST.
+            if let Some(arc) = self.body.take() {
+                self.exchange.input.body = unwrap_or_clone_arc(arc);
+            }
+        }
+
+        let mut owned_headers = unwrap_or_clone_arc(
+            self.headers
+                .take()
+                .expect("guard owns headers until commit"), // allow-unwrap
+        );
+        apply_entry_deltas(&mut owned_headers, header_deltas);
+        self.exchange.input.headers = owned_headers;
+
+        let mut owned_properties = unwrap_or_clone_arc(
+            self.properties
+                .take()
+                .expect("guard owns properties until commit"), // allow-unwrap
+        );
+        apply_entry_deltas(&mut owned_properties, property_deltas);
+        self.exchange.properties = owned_properties;
+
+        if let Some(body) = body_change {
+            // Assigned body: assign the replacement (drops the trivial
+            // `Default` placeholder), then clear the slot BEFORE dropping the
+            // ORIGINAL body `Arc` LAST. `take` completes first, so a
+            // panicking destructor cannot leave a zombie `Some` for `Drop`.
+            self.exchange.input.body = body;
+            drop(self.body.take());
+        }
+    }
+}
+
+impl Drop for MutatingEvalGuard<'_> {
+    fn drop(&mut self) {
+        // Any container not committed here is an uncommitted original: move it
+        // back as-of-dispatch (a counted clone only while the dispatch worker
+        // still holds its `Arc` handle). Headers, then properties, then body
+        // LAST, so a panic in the body fallback's leftover-`Arc` drop happens
+        // after the body assignment and leaves complete as-of-dispatch state.
+        if let Some(arc) = self.headers.take() {
+            self.exchange.input.headers = unwrap_or_clone_arc(arc);
+        }
+        if let Some(arc) = self.properties.take() {
+            self.exchange.properties = unwrap_or_clone_arc(arc);
+        }
+        if let Some(arc) = self.body.take() {
+            self.exchange.input.body = unwrap_or_clone_arc(arc);
+        }
+    }
+}
+
 /// A Rhai script expression that can mutate the Exchange during evaluation.
 ///
 /// The script has access to three mutable scope variables:
@@ -1611,10 +1861,25 @@ impl PredicateGroup for RhaiPredicateGroup {
 /// let v = header("existing");       // read header (pre-run snapshot)
 /// let p = property("trace");        // read property (pre-run snapshot)
 /// ```
+///
+/// # Leaked futures
+///
+/// If an in-flight evaluating future is leaked — after evaluation has begun
+/// and the exchange containers are in the dispatch guard's custody
+/// (`mem::forget`, `Box::leak`, `ManuallyDrop`, a leaked task) — its `Drop`
+/// never runs: the exchange is left permanently holding default placeholders
+/// (empty headers, empty properties, `Body::Empty`) and the original
+/// containers are leaked with it. Callers that await or drop the future are
+/// unaffected, and while the future is alive the placeholders are
+/// unobservable through the exclusive borrow. Unlike the clone-based
+/// handoff this replaces — which kept the exchange intact in this case —
+/// the containers are not restored and cannot be recovered.
 struct RhaiMutatingExpression {
     ast: Arc<AST>,
     plan: BindingPlan,
     limits: RhaiLimitsConfig,
+    /// Test-only eval gate; `TestGate::disabled()` in every production build.
+    gate: TestGate,
 }
 
 #[async_trait]
@@ -1623,39 +1888,56 @@ impl MutatingExpression for RhaiMutatingExpression {
         let r = resolve_rhai_limits(&self.limits);
         let timeout = Duration::from_millis(r.execution_timeout_ms);
 
-        // Snapshot owned fields — the script mutates inside spawn_blocking;
-        // original exchange is untouched until success.
-        #[cfg(test)]
-        crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
-        let headers = exchange.input.headers.clone();
-        #[cfg(test)]
-        crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
-        let properties = exchange.properties.clone();
-        #[cfg(test)]
-        crate::transaction::GUARD_FALLBACK_CLONES.with(|c| c.set(c.get() + 1));
-        let body = exchange.input.body.clone();
+        // The guard owns the originals for the whole dispatch: the exchange
+        // holds `Default` placeholders until `commit` (success) or `Drop`
+        // (every other exit path) moves them back. No map/body data is cloned
+        // — only `Arc` handles plus the cached AST/plan/limits.
+        let mut guard = MutatingEvalGuard::take(exchange);
         let ast = self.ast.clone();
         let plan = self.plan.clone();
         let limits = self.limits.clone();
+        let gate = self.gate.clone();
+
+        // Guard invariant: `take` keeps all three slots occupied until
+        // `commit`/`Drop`; the expects below are the unreachable-else form of
+        // that invariant, marked for lint-unwrap.
+        let body = Arc::clone(
+            guard
+                .body
+                .as_ref()
+                .expect("guard owns the containers through dispatch"), // allow-unwrap
+        );
+        let headers = Arc::clone(
+            guard
+                .headers
+                .as_ref()
+                .expect("guard owns the containers through dispatch"), // allow-unwrap
+        );
+        let properties = Arc::clone(
+            guard
+                .properties
+                .as_ref()
+                .expect("guard owns the containers through dispatch"), // allow-unwrap
+        );
 
         let join = tokio::task::spawn_blocking(move || {
-            RhaiLanguage::eval_mut_sync(&ast, &plan, &limits, body, headers, properties)
+            RhaiLanguage::eval_mut_sync(&ast, &plan, &limits, &body, &headers, &properties, &gate)
         });
 
+        // Timeout boundary (design.md deviation): the deadline covers worker
+        // eval + validation only; delta application runs on this async side
+        // immediately after the join resolves.
         // spawn_blocking gives Result<Result<..., JoinErr>, timeout gives Result<Result<..., JoinErr>, Elapsed>
         match tokio::time::timeout(timeout, join).await {
-            Ok(Ok(Ok((value, out_body, out_headers, out_properties)))) => {
-                // Commit the transaction: only an assigned body is replaced,
-                // so a header-only script leaves the body bit-identical.
-                if let Some(body) = out_body {
-                    exchange.input.body = body;
-                }
-                exchange.input.headers = out_headers;
-                exchange.properties = out_properties;
+            Ok(Ok(Ok((value, header_deltas, property_deltas, body_change)))) => {
+                // Commit the validated deltas; only an assigned body is
+                // replaced, so a header-only script leaves the body
+                // bit-identical.
+                guard.commit(header_deltas, property_deltas, body_change);
                 Ok(value)
             }
             Ok(Ok(Err(e))) => {
-                // Eval error — exchange untouched (implicit rollback)
+                // Eval error — the guard's `Drop` restores as-of-dispatch.
                 Err(e)
             }
             Ok(Err(_join_err)) => {
@@ -1667,7 +1949,7 @@ impl MutatingExpression for RhaiMutatingExpression {
                 })
             }
             Err(_elapsed) => {
-                // Timeout — exchange untouched
+                // Timeout — the guard's `Drop` restores as-of-dispatch.
                 Err(LanguageError::EvalFailure {
                     class: ExpressionErrorClass::Timeout,
                     position: None,
@@ -1758,7 +2040,52 @@ impl Language for RhaiLanguage {
             ast: Arc::new(ast),
             plan,
             limits: self.limits.clone(),
+            gate: TestGate::disabled(),
         }))
+    }
+}
+
+/// Test-only twin of [`Language::create_mutating_expression`] that installs a
+/// live [`TestGate`] in the returned expression.
+///
+/// Construction mirrors the production path exactly (base engine, one compile,
+/// plan computed from the exec AST) so the gated expression differs only in
+/// its `gate` field. The returned [`GateHandle`] lets a test observe when the
+/// worker parks in `__eval_gate()` and release it afterwards.
+#[cfg(test)]
+impl RhaiLanguage {
+    fn create_mutating_expression_with_test_gate(
+        &self,
+        script: &str,
+    ) -> Result<(Box<dyn MutatingExpression>, GateHandle), LanguageError> {
+        let engine = Self::create_base_engine(&self.limits);
+        let ast = engine.compile(script).map_err(|e| {
+            debug!(error = %e, "rhai expression compile failed");
+            compile_error_to_parse_error(&e, script, &self.limits)
+        })?;
+        COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+        let plan = BindingPlan::compute(&ast);
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = TestGate::install(GateChannels {
+            entered: Arc::clone(&entered),
+            release_rx,
+        });
+
+        debug!("rhai expression compiled");
+        Ok((
+            Box::new(RhaiMutatingExpression {
+                ast: Arc::new(ast),
+                plan,
+                limits: self.limits.clone(),
+                gate,
+            }),
+            GateHandle {
+                entered,
+                release_tx,
+            },
+        ))
     }
 }
 
@@ -1775,9 +2102,12 @@ mod tests {
         EvalMeta, Exchange, Language, LanguageError, Message, PredicateGroup, RhaiLimitsConfig,
         Value, to_expression_failed,
     };
+    use std::collections::HashMap;
     use std::fs;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
     use tempfile::NamedTempFile;
 
     use super::{
@@ -6165,14 +6495,22 @@ mod tests {
         let mut properties = std::collections::HashMap::new();
         properties.insert("big".to_string(), original.clone());
 
+        let empty_headers = std::sync::Arc::new(std::collections::HashMap::new());
+        let properties_arc = std::sync::Arc::new(properties.clone());
+
         let before = crate::transaction::diff_engine_evals();
-        let outcome = RhaiLanguage::eval_mut_sync(
-            &ast,
-            &plan,
-            &limits,
-            camel_language_api::Body::Text("body".to_string()),
-            std::collections::HashMap::new(),
-            properties,
+        let outcome = commit_deltas(
+            RhaiLanguage::eval_mut_sync(
+                &ast,
+                &plan,
+                &limits,
+                &camel_language_api::Body::Text("body".to_string()),
+                &empty_headers,
+                &properties_arc,
+                &super::TestGate::disabled(),
+            ),
+            &empty_headers,
+            &properties,
         );
         let delta = crate::transaction::diff_engine_evals() - before;
 
@@ -6269,6 +6607,31 @@ mod tests {
         (ast, plan)
     }
 
+    /// The old `(value, body, headers, properties)` shape the counter/oracle
+    /// tests destructure.
+    type CommittedFields = (
+        Value,
+        Option<camel_language_api::Body>,
+        std::collections::HashMap<String, Value>,
+        std::collections::HashMap<String, Value>,
+    );
+
+    /// Apply the validated deltas onto the originals, restoring the old
+    /// `(value, body, headers, properties)` shape the counter/oracle tests
+    /// expect.
+    fn commit_deltas(
+        result: super::EvalMutResult,
+        headers_orig: &std::collections::HashMap<String, Value>,
+        properties_orig: &std::collections::HashMap<String, Value>,
+    ) -> Result<CommittedFields, LanguageError> {
+        let (value, header_deltas, property_deltas, body_change) = result?;
+        let mut out_headers = headers_orig.clone();
+        let mut out_properties = properties_orig.clone();
+        super::apply_entry_deltas(&mut out_headers, header_deltas);
+        super::apply_entry_deltas(&mut out_properties, property_deltas);
+        Ok((value, body_change, out_headers, out_properties))
+    }
+
     /// Sync-eval owned field clones of `exchange` under an explicit plan.
     ///
     /// Counter tests must call this (not the async `evaluate`) because the
@@ -6278,14 +6641,21 @@ mod tests {
         plan: &BindingPlan,
         limits: &RhaiLimitsConfig,
         exchange: &Exchange,
-    ) -> super::EvalMutResult {
-        RhaiLanguage::eval_mut_sync(
-            ast,
-            plan,
-            limits,
-            exchange.input.body.clone(),
-            exchange.input.headers.clone(),
-            exchange.properties.clone(),
+    ) -> Result<CommittedFields, LanguageError> {
+        let headers = std::sync::Arc::new(exchange.input.headers.clone());
+        let properties = std::sync::Arc::new(exchange.properties.clone());
+        commit_deltas(
+            RhaiLanguage::eval_mut_sync(
+                ast,
+                plan,
+                limits,
+                &exchange.input.body,
+                &headers,
+                &properties,
+                &super::TestGate::disabled(),
+            ),
+            &headers,
+            &properties,
         )
     }
 
@@ -6295,14 +6665,18 @@ mod tests {
         ast: &rhai::AST,
         limits: &RhaiLimitsConfig,
         exchange: &Exchange,
-    ) -> super::EvalMutResult {
-        RhaiLanguage::eval_mut_sync_with_plan(
-            ast,
-            Some(&BindingPlan::all_full()),
-            limits,
-            exchange.input.body.clone(),
-            exchange.input.headers.clone(),
-            exchange.properties.clone(),
+    ) -> Result<CommittedFields, LanguageError> {
+        commit_deltas(
+            RhaiLanguage::eval_mut_sync_with_plan(
+                ast,
+                Some(&BindingPlan::all_full()),
+                limits,
+                exchange.input.body.clone(),
+                exchange.input.headers.clone(),
+                exchange.properties.clone(),
+            ),
+            &exchange.input.headers,
+            &exchange.properties,
         )
     }
 
@@ -6517,13 +6891,20 @@ mod tests {
 
         let eval_once = |ast: &rhai::AST, plan: &BindingPlan, ex: &Exchange| {
             let before = crate::converter::convert_node_visits();
-            RhaiLanguage::eval_mut_sync(
-                ast,
-                plan,
-                &limits,
-                ex.input.body.clone(),
-                ex.input.headers.clone(),
-                ex.properties.clone(),
+            let headers = std::sync::Arc::new(ex.input.headers.clone());
+            let properties = std::sync::Arc::new(ex.properties.clone());
+            commit_deltas(
+                RhaiLanguage::eval_mut_sync(
+                    ast,
+                    plan,
+                    &limits,
+                    &ex.input.body,
+                    &headers,
+                    &properties,
+                    &super::TestGate::disabled(),
+                ),
+                &headers,
+                &properties,
             )
             .expect("probe evaluation succeeds");
             crate::converter::convert_node_visits() - before
@@ -6753,13 +7134,17 @@ mod tests {
 
         // The `None` override recomputes the same plan from the AST and
         // produces the identical transaction.
-        let recomputed = RhaiLanguage::eval_mut_sync_with_plan(
-            &ast,
-            None,
-            &limits,
-            big.input.body.clone(),
-            big.input.headers.clone(),
-            big.properties.clone(),
+        let recomputed = commit_deltas(
+            RhaiLanguage::eval_mut_sync_with_plan(
+                &ast,
+                None,
+                &limits,
+                big.input.body.clone(),
+                big.input.headers.clone(),
+                big.properties.clone(),
+            ),
+            &big.input.headers,
+            &big.properties,
         )
         .expect("computed-plan override evaluates");
         assert_eq!(
@@ -7549,6 +7934,384 @@ mod tests {
             out.3.get("k0"),
             Some(&Value::from(1)),
             "the write still commits"
+        );
+    }
+
+    // ── task 1.3: guard-owned handoff and gateless restore ──
+
+    /// The nonempty start state the rollback tests restore to: one property,
+    /// one header, and a `Text` body.
+    fn nonempty_mutation_exchange() -> Exchange {
+        let mut message = Message::new(camel_language_api::Body::Text("orig".to_string()));
+        message.set_header("h", Value::String("pre".to_string()));
+        let mut exchange = Exchange::new(message);
+        exchange.set_property("k0", Value::from(1));
+        exchange
+    }
+
+    /// The as-of-dispatch state must be back on every non-success exit path.
+    fn assert_dispatch_state_restored(exchange: &Exchange) {
+        assert_eq!(
+            exchange.properties.get("k0"),
+            Some(&Value::from(1)),
+            "property must be restored to its as-of-dispatch value"
+        );
+        assert_eq!(
+            exchange.input.headers.get("h"),
+            Some(&Value::String("pre".to_string())),
+            "header must be restored to its as-of-dispatch value"
+        );
+        assert!(
+            matches!(
+                &exchange.input.body,
+                camel_language_api::Body::Text(text) if text == "orig"
+            ),
+            "body must be restored to the as-of-dispatch Text variant"
+        );
+    }
+
+    /// A current-thread runtime for the handoff tests (the guard commit and
+    /// the fallback counter both run on this thread).
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime builds")
+    }
+
+    #[test]
+    fn handoff_performs_no_container_clone_on_success() {
+        let lang = RhaiLanguage::new();
+        let mut exchange = Exchange::new(Message::default());
+        exchange.set_property("k0", Value::from(1));
+        let expr = lang
+            .create_mutating_expression("properties.k0 = 5;")
+            .expect("mutating script compiles");
+        let runtime = current_thread_runtime();
+
+        let before = crate::transaction::guard_fallback_clones();
+        runtime
+            .block_on(expr.evaluate(&mut exchange))
+            .expect("the gateless expression evaluates");
+        let delta = crate::transaction::guard_fallback_clones() - before;
+
+        assert_eq!(
+            delta, 0,
+            "the guard handoff must move the originals, never deep-clone them"
+        );
+        assert_eq!(
+            exchange.properties.get("k0"),
+            Some(&Value::from(5)),
+            "the applied patch must land on the property"
+        );
+    }
+
+    #[test]
+    fn eval_error_restores_containers_without_applying() {
+        // tokio 1.54.1 guarantee: the blocking task consumes the closure
+        // (dropping its `Arc` captures) before its JoinHandle exposes `Ready`
+        // (runtime/blocking/task + task/harness). The guard's `Drop` therefore
+        // sees the last `Arc` handle and restores by move — the fallback
+        // counter stays 0. The 10-iteration loop proves the reading does not
+        // flap 0 <-> 1 under that guarantee.
+        let lang = RhaiLanguage::new();
+        let expr = lang
+            .create_mutating_expression("properties.k0 = 5; no_such_function();")
+            .expect("mutating script compiles");
+        let runtime = current_thread_runtime();
+
+        for iteration in 0..10 {
+            let mut exchange = nonempty_mutation_exchange();
+            let before = crate::transaction::guard_fallback_clones();
+            let result = runtime.block_on(expr.evaluate(&mut exchange));
+            let delta = crate::transaction::guard_fallback_clones() - before;
+
+            assert!(
+                result.is_err(),
+                "iteration {iteration}: the undefined call must fail the evaluation"
+            );
+            assert_eq!(
+                delta, 0,
+                "iteration {iteration}: a clean worker finish restores by move"
+            );
+            assert_dispatch_state_restored(&exchange);
+        }
+    }
+
+    // ── task 1.4: gated restore pins, skipped-reader clone floor, refusal parity ──
+
+    /// The gated script assigns all three containers (each one therefore
+    /// binds in full) and then parks the worker inside `__eval_gate()` — at
+    /// which point the worker provably holds the three container `Arc`s.
+    const GATED_MUTATION_SCRIPT: &str =
+        r#"properties.k0 = 5; headers["h"] = "changed"; body = "written"; __eval_gate();"#;
+
+    /// Short timeout so the gated dispatch surfaces its deadline promptly.
+    fn gated_language() -> RhaiLanguage {
+        RhaiLanguage::with_limits(RhaiLimitsConfig {
+            execution_timeout_ms: Some(20),
+            ..RhaiLimitsConfig::default()
+        })
+    }
+
+    /// Fixed-iteration wait for the worker to park in `__eval_gate()`.
+    ///
+    /// A fixed count, never a wall-clock comparison: the loop only bounds how
+    /// long the test is willing to wait for the `entered` flag.
+    fn wait_for_gate_entered(entered: &AtomicBool) {
+        for _ in 0..10_000 {
+            if entered.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the gated worker never reported entered");
+    }
+
+    #[test]
+    fn timeout_restores_containers_without_applying() {
+        let lang = gated_language();
+        let (expr, handle) = lang
+            .create_mutating_expression_with_test_gate(GATED_MUTATION_SCRIPT)
+            .expect("gated mutating script compiles");
+        let mut exchange = nonempty_mutation_exchange();
+        let runtime = current_thread_runtime();
+
+        // `#[async_trait]` already hands back an OWNED pinned box
+        // (`Pin<Box<dyn Future + Send>>`): polling needs no extra pinning and
+        // dropping it drops the owner, which cancels the dispatch (the guard's
+        // `Drop` runs synchronously). `tokio::pin!` would shadow the owner
+        // with a `Pin<&mut _>` borrow and therefore would NOT cancel on drop.
+        let mut fut = expr.evaluate(&mut exchange);
+        let mut polls = 0_u32;
+        let first_poll_pending = runtime.block_on(std::future::poll_fn(|cx| {
+            polls += 1;
+            let polled = std::future::Future::poll(fut.as_mut(), cx);
+            std::task::Poll::Ready(matches!(polled, std::task::Poll::Pending))
+        }));
+        assert_eq!(
+            polls, 1,
+            "the dispatch proof must read exactly the first poll"
+        );
+        assert!(
+            first_poll_pending,
+            "the dispatch must be pending while the worker is gated"
+        );
+
+        wait_for_gate_entered(&handle.entered);
+
+        let before = crate::transaction::guard_fallback_clones();
+        let error = runtime
+            .block_on(fut)
+            .expect_err("the execution timeout must surface as an error");
+        let delta = crate::transaction::guard_fallback_clones() - before;
+
+        assert!(
+            matches!(
+                error,
+                LanguageError::EvalFailure {
+                    class: ExpressionErrorClass::Timeout,
+                    ..
+                }
+            ),
+            "expected a timeout eval failure, got {error:?}"
+        );
+        assert_eq!(
+            delta, 3,
+            "the parked worker still owns all three Arcs: one counted fallback clone per container"
+        );
+        assert_dispatch_state_restored(&exchange);
+
+        handle
+            .release_tx
+            .send(())
+            .expect("release the gated worker");
+        runtime.shutdown_background();
+    }
+
+    #[test]
+    fn dropped_future_restores_containers_without_applying() {
+        let lang = gated_language();
+        let (expr, handle) = lang
+            .create_mutating_expression_with_test_gate(GATED_MUTATION_SCRIPT)
+            .expect("gated mutating script compiles");
+        let mut exchange = nonempty_mutation_exchange();
+        let runtime = current_thread_runtime();
+
+        // The `#[async_trait]` future already owns its pinned box; dropping it
+        // cancels the dispatch. The worker stays gated and still holds the
+        // three container `Arc`s.
+        let mut fut = expr.evaluate(&mut exchange);
+        let mut polls = 0_u32;
+        let first_poll_pending = runtime.block_on(std::future::poll_fn(|cx| {
+            polls += 1;
+            let polled = std::future::Future::poll(fut.as_mut(), cx);
+            std::task::Poll::Ready(matches!(polled, std::task::Poll::Pending))
+        }));
+        assert_eq!(
+            polls, 1,
+            "the dispatch proof must read exactly the first poll"
+        );
+        assert!(
+            first_poll_pending,
+            "the dispatch must be pending while the worker is gated"
+        );
+
+        wait_for_gate_entered(&handle.entered);
+
+        // Dropping the OWNING future cancels it; the worker stays gated and
+        // still holds the three container `Arc`s.
+        let before = crate::transaction::guard_fallback_clones();
+        drop(fut);
+        let delta = crate::transaction::guard_fallback_clones() - before;
+
+        assert_eq!(
+            delta, 3,
+            "a cancelled dispatch clones each container back while the worker holds it"
+        );
+        assert_dispatch_state_restored(&exchange);
+
+        handle
+            .release_tx
+            .send(())
+            .expect("release the gated worker");
+        runtime.shutdown_background();
+    }
+
+    #[test]
+    fn worker_panic_restores_containers() {
+        const PANIC_MUTATION_SCRIPT: &str =
+            r#"properties.k0 = 5; headers["h"] = "changed"; body = "written"; __test_panic();"#;
+        let lang = RhaiLanguage::new();
+        // The hooks register only on a gated expression, so the panic path is
+        // driven through the test gate even though it never parks.
+        let (expr, _handle) = lang
+            .create_mutating_expression_with_test_gate(PANIC_MUTATION_SCRIPT)
+            .expect("panicking mutating script compiles");
+        let mut exchange = nonempty_mutation_exchange();
+        let runtime = current_thread_runtime();
+
+        let before = crate::transaction::guard_fallback_clones();
+        let result = runtime.block_on(expr.evaluate(&mut exchange));
+        let delta = crate::transaction::guard_fallback_clones() - before;
+
+        assert!(result.is_err(), "the worker panic must surface as an error");
+        assert!(
+            matches!(
+                result,
+                Err(LanguageError::EvalFailure {
+                    class: ExpressionErrorClass::Runtime,
+                    position: None,
+                    detail: None,
+                })
+            ),
+            "expected the join-error eval failure arm, got {result:?}"
+        );
+        assert_eq!(
+            delta, 0,
+            "the blocking closure drops its Arc captures during unwind: restore by move"
+        );
+        assert_dispatch_state_restored(&exchange);
+    }
+
+    #[test]
+    fn skipped_container_is_not_cloned_either() {
+        // The reader is reached through rhai's string -> `FnPtr` coercion, not
+        // through a container variable, so `properties` stays `Skip`. The plan
+        // is recomputed here over the SAME script text the expression runs.
+        const SCRIPT: &str = r#"let v = ["k0"].map("property"); headers["h"] = "written"; v[0]"#;
+
+        let limits = RhaiLimitsConfig::default();
+        let engine = RhaiLanguage::create_base_engine(&limits);
+        let ast = engine.compile(SCRIPT).expect("plan script compiles");
+        assert_eq!(
+            BindingPlan::compute(&ast).properties,
+            ContainerPlan::Skip,
+            "a coerced-string reader is not a binding input"
+        );
+
+        let lang = RhaiLanguage::new();
+        let expr = lang
+            .create_mutating_expression(SCRIPT)
+            .expect("skipped-reader script compiles");
+        let mut exchange = nonempty_mutation_exchange();
+        exchange.set_property("k1", Value::from(2));
+        let runtime = current_thread_runtime();
+
+        let before = crate::transaction::guard_fallback_clones();
+        let result = runtime
+            .block_on(expr.evaluate(&mut exchange))
+            .expect("the skipped-reader script evaluates");
+        let delta = crate::transaction::guard_fallback_clones() - before;
+
+        assert_eq!(
+            result,
+            Value::from(1),
+            "the coerced reader answers from the pre-run property"
+        );
+        assert_eq!(delta, 0, "a skipped container is not cloned on commit");
+        assert_eq!(
+            exchange.properties.get("k0"),
+            Some(&Value::from(1)),
+            "k0 keeps its pre-run value"
+        );
+        assert_eq!(
+            exchange.properties.get("k1"),
+            Some(&Value::from(2)),
+            "k1 keeps its pre-run value"
+        );
+        assert_eq!(
+            exchange.input.headers.get("h"),
+            Some(&Value::String("written".to_string())),
+            "the header assignment still commits"
+        );
+    }
+
+    #[test]
+    fn exchange_never_observes_a_partial_transaction() {
+        // The header delta validates fine; the property outbound conversion
+        // refuses the non-finite float, so the whole transaction is abandoned.
+        let script = r#"headers["h"] = "v"; properties["p"] = 0.0 / 0.0;"#;
+        let lang = RhaiLanguage::new();
+        let expr = lang
+            .create_mutating_expression(script)
+            .expect("refused-property script compiles");
+        let mut exchange = nonempty_mutation_exchange();
+        let runtime = current_thread_runtime();
+
+        let before = crate::transaction::guard_fallback_clones();
+        let result = runtime.block_on(expr.evaluate(&mut exchange));
+        let delta = crate::transaction::guard_fallback_clones() - before;
+
+        match result {
+            Err(LanguageError::ConversionError { target, .. }) => assert_eq!(
+                target, "property entry",
+                "the refusal names the property boundary"
+            ),
+            other => panic!("expected the non-finite property refusal, got {other:?}"),
+        }
+        assert_eq!(
+            delta, 0,
+            "the worker finished before the join resolved: restore by move"
+        );
+
+        let mut expected_properties = HashMap::new();
+        expected_properties.insert("k0".to_string(), Value::from(1));
+        assert_eq!(
+            exchange.properties, expected_properties,
+            "no property committed and k0 is intact"
+        );
+
+        let mut expected_headers = HashMap::new();
+        expected_headers.insert("h".to_string(), Value::String("pre".to_string()));
+        assert_eq!(
+            exchange.input.headers, expected_headers,
+            "the valid header delta is not committed without the property side"
+        );
+
+        assert!(
+            matches!(&exchange.input.body, camel_language_api::Body::Text(text) if text == "orig"),
+            "the body is untouched"
         );
     }
 }
