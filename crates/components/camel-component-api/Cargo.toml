@@ -32,11 +32,13 @@ percent-encoding.workspace = true
 chrono   = { workspace = true }
 chrono-tz = { workspace = true }
 rcgen    = { version = "0.14", optional = true }
-rustls = { workspace = true }
-rustls-pemfile = "2"
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { version = "2", optional = true }
 
 [features]
 default = []
+# Server-side TLS configuration from PEM files (`tls_source::ServerTlsSource`).
+tls = ["dep:rustls", "dep:rustls-pemfile"]
 # Enables `test_support` module + `PanicRuntimeObservability` for downstream
 # crates' test code. NEVER enable in production — the stub panics on use.
 test-support = ["dep:rcgen", "dep:tracing-subscriber"]
@@ -48,7 +50,7 @@ serde_json.workspace = true
 # Path-only self dev-dep (cargo strips it on publish). `workspace = true`
 # here would inherit `version = "=0.26.0"` and break publish — match the
 # camel-component-cxf pattern. See xtask publish-order self-ref filter.
-camel-component-api = { path = ".", features = ["test-support", "traced-test-capture"] }
+camel-component-api = { path = ".", features = ["test-support", "traced-test-capture", "tls"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

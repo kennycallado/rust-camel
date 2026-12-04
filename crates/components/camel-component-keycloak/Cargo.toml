@@ -13,7 +13,7 @@ categories.workspace = true
 
 [dependencies]
 camel-api.workspace = true
-camel-auth.workspace = true
+camel-auth = { workspace = true, features = ["remote"] }
 camel-component-api.workspace = true
 camel-endpoint.workspace = true
 serde.workspace = true

@@ -19,9 +19,8 @@ async-trait.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "net"] }
-reqwest = { workspace = true, features = ["json", "form"] }
-jsonwebtoken.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+reqwest = { workspace = true, optional = true, features = ["json", "form"] }
 dashmap.workspace = true
 tracing.workspace = true
 chrono = { workspace = true }
@@ -33,7 +32,25 @@ hex = { workspace = true }
 zeroize.workspace = true
 base64 = { workspace = true }
 
+# `jsonwebtoken` needs exactly one crypto backend. Native builds keep aws-lc-rs;
+# `wasm32` has no C toolchain contract, so it takes the pure-Rust backend.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+jsonwebtoken.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto", "use_pem"] }
+# rand 0.8 (pulled by the rust_crypto backend) needs the JS entropy source.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[features]
+default = []
+# Remote providers (JWKS fetch, introspection, OAuth2 client credentials) and
+# the DNS-pinned SSRF client. They need reqwest, TLS and `tokio::net`, none of
+# which exist on `wasm32-unknown-unknown`.
+remote = ["dep:reqwest", "tokio/net"]
+
 [dev-dependencies]
+camel-auth = { path = ".", features = ["remote"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 wiremock.workspace = true
 trybuild = "1"

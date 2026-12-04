@@ -15,7 +15,7 @@ categories.workspace = true
 [dependencies]
 arc-swap.workspace = true
 camel-api.workspace = true
-camel-component-api.workspace = true
+camel-component-api = { workspace = true, features = ["tls"] }
 camel-auth.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
