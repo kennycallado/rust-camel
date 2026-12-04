@@ -2,7 +2,7 @@
 
 Continues [`REPORT.md`](REPORT.md) (Phase I, kept unchanged with its reproduction steps). Issue: https://github.com/kennycallado/rust-camel/issues/77.
 
-- Phase I baseline: `6c201ce71` (`main` at the time of the spike). Phase II branch `spike/cf-workers-p2`, started from `7bc0afe5c` (Phase I tip) with the Phase I engine hack (`8c6312ba4`) reverted, then seven reviewable commits (section 5.1).
+- Phase I baseline: `6c201ce71` (`main` at the time of the spike). Phase II branch `spike/cf-workers-p2`, started from `7bc0afe5c` (Phase I tip) with the Phase I engine hack (`8c6312ba4`) reverted, then eleven reviewable commits and one spike commit (section 5.1). The original branch is kept as `spike/cf-workers-p2-orig`; `spike/cf-workers-p2` is the same final tree with the history regrouped by concern.
 - `main` has since moved to `9e7aca6c1` (4 commits: a dependency refresh touching root `Cargo.toml`, `camel-core` redb files and openspec). Not rebased: all Phase II numbers are against `6c201ce71`. A rebase is expected to conflict only in `Cargo.toml`.
 - Toolchain: rustc/cargo 1.99.1 with `wasm32-unknown-unknown` and `x86_64-unknown-linux-musl` std (Nix `rust-overlay` from the repo's own `flake.lock`), `worker`/`worker-build` 0.9.0, wrangler 4.170.0 / workerd 1.20261201.1, Node 22.23. Everything ran locally: no Cloudflare account, no credentials, no deployment.
 
@@ -98,6 +98,23 @@ provider -> where state lives                            (repository crates: unc
 
 A Worker artifact is therefore `target = wasm32-unknown-unknown` + `profile = worker` + a registry containing only supported components. A user-facing profile name may exist, but it must be a **profile** (it can reject routes), not a flavor (it cannot).
 
+### 3.1 Distribution and tooling implications
+
+What the spike establishes about fitting a Worker artifact into existing tooling, without proposing any CLI flag:
+
+| Question | Finding |
+|---|---|
+| Explicit target | A Worker is a different **artifact kind** (cdylib wasm module + JS shim), not an executable plus trailer (ADR-0075). Keep native `camel compile` and Worker generation independent; if a front door is wanted later, an explicit `--target`-style selector that picks a **profile** is the honest shape, not `--flavor cf`. |
+| Capability profile | Exists as data (`ExecutionProfile`) and runs natively, so **routes can be validated before deployment without a Worker or wasm** (the native tests do exactly this on the same YAML). This is the natural hook for `camel lint --profile <name>` **[HYP]**. |
+| Flavor selection | Orthogonal. A profile restricts what compiles; a flavor decides what is linked. A Worker links only pure steps plus the registered `cfbinding` component. |
+| Asset embedding | Routes were embedded with `include_str!` and parsed in wasm **[RUN]**. The existing virtual document store (`camel-dsl/src/embedded_store.rs`) is plain Rust and compiles for wasm32 as part of `camel-dsl` **[CHK]**; a generated wrapper could embed it instead of raw strings. Scripts, schemas and `Camel.toml` would travel the same way. |
+| Configuration and secrets | `${env:}` resolves through `std::env`, which is empty on wasm32. The injectable seams already exist (`interpolate_env_with(src, lookup)`, `from_toml_value_with_env`), but are **not wired** here: the adapter read the `CREDENTIALS` secret and `UPSTREAM_BINDINGS` var from `Env` directly. Binding names (service, KV...) come from `wrangler.toml`, not from Camel config. Secrets must never be embedded (ADR-0075 `--embed-secrets` is a native decision). |
+| Wrapper generation | A generated crate with `#[event(fetch)]`, `worker-build`, and a `wrangler.toml` carrying the service bindings and the compatibility flags the route set needs (`enable_request_signal`, `request_signal_passthrough` for abort propagation). Not built. |
+| Compatibility metadata | The artifact manifest could record the profile name and the capability closure of the embedded routes, so a runtime refuses a mismatch **[HYP]** (ADR-0075 manifest schemas are versioned for this kind of addition). |
+| Pre-deployment testing | `camel test` unit tier boots a `CamelContext` (needs a Tokio runtime) and does not apply. The workerd probes (`probes/*.mjs`) are the Worker-side tests; they need Node and `wrangler`, no account. |
+
+Nothing here changes a public CLI or API during the spike.
+
 ---
 
 ## 4. Comparison of architectural alternatives
@@ -123,26 +140,34 @@ Reasoning:
 
 ### 5.1 Reviewable commits on `spike/cf-workers-p2`
 
-| # | Commit | Files | Class | Independent value |
+| # | Commit | Size | Class | Independent value |
 |---|---|---|---|---|
-| 1 | `build(tokio): declare features per crate, drop workspace "full"` | 113 manifests (+121/-112), 12 real changes, 100 examples keep `full` | **Valuable regardless** | Removes a hidden whole-workspace feature union; tokio `net`/`fs`/`process`/`signal`/`rt-multi-thread` are now explicit opt-ins |
-| 2 | `build(api): select the JS entropy source on wasm32` | 1 | **Required for Worker** | none natively (target-gated) |
-| 3 | `refactor(auth,component-api): gate remote HTTP and TLS behind features` | 17 (+122/-25) | **Valuable regardless** | `camel-processor`/`core`/`dsl` no longer compile reqwest, rustls, aws-lc-rs, hyper: native closure -12%; lean tooling builds |
-| 4 | `feat(api): add clock module` | 11 (+44/-10) | **Required for Worker** (native no-op) | one canonical place for time; fixes a native footgun (`delay(0)` etc. unchanged) |
-| 5 | `feat(processor): run parallel branches cooperatively without a runtime` | 7 (+444/-8) | **Required for Worker**, also fixes a native panic outside any runtime | executors other than Tokio |
-| 6 | `feat(core): validate route execution capabilities at load` | 8 (+1349/-4, 1100 of them tests+docs) | **Required for Worker**, **valuable regardless** | typed rejection of routes for any restricted host; `camel lint --profile` candidate |
-| 7 | `spike(cf): ...` | Worker gateway, `cfbinding`, probes | **Optional, Cloudflare-specific** | none: stays an experiment |
+| 1 | `build(tokio): declare features per crate, drop workspace "full"` | 113 manifests (+121/-112), 12 real changes, 110 examples/benches keep `full` | **Valuable regardless** | Removes a hidden whole-workspace feature union; tokio `net`/`fs`/`process`/`signal`/`rt-multi-thread` become explicit opt-ins |
+| 2 | `build(api): select the JS entropy source on wasm32` | 1 file | **Required for Worker** | none natively (target-gated) |
+| 3 | `refactor(auth,component-api): gate remote HTTP and TLS behind features` | 17 files (+122/-25) | **Valuable regardless** | `camel-processor`/`core`/`dsl` stop compiling reqwest, rustls, aws-lc-rs: native closure of `camel-processor` -12%; lean tooling builds |
+| 4 | `feat(api): add clock module` | 11 files (+44/-10) | **Required for Worker** (native no-op re-export) | one canonical place for time on the exec path |
+| 5 | `feat(processor): run parallel branches cooperatively without a runtime` | 7 files (+444/-8) | **Required for Worker**; also removes a native panic outside any runtime | executors other than Tokio |
+| 6 | `feat(core): validate route execution capabilities at load` | 8 files (+1349/-4, mostly tests and docs) | **Required for Worker**, **valuable regardless** | typed rejection of routes for any restricted host; `camel lint --profile` candidate |
+| 7 | `fix(api): sleep on wasm32 through setTimeout, not clock arithmetic` | clock only | **Required for Worker** | none natively |
+| 8 | `feat(core): export compile_route_security_plan; document capability API` | 2 files | **Required for a non-built-in HTTP edge** | one-line public export |
+| 9 | `docs(component-api): plain code span for rustls link` | 1 line | hygiene | rustdoc gate without the `tls` feature |
+| 10 | `build(tokio): application and test features missed by per-crate checks` | 3 manifests | **Valuable regardless** | found by the gates (a doctest, `camel-component-http` tests); the binary opts into `full` |
+| 11 | `test(cli): golden closure lists the remote and tls features` | 2 lines | gate update | the only closure drift, and exactly the two new features |
+| 12 | `spike(cf): Worker gateway, cfbinding egress, probes, reports` | new crate | **Optional, Cloudflare-specific** | none: stays an experiment |
+
+Commits 1-11 contain no Cloudflare reference. The only target-specific code is `cfg(target_arch = "wasm32")` in `camel-api` (entropy, clock) and in `camel-core`'s disk payload store.
 
 ### 5.2 Tokio feature selection
 
 Method [RUN]: removed `features = ["full"]` from `[workspace.dependencies] tokio`, then for each of the 60 `crates/*` packages that depend on tokio ran `cargo check -p <crate> --lib --bins` and `--all-targets` in a loop, parsing rustc's "gated behind the `X` feature" notes and adding the feature to the owning crate with `cargo add` (script in `evidence/phase2/hyg.py`).
 
-Result: **only 12 manifests relied on the workspace `full`** (`camel-api`, `camel-component-api`, `camel-bridge`, `camel-lsp`, `camel-mock`, `camel-otel`, `camel-platform-kubernetes`, `camel-processor`, `camel-stream` (`io-std`), `camel-template`, `camel-ws`, `camel-language-rhai`); 100 examples/benchmarks keep `full`. Features that remain native-only by construction: `net` (components, `camel-auth` `remote`), `fs` (`camel-core` disk payload store, now a `cfg(not(wasm32))` target dependency), `process` (`camel-bridge`), `io-std` (`camel-component-stream`), `rt-multi-thread` (test-only in nearly all crates).
+Result: **only 12 manifests relied on the workspace `full`** (`camel-api`, `camel-component-api`, `camel-bridge`, `camel-lsp`, `camel-mock`, `camel-otel`, `camel-platform-kubernetes`, `camel-processor`, `camel-stream` (`io-std`), `camel-template`, `camel-ws`, `camel-language-rhai`); 110 examples/benchmarks keep `full`. Features that remain native-only by construction: `net` (components, `camel-auth` `remote`), `fs` (`camel-core` disk payload store, now a `cfg(not(wasm32))` target dependency), `process` (`camel-bridge`), `io-std` (`camel-component-stream`), `rt-multi-thread` (test-only in nearly all crates).
 
-Two findings the loop could **not** see, which matter for review:
+Three findings the loop could **not** see, which matter for review:
 
 - **Per-crate checks do not catch omissions**: within one package graph the features unify (`tokio-util`, `tower` enable `rt`/`time`), so a crate that forgot to declare `rt` still compiles. The kernel crates (`camel-api`, `camel-processor`, `camel-core`, `camel-component-api`) were therefore declared by a source `grep` of `tokio::spawn|time|sync|select|io|fs|net` and verified on `wasm32` (where tokio rejects anything outside `sync, macros, io-util, rt, time`).
 - `camel-component-api`'s `test-support` module needed `tokio/net` (found only when `camel-processor`'s tests enabled it): now declared in the feature.
+- **Doctests and some test targets are invisible to `cargo check --all-targets`**: the real test gates found a `camel-api` doctest (`#[tokio::main]`) and `camel-component-http`'s tests needing `rt-multi-thread` (commit 10). A third effect: dropping `full` also dropped tokio's `parking_lot` feature for the shipped binary, which the `camel-cli` dependency-closure golden test caught. The binary now opts into `full` explicitly, so **native flavors keep exactly their previous tokio features**; the golden changed only by the two new feature lines (`camel-auth` `remote`, `camel-component-api` `tls`).
 
 Regression gates for this change: `cargo check --workspace --all-targets` (no kafka crate, no bench) passes; kernel crates compile for `wasm32-unknown-unknown`; no feature combination of slim/regular/full was needed beyond the MUSL regular build (section 12). **Independent native value: yes**, modest but real (explicit features, fewer accidental dependencies).
 
@@ -158,7 +183,7 @@ Change (commit 3), preserving every contract:
 - `jsonwebtoken` keeps `aws_lc_rs` natively and uses `rust_crypto` on `wasm32`, via **target-specific dependencies** (so Cargo features stay additive and native is unchanged). `LocalJwtValidator` therefore compiles for wasm32 **[CHK]**; it was not exercised in workerd. The e2e uses `StaticTokenAuthenticator`.
 - `camel-component-api` feature **`tls`** (`ServerTlsSource::build_server_config`, rustls); `TlsReloadRegistry` stays unconditional (the `ReloadTlsCerts` command in `camel-core` needs only the registry).
 
-Phase I disabled auth to compile; Phase II keeps it. Measured **[RUN]**: wasm32 closure of `camel-processor` now contains **0** of `ring, aws-lc-*, rustls, reqwest, hyper, mio` (Phase I baseline: 10).
+Phase I disabled auth to compile; Phase II keeps it. Measured **[RUN]** (`cargo tree -p camel-processor -e normal --target wasm32-unknown-unknown`): at `6c201ce71` the closure held `ring` (2 versions), `aws-lc-rs` (3), `aws-lc-sys`, `rustls`, `reqwest`, `mio`; now it holds **none** of them. `jsonwebtoken` remains, on its pure-Rust backend.
 
 **Classification of the changes**: valuable regardless of Cloudflare = commits 1, 3, 5 (partly), 6; minimal for a restricted Worker executor = 2, 4; optional Cloudflare-specific = 7; **not justified** = `Spawner` trait, `PlatformService` generalization, new crates, a Cloudflare flavor.
 
@@ -365,13 +390,83 @@ Limits of the demonstration: the upstream is a local JavaScript Worker; no `fetc
 
 ## 12. Native and MUSL regression evidence
 
-@@NATIVE@@
+All commands ran on the Phase II tree (`spike/cf-workers-p2`) in the experimental worktree, with the repository's own definitions (`AGENTS.md` quality gates and component lanes). No gate was modified or weakened; the two golden/ratchet gates that moved are discussed below. Build outputs lived in `/home/shared/cf-spike` (an earlier attempt that used `/tmp` filled `/` and was cleaned up).
+
+**Quality gates**
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check --all` | pass (the new files were formatted first) |
+| `cargo clippy` x4 (workspace all-features/all-targets `-D warnings` without cli/kafka/keycloak/wasm-policy; kafka; `camel-cli`; `camel-cli --no-default-features --features flavor-regular,exec --all-targets`) | pass x4 |
+| `cargo xtask` lints: unwrap, glob-imports, unsafe-safety, missing-docs-ratchet, secrets, single-source, non-exhaustive, log-levels, log-redaction, cancel-tokens, test-sleep, no-free-port, no-raw-http-test-server, no-env-mutation-unguarded, unbounded-wait, ignore, publish-cycles, publish-registration, component-deps, gate-forwarding, gate-parity, no-deprecated, context-citations, metric-labels | pass; **two failed on first run and were fixed in code**: `lint-unwrap` (an `.expect` in the spike gateway) and the docs ratchet (`camel-core` +10 undocumented public items in `route_capability`; documented, now below baseline) |
+| `cargo xtask schema --check` | pass |
+| `bash scripts/gates-lanes-test.sh` | 50/50 |
+| `RUSTDOCFLAGS=-D warnings cargo doc` for the CI crate list | pass after fixing one intra-doc link that pointed at a feature-gated type (commit 9); also pass with `--features tls` |
+| `cargo check --workspace --all-targets` (no kafka crate, no bench) | pass at commits 1 and 3 and at the tip |
+| `lint-commits`, `doc-guide-test`, `cargo-audit` | **not run** (network / no docs changed) |
+
+**Tests** (`cargo test`, per crate, tip tree; passed / failed / ignored summed over all test binaries of the crate):
+
+| Crate | Result |
+|---|---|
+| `camel-api` | 839 passed, 1 failed -> **a doctest** needing `rt-multi-thread`; fixed (commit 10), doctests 12 passed |
+| `camel-auth` (with its `remote` dev self-dependency) | 228 / 0 |
+| `camel-component-api` | 181 / 0 (5 ignored) |
+| `camel-language-simple` | 330 / 0 |
+| `camel-dsl` | 1264 / 0 (2 ignored) |
+| `camel-core` (+ `hexagonal_architecture_boundaries_test` lane) | 1323 / 0 and 33 / 0 |
+| `camel-config` | 557 / 0 |
+| `camel-processor` | 1013 / 0 (includes the 10 cooperative-mode contract tests) |
+| `camel-bundles` (+ `--features security`) | 32 / 0 and 58 / 0 |
+| `camel-component-ws`, `-grpc`, `-cxf`, `-mcp`, `-keycloak` | 195, 258, 274, 308, 108 / 0 |
+| `camel-component-http` | first run **failed to compile its tests** (`rt-multi-thread`); fixed (commit 10); rerun: all pass |
+| `camel-builder` | pass |
+| `cargo test --workspace --doc` (no kafka, no bench) | pass |
+| `camel-cli` regular lane (`--no-default-features --features flavor-regular,exec --no-fail-fast`) | 1014 passed, **1 failed: `feature_profiles::default_closure_matches_golden`**. The drift was exactly the loss of tokio `full`/`parking_lot` plus the two new features; after the binary opted into `full` the only drift left was `camel-auth feature "remote"` and `camel-component-api feature "tls"`, added to the golden (commit 11). 20/20 pass. |
+| `camel-test --features integration-tests --no-run` | compiles |
+| `camel-cf-spike` | 14 / 0 (3 egress + 11 gateway) |
+
+Three real regressions were found by the gates, not by compilation: the doctest, the http tests, and the closure golden. All three are explained by dropping `full`; none is a behavioural change of the engine.
+
+**MUSL and linking** [RUN]: `cargo build -p camel-cli --release --target x86_64-unknown-linux-musl` (the CI invocation, regular flavor, Nix `x86_64-unknown-linux-musl-gcc`) succeeded in 7 m 27 s. `file`: *ELF 64-bit, x86-64, **static-pie linked**, stripped*; `ldd`: *statically linked*; `readelf -d`: no `NEEDED` entry. The binary runs (`camel 0.71.0 (regular)`). Size 113,421,008 bytes versus 113,289,936 bytes (+131,072 B, +0.12 % for Phase II) for the baseline `6c201ce71` built the same way (also static-pie, stripped). **No new dynamic-linking requirement.**
+
+**Dependency closure** [RUN]: native crate counts (`cargo tree -p X -e normal`, deduplicated): `camel-processor` 241 -> 212, `camel-core` 270 -> 242, `camel-dsl` 272 -> 244, `camel-api` 81 -> 72.
+
+**Not run / partial coverage (explicit)**: slim and full flavor builds and tests, aarch64 musl, macOS/Windows targets; the Docker/testcontainers lanes (`GATES_LANES=all`: sql, redis, kafka, jms, rabbitmq, mail, opensearch, kubernetes...); the per-crate tests of components that only had a manifest-level change (`camel-sql`, `camel-redis`, `camel-jms`, `camel-kafka`, `camel-otel`, ...), which were compile-checked with `--all-targets` and `clippy` but not executed; `camel compile` was not exercised beyond the `camel-cli` tests that cover it; the wasm lanes. The full `cargo test --workspace` was not run.
 
 ---
 
 ## 13. Performance measurements and limitations
 
-@@PERF@@
+All numbers are from **local workerd under `wrangler dev --local`** on a development machine, one process pair per measurement. They are not Cloudflare guarantees and must not be extrapolated; each item that needs a real deployment is marked **[needs deployment]**.
+
+| Measure | Phase I (`REPORT.md`) | Phase II |
+|---|---|---|
+| wasm module, raw | 8,840,200 B | 8,773,147 B |
+| wasm module, gzip -9 | 2,666,938 B | 2,809,088 B (more content: jsonpath, auth kernel, capability walk, gateway) |
+| Official size limit [DOC] | 64 MiB uncompressed (both plans) | same |
+| wasm32 dependency closure of the Worker crate | 290 crates | 298 crates (adds `futures`, `gloo-timers`, `wasm-bindgen-futures`, jsonpath...) |
+| Native/ring/aws-lc/rustls/reqwest/hyper/mio in that closure | present in the engine closure at baseline | none |
+| First request after process start (instantiate + parse YAML + compile 7 routes + build gateway + run) | 28 ms (first `classify`, 8 routes, no auth) | **40-61 ms**, 5 fresh processes (61, 45, 42, 42, 40 ms) |
+| Second `/health` | n/a | 7-25 ms (loopback + wrangler noise) |
+| First authenticated `/orders` (with service-binding call) | n/a | 17-28 ms |
+| Startup limit [DOC] | 1 s | 1 s: well within, **[needs deployment]** |
+
+Warm throughput and CPU, `probes/perf.mjs`, 1000 sequential requests after 50 warm-up, workerd CPU taken from `/proc/<pid>/stat` of the workerd processes started by our `wrangler dev` instances (includes workerd's own networking and the wrangler proxy, so it is an **upper bound**):
+
+| Request | p50 | p90 | p99 | workerd CPU / request |
+|---|---|---|---|---|
+| JS fixture echo (baseline: no wasm, no Camel) | 6.1 ms | 6.9 ms | 10.2 ms | 2.24 ms |
+| gateway `GET /health` (public route, Camel pipeline) | 6.0 ms | 6.7 ms | 10.6 ms | 2.35 ms |
+| gateway `POST /orders` (auth + unmarshal + filter + choice + marshal + service-binding call + set_body) | 23.3 ms | 39.2 ms | 65.0 ms | 5.11 ms |
+
+Reading: a Camel pipeline request on a public route costs about **0.1 ms of CPU more than a trivial JS Worker** in this setup; the full authenticated request includes a second hop through the local service-binding proxy (the fixture), which accounts for most of the extra latency and about 2.2 ms of CPU. **Wall-clock latency is dominated by wrangler/loopback and by the binding hop, not by CPU.** The wasm CPU cost per request is therefore below what this method can resolve; the real isolate CPU time (the 30 s default / 10 ms free limit [DOC]) **[needs deployment]**.
+
+Concurrency: 300 parallel mixed-principal requests complete in ~0.6 s with 0 cross-talk; the throttle demonstration (2 requests/s, delay strategy) delays calls 3-5 by ~0.5 s each as designed.
+
+Memory: 6 workerd processes (3 gateway instances, 3 fixtures) read 991 MB RSS before load and 1165 MB after 3000 requests; this is shared V8/workerd baseline plus caches and **cannot be attributed to one isolate**. The 128 MB per-isolate limit [DOC] **[needs deployment]**.
+
+Not measured: parse and compile time of the YAML in isolation, per-request memory, CPU of a CPU-bound route, cold start on Cloudflare's edge, behaviour at the 128 MB / CPU limits, and any comparison with a native run of the same route.
 
 ---
 

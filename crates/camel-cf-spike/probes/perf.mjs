@@ -1,7 +1,14 @@
 // Latency, per-request CPU (from workerd's /proc counters) and memory. Local workerd only.
 import { readFileSync, readdirSync } from 'node:fs';
 const MAIN = 'http://127.0.0.1:8787', FIX = 'http://127.0.0.1:8788';
-const pids = readdirSync('/proc').filter((p) => /^\d+$/.test(p)).filter((p) => { try { return readFileSync(`/proc/${p}/cmdline`, 'utf8').includes('workerd'); } catch { return false; } });
+// Only workerd processes descended from our own `wrangler dev` instances.
+const all = readdirSync('/proc').filter((p) => /^\d+$/.test(p));
+const info = (p) => { try { const st = readFileSync(`/proc/${p}/stat`, 'utf8'); const ppid = st.split(') ')[1].split(' ')[1]; return { p, ppid, cmd: readFileSync(`/proc/${p}/cmdline`, 'utf8').replace(/\0/g, ' ') }; } catch { return null; } };
+const procs = all.map(info).filter(Boolean);
+const roots = procs.filter((x) => x.cmd.includes('wrangler') && /--port 878[789]/.test(x.cmd)).map((x) => x.p);
+const desc = new Set(roots); let grew = true;
+while (grew) { grew = false; for (const x of procs) if (!desc.has(x.p) && desc.has(x.ppid)) { desc.add(x.p); grew = true; } }
+const pids = procs.filter((x) => desc.has(x.p) && x.cmd.includes('workerd')).map((x) => x.p);
 const ticks = () => pids.reduce((a, p) => { try { const f = readFileSync(`/proc/${p}/stat`, 'utf8').split(') ')[1].split(' '); return a + Number(f[11]) + Number(f[12]); } catch { return a; } }, 0);
 const rss = () => pids.reduce((a, p) => { try { return a + Number(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${p}/status`, 'utf8'))[1]); } catch { return a; } }, 0);
 const HZ = 100; // clock ticks per second
