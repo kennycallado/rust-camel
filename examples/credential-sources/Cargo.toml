@@ -10,7 +10,7 @@ camel-auth.workspace = true
 camel-component-http.workspace = true
 camel-core.workspace = true
 camel-dsl.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 serde_json.workspace = true
 

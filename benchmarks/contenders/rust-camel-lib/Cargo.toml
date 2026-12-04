@@ -32,7 +32,7 @@ hex = "0.4"
 # Feature union of the seven fixtures: startup/t2 fixtures carried only
 # rt-multi-thread/macros/signal; http-server added net/time; the bridge
 # fixtures added time/fs/io-util.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "fs", "io-util", "full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 # Bridge fixtures (xsd-validation-bridge, xslt-bridge) install the rustls

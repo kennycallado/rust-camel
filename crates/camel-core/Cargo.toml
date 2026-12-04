@@ -31,7 +31,7 @@ camel-bean.workspace = true
 camel-auth.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tower.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
@@ -114,3 +114,8 @@ harness = false
 
 [lints]
 workspace = true
+
+# `tokio::fs` backs the disk payload store (`cache/disk_offload.rs`), which has
+# no meaning on `wasm32-unknown-unknown` (tokio rejects `fs` there).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["fs"] }

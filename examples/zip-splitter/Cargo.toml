@@ -13,7 +13,7 @@ camel-core.workspace = true
 camel-processor.workspace = true
 camel-component-timer.workspace = true
 camel-component-log.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 serde_json.workspace = true
 bytes.workspace = true

@@ -9,7 +9,7 @@ camel-api.workspace = true
 camel-builder.workspace = true
 camel-core.workspace = true
 camel-component-ws.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true

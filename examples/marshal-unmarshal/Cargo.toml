@@ -16,7 +16,7 @@ camel-component-log.workspace = true
 camel-component-direct.workspace = true
 camel-component-mock.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 
 [lints]
