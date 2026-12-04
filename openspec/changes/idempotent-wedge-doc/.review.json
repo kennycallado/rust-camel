@@ -1,0 +1,48 @@
+{
+  "change": "idempotent-wedge-doc",
+  "kind": "holistic",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_dbdf1d0bbffeYBCBgdYxAiyXDY",
+  "reviewed_head": "42fa5d4e2",
+  "merge_base": "9e7aca6c1",
+  "findings": [
+    {
+      "severity": "legitimate-minor",
+      "finding": "new '## Cancellation and the in-flight marker' is the page's only H2; ~15 lines of tail prose re-parent under it in the mdbook outline",
+      "disposition": "bd follow-up rc-9zhgh (p3, discovered-from: rc-0hpww) — in-change fix would violate the blessed four-edit placement; deliberately deferred per the reviewer's own prescription"
+    },
+    {
+      "severity": "absurd-minor",
+      "finding": "design.md 'No non-test source change' should read 'no executable source change' (frozen artifact, unambiguous in proposal.md)",
+      "disposition": "discarded (absurd)"
+    },
+    {
+      "severity": "absurd-minor",
+      "finding": "cross-doc error naming 'pending-rollback-recovery error' vs 'recovery-in-progress error' — both names grounded in blessed text; the pinned error string is 'key is under pending-rollback recovery (repository …)'",
+      "disposition": "discarded (absurd, cosmetic)"
+    }
+  ],
+  "constraints_verified": [
+    "exactly four edits; diff = 9 files, 486 insertions, 0 deletions (module doc +15, pin test +92, user doc +4, openspec artifacts); no Cargo.toml/DSL/repository/ADR/.opencode change",
+    "no behavioural change to pending/in_flight; eager-only claim verified against insert sites (:308 take, :409/:326 seed under the eager gate); DSL default lazy (camel-dsl/src/model.rs:629)",
+    "no retry-clears promise, no in-process-healing assertion in any text; pin test handshake-driven, cancellation-confirmed join, green on arrival (independently re-run by the reviewer)",
+    "every delta scenario owned by the pin test (Scenario 1 → parts A/B/C, Scenario 2 → part D)",
+    "bless-hash parity: live change dir hashes to sha256:83a6bd78… = plan_gate.final_hash; spec byte-identical since bless commit a99d7ff09",
+    "openspec validate: valid, 0 issues"
+  ],
+  "gate_table": {
+    "cargo_fmt_check_all": 0,
+    "cargo_build_workspace": 0,
+    "clippy_workspace_all_features_minus4_all_targets_dwarnings": 0,
+    "clippy_camel_component_kafka_all_targets": 0,
+    "clippy_camel_cli": 0,
+    "clippy_camel_cli_flavor_regular_exec_all_targets": 0,
+    "cargo_test_camel_processor": 0,
+    "cargo_test_workspace_lib": 0,
+    "cargo_test_camel_core_hexagonal_architecture_boundaries_test": 0,
+    "gates_local_sh_systemd_transient_polled": 0,
+    "openspec_validate": "valid, 0 issues",
+    "note": "build --workspace needed one transient shared-target-collision retry (syn artifact), clean on re-run with no input change; gates-local: lint-commits/doc-guide-test/cargo-audit skipped by default (CI-owned)"
+  }
+}

@@ -1802,3 +1802,95 @@ async fn raced_delivery_after_removal_before_reservation_fails_loudly() {
         "the recovery owner must run the child exactly once, the raced delivery never"
     );
 }
+
+/// A recovery owner whose future is dropped inside the gated removal leaves
+/// the in-flight marker set: the key stays wedged (every later delivery fails
+/// loudly) until a fresh segment with brand-new rollback state restarts.
+#[tokio::test]
+async fn dropped_future_leaves_the_key_wedged_until_restart() {
+    const KEY: &str = "dropped-future-wedge";
+    let (_seeding_repo, state) = seed_pending_via_failed_rollback(KEY).await;
+    let repo = Arc::new(MockRepo::new());
+    let mut remove_gate = repo.arm_remove_gate();
+    let (base, invoked) = build_segment_sharing_state(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        true,
+        Arc::clone(&state),
+    );
+
+    // A: the owner takes the marker and parks inside the gated removal, then
+    // its future is dropped. Cancellation is confirmed before any marker read.
+    let mut first = base.clone();
+    let task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    remove_gate
+        .entered()
+        .await
+        .expect("the owner must signal that it entered the removal");
+    task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("aborted owner task must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the owner join must report cancellation, got {joined:?}"
+    );
+
+    // The drop did not clear the marker: the key is still in flight.
+    assert!(
+        in_flight_keys(&state).contains(&KEY.to_string()),
+        "the dropped future must leave the in-flight marker set, got {:?}",
+        in_flight_keys(&state)
+    );
+
+    // B: a second delivery through a clone sharing the marker fails loudly.
+    let mut second = base.clone();
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), second.run(exchange_with_id(KEY)))
+            .await
+            .expect("the wedged delivery must not block");
+    match &second_outcome {
+        PipelineOutcome::Failed(e) => assert!(
+            e.to_string().contains("pending-rollback recovery"),
+            "the wedged delivery must name the recovery-in-progress reason, got: {e}"
+        ),
+        other => panic!("the wedged delivery must fail loudly, got {other:?}"),
+    }
+    assert_eq!(
+        invoked.count(),
+        0,
+        "the wedged delivery must not run the child"
+    );
+    assert_eq!(
+        repo.ops().await,
+        vec!["remove"],
+        "the wedged delivery must perform no repository operation of its own"
+    );
+
+    // C: restart simulation — fresh rollback state, same repository (the
+    // aborted owner never mutated it: the gate blocks before the remove).
+    let (mut fresh, fresh_invoked) = build_segment(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        true,
+    );
+    let fresh_outcome =
+        tokio::time::timeout(Duration::from_secs(5), fresh.run(exchange_with_id(KEY)))
+            .await
+            .expect("the restarted delivery must not block");
+    match &fresh_outcome {
+        PipelineOutcome::Completed(_) => {}
+        other => panic!("the restarted delivery must complete, got {other:?}"),
+    }
+    assert_eq!(
+        fresh_invoked.count(),
+        1,
+        "the restarted delivery must run the child exactly once"
+    );
+    assert!(
+        repo.contains_key(KEY).await,
+        "the restarted segment's eager reservation add must have stored the key"
+    );
+}

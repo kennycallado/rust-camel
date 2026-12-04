@@ -1,0 +1,91 @@
+{
+  "change": "idempotent-wedge-doc",
+  "spec_gate": {
+    "kind": "spec",
+    "blessed": true,
+    "verdict": "BLESSED (round 3, confirmation)",
+    "final_hash": "sha256:d1715ee8c004716a89fe7bcc36b1243ce5d9a2779328f5e663dcf3712d64d80c",
+    "rounds": [
+      {
+        "round": 1,
+        "expert": "experts/e_gpt",
+        "session": "ses_dbe49deabffesVfNK3ZaxOIzWm",
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:e88223bf15ca045a967cba29efb44c93ea95c9a3ef10c18c2f5dfb5f6fe8ed87",
+        "findings": [
+          "important: delta overstated the wedge (same-process/universal claim); scoped to clones sharing the marker, restart discards marker not repository state",
+          "important: scenario 2 must distinguish marker clearing from repository reservation rules"
+        ]
+      },
+      {
+        "round": 2,
+        "expert": "experts/e_gpt",
+        "session": "ses_dbe46b9d9ffe8KM8d27mj6G5lu",
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:19e7dd8eb11e33e5d7500a87e6cac8fc5bd359726f621f7b5edcf5c731c6a110",
+        "findings": [
+          "important: proposal.md Why-paragraph overstatement; expert confirmed spec+design correct and instructed park under the no-third-round rule"
+        ]
+      },
+      {
+        "round": 3,
+        "expert": "experts/e_gpt",
+        "session": "ses_dbe42aabbffegFvb2UC2DiXKC1",
+        "verdict": "BLESSED",
+        "hash": "sha256:d1715ee8c004716a89fe7bcc36b1243ce5d9a2779328f5e663dcf3712d64d80c",
+        "note": "confirmation round funded by conductor amendment 2026-12-04"
+      }
+    ]
+  },
+  "plan_gate": {
+    "kind": "plan",
+    "blessed": true,
+    "verdict": "BLESSED (round 3, final — amendment 3 hard cap)",
+    "reviewer": "reviewers/r_glm",
+    "review_session": "ses_dbe3ff1e6ffeDQHtXkBsKNGfpG",
+    "review_verdict": "APPROVE-WITH-FINDINGS",
+    "review_findings": [
+      "important: dead blessed-hash anchor sentence in tasks.md header (bless-hash.sh hashes the change dir; .bless.json records it) — fixed by deleting the sentence",
+      "minor (absurd): task binding name inference; Vec<String>::contains literal; git status path scoping — the last one tightened anyway"
+    ],
+    "bless_rounds": [
+      {
+        "round": 1,
+        "expert": "experts/e_gpt",
+        "session": "ses_dbe3a01b3ffevIMBCrDHZMogiL",
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:09deadeb8a7708bb39dc0f941e45246d0b4a4cd1198029e380377da582127e79",
+        "findings": [
+          "wording: Task 1.4 action A must require the bounded join to return Err(e) with e.is_cancelled() before the marker assert (discarding the join result could pass after a timeout with the owner still parked; gate consumed on entry)",
+          "wording: Task 1.3 user-doc paragraph — 'same route' → 'same segment or a clone sharing its marker'; clarify discarding the marker does not itself mutate the repository and restart persistence depends on the backend"
+        ],
+        "expert_note": "both fixes confined to the plan; neither requires a production behaviour change"
+      },
+      {
+        "round": 2,
+        "expert": "experts/e_gpt",
+        "session": "ses_dbe362b55ffeV4V5Zw0QHU8eEB",
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:e071f1b305d1561a05d7dfffdd4470902489f495549af2832532d33fb8fabfef",
+        "findings": [
+          "wording (compile fix): the join assert must match on a reference — matches!(&joined, Err(e) if e.is_cancelled()) — matching by value moves the JoinError and the {joined:?} diagnostic fails with E0382 (verified against Tokio 1.54.1)",
+          "wording: delete 'as described above' from Task 1.3 — the persistence explanation appears below the insertion point"
+        ],
+        "expert_note": "no behavioural findings; both fixes plan-only; expert instructed apply-then-park per amendment 2"
+      },
+      {
+        "round": 3,
+        "expert": "experts/e_gpt",
+        "session": "ses_dbe32674affepFbf8PRdVa7r4G",
+        "verdict": "BLESSED",
+        "hash": "sha256:83a6bd78e76fa1d673b575c57b0697e4b31298ae0987b84b8e37277b62a8c76d",
+        "note": "final confirmation funded by amendment 3 (hard cap): verified both round-2 fixes; four-edit characterization plan ready for implementation"
+      }
+    ],
+    "final_hash": "sha256:83a6bd78e76fa1d673b575c57b0697e4b31298ae0987b84b8e37277b62a8c76d",
+    "disposition": "Amendment 3 funded the final round (3 of 3, hard cap): BLESSED. Commit 'plan(idempotent-wedge-doc): blessed' and run STAGE 3 in the same session per the amendment. Zero behavioural findings across every gate of this mission.",
+    "residual_risk_note": null
+  },
+  "park_reason": null,
+  "note": "Spec gate closed BLESSED. Plan gate: r_glm APPROVE-WITH-FINDINGS (fixed), e_gpt BLESS-WITH-FIXES wording-only (fixed verbatim). No behavioural finding at any gate. STAGE 3 not entered: no worker dispatched, no code changed."
+}

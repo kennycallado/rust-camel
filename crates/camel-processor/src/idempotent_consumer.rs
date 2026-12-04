@@ -132,6 +132,21 @@ impl OnMissingKey {
 /// Every access is a single critical section: the lock is taken, mutated, and
 /// dropped — it is never held across an `.await` (the segment runs as a `Send`
 /// future).
+///
+/// # Cancellation contract
+///
+/// The marker is process-local. A delivery future dropped between the ownership
+/// take (`pending` → `in_flight`) and the resolution of the key's reservation
+/// step leaves the key in `in_flight`: while the marker remains, later
+/// deliveries of that key through this segment or its clones fail loudly with
+/// the pending-rollback-recovery error, and retrying does not clear it. A
+/// process restart discards the marker without changing repository state. The
+/// loud failure is deliberate (ADR-0090): requeueing the key to `pending` on
+/// drop could let a recovery retry race a repository write that outlived the
+/// dropped future (redb `spawn_blocking`, a Redis `SET NX` with a lost
+/// response) and acknowledge a false duplicate. Only `eager: true` is affected
+/// — `pending` is seeded only on the eager failed-rollback path; the default is
+/// lazy.
 #[derive(Default)]
 struct PendingRollbacks {
     pending: HashSet<String>,
