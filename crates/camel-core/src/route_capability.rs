@@ -157,6 +157,7 @@ impl ExecutionProfile {
             )
     }
 
+    /// Rename the profile (used in diagnostics).
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
@@ -191,6 +192,7 @@ impl ExecutionProfile {
         self
     }
 
+    /// The profile name used in diagnostics.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -209,18 +211,24 @@ impl Default for ExecutionProfile {
 /// What a violation is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requirement {
+    /// A host capability the step needs.
     Capability(Capability),
+    /// An endpoint scheme the deployment has not configured.
     Component(String),
 }
 
 /// One rejected requirement, located in the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityViolation {
+    /// The route that contains the step.
     pub route_id: String,
     /// Path to the offending step, e.g. `steps[1].split.steps[0].delay`.
     pub location: String,
+    /// What is missing.
     pub requirement: Requirement,
+    /// Whose limit it is.
     pub kind: Unavailability,
+    /// The profile's stated reason.
     pub reason: String,
     /// Which part of the step needs it (`parallel`, `retry`, ...).
     pub needed_for: &'static str,
@@ -243,7 +251,9 @@ impl fmt::Display for CapabilityViolation {
 /// All violations found in one route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityError {
+    /// Name of the profile the route was checked against.
     pub profile: String,
+    /// Every violation found, in document order.
     pub violations: Vec<CapabilityViolation>,
 }
 

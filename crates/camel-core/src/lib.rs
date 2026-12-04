@@ -136,6 +136,10 @@ pub use crate::lifecycle::adapters::redb_journal::{
     JournalDurability, JournalEntry, JournalInspectFilter, RedbJournalOptions,
     RedbRuntimeEventJournal,
 };
+/// Compiles a route's [`camel_api::security_policy::RouteSecurityPlan`] for transports
+/// that live outside this crate (a host-specific ingress needs the same plan the
+/// built-in consumers get).
+pub use crate::lifecycle::adapters::route_security::compile_route_security_plan;
 
 #[cfg(feature = "export-internal-adapters")]
 pub use crate::lifecycle::adapters::route_controller::DefaultRouteController;
