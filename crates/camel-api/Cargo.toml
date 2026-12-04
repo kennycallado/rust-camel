@@ -56,3 +56,10 @@ harness = false
 
 [lints]
 workspace = true
+
+# `wasm32-unknown-unknown` has no OS entropy source: select the JS one.
+# The matching `--cfg getrandom_backend="wasm_js"` rustflag is set by the
+# platform adapter that builds for this target, not by this crate.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+uuid = { workspace = true, features = ["rng-getrandom"] }
