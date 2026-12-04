@@ -149,7 +149,7 @@ camel-component-surrealdb = { path = "crates/components/camel-component-surreald
 camel-redis-repo = { path = "crates/services/camel-redis-repo", version = "=0.71.0" }
 camel-component-mail = { path = "crates/components/camel-mail", version = "=0.71.0" }
 
-tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros", "time", "io-util"] }
+tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 tonic = { version = "0.14", features = ["transport", "tls-native-roots"] }
 prost = { version = "0.14" }

@@ -3,13 +3,11 @@
 //! Each backend implements [`camel_api::cache::CacheRepository`] and is
 //! registered with the runtime through the cache registry.
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod disk_offload;
 pub mod memory;
 pub mod offload;
 pub mod redb;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use disk_offload::DiskPayloadStore;
 pub use memory::MemoryCacheRepository;
 pub use offload::{OffloadRepository, PayloadStore};

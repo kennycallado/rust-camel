@@ -38,21 +38,17 @@ pub use built_in::{RolePolicy, ScopePolicy};
 pub use claims::{ClaimPaths, ClaimsMapper, JsonPointerClaimsMapper, escape_json_pointer};
 pub use credential_source::{CredentialSource, extract_token_multi, redact_query_params};
 pub use http_client::{SsrfClientOptions, validate_uri};
-pub use introspection::{IntrospectionCacheOptions, IntrospectionResult, TokenIntrospector};
-#[cfg(not(target_arch = "wasm32"))]
-pub use introspection::CachingTokenIntrospector;
+pub use introspection::{
+    CachingTokenIntrospector, IntrospectionCacheOptions, IntrospectionResult, TokenIntrospector,
+};
 pub use introspection_auth::IntrospectionAuthenticator;
-pub use jwks::{Jwk, JwksProvider};
-#[cfg(not(target_arch = "wasm32"))]
-pub use jwks::RemoteJwksProvider;
+pub use jwks::{Jwk, JwksProvider, RemoteJwksProvider};
 pub use jwt::{JwtValidator, LocalJwtValidator};
 pub use kernel::{
     AuthenticatedPrincipal, KERNEL_PRINCIPAL_KEY, enforce_dispatch, install_carrier,
     kernel_authenticate, read_carrier,
 };
-pub use oauth2::TokenProvider;
-#[cfg(not(target_arch = "wasm32"))]
-pub use oauth2::ClientCredentialsProvider;
+pub use oauth2::{ClientCredentialsProvider, TokenProvider};
 pub use registry::PermissionEvaluatorRegistry;
 pub use registry::ProviderEntry;
 pub use registry::ProviderRegistry;

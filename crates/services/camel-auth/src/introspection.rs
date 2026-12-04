@@ -66,7 +66,6 @@ pub(crate) struct CachedEntry {
 }
 
 /// ADR-0051 credential boundary: manual-redaction
-#[cfg(not(target_arch = "wasm32"))]
 pub struct CachingTokenIntrospector {
     endpoint: String,
     client_id: String,
@@ -79,7 +78,6 @@ pub struct CachingTokenIntrospector {
     negative_ttl: Duration,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl CachingTokenIntrospector {
     pub async fn new(
         endpoint: String,
@@ -194,7 +192,6 @@ impl CachingTokenIntrospector {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl fmt::Debug for CachingTokenIntrospector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CachingTokenIntrospector")
@@ -209,7 +206,6 @@ impl fmt::Debug for CachingTokenIntrospector {
 }
 
 #[async_trait]
-#[cfg(not(target_arch = "wasm32"))]
 impl TokenIntrospector for CachingTokenIntrospector {
     async fn introspect(&self, token: &str) -> Result<IntrospectionResult, AuthError> {
         let key = Self::token_hash(token);

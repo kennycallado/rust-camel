@@ -253,7 +253,6 @@ impl RuntimeCommandBus for RuntimeBus {
         // ── TLS cert reload intercept ──────────────────────────────────────
         // Infrastructure command — bypasses journal recovery + dedup.
         // Reloads are idempotent and NOT journaled.
-        #[cfg(not(target_arch = "wasm32"))]
         if let RuntimeCommand::ReloadTlsCerts {
             scheme, host, port, ..
         } = &cmd

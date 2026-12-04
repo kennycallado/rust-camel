@@ -31,7 +31,6 @@ struct CachedKeys {
     ttl: Duration,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub struct RemoteJwksProvider {
     jwks_uri: String,
     http: reqwest::Client,
@@ -59,7 +58,6 @@ const MAX_JWKS_TTL_SECS: u64 = 3600;
 /// latency).
 pub(crate) const FORCED_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl RemoteJwksProvider {
     /// Creates a production provider with HTTPS enforcement, DNS-rebinding
     /// protection, SSRF guard, and hardened timeouts.
@@ -192,7 +190,6 @@ impl RemoteJwksProvider {
 }
 
 #[async_trait]
-#[cfg(not(target_arch = "wasm32"))]
 impl JwksProvider for RemoteJwksProvider {
     async fn get_signing_keys(&self) -> Result<Vec<Jwk>, AuthError> {
         // Fast path: fresh cache

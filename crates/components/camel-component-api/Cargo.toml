@@ -32,6 +32,8 @@ percent-encoding.workspace = true
 chrono   = { workspace = true }
 chrono-tz = { workspace = true }
 rcgen    = { version = "0.14", optional = true }
+rustls = { workspace = true }
+rustls-pemfile = "2"
 
 [features]
 default = []
@@ -50,8 +52,3 @@ camel-component-api = { path = ".", features = ["test-support", "traced-test-cap
 
 [lints]
 workspace = true
-
-# SPIKE (cf-workers feasibility): not for merge
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustls = { workspace = true }
-rustls-pemfile = "2"
