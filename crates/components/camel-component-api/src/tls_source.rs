@@ -1,4 +1,4 @@
-//! Shared [`ServerTlsSource`] — builds a validated [`rustls::ServerConfig`] from
+//! Shared [`ServerTlsSource`] — builds a validated `rustls::ServerConfig` from
 //! PEM cert/key files, optionally with mTLS client CA verification.
 //!
 //! This deduplicates ~40 lines of PEM parsing that each of gRPC, HTTP, and WS
