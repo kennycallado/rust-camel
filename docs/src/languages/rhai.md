@@ -166,9 +166,9 @@ The previous table measured a different shape: the script built its map inside t
 
 This is a family of shapes, not a general benchmark. The pattern is stable across the three versions: cost tracks how many entries are bound, not what the script does with them.
 
-#### Plan build
+#### v0.72.0 binding plan
 
-The plan build is the work-in-progress binding plan (proportional binding plus the unmutated-container skip), not a published release. It ran the same harness as v0.71.0 on the same machine, interleaved. Each endpoint is the median of three valid runs; `n_small = 4` and `n_big = 12` run against the same fixture, so the fixture build cancels. Milliseconds per evaluation:
+The binding plan (proportional binding plus the unmutated-container skip) shipped in v0.72.0. It ran the same harness as v0.71.0 on the same machine, interleaved. Each endpoint is the median of three valid runs; `n_small = 4` and `n_big = 12` run against the same fixture, so the fixture build cancels. Milliseconds per evaluation:
 
 | Shape | v0.71.0 (rerun) | Plan build | Target | Verdict |
 |---|---|---|---|---|
@@ -180,7 +180,7 @@ The plan build is the work-in-progress binding plan (proportional binding plus t
 
 The plan rows use different loop bodies from the historical table (B and C read without a property write), so compare rows only within one table. A and C miss their targets. Their residual is about the same 0.15 ms in both rows, although A skips the binding entirely and C binds two keys. That residual was the unconditional pre-evaluation deep clone of the whole `properties` map in the mutating-expression transaction wrapper, taken before the binding plan was consulted; the targets assumed the clone was not charged. The completed path no longer charges it: a script step moves the containers into the dispatch and restores or commits them without a whole-container copy. The deep clone now happens only on the timeout or cancellation restore path, while the evaluation worker still holds a handle. The skip still removes the conversion: 1.68 to 0.16 on A and 2.19 to 0.15 on C. D stays within its no-regression target, and C' is recorded without a target.
 
-The proportional binding is not in a published release. The historical table is the pre-change baseline; the plan-build table is the release-candidate measurement.
+The table is the v0.72.0 measurement; the historical table is the pre-change baseline. The clone-free handoff described above is on main and unreleased, so A and C are expected to fall further, but no numbers are published for it.
 
 ## Wall clock
 
