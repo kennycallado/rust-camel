@@ -10,9 +10,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::task::JoinSet;
 
 use camel_api::{Exchange, Value};
+
+use crate::branch_set::BranchSet;
 
 // ── Metadata property keys ─────────────────────────────────────────────
 
@@ -140,7 +141,7 @@ async fn parallel_multicast(
     let stop_on_exception = seg.stop_on_exception;
     let total = seg.branches.len();
 
-    let mut set: JoinSet<(usize, Option<camel_api::PipelineOutcome>)> = JoinSet::new();
+    let mut set: BranchSet<(usize, Option<camel_api::PipelineOutcome>)> = BranchSet::new();
 
     for (idx, mut branch) in seg.branches.clone().into_iter().enumerate() {
         let stopped_seen = Arc::clone(&stopped_seen);
@@ -216,7 +217,7 @@ async fn parallel_multicast(
             // panic arm for the same contract.
             let outcome = AssertUnwindSafe(outcome).catch_unwind();
             let outcome = if let Some(dur) = timeout {
-                match tokio::time::timeout(dur, outcome).await {
+                match camel_api::clock::timeout(dur, outcome).await {
                     Ok(Ok(o)) => o,
                     Ok(Err(panic_payload)) => {
                         let failure = camel_api::PipelineOutcome::Failed(

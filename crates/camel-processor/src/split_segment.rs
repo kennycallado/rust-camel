@@ -6,13 +6,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::task::JoinSet;
 
 use camel_api::{
     AggregationStrategy, Body, CamelError, Exchange, OutcomeSegment, PipelineOutcome, SplitSource,
     Value,
 };
 
+use crate::branch_set::BranchSet;
 use crate::splitter::{CAMEL_SPLIT_COMPLETE, CAMEL_SPLIT_INDEX, CAMEL_SPLIT_SIZE};
 
 // ── aggregate_completed (SplitSegment helper) ─────────────────────────
@@ -245,7 +245,7 @@ async fn parallel_split(
         .filter(|&limit| limit > 0)
         .map(|limit| Arc::new(Semaphore::new(limit)));
 
-    let mut set: JoinSet<(usize, Option<PipelineOutcome>)> = JoinSet::new();
+    let mut set: BranchSet<(usize, Option<PipelineOutcome>)> = BranchSet::new();
 
     for (idx, frag) in fragments.into_iter().enumerate() {
         let mut body = body.clone();
