@@ -222,6 +222,7 @@ calendrical_calculations v0.2.4
 camel-api feature "default"
 camel-api v0.69.0
 camel-auth feature "default"
+camel-auth feature "remote"
 camel-auth v0.69.0
 camel-bean feature "default"
 camel-bean v0.69.0
@@ -232,6 +233,7 @@ camel-bridge v0.69.0
 camel-bundles v0.69.0
 camel-cli v0.69.0
 camel-component-api feature "default"
+camel-component-api feature "tls"
 camel-component-api v0.69.0
 camel-component-controlbus feature "default"
 camel-component-controlbus v0.69.0
