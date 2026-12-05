@@ -2396,6 +2396,31 @@ fn export_ts_types(ts_config: &ts_rs::Config) -> Result<(), String> {
     ts_export!(ts_config, camel_dsl::route_ast::ValidateStep);
     ts_export!(ts_config, camel_dsl::route_ast::WireTapStep);
 
+    // rc-5cq9h: ts-rs 12.0.1 `TS::export` writes no dependencies —
+    // without these 20 lines RouteDslStep.ts imports modules that are
+    // never generated while `xtask schema --check` stays green. The
+    // list is the full closure of the steps RouteDslStep.ts imports.
+    ts_export!(ts_config, camel_dsl::route_ast::ClaimCheckBody);
+    ts_export!(ts_config, camel_dsl::route_ast::ClaimCheckStep);
+    ts_export!(ts_config, camel_dsl::route_ast::IdempotentConsumerBody);
+    ts_export!(ts_config, camel_dsl::route_ast::IdempotentConsumerStep);
+    ts_export!(ts_config, camel_dsl::route_ast::RemoveHeaderData);
+    ts_export!(ts_config, camel_dsl::route_ast::RemoveHeaderStep);
+    ts_export!(ts_config, camel_dsl::route_ast::ResequenceBatchYaml);
+    ts_export!(ts_config, camel_dsl::route_ast::ResequenceCompletionYaml);
+    ts_export!(ts_config, camel_dsl::route_ast::ResequenceData);
+    ts_export!(ts_config, camel_dsl::route_ast::ResequenceStep);
+    ts_export!(ts_config, camel_dsl::route_ast::ResequenceStreamYaml);
+    ts_export!(ts_config, camel_dsl::route_ast::SamplingBody);
+    ts_export!(ts_config, camel_dsl::route_ast::SamplingConfig);
+    ts_export!(ts_config, camel_dsl::route_ast::SamplingStep);
+    ts_export!(ts_config, camel_dsl::route_ast::ScatterGatherData);
+    ts_export!(ts_config, camel_dsl::route_ast::ScatterGatherStep);
+    ts_export!(ts_config, camel_dsl::route_ast::SortBody);
+    ts_export!(ts_config, camel_dsl::route_ast::SortStep);
+    ts_export!(ts_config, camel_dsl::route_ast::StreamCapacityPolicyYaml);
+    ts_export!(ts_config, camel_dsl::route_ast::StreamGapPolicyYaml);
+
     // Step data types
     ts_export!(ts_config, camel_dsl::route_ast::AggregateData);
     ts_export!(ts_config, camel_dsl::route_ast::BeanStepData);

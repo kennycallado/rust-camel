@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-12-05
+# skip_specs: generator output is not a runtime requirement (mission 674,
+# bd rc-5cq9h). The TypeScript types under schemas/ts/ are generated
+# artifacts of the already-normative DSL schema (ADR-0026); no requirement,
+# scenario, API, or behaviour changes.
+skip_specs: true

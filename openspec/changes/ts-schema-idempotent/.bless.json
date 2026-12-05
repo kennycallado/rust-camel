@@ -1,0 +1,44 @@
+{
+  "kind": "plan",
+  "change": "ts-schema-idempotent",
+  "verdict": "APPROVED",
+  "expert": "experts/e_glm",
+  "substitution_for": "experts/e_gpt",
+  "substitution_authorization": "mission-order 674: e_glm authorized 2026-12-04 by owner while e_gpt is usage-limited",
+  "approved_hash": "sha256:12f5e06b4a8f6ddb84b24ec73a10138da44812c969f03868859b92533ddae415",
+  "final_hash": "sha256:253a5fe86ef962586bb3affb9cacb79f2b8e403112349919e22f636d60fe621b",
+  "hash_note": "Plan verdict APPROVED binds to approved_hash (computed over proposal+design+tasks+.openspec.yaml). Per the verdict's explicit instruction ('fold in verbatim, re-hash, no round 2'), its 3 editorial minors were folded in after the dispatch; final_hash is recorded below once recomputed. Spec-stage final_hash e983b2ac... remains valid (design.md editorial edits touch prose only).",
+  "plan_review": {
+    "reviewer": "reviewers/r_glm",
+    "rounds": [
+      {
+        "round": 1,
+        "session": "ses_db99b7ec3ffem8LiwVsup3ijxQ",
+        "verdict": "APPROVE-WITH-FINDINGS",
+        "findings_fixed": [
+          "IMPORTANT: Task 1.2 step 2 promised 20 'Generated:' lines; generator prints only 4 (3 JSON + lint sync), TS files copied in bulk silently",
+          "Minor: path-prefix clause added to Task 1.1 expected failure strings",
+          "Minor: Task 1.3 git-status acceptance extended for conductor bookkeeping"
+        ]
+      },
+      {
+        "round": 2,
+        "session": "ses_db996fd91ffeWWqkpSBeM94Zq4",
+        "verdict": "APPROVE"
+      }
+    ]
+  },
+  "plan_bless": {
+    "session": "ses_db9956264ffesJc0xfSn6M2m39",
+    "verdict": "APPROVED",
+    "important_findings": 0,
+    "editorial_minors_folded": [
+      "design.md: 'the 20th' -> 'the 21st' (ContentNegotiationStep exclusion wording)",
+      "design.md: root-resolution citation corrected to .join(\"../..\") per bridge_release_workflows.rs:16",
+      "tasks.md: Task 1.3 status list extended for conductor-owned bookkeeping files"
+    ],
+    "dry_run_evidence": "Expert ran a trap-guarded, fully reverted in-place dry run: generator emits 4 Generated lines + 'Generated 150 TS files', exactly 20 new ?? files, RouteDslStep.ts 0 diff, 185 imports 0 dangling, guard red-before (7 edges, exit 101) / green-after, schema --check exit 0 and exit 1 with SortStep.ts deleted, fmt+clippy exit 0."
+  },
+  "scope_delta_vs_order": "Order prescribed 2 export lines (IdempotentConsumerStep, IdempotentConsumerBody); blessing gates proved 7 dangling edges / 20-type closure, so the change exports all 20. Recorded for the master's park review.",
+  "skip_specs": true
+}

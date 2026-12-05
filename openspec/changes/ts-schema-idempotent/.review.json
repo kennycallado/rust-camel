@@ -1,0 +1,48 @@
+{
+  "kind": "holistic-review",
+  "change": "ts-schema-idempotent",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_db9468d07ffemyxx32JDgUrT1u",
+  "impl_head": "64bf330a1",
+  "impl_diff": "27 files, 669 insertions (5 commits: spec e1b0bc1f4, plan 7dfaac11f, guard 7b921cce5, exports+regen f71af29ba, tasks 64bf330a1)",
+  "final_plan_hash": "sha256:253a5fe86ef962586bb3affb9cacb79f2b8e403112349919e22f636d60fe621b",
+  "critical": 0,
+  "important": 0,
+  "minor_informational": [
+    "guard runs in the test lane / CI full-tests-linux, not in the fast schema --check gate (accepted residual risk, documented in design.md; fold into --check only as a future follow-up)",
+    "line-scan parser is textual: today 0 ../ and 0 bare-specifier imports exist in generated output, so ./ coverage is complete; no action"
+  ],
+  "independently_reproduced": {
+    "dangling_on_main": "7 edges (RouteDslStep.ts:10/18/27/28/30/31/36) via git archive scan",
+    "imports_pre": 171,
+    "imports_post": 185,
+    "dangling_post": 0,
+    "schema_check_fresh": "exit 0, output byte-identical to generator (idempotency)",
+    "guard_fresh": "pass",
+    "openspec_validate": "valid (skip_specs INFO)"
+  },
+  "gate_table": {
+    "gates_local_sh_systemd_unit": 0,
+    "fmt_check_all": 0,
+    "clippy_registry_all_commands": 0,
+    "lint_gates_27_xtask": 0,
+    "lint_gates_lanes": 0,
+    "schema_check": 0,
+    "doc_build": 0,
+    "lane_xtask_cargo_test_p_xtask": 0,
+    "cargo_build_workspace": 0,
+    "cargo_test_workspace_lib": "0 (first run: 1 flaky camel-bridge --lib failure, isolated + 2 re-runs green; crate untouched by diff)",
+    "hexagonal_boundaries_test": "0 (33 passed)",
+    "cargo_test_p_xtask": "0 (894 passed, 4 ignored)",
+    "cargo_test_p_camel_dsl": "0 (1067 lib + 2 ignored, ~315 doctests)",
+    "ci_owned_skips": ["lint-commits (network)", "doc-guide-test (docs/** unchanged)", "cargo-audit (network)"]
+  },
+  "prescribed_tests": {
+    "guard_red_green": "red on main with exactly 7 edges (exit 101, worker + reviewer reproduced), green after regeneration",
+    "check_both_directions": "exit 0 final; exit 1 with SortStep.ts deleted naming 'SortStep.ts: missing on disk' (worker spot-check + expert dry run, both recorded)",
+    "suites_green": "xtask 894 passed; camel-dsl green (crate untouched; verified green in task 1.3 + reviewer re-run)"
+  },
+  "scope_delta_vs_order": "Order prescribed 2 export lines; blessing round 1 proved 7 dangling edges / 20-type closure; expert Path 1 (export all 20) adopted and blessed in round 2. Published TS schemas change shape: 20 new files, not 2.",
+  "notes": "No integration/infra tests touched (schemas/ts + xtask only); no integration-verification-deferred marker required. bd rc-5cq9h stays OPEN until post-merge archive succeeds."
+}
