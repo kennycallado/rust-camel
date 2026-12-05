@@ -24,6 +24,15 @@ WORKFLOW="$REPO_ROOT/.github/workflows/assurance-monthly.yml"
 SURVIVOR_A="crates/camel-core/src/a.rs:10: replace + with -"
 SURVIVOR_B="crates/camel-core/src/b.rs:20: replace true with false"
 
+# Per-file baseline legs (rc-adxy9): the workflow fans examine_globs out as a
+# matrix and uploads art-mutants-baseline-<slug>, slug = file with '/'.
+LEG_SSRF="crates/camel-api/src/ssrf.rs"
+LEG_MQTT="crates/components/camel-mqtt/src/config.rs"
+LEG_JMS="crates/components/camel-jms/src/config.rs"
+LEG_SURV_SSRF="crates/camel-api/src/ssrf.rs:10: replace a with b"
+LEG_SURV_MQTT="crates/components/camel-mqtt/src/config.rs:20: replace x with y"
+LEG_SURV_JMS="crates/components/camel-jms/src/config.rs:30: replace p with q"
+
 ROOT="$(mktemp -d)"
 trap 'rm -rf "$ROOT"' EXIT
 
@@ -60,6 +69,42 @@ make_outcomes_zero_missed() {
 JSON
 }
 
+# One baseline matrix leg as the upload-artifact tree materialises it
+# (rc-adxy9): artifact root art-mutants-baseline-<slug> (slug = file with
+# '/' -> '-') holding mutants.out/outcomes.json and exit-code. The
+# unmutated-baseline entry has a STRING scenario ("Baseline"); mutant entries
+# carry an OBJECT scenario — the merge filter must compare the string form.
+make_baseline_leg() {
+  local root="$1" file="$2" survivor="$3" code="$4"
+  local dir="$root/art-mutants-baseline-${file//\//-}"
+  mkdir -p "$dir/mutants.out"
+  cat >"$dir/mutants.out/outcomes.json" <<JSON
+{"outcomes":[
+  {"scenario":"Baseline","summary":"Success"},
+  {"summary":"MissedMutant","scenario":{"Mutant":{"name":"$survivor"}}},
+  {"summary":"CaughtMutant","scenario":{"Mutant":{"name":"$file:30: replace 1 with 0"}}},
+  {"summary":"UnviableMutant","scenario":{"Mutant":{"name":"$file:40: replace 2 with 3"}}}
+]}
+JSON
+  printf 'exit=%s\n' "$code" >"$dir/exit-code"
+}
+
+# .cargo/mutants.toml at the artifacts root: the report script reads
+# examine_globs to know which baseline legs it must see.
+make_mutants_toml() {
+  local root="$1" first=1 g
+  shift
+  mkdir -p "$root/.cargo"
+  {
+    printf 'examine_globs = ['
+    for g in "$@"; do
+      if [[ $first -eq 1 ]]; then first=0; else printf ', '; fi
+      printf '"%s"' "$g"
+    done
+    printf ']\n'
+  } >"$root/.cargo/mutants.toml"
+}
+
 make_fuzz() {
   local dir="$1"
   mkdir -p "$dir"
@@ -87,12 +132,15 @@ JSON
 }
 
 # LCA-shaped artifact tree as download-artifact materialises it:
-#   art-mutants-baseline/mutants.out/<run>/outcomes.json
+#   art-mutants-baseline-<slug>/mutants.out/<run>/outcomes.json
+#   art-mutants-baseline-<slug>/exit-code
 #   art-mutants-rotating/mut-wt/target-mutants/<run>/{outcomes,rotation-rationale}
 #   art-fuzz-deep/<state>/fuzz-findings.txt
 make_baseline_artifact() {
   local root="$1"
-  make_outcomes "$root/art-mutants-baseline/mutants.out/run-2026-11"
+  local leg="$root/art-mutants-baseline-crates-camel-api-src-ssrf.rs"
+  make_outcomes "$leg/mutants.out/run-2026-11"
+  printf 'exit=0\n' >"$leg/exit-code"
 }
 
 make_rotating_artifact() {
@@ -510,7 +558,9 @@ t_all_present() {
   assert_body_line "- Kill rates are informational: no threshold, no gate." || return 1
   assert_markers_present || return 1
   assert_markers_exactly "$SURVIVOR_A" "$SURVIVOR_B" || return 1
-  assert_env_value INFRA_MISSING "" || return 1
+  # No mutants.toml fixture: expected legs are unverifiable, so the baseline
+  # evidence counts as a gap even though a leg dir was found.
+  assert_env_value INFRA_MISSING "baseline" || return 1
   local out_base
   out_base="$(env_value OUT_BASE)"
   if [[ -z "$out_base" || "$out_base" != */outcomes.json ]]; then
@@ -537,7 +587,7 @@ t_fuzz_missing() {
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "MISSING FUZZ FINDINGS (infra failure)" || return 1
-  assert_env_value INFRA_MISSING fuzz || return 1
+  assert_env_value INFRA_MISSING "baseline fuzz" || return 1
 }
 
 t_rotation_missing() {
@@ -548,7 +598,7 @@ t_rotation_missing() {
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "MISSING ROTATION RATIONALE (infra failure)" || return 1
-  assert_env_value INFRA_MISSING rotating || return 1
+  assert_env_value INFRA_MISSING "baseline rotating" || return 1
 }
 
 t_zero_artifacts() {
@@ -575,8 +625,64 @@ t_markers_preserved() {
   assert_markers_exactly "$SURVIVOR_A" "$SURVIVOR_B" || return 1
 }
 
+# --- per-file baseline legs (rc-adxy9) --------------------------------------
+
+t_baseline_legs_all_present() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_JMS" "$LEG_SURV_JMS" 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  # 3 legs x (caught+missed+unviable) + one merged baseline entry.
+  assert_body_line "tested=10 caught=3 missed=3 unviable=3" || return 1
+  # Rotating summary is unchanged by the split.
+  assert_body_line "tested=4 caught=1 missed=2 unviable=1" || return 1
+  assert_no_missing_lines || return 1
+  assert_markers_exactly "$LEG_SURV_SSRF" "$LEG_SURV_JMS" "$LEG_SURV_MQTT" || return 1
+  assert_env_value INFRA_MISSING "" || return 1
+  local out_base
+  out_base="$(env_value OUT_BASE)"
+  if [[ -z "$out_base" || "$out_base" != */outcomes.json ]]; then
+    FAIL_DETAIL="env OUT_BASE expected a populated path ending /outcomes.json, got '$out_base'"
+    return 1
+  fi
+}
+
+t_baseline_legs_one_missing() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_contains "MISSING baseline leg: $LEG_JMS" || return 1
+  assert_env_value INFRA_MISSING baseline || return 1
+}
+
+t_baseline_legs_partial() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_JMS" "$LEG_SURV_JMS" 143
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_contains "PARTIAL baseline leg: $LEG_JMS (run did not complete)" || return 1
+  # A killed leg still contributes the survivors it flushed before dying.
+  assert_body_contains "$LEG_SURV_JMS" || return 1
+  assert_env_value INFRA_MISSING baseline || return 1
+}
+
 t_malformed_present_file() {
-  local dir="$WORK/artifacts/art-mutants-baseline/mutants.out/run-2026-11"
+  local dir="$WORK/artifacts/art-mutants-baseline-crates-camel-api-src-ssrf.rs/mutants.out/run-2026-11"
   mkdir -p "$dir"
   printf 'not-json{{\n' >"$dir/outcomes.json"
   run_body "$WORK/artifacts"
@@ -672,8 +778,9 @@ t_publish_zero_survivors_prev_exists() {
   mkdir -p "$runner_temp"
   write_gh_stub "$WORK/bin/gh"
 
-  make_outcomes_zero_missed \
-    "$WORK/artifacts/art-mutants-baseline/mutants.out/run-2026-11"
+  local leg="$WORK/artifacts/art-mutants-baseline-crates-camel-api-src-ssrf.rs"
+  make_outcomes_zero_missed "$leg/mutants.out/run-2026-11"
+  printf 'exit=0\n' >"$leg/exit-code"
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
@@ -684,7 +791,8 @@ t_publish_zero_survivors_prev_exists() {
   assert_markers_present || return 1
   assert_markers_exactly || return 1
   prepare_publish_env "$runner_temp" || return 1
-  assert_env_value INFRA_MISSING "" || return 1
+  # No mutants.toml fixture: expected legs unverifiable, baseline is a gap.
+  assert_env_value INFRA_MISSING "baseline" || return 1
 
   run_publish "$runner_temp" 1 123
   assert_publish_status 0 || return 1
@@ -735,6 +843,9 @@ main() {
     t_rotation_missing
     t_zero_artifacts
     t_markers_preserved
+    t_baseline_legs_all_present
+    t_baseline_legs_one_missing
+    t_baseline_legs_partial
     t_malformed_present_file
     t_unwritable_output
     t_usage_errors

@@ -338,6 +338,9 @@ enum Commands {
         /// Emit survivor JSON lines on stdout (child output goes to stderr)
         #[arg(long)]
         json: bool,
+        /// Space or comma separated feature list forwarded to cargo-mutants
+        #[arg(long)]
+        features: Option<String>,
     },
     /// Archive an OpenSpec change, pre-syncing scenario rename/drop
     /// directives into the canonical specs first (archengine design §3).
@@ -1166,9 +1169,19 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Mutants { file, diff, json } => {
+        Commands::Mutants {
+            file,
+            diff,
+            json,
+            features,
+        } => {
             let root = workspace_root_or_exit();
-            let args = mutants::MutantsArgs { file, diff, json };
+            let args = mutants::MutantsArgs {
+                file,
+                diff,
+                json,
+                features,
+            };
             if let Err(msg) = mutants::run(&root, &args) {
                 eprintln!("error: {msg}");
                 std::process::exit(1);

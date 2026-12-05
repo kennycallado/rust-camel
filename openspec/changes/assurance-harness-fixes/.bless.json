@@ -1,0 +1,45 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:0cefdf3a3cf7c002d42df33ffd62b0c45776e3ce45c3a43ecb35237c8322cf46",
+  "expert": "experts/e_glm",
+  "expert_substitution": "e_gpt usage-limited; mission 679 order names e_glm for both blessing gates (owner-authorized override channel)",
+  "rounds": 1,
+  "dispatches": 1,
+  "history": [
+    {
+      "stage": "spec",
+      "final_hash": "sha256:5e834b48af6cb57bca4c772b818de1b95428a0709e3cdc20773c9aa20a9ddb57",
+      "blessed_hash": "sha256:ef2a5e635c19291c3335e122c88a504f4e2c9a720b0943f3615a16157ff793e2",
+      "verdict": "BLESSED",
+      "rounds": 2,
+      "note": "D4 exit-capture wording (errexit-safe `|| ec=$?` shape) and §Fix 2 alignment authorized at plan-bless; spec-artifact hash recomputed after alignment (scratch copy: .openspec.yaml + proposal.md + design.md + specs/). Full spec rounds recorded in git history of this file (commit 182619fec)."
+    },
+    {
+      "stage": "plan-review",
+      "reviewer": "reviewers/r_glm",
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "session": "ses_db8d6c0a6ffeLw8GOJMUebCpV3",
+      "findings_fixed": "F1 job-level outputs mapping (critical), F2 fixture migration completeness, F3 exit-code find-by-name + LCA, F4 features drift guard, F5 one exit-capture shape, F6-F8 one-liners"
+    },
+    {
+      "stage": "plan-bless",
+      "verdict": "BLESS-WITH-FIXES + conditional authorization",
+      "session": "ses_db8cef605ffeEb4H6IfMOLBwWc",
+      "hash_at_dispatch": "sha256:ffac9de53b7ca4c9c64d8cc40e5469607587b37455c39de76ae1ae90514b6e00",
+      "must_change": [
+        "M1 Baseline fixture {\"scenario\":\"Baseline\",\"summary\":\"Success\"} (scenario is a STRING on pinned 27.1.0; probed) + concrete merge filter",
+        "M2 Task 1.5 drop-in (validated prototype: 15/15 green, 6 red on original)",
+        "M3 slug step after checkout with if: always()",
+        "M4 design.md D4/diagnose/tasks.md wording alignment + spec-artifact hash restatement",
+        "M5 relay oracle byte-exact (bind Cow, assert bytes; raw io::copy must fail)",
+        "M6 rotating-features acceptance reworded to static shape assertions",
+        "M7 checkboxes - [ ] 1.1 .. 1.8"
+      ],
+      "s_list": "S1-S13 applied (let-else over unwrap loophole, env in snippet, pipefail in summary, filler removal, ci.yml comment, :357 bd task, diff-composition test, scratch-tree path, restore-keys block scan, 100755 mode + hardcoded paths, ellipsis removal, no-local-YAML-parser park note)",
+      "authorization": "record BLESSED at post-fix hash iff diff confined to M1-M7 + S-list, applied as written",
+      "final_verdict": "BLESSED (conditional authorization exercised)"
+    }
+  ],
+  "validated": "openspec validate --strict: valid, 0 issues at final hash"
+}

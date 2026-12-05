@@ -1,0 +1,59 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "resolved": "all critical/important: none; legitimate minors resolved or dispositioned (see findings_log); absurd minors discarded",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_db853f5d6ffekafHbXqS3eaJ1z",
+  "re_reviews": [
+    {
+      "scope": "shape-lint jq-read anchor fix (task 1.6 Important finding)",
+      "commit": "7d2f42758",
+      "verdict": "APPROVE",
+      "reviewer_session": "ses_db87f7644ffepmlLxZkfl33UT3"
+    },
+    {
+      "scope": "orphaned-child kill/reap + chunk-boundary doc (holistic legitimate minors #3/#4)",
+      "commit": "51dab2b5c",
+      "verdict": "APPROVE",
+      "reviewer_session": "ses_db849194dffe0UtDD7Vbwj8P8e"
+    }
+  ],
+  "impl_hash": "sha256:d334fb318a8266e7c35d6489b1cf52a8d25b107436b2692887814c404584ea6a",
+  "impl_hash_basis": "git diff $(merge-base HEAD main)...HEAD at final state, 13 commits",
+  "findings_log": [
+    {
+      "finding": "partial-leg fixture carries Baseline entry vs task text '(no Baseline entry)'",
+      "severity": "legitimate-minor",
+      "disposition": "DISCARDED (absurd-minor in effect): the no-Baseline merge branch ($b==null) is pinned by t_all_present's migrated fixture, which passes through the merge filter; the blessed M2 prototype itself used the helper with the entry"
+    },
+    {
+      "finding": "January rotating run will read red on the :2875 timeout until rc-r83ne resolves",
+      "severity": "legitimate-minor",
+      "disposition": "RESOLVED: pre-explanation recorded as bd comments on rc-r83ne (RED-until-fixed note) and rc-wnw98 (full tally)"
+    },
+    {
+      "finding": "chunk-boundary lossy double-replacement in relay_child_stdout",
+      "severity": "legitimate-minor",
+      "disposition": "RESOLVED: documented in code (blessed spec scenario pins the single-byte case; plan-bless explicitly acknowledged the chunking property)"
+    },
+    {
+      "finding": "relay failure abandons the cargo-mutants child",
+      "severity": "legitimate-minor",
+      "disposition": "RESOLVED: commit 51dab2b5c kills + reaps on relay error and on the stdout-take None arm; re-reviewed APPROVE"
+    },
+    { "finding": "header comment two wrapped lines vs 'one line' pin", "severity": "absurd-minor", "disposition": "DISCARDED" },
+    { "finding": "shape-lint prose false-trigger direction is fail-loud", "severity": "absurd-minor", "disposition": "DISCARDED" }
+  ],
+  "refusals": "all three mission refusals verified clean (no silent empty-features drop; dynamic matrix with shared cache keys; :357 recorded still-missed with bd rc-wnw98)",
+  "gates_at_review": {
+    "cargo_fmt_check_all": 0,
+    "cargo_xtask_schema_check": 0,
+    "cargo_test_p_xtask": 0,
+    "clippy_registry_4_commands": "0,0,0,0",
+    "cargo_build_workspace": 0,
+    "cargo_test_workspace_lib": "0 (14260 passed, 0 failed)",
+    "hexagonal_architecture_boundaries_test": "0 (33 passed)",
+    "gates_local_sweep": "exit 0 under systemd transient gates-assurance-harness-fixes4 (lanes 1/1, no-lane 0); first sweep attempt failed on lint-glob-imports from the evidence run's target-mutants scratch (generated file, deleted after preserving outcomes evidence — not a source defect)",
+    "openspec_validate": "valid, 0 issues, --strict"
+  }
+}

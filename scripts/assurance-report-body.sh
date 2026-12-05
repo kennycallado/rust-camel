@@ -75,9 +75,6 @@ find_artifact() {
   find "$ARTIFACTS_ROOT/$dir" -name "$name" -print -quit 2>/dev/null || true
 }
 
-OUT_BASE="$(find_artifact art-mutants-baseline outcomes.json)"
-OUT_ROT="$(find_artifact art-mutants-rotating outcomes.json)"
-FUZZF="$(find_artifact art-fuzz-deep fuzz-findings.txt)"
 RATIONALE="$(find_artifact art-mutants-rotating rotation-rationale.txt)"
 
 # jq wrapper for present artifacts. Missing evidence is handled by callers;
@@ -98,6 +95,38 @@ jq_q() {
 is_present() {
   [[ -n "$1" && -f "$1" ]]
 }
+
+# rc-adxy9: baseline split per file — presence alone lies (a SIGTERM'd run
+# flushes parseable-but-partial outcomes); exit-code=0 is the evidence bar.
+# Legs resolve by NAME under art-mutants-baseline-<slug>/ (slug = glob with
+# '/' -> '-', mirroring the workflow's steps.slug). A missing dir yields an
+# empty list; an empty list is never passed to jq -s (it would read stdin).
+# shellcheck disable=SC2016 # $o is jq syntax, not a bash expression.
+BASELINE_MERGE_FILTER='[.[].outcomes[]] as $o | ([$o[] | select(.scenario == "Baseline")] | .[0]) as $b | {outcomes: ([$o[] | select(.scenario != "Baseline")] + (if $b != null then [$b] else [] end))}'
+baseline_legs=()
+for d in "$ARTIFACTS_ROOT"/art-mutants-baseline-*/; do
+  [[ -d "$d" ]] || continue
+  out="$(find_artifact "${d#"$ARTIFACTS_ROOT"/}" outcomes.json)"
+  if is_present "$out"; then
+    baseline_legs+=("$out")
+  fi
+done
+BASE_DOC=""
+if [[ ${#baseline_legs[@]} -ne 0 ]]; then
+  OUT_BASE="${baseline_legs[0]}"
+  for f in "${baseline_legs[@]}"; do
+    jq_q '.' "$f" >/dev/null
+  done
+  BASE_DOC="$(mktemp)" || exit 4
+  trap 'rm -f "$BASE_DOC"' EXIT
+  jq -s "$BASELINE_MERGE_FILTER" "${baseline_legs[@]}" >"$BASE_DOC"
+else
+  OUT_BASE=""
+fi
+expected_legs="$(python3 -c "import tomllib; print('\n'.join(tomllib.load(open('$ARTIFACTS_ROOT/.cargo/mutants.toml','rb'))['examine_globs']))" 2>/dev/null || true)"
+
+OUT_ROT="$(find_artifact art-mutants-rotating outcomes.json)"
+FUZZF="$(find_artifact art-fuzz-deep fuzz-findings.txt)"
 
 STAMP="$(date -u +%Y-%m)"
 
@@ -126,12 +155,25 @@ STAMP="$(date -u +%Y-%m)"
   fi
   printf '```\n'
   printf '\n'
-  for pair in "baseline:${OUT_BASE}" "rotating:${OUT_ROT}"; do
+  baseline_gaps=""
+  for pair in "baseline:${BASE_DOC}" "rotating:${OUT_ROT}"; do
     name="${pair%%:*}"
     f="${pair#*:}"
+    # No leg doc, or no examine_globs to verify the matrix against: the
+    # baseline can never be considered complete evidence.
+    if [[ "$name" == baseline ]]; then
+      if [[ -z "$OUT_BASE" || -z "$expected_legs" ]]; then
+        baseline_gaps=1
+      fi
+    fi
     if ! is_present "$f"; then
       printf '## Mutants %s: MISSING OUTCOMES (infra failure)\n' "$name"
       printf '\n'
+      if [[ "$name" == baseline && -n "$expected_legs" ]]; then
+        while IFS= read -r g; do
+          printf 'MISSING baseline leg: %s\n' "$g"
+        done <<<"$expected_legs"
+      fi
       continue
     fi
     printf '## Mutants %s\n' "$name"
@@ -150,6 +192,23 @@ STAMP="$(date -u +%Y-%m)"
       | .scenario.Mutant.name' "$f" | sort -u
     printf '```\n'
     printf '\n'
+    # Evidence bar per expected leg: absent dir = MISSING, absent/non-zero
+    # exit record = PARTIAL (a SIGTERM'd run flushes parseable outcomes).
+    if [[ "$name" == baseline && -n "$expected_legs" ]]; then
+      while IFS= read -r g; do
+        slug="${g//\//-}"
+        ldir="art-mutants-baseline-$slug"
+        lout="$(find_artifact "$ldir" outcomes.json)"
+        lrec="$(find_artifact "$ldir" exit-code)"
+        if ! is_present "$lout"; then
+          printf 'MISSING baseline leg: %s\n' "$g"
+          baseline_gaps=1
+        elif ! is_present "$lrec" || [[ "$(cat "$lrec")" != "exit=0" ]]; then
+          printf 'PARTIAL baseline leg: %s (run did not complete)\n' "$g"
+          baseline_gaps=1
+        fi
+      done <<<"$expected_legs"
+    fi
   done
   # Literal backticks in this block are intentional: single-quoted format
   # strings keep bash from command-substituting them.
@@ -188,9 +247,9 @@ STAMP="$(date -u +%Y-%m)"
 # so diffs are stable.
 {
   printf '<!--baseline-data-start-->\n'
-  if is_present "$OUT_BASE"; then
+  if is_present "$BASE_DOC"; then
     jq_q '.outcomes[] | select(.summary=="MissedMutant")
-      | .scenario.Mutant.name' "$OUT_BASE" | sort -u
+      | .scenario.Mutant.name' "$BASE_DOC" | sort -u
   fi
   printf '<!--baseline-data-end-->\n'
 } >> "$OUT_BODY"
@@ -198,7 +257,7 @@ STAMP="$(date -u +%Y-%m)"
 # --- Env file (subsequent-step semantics) -----------------------------------
 # rotating is evidence as a unit: outcomes *and* rationale.
 INFRA_MISSING=""
-if ! is_present "$OUT_BASE"; then
+if [[ -z "$OUT_BASE" || -n "${baseline_gaps:-}" ]]; then
   INFRA_MISSING="${INFRA_MISSING:+$INFRA_MISSING }baseline"
 fi
 if ! is_present "$OUT_ROT" || ! is_present "$RATIONALE"; then

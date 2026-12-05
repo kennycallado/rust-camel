@@ -447,9 +447,14 @@ jobs:
         run: bash scripts/tests/verify-release-assets-test.sh
       - name: assurance report body stub tests
         # bd rc-eist3: offline battery for the assurance report body builder
-        # and the report job of assurance-monthly.yml (12 scenarios, stubbed
+        # and the report job of assurance-monthly.yml (15 scenarios, stubbed
         # evidence, no network). Mirrors the release-asset battery above.
         run: bash scripts/tests/assurance-report-body-test.sh
+      - name: assurance workflow shape test
+        # bd rc-tb4yn, rc-adxy9: static shape lint for assurance-monthly.yml
+        # (8 assertions: rotating-feature guard, matrix wiring, shared cache
+        # keys, exit record, always() evidence steps). No network.
+        run: bash scripts/tests/assurance-workflow-shape-test.sh
       - name: musl fetch retry stub tests
         # bd rc-zy1qo: offline battery for the bridge musl download logic
         # (backoff, budget, SHA, cache-hit, jms/cxf/xml parity, ci key sync).

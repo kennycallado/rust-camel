@@ -5,8 +5,9 @@
 //! helpers, tests on the helpers with synthetic paths.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -24,6 +25,7 @@ pub(crate) struct MutantsArgs {
     pub(crate) file: Option<String>,
     pub(crate) diff: bool,
     pub(crate) json: bool,
+    pub(crate) features: Option<String>,
 }
 
 /// Mirror of `fuzz.rs::is_main_checkout` (kept local so fuzz.rs and its
@@ -68,6 +70,13 @@ fn mutants_argv(root: &Path, args: &MutantsArgs) -> Result<Vec<String>, String> 
             "usage: --file and --diff are mutually exclusive — pick one selector".to_string(),
         );
     }
+    if let Some(features) = &args.features
+        && features.trim().is_empty()
+    {
+        return Err(
+            "usage: --features value is empty — a dropped feature flag silently disables the requested features".to_string(),
+        );
+    }
     let mut argv = vec![
         "mutants".to_string(),
         "--output".to_string(),
@@ -80,6 +89,10 @@ fn mutants_argv(root: &Path, args: &MutantsArgs) -> Result<Vec<String>, String> 
     }
     if args.diff {
         argv.push("--in-diff".to_string());
+    }
+    if let Some(features) = &args.features {
+        argv.push("--features".to_string());
+        argv.push(features.trim().to_string());
     }
     Ok(argv)
 }
@@ -212,12 +225,38 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Stream `reader`'s bytes to `sink` live. Each chunk is decoded with
+/// `String::from_utf8_lossy` and written immediately, so invalid UTF-8 is
+/// replaced rather than dropped and output order is preserved. Chunk
+/// boundaries are line-agnostic: the child's output is relayed as it
+/// arrives instead of being buffered until the process exits.
+///
+/// Blessed limitation: a multi-byte UTF-8 sequence split across the 8 KiB
+/// chunk boundary decodes as two replacement chars. Display-only stderr
+/// diagnostics, accepted per the blessed spec scenario (single-byte invalid
+/// case).
+fn relay_child_stdout<R: io::Read, W: io::Write>(mut reader: R, sink: &mut W) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let chunk = String::from_utf8_lossy(&buf[..n]);
+        sink.write_all(chunk.as_bytes())?;
+        sink.flush()?;
+    }
+}
+
 /// Run cargo-mutants inside this linked worktree. Refuses the main
 /// checkout and a missing / version-drifted cargo-mutants before any run
 /// starts. Survivors (exit 2) are informational success; only guard,
 /// missing-tool, spawn, and operational-failure exits produce `Err`. With
 /// `json`, stdout carries only this wrapper's survivor JSONL — the child's
-/// human-readable output is forwarded to stderr.
+/// stdout is streamed to stderr by `relay_child_stdout` as it arrives, and
+/// the child's stderr is inherited.
 pub fn run(root: &Path, args: &MutantsArgs) -> Result<(), String> {
     let git_dir = git_output(root, &["rev-parse", "--git-dir"])?;
     let git_common_dir = git_output(root, &["rev-parse", "--git-common-dir"])?;
@@ -254,25 +293,31 @@ pub fn run(root: &Path, args: &MutantsArgs) -> Result<(), String> {
     }
 
     let exit_code = if args.json {
-        // STDOUT OWNERSHIP: in JSON mode the child's stdout is captured (not
-        // inherited) and its human-readable output is forwarded to stderr, so
-        // stdout carries only this wrapper's JSONL and `tee` sees a clean,
-        // parseable stream.
-        let output = command
-            .output()
+        // STDOUT OWNERSHIP: in JSON mode the child's stdout is piped and
+        // relayed to this wrapper's stderr as it arrives, and the child's
+        // stderr is inherited, so stdout carries only this wrapper's JSONL
+        // and `tee` sees a clean, parseable stream.
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
             .map_err(|e| format!("failed to spawn cargo mutants: {e}"))?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.trim().is_empty() {
-            eprint!("{stderr}");
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("internal: child stdout was set to Stdio::piped above".to_string());
+        };
+        if let Err(e) = relay_child_stdout(&mut stdout, &mut io::stderr()) {
+            // Reap the child before bailing out; an abandoned child keeps
+            // building and its exit status is never collected.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to relay cargo mutants stdout: {e}"));
         }
-        // Forward the child's human-readable stdout to stderr too: in JSON
-        // mode stdout carries only this wrapper's JSONL, so the child's
-        // report must not leak into the `tee`-captured stream.
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !stdout.trim().is_empty() {
-            eprint!("{stdout}");
-        }
-        output.status.code()
+        child
+            .wait()
+            .map_err(|e| format!("failed to wait for cargo mutants: {e}"))?
+            .code()
     } else {
         command
             .status()
@@ -368,6 +413,57 @@ mod tests {
     }
 
     #[test]
+    fn mutants_argv_passes_features_through() {
+        let args = MutantsArgs {
+            file: Some("crates/camel-dsl/src/route_ast.rs".to_string()),
+            features: Some("schema".to_string()),
+            ..MutantsArgs::default()
+        };
+        let argv = mutants_argv(Path::new("/wt"), &args).unwrap(); // allow-unwrap
+        assert!(argv.contains(&"--features".to_string()));
+        assert!(argv.contains(&"schema".to_string()));
+        // Selector and isolation flags unchanged alongside the feature flag.
+        assert!(argv.contains(&"--no-config".to_string()));
+        assert!(argv.contains(&"--file".to_string()));
+        assert!(argv.contains(&"crates/camel-dsl/src/route_ast.rs".to_string()));
+        assert!(argv.contains(&"--output".to_string()));
+        assert!(argv.contains(&"/wt/target-mutants".to_string()));
+    }
+
+    #[test]
+    fn mutants_argv_omits_features_when_unset() {
+        let argv = mutants_argv(Path::new("/wt"), &MutantsArgs::default()).unwrap(); // allow-unwrap
+        assert!(!argv.contains(&"--features".to_string()));
+    }
+
+    #[test]
+    fn mutants_argv_rejects_empty_features() {
+        for features in ["   ", ""] {
+            let args = MutantsArgs {
+                features: Some(features.to_string()),
+                ..MutantsArgs::default()
+            };
+            let err = mutants_argv(Path::new("/wt"), &args).unwrap_err(); // allow-unwrap
+            assert!(err.contains("usage"));
+            assert!(err.contains("empty"));
+        }
+    }
+
+    #[test]
+    fn mutants_argv_features_compose_with_diff() {
+        let args = MutantsArgs {
+            diff: true,
+            features: Some("schema".to_string()),
+            ..MutantsArgs::default()
+        };
+        let argv = mutants_argv(Path::new("/wt"), &args).unwrap(); // allow-unwrap
+        assert!(argv.contains(&"--features".to_string()));
+        assert!(argv.contains(&"schema".to_string()));
+        assert!(argv.contains(&"--in-diff".to_string()));
+        assert!(!argv.contains(&"--file".to_string()));
+    }
+
+    #[test]
     fn mutants_target_dir_derivation() {
         assert_eq!(
             target_env(Path::new("/wt")),
@@ -417,6 +513,17 @@ mod tests {
         let err = survivor_lines(fixture).unwrap_err(); // allow-unwrap
         assert!(err.contains("schema drift"));
         assert!(err.contains("scenario.Mutant"));
+    }
+
+    #[test]
+    fn json_mode_relay_preserves_bytes() {
+        let source = b"line one\nline two\n\xFFpartial";
+        let mut sink = Vec::new();
+        assert!(relay_child_stdout(&source[..], &mut sink).is_ok());
+        // Lossy conversion, not a raw byte copy: the invalid 0xFF byte is
+        // replaced, and no byte is dropped or reordered.
+        let expected = String::from_utf8_lossy(source);
+        assert_eq!(sink, expected.as_bytes());
     }
 
     #[test]

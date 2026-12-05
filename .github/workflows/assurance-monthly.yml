@@ -15,6 +15,8 @@ name: assurance-monthly
 # .github/assurance-monthly.json. Rotating the window = minimal PR editing
 # that file (versioned history of every window). The issue recommends the
 # next window; it never edits scope silently.
+# The window may also carry `mutants_rotating_features` (cargo features for
+# the rotating file); it rotates together with the file in the same PR.
 
 on:
   schedule:
@@ -178,11 +180,48 @@ jobs:
             ${{ runner.temp }}/fuzz-wt/deep-*.log
             ${{ runner.temp }}/fuzz-wt/target-fuzz/artifacts/
 
-  mutants-baseline:
+  # Baseline scope is read from .cargo/mutants.toml (single source of truth,
+  # design D3) and fanned out as a per-file matrix: one leg per glob, so a
+  # killed leg loses one file instead of the whole baseline.
+  # The job-level `outputs:` mapping is load-bearing — `needs` exposes ONLY
+  # job-declared outputs, never a dependency's step outputs, and fromJSON("")
+  # would yield an empty matrix (zero legs, silently green).
+  mutants-baseline-matrix:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.emit.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: emit
+        name: Emit baseline matrix from .cargo/mutants.toml
+        run: >-
+          python3 -c "import tomllib,json; globs=tomllib.load(open('.cargo/mutants.toml','rb'))['examine_globs'];
+          print('matrix='+json.dumps({'file': globs}))" >> "$GITHUB_OUTPUT"
+
+  mutants-baseline:
+    needs: mutants-baseline-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      # One leg's death must not cancel the others (rc-adxy9: a kill loses
+      # one file, not the month). Results aggregate to a worst-leg job result.
+      fail-fast: false
+      matrix:
+        file: ${{ fromJSON(needs.mutants-baseline-matrix.outputs.matrix).file }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Must precede the run step and carry if: always(): a failed run step
+      # would otherwise skip slug computation and every failed leg would
+      # upload under an empty name (upload-artifact names are immutable).
+      - id: slug
+        name: Leg slug (always runs, so a failed leg keeps its evidence)
+        if: always()
+        env:
+          MUT_FILE: ${{ matrix.file }}
+        run: echo "slug=${MUT_FILE//\//-}" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
@@ -226,20 +265,49 @@ jobs:
           cache-targets: false
 
       - name: Build xtask (prebuild discipline — Task 3 lesson)
+        env:
+          MUT_FILE: ${{ matrix.file }}
         run: |
           git worktree add "$RUNNER_TEMP/mut-wt" HEAD
           cd "$RUNNER_TEMP/mut-wt"
           CARGO_TARGET_DIR="$RUNNER_TEMP/xtask-build" cargo build -p xtask
 
-      - name: Baseline run (3-file .cargo/mutants.toml scope)
+      - name: Baseline run (${{ matrix.file }})
+        env:
+          MUT_FILE: ${{ matrix.file }}
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/mut-wt"
           mkdir -p target-mutants
-          # Wrapper exits 0 regardless of survivors; non-zero means
-          # infra/schema drift and IS a legitimate job failure.
-          "$RUNNER_TEMP/xtask-build/debug/xtask" mutants --json \
-            | tee target-mutants/run.json
+          # Per-file leg (bd rc-adxy9): a kill loses one file, not the month.
+          # The wrapper streams child stderr live (json mode), so a mid-run
+          # death leaves a diagnostic in this step log. No automatic retry:
+          # the observed incident was a runner teardown (follow-up bd).
+          ec=0
+          "$RUNNER_TEMP/xtask-build/debug/xtask" mutants --file "$MUT_FILE" --json \
+            2> >(tee target-mutants/stderr.log >&2) \
+            | tee target-mutants/run.json || ec=$?
+          echo "exit=$ec" > target-mutants/exit-code
+          cat target-mutants/exit-code
+          exit "$ec"
+
+      - name: Leg summary (memory + stderr tail, rc-adxy9)
+        if: always()
+        env:
+          MUT_FILE: ${{ matrix.file }}
+        run: |
+          set -o pipefail
+          {
+            echo "## mutants-baseline leg: ${MUT_FILE}"
+            echo '- runner memory at summary time:'
+            free -m || true
+            echo '- OOM / kill traces (dmesg):'
+            (sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20) || true
+            echo '- stderr tail (last 50 lines):'
+            tail -50 "$RUNNER_TEMP/mut-wt/target-mutants/stderr.log" 2>/dev/null || true
+            echo '- exit record:'
+            cat "$RUNNER_TEMP/mut-wt/target-mutants/exit-code" 2>/dev/null || echo '  exit=unknown'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cold-checkout assertion
         if: always()
@@ -249,12 +317,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: art-mutants-baseline
+          name: art-mutants-baseline-${{ steps.slug.outputs.slug }}
           retention-days: 90
           if-no-files-found: error
           path: |
             ${{ runner.temp }}/mut-wt/target-mutants/mutants.out/outcomes.json
             ${{ runner.temp }}/mut-wt/target-mutants/run.json
+            ${{ runner.temp }}/mut-wt/target-mutants/stderr.log
+            ${{ runner.temp }}/mut-wt/target-mutants/exit-code
 
   mutants-rotating:
     runs-on: ubuntu-latest
@@ -280,6 +350,11 @@ jobs:
           # Config drift is an infra error: fail the job, never skip quietly.
           test -n "$f" && test -f "$f"
           echo "file=$f" >> "$GITHUB_OUTPUT"
+          features=$(jq -r '.mutants_rotating_features // ""' .github/assurance-monthly.json)
+          echo "features=$features" >> "$GITHUB_OUTPUT"
+          # Same philosophy as the file check: an absent or emptied key is
+          # config drift = infra error, never a silently dropped --features.
+          test -n "$features"
           jq -r '.rationale' .github/assurance-monthly.json > "$RUNNER_TEMP/rotation-rationale.txt"
 
       - id: cache-mutants
@@ -314,12 +389,21 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/xtask-build" cargo build -p xtask
 
       - name: Rotating run (${{ steps.pick-file.outputs.file }})
+        env:
+          ROT_FILE: ${{ steps.pick-file.outputs.file }}
+          ROT_FEATURES: ${{ steps.pick-file.outputs.features }}
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/mut-wt"
           mkdir -p target-mutants
-          "$RUNNER_TEMP/xtask-build/debug/xtask" mutants \
-            --file "${{ steps.pick-file.outputs.file }}" --json \
+          args=(--file "$ROT_FILE" --json)
+          # Features come from the window config (.github/assurance-monthly.json).
+          # The workflow_dispatch rotating_file input overrides the FILE only;
+          # to change features, edit the json — one source of truth (design D2).
+          if [ -n "$ROT_FEATURES" ]; then
+            args=(--features "$ROT_FEATURES" "${args[@]}")
+          fi
+          "$RUNNER_TEMP/xtask-build/debug/xtask" mutants "${args[@]}" \
             | tee target-mutants/run.json
 
       - name: Cold-checkout assertion
