@@ -2,7 +2,9 @@
 //!
 //! This segment implements `OutcomePipeline` and propagates `PipelineOutcome::Stopped(ex)` with the exchange state intact (including mutations made inside the segment body before Stop fired). See ADR-0025 §3 (stopped-exchange-state-preservation invariant).
 
+use futures::FutureExt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -245,7 +247,10 @@ async fn parallel_split(
         .filter(|&limit| limit > 0)
         .map(|limit| Arc::new(Semaphore::new(limit)));
 
-    let mut set: BranchSet<(usize, Option<PipelineOutcome>)> = BranchSet::new();
+    let mut set: BranchSet<(usize, Option<PipelineOutcome>)> = match BranchSet::new() {
+        Ok(set) => set,
+        Err(e) => return PipelineOutcome::Failed(e),
+    };
 
     for (idx, frag) in fragments.into_iter().enumerate() {
         let mut body = body.clone();
@@ -280,7 +285,22 @@ async fn parallel_split(
             if stopped_seen.load(Ordering::SeqCst) {
                 return (idx, None);
             }
-            let outcome = body.run(frag).await;
+            // A panicking branch is zero-success attempted work: report it as
+            // a failed branch that keeps its index (same contract as the
+            // multicast segment, bd rc-f88o). Without this a spawned branch's
+            // panic was dropped with its `JoinError` and the split completed
+            // without that fragment; in cooperative mode it would unwind
+            // through the caller. `mem::forget` avoids a second panic from
+            // the payload's Drop outside the catch.
+            let outcome = match AssertUnwindSafe(body.run(frag)).catch_unwind().await {
+                Ok(outcome) => outcome,
+                Err(panic_payload) => {
+                    std::mem::forget(panic_payload);
+                    PipelineOutcome::Failed(CamelError::ProcessorError(format!(
+                        "split branch {idx} panicked"
+                    )))
+                }
+            };
             if let PipelineOutcome::Stopped(_) = &outcome {
                 // Lower-the-value CAS: ensures lowest-branch-index wins
                 // even under simultaneous Stop (spec §5.2.2 line 497).

@@ -141,7 +141,10 @@ async fn parallel_multicast(
     let stop_on_exception = seg.stop_on_exception;
     let total = seg.branches.len();
 
-    let mut set: BranchSet<(usize, Option<camel_api::PipelineOutcome>)> = BranchSet::new();
+    let mut set: BranchSet<(usize, Option<camel_api::PipelineOutcome>)> = match BranchSet::new() {
+        Ok(set) => set,
+        Err(e) => return camel_api::PipelineOutcome::Failed(e),
+    };
 
     for (idx, mut branch) in seg.branches.clone().into_iter().enumerate() {
         let stopped_seen = Arc::clone(&stopped_seen);

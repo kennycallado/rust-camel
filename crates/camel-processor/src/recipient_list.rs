@@ -12,6 +12,34 @@ use camel_api::{Body, CamelError, Exchange, Value};
 
 use crate::endpoint_pipeline::EndpointPipelineService;
 
+/// Call one recipient, containing a panic as an ordinary error.
+///
+/// Spawned branches turn a panic into a `JoinError`; cooperative branches run
+/// on the caller's task, where it would unwind through the route. Catching it
+/// here gives both modes the same ADR-0058 outcome: a failed recipient.
+async fn call_recipient(
+    endpoint: camel_api::BoxProcessor,
+    exchange: Exchange,
+) -> Result<Exchange, CamelError> {
+    use futures::FutureExt;
+    // `endpoint` moves into the future so that dropping it, which runs
+    // arbitrary `Drop` code, also happens under `catch_unwind`.
+    let call = async move {
+        let mut endpoint = endpoint;
+        endpoint.ready().await?.call(exchange).await
+    };
+    match std::panic::AssertUnwindSafe(call).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => {
+            // Forgetting avoids a second panic from the payload's Drop.
+            std::mem::forget(payload);
+            Err(CamelError::ProcessorError(
+                "recipient task panicked".to_string(),
+            ))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RecipientListService {
     config: RecipientListConfig,
@@ -80,17 +108,17 @@ impl Service<Exchange> for RecipientListService {
                 }
 
                 let mut results: Vec<Exchange> = Vec::with_capacity(endpoints_to_call.len());
-                let mut join_set = BranchSet::new();
+                let mut join_set = BranchSet::new()?;
                 let mut iter = endpoints_to_call.into_iter();
                 let raw_limit = config.parallel_limit.unwrap_or(results.capacity());
                 let limit = raw_limit.max(1).min(results.capacity().max(1));
                 let mut last_parallel_error: Option<CamelError> = None;
 
                 for _ in 0..limit {
-                    if let Some((uri, mut endpoint)) = iter.next() {
+                    if let Some((uri, endpoint)) = iter.next() {
                         let mut cloned = original_for_aggregate.branch_clone();
                         cloned.set_property(CAMEL_SLIP_ENDPOINT, Value::String(uri));
-                        join_set.spawn(async move { endpoint.ready().await?.call(cloned).await });
+                        join_set.spawn(call_recipient(endpoint, cloned));
                     }
                 }
 
@@ -107,24 +135,25 @@ impl Service<Exchange> for RecipientListService {
                             // join_next order (ADR-0058). Pending tasks continue.
                             last_parallel_error = Some(e);
                         }
+                        // `call_recipient` contains panics, so this arm only fires
+                        // for one that escaped it (a panicking destructor of the
+                        // future after it was caught). ADR-0058: a panic is
+                        // zero-success attempted work and MUST NOT launder to
+                        // Ok(original).
                         Err(join_err) if join_err.is_panic() => {
-                            // A recipient task panicked. ADR-0058: a panic is
-                            // zero-success attempted work and MUST NOT launder to
-                            // Ok(original); convert to a representative error so
-                            // the zero-success guard fires. (Cancellation is
-                            // handled separately below — it is often self-induced
-                            // by stop_on_exception's abort_all.)
                             last_parallel_error = Some(CamelError::ProcessorError(format!(
                                 "recipient task panicked: {join_err}"
                             )));
                         }
-                        Err(_) => {} // Cancellation (JoinSet abort); ignore.
+                        // Cancellation (JoinSet abort, often self-induced by
+                        // stop_on_exception); ignore.
+                        Err(_) => {}
                     }
 
-                    if let Some((uri, mut endpoint)) = iter.next() {
+                    if let Some((uri, endpoint)) = iter.next() {
                         let mut cloned = original_for_aggregate.branch_clone();
                         cloned.set_property(CAMEL_SLIP_ENDPOINT, Value::String(uri));
-                        join_set.spawn(async move { endpoint.ready().await?.call(cloned).await });
+                        join_set.spawn(call_recipient(endpoint, cloned));
                     }
                 }
 

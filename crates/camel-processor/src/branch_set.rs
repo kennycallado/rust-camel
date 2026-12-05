@@ -1,27 +1,26 @@
-//! Concurrent branch execution with or without a Tokio runtime.
+//! Concurrent branch execution, with the mode chosen by the host.
 //!
 //! Parallel EIPs (split, multicast, recipient list) run their branches as
-//! concurrent async work. Inside a Tokio runtime each branch is a spawned
-//! task, exactly as before. With no runtime (for example a single-threaded
-//! `wasm32` host), the branches are polled together from the calling task by
-//! [`FuturesUnordered`] instead of panicking at the first spawn.
+//! concurrent async work. The host selects how with
+//! [`camel_api::branch_concurrency::BranchConcurrency`]; this module only
+//! reads that selection and never infers it from the ambient Tokio runtime.
 //!
-//! The mode follows the ambient runtime: callers do not choose it, and native
-//! behaviour is unchanged because native pipelines always run inside one.
+//! - `Tasks` (the default, and the only mode native pipelines use): each
+//!   branch is a spawned task. Without an ambient runtime [`BranchSet::new`]
+//!   returns a typed error instead of panicking at the first spawn.
+//! - `Cooperative`: the branches are polled together from the calling task by
+//!   [`FuturesUnordered`]. Works with no runtime at all.
 //!
-//! Observable differences in cooperative mode (documented, not hidden):
-//! - branches run on the caller's task and inherit its task-locals (the
-//!   cancel token), where spawned tasks do not;
-//! - there is no preemption or CPU parallelism, so a CPU-bound branch delays
-//!   its siblings; I/O-bound branches overlap as usual;
-//! - a panicking branch unwinds through the caller instead of surfacing as a
-//!   `JoinError`;
-//! - dropping the set drops unfinished branches, which is the same
-//!   cancel-on-drop guarantee `JoinSet` gives.
+//! The full behavioural table (task-locals, panics, ordering, early
+//! termination, cancellation) is in the [`camel_api::branch_concurrency`]
+//! module documentation; `tests/cooperative_branches.rs` pins it for both
+//! modes.
 
 use std::future::Future;
 use std::pin::Pin;
 
+use camel_api::CamelError;
+use camel_api::branch_concurrency::BranchConcurrency;
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::task::{JoinError, JoinSet};
 
@@ -33,11 +32,27 @@ pub(crate) enum BranchSet<T> {
 }
 
 impl<T: Send + 'static> BranchSet<T> {
-    pub(crate) fn new() -> Self {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            Self::Tasks(JoinSet::new())
-        } else {
-            Self::Cooperative(FuturesUnordered::new())
+    /// Create a set in the mode the host selected for this exchange.
+    ///
+    /// Fails, without panicking, when the host selected `Tasks` but there is
+    /// no Tokio runtime to spawn on: that is a host misconfiguration, and the
+    /// message says so.
+    pub(crate) fn new() -> Result<Self, CamelError> {
+        match camel_api::branch_concurrency::current() {
+            BranchConcurrency::Cooperative => Ok(Self::Cooperative(FuturesUnordered::new())),
+            // `Tasks`, and any mode added later that this crate does not know.
+            _ => {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    Ok(Self::Tasks(JoinSet::new()))
+                } else {
+                    Err(CamelError::ProcessorError(
+                        "parallel branches need a Tokio runtime under BranchConcurrency::Tasks; \
+                         run the route inside a runtime or have the host select \
+                         BranchConcurrency::Cooperative"
+                            .to_string(),
+                    ))
+                }
+            }
         }
     }
 
