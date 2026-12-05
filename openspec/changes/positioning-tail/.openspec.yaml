@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-05
+# skip_specs: documentation-accuracy fix (module doc first lines and crate
+# README claim lines) plus one regression guard test. No requirement,
+# scenario, or capability surface changes — see design.md "Spec impact".
+skip_specs: true

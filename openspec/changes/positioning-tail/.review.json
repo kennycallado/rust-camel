@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "change": "positioning-tail",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_db90e67ceffePYHHS6i8mu1S56",
+  "impl_hash": "2e72ccf7f",
+  "reviewed_range": "b91d8a533...2e72ccf7f",
+  "findings": [],
+  "reviewer_replays": [
+    "pinned guard sha256 94ede702713be757968673ad0d6588425a65999c4eefe9bffbd1b72a5eb10504 verified on committed tree",
+    "guard re-run green on committed tree: exit 0, 1 passed",
+    "step-6 git grep invariant: exactly help_positioning_test.rs:2 and :28 with exclude pathspec",
+    "tasks.md post-bless delta is exactly the checkbox flip - [ ] 1.1 → - [x] 1.1",
+    "openspec validate valid (skip_specs INFO only)"
+  ],
+  "gate_table_plausibility": "accepted; strings-only change, lane coverage sound (camel-cli declared lane incl. guard; camel-dataformat-protobuf no integration surface; camel-platform-kubernetes docker-only, CI-owned)",
+  "approved_at": "2026-12-05"
+}

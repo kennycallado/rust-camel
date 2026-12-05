@@ -1,4 +1,4 @@
-//! camel-dataformat-protobuf — Protobuf DataFormat for Apache Camel Rust.
+//! camel-dataformat-protobuf — Protobuf DataFormat for rust-camel.
 //!
 //! Provides marshal/unmarshal support for Protocol Buffers using dynamic message
 //! descriptors compiled at runtime via `prost-reflect`. JSON ↔ binary protobuf

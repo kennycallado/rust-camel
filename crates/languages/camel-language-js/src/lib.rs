@@ -1,4 +1,4 @@
-//! JavaScript language plugin for Apache Camel Rust.
+//! JavaScript language plugin for rust-camel.
 //!
 //! Provides [`JsLanguage`] — a [`Language`](camel_language_api::Language) implementation
 //! backed by the [Boa](https://boajs.dev) JavaScript engine.

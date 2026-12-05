@@ -1,10 +1,10 @@
 # camel-platform-kubernetes
 
-> Kubernetes platform integration for Apache Camel Rust
+> Kubernetes platform integration for rust-camel
 
 ## Overview
 
-Kubernetes platform integration for Apache Camel Rust.
+Kubernetes platform integration for rust-camel.
 
 Kubernetes-native implementations of the rust-camel Platform SPI (`camel-api`) for distributed runtime coordination. This crate provides pod identity discovery from Downward API environment variables, per-lock Lease-based leader election, and pod readiness-gate updates via the Kubernetes API.
 

@@ -1,4 +1,4 @@
-//! Kubernetes platform integration for Apache Camel Rust.
+//! Kubernetes platform integration for rust-camel.
 //!
 //! Provides Kubernetes-native implementations of the platform SPI defined in `camel-api`:
 //! - [`KubernetesPlatformIdentity`] — auto-detects pod identity from downward API env vars

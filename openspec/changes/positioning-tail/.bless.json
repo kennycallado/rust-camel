@@ -1,0 +1,35 @@
+{
+  "kind": "plan",
+  "change": "positioning-tail",
+  "verdict": "BLESS",
+  "expert": "experts/e_glm",
+  "hash_blessed": "sha256:69e4625d77608867f118e61d2ad5d643455a47fb29bb24ebecdf962b730171bc",
+  "dispatches": 2,
+  "sessions": [
+    "ses_db98fe461ffelG4ikrPgc0TBLu",
+    "ses_db97608a5ffeT1OEE3Qb51JEnN"
+  ],
+  "rounds": [
+    "round 1: BLESS-WITH-FIXES (F0 re-hash; F1 acceptance 4xM/1?? + 4 files changed 5+/5-; F2 pin rustfmt-clean source, drop whitespace escape clause, no cargo fmt; F3 step-6 git grep exclude pathspec; F4 evidence capture commands + awk failure-list recipe; F5 taken: CARGO_TARGET_DIR on clippy, known-limits doc line)",
+    "round 2: BLESS (all fixes verified against on-disk bytes; expert replayed red exit=101 with exactly five sorted entries and green exit=0; pinned test file sha256:94ede702713be757968673ad0d6588425a65999c4eefe9bffbd1b72a5eb10504)"
+  ],
+  "expert_substitution": {
+    "ordered_expert": "experts/e_gpt",
+    "actual_expert": "experts/e_glm",
+    "reason": "mission order 675 names experts/e_glm for both blessing gates (authorized 2026-12-04 while e_gpt is usage-limited)"
+  },
+  "prior_gate": {
+    "kind": "spec",
+    "verdict": "BLESS-WITH-FIXES (round 1, F1-F7 applied) → BLESS (round 2)",
+    "expert": "experts/e_glm",
+    "hash_blessed": "sha256:84408ec39dbbc534f7f6f1127800362d1e1895213659b86c26823d5da7f3072c",
+    "sessions": [
+      "ses_db9b3caa0ffecOa57R5nhaTzmQ",
+      "ses_db9a2b9bcffeqeM5TgqFYaIsgR"
+    ]
+  },
+  "reviewer_loop": [
+    "r_glm plan review: APPROVE-WITH-FINDINGS (2 minor: git-diff-only acceptance cannot see untracked test file → status --porcelain + diff --stat wording; step-8 clippy did not lint the new test file → lane all-targets variant added; reviewer independently replayed the pinned walker: red-before = exactly five sorted entries; session ses_db993eb53ffe0fbd3RTfxv2IFd)"
+  ],
+  "blessed_at": "2026-12-05"
+}
