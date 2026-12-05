@@ -116,7 +116,7 @@ rest:
 
 /// The FIRST compiled step of the operation's lowered route: the
 /// content-negotiation gate, already wired to its media contract
-/// (`BuilderStep::Processor`). Panics with a clear message if lowering
+/// (`BuilderStep::Classified`). Panics with a clear message if lowering
 /// ever stops injecting the gate first — the position is part of the
 /// contract (negotiation precedes unmarshal).
 fn compiled_gate(doc: &str, op_id: &str) -> camel_api::BoxProcessor {
@@ -126,7 +126,7 @@ fn compiled_gate(doc: &str, op_id: &str) -> camel_api::BoxProcessor {
         .find(|r| r.route_id() == op_id)
         .unwrap_or_else(|| panic!("operation '{op_id}' must lower to exactly one route"));
     match route.steps().first() {
-        Some(BuilderStep::Processor(op)) => op.0.clone(),
+        Some(BuilderStep::Classified(op)) => op.processor().clone(),
         other => {
             panic!("first compiled step of '{op_id}' must be the negotiation gate, got: {other:?}")
         }
@@ -142,7 +142,7 @@ fn compiled_gate(doc: &str, op_id: &str) -> camel_api::BoxProcessor {
 /// first error.
 fn compile_step_for_drive(step: &BuilderStep) -> camel_api::BoxProcessor {
     match step {
-        BuilderStep::Processor(op) => op.0.clone(),
+        BuilderStep::Classified(op) => op.processor().clone(),
         BuilderStep::DeclarativeSetHeader { key, value } => match value {
             ValueSourceDef::Literal(v) => camel_api::BoxProcessor::new(SetHeader::new(
                 IdentityProcessor,

@@ -4,7 +4,7 @@
 //! 1. YAML parsing of `convert_body_to` directive
 //! 2. Unknown target error handling
 //! 3. All valid target types (text, json, bytes, empty)
-//! 4. Full pipeline from YAML → compile → BuilderStep::Processor
+//! 4. Full pipeline from YAML → compile → BuilderStep::Classified
 //!
 //! Note: Builder API tests for ConvertBodyTo processor are in
 //! `camel-processor/src/convert_body.rs`.
@@ -35,11 +35,11 @@ routes:
 
     // Verify the step compiled to a Processor wrapping ConvertBodyTo
     match &steps[0] {
-        BuilderStep::Processor(_) => {
+        BuilderStep::Classified(_) => {
             // This is the expected path - ConvertBodyTo is wrapped in a BoxProcessor
         }
         other => {
-            panic!("expected BuilderStep::Processor, got {:?}", other);
+            panic!("expected BuilderStep::Classified, got {:?}", other);
         }
     }
 }
@@ -61,11 +61,11 @@ routes:
 
     // Verify the step compiled to a Processor wrapping ConvertBodyTo
     match &steps[0] {
-        BuilderStep::Processor(_) => {
+        BuilderStep::Classified(_) => {
             // This is the expected path - ConvertBodyTo is wrapped in a BoxProcessor
         }
         other => {
-            panic!("expected BuilderStep::Processor, got {:?}", other);
+            panic!("expected BuilderStep::Classified, got {:?}", other);
         }
     }
 }
@@ -182,8 +182,8 @@ fn declarative_step_convert_body_to_json_compiles_correctly() {
 
     // Verify it compiles to a Processor step
     assert!(
-        matches!(&def.steps()[0], BuilderStep::Processor(_)),
-        "expected BuilderStep::Processor"
+        matches!(&def.steps()[0], BuilderStep::Classified(_)),
+        "expected BuilderStep::Classified"
     );
 }
 
@@ -217,8 +217,8 @@ fn declarative_step_convert_body_to_all_types_compile() {
 
         // Verify it compiles to a Processor step
         assert!(
-            matches!(&def.steps()[0], BuilderStep::Processor(_)),
-            "expected BuilderStep::Processor for {}",
+            matches!(&def.steps()[0], BuilderStep::Classified(_)),
+            "expected BuilderStep::Classified for {}",
             name
         );
     }
@@ -254,7 +254,7 @@ routes:
 
     // Step 1: Processor (ConvertBodyTo)
     assert!(
-        matches!(&steps[1], BuilderStep::Processor(_)),
+        matches!(&steps[1], BuilderStep::Classified(_)),
         "second step should be Processor (ConvertBodyTo)"
     );
 
@@ -286,7 +286,7 @@ routes:
     // All steps should be Processor
     for (i, step) in steps.iter().enumerate() {
         assert!(
-            matches!(step, BuilderStep::Processor(_)),
+            matches!(step, BuilderStep::Classified(_)),
             "step {} should be Processor",
             i
         );

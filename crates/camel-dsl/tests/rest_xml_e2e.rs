@@ -8,7 +8,7 @@
 //!    `RouteDefinition` steps.
 //! 2. Each compiled step is driven in declared order over an in-memory
 //!    exchange with the production processors the runtime uses (the
-//!    negotiation gate and XML unmarshal/marshal are `BuilderStep::Processor`
+//!    negotiation gate and XML unmarshal/marshal are `BuilderStep::Classified`
 //!    services; header steps compile via `common::compile_header_step`).
 //! 3. The `Exchange -> Exchange` mutator runs immediately before the marshal
 //!    step — after the user steps — so bodies YAML cannot express
@@ -149,12 +149,12 @@ fn compiled_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
         "xml POST must compile to exactly [ContentNegotiation, Unmarshal, user, Marshal, SetHeader, SetHeaderIfAbsent], got: {steps:?}"
     );
     assert!(
-        matches!(&steps[0], BuilderStep::Processor(_)),
+        matches!(&steps[0], BuilderStep::Classified(_)),
         "step 0 must be the content-negotiation gate, got: {:?}",
         steps[0]
     );
     assert!(
-        matches!(&steps[1], BuilderStep::Processor(_)),
+        matches!(&steps[1], BuilderStep::Classified(_)),
         "step 1 must be the compiled unmarshal, got: {:?}",
         steps[1]
     );
@@ -164,7 +164,7 @@ fn compiled_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
         steps[2]
     );
     assert!(
-        matches!(&steps[3], BuilderStep::Processor(_)),
+        matches!(&steps[3], BuilderStep::Classified(_)),
         "step 3 must be the compiled marshal, got: {:?}",
         steps[3]
     );
@@ -177,7 +177,7 @@ fn compiled_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
 /// `set_body` compiles exactly like the core declarative set-body compiler.
 fn compile_step_for_drive(step: &BuilderStep) -> camel_api::BoxProcessor {
     match step {
-        BuilderStep::Processor(op) => op.0.clone(),
+        BuilderStep::Classified(op) => op.processor().clone(),
         BuilderStep::DeclarativeSetHeader { .. }
         | BuilderStep::DeclarativeSetHeaderIfAbsent { .. } => compile_header_step(step),
         BuilderStep::DeclarativeSetBody { value } => match value {

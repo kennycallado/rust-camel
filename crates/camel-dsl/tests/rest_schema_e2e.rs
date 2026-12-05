@@ -8,7 +8,7 @@
 //! 1. REST YAML authored with `request_schema`
 //! 2. Parsed by `camel_dsl::yaml::parse_yaml` (which lowers REST blocks into
 //!    `RouteDefinition`s and compiles each step)
-//! 3. The compiled `BuilderStep::Processor` for the `unmarshal` step is
+//! 3. The compiled `BuilderStep::Classified` for the `unmarshal` step is
 //!    invoked with an in-memory exchange whose body is missing the required
 //!    field
 //! 4. The inner `JsonSchemaValidateService` short-circuits with
@@ -68,7 +68,7 @@ rest:
           required: [name]
 "#;
 
-/// Extract the compiled `BuilderStep::Processor` (i.e. the actual Tower
+/// Extract the compiled `BuilderStep::Classified` (i.e. the actual Tower
 /// service) for the `unmarshal` step from the POST route. REST DSL lowering
 /// injects the content-negotiation gate as the FIRST step and unmarshal as
 /// the second; the default-status SetHeaderIfAbsent is appended as the LAST
@@ -92,8 +92,8 @@ fn compiled_unmarshal_processor_from(yaml: &str) -> camel_api::BoxProcessor {
         steps.len(),
     );
     match &steps[1] {
-        BuilderStep::Processor(op) => op.0.clone(),
-        other => panic!("expected BuilderStep::Processor for unmarshal, got: {other:?}"),
+        BuilderStep::Classified(op) => op.processor().clone(),
+        other => panic!("expected BuilderStep::Classified for unmarshal, got: {other:?}"),
     }
 }
 
@@ -316,7 +316,7 @@ fn rest_request_schema_e2e_yaml_to_compiled_step_is_wired() {
         "expected at least one step (unmarshal), got 0"
     );
     assert!(
-        matches!(&steps[0], BuilderStep::Processor(_)),
+        matches!(&steps[0], BuilderStep::Classified(_)),
         "first step should be a compiled Processor, got: {:?}",
         steps[0]
     );
