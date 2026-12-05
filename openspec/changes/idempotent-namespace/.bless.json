@@ -1,0 +1,42 @@
+{
+  "kind": "plan",
+  "change": "idempotent-namespace",
+  "verdict": "APPROVED",
+  "rounds": 2,
+  "hash": "sha256:8db3af8b941a026d2bd504992bb7d786418ab4807d86849e3622c34d26da4094",
+  "expert": "@experts/e_glm",
+  "substitution": "e_glm dispatched in place of e_gpt per mission 677 order (e_gpt usage-limited; owner-authorized substitution)",
+  "same_provider_caveat": "Reviewer and expert are the same provider/model class (r_glm + e_glm): correlated blind spots possible; master conductor should spot-check the gate table at park review.",
+  "spec_bless": {
+    "kind": "spec",
+    "verdict": "APPROVED",
+    "rounds": 2,
+    "hash": "sha256:ed6fb18f873301cf58ee07380ff9970ba786ec13e4280b7d0514b54b43b5f591",
+    "superseded_by": "plan bless (hash above includes tasks.md)"
+  },
+  "plan_round1": {
+    "verdict": "APPROVED-WITH-FIXES",
+    "session": "ses_db90341c8ffe0tU1eonb1JBleZ",
+    "hash": "sha256:ccc4ce63cf4c3d952404357e4c0ed800ff4af53c4ef16c225fedbbb6def9eed2",
+    "reviewer_loop": "r_glm session ses_db90bb02fffeW7245AwjIjU0fZ returned FINDINGS (3 important, 3 minor); all applied before this dispatch",
+    "fixes_applied": [
+      "lib.rs re-export of validate_idempotent_namespace in Task 1.1",
+      "core.rs:1038 test literal + middle-hop test compiled_namespace_reaches_the_segment_keys + hexagonal lane in Task 2.1",
+      "header declares both cross-crate compile breaks + schema-check break",
+      "failing_remove_once for scenario-2 fidelity",
+      "golden_debug_output_all_variants pin; validator /// doc",
+      "xtask guard test names: schema_and_ts_carry_the_namespace_field + generated_copies_stay_in_sync; citation/doc-link lints"
+    ]
+  },
+  "plan_round2": {
+    "verdict": "APPROVED",
+    "session": "ses_db8f06410ffeCoWyAmEheiVVSr",
+    "waived_nits_for_worker_prompts": [
+      "N3: invalid-namespace compile error message must also show the accepted shape ^[A-Za-z0-9._-]{1,64}$",
+      "N4: pending/in_flight test may use arm_remove_gate() for a positive in_flight check",
+      "N1/N2/N5: informational (idempotent_step tuple arity, on_missing_key literal replacement, wording)"
+    ]
+  },
+  "worker_tiers": "w_fast holds ALL four tasks incl. 1.1 (expert round-1 finding); w_balanced stays the one-shot fallback per mission order",
+  "date": "2026-12-05"
+}

@@ -548,8 +548,10 @@ mod tests {
             false, // non-eager: key added after child Completed
             false, // remove_on_failure: keep key even if child fails
             camel_processor::OnMissingKey::Fail,
+            None, // namespace
             Arc::new(camel_component_api::test_support::NoopRuntimeObservability),
-        );
+        )
+        .expect("valid namespace");
         (segment, invoked)
     }
 

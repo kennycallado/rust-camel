@@ -101,6 +101,7 @@ Deduplicate exchanges by message ID.
 | `eager` | bool | no | — | Reserve the key before processing |
 | `remove_on_failure` | bool | no | `true` under `eager`, else `false` | Remove the key if the child fails; an explicit `false` under `eager` warns at load |
 | `on_missing_key` | string | no | `fail` | `fail` or `process`; resolves an absent or empty key |
+| `namespace` | string | no | — | Optional prefix composed as `{namespace}:{key}` for every repository operation; must match `^[A-Za-z0-9._-]{1,64}$` at route compile |
 
 ```yaml
 - idempotent_consumer:

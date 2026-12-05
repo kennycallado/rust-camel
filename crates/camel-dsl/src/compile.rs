@@ -1980,6 +1980,9 @@ fn compile_idempotent_consumer_step(
     resolve_manager: ResolveManager<'_>,
 ) -> Result<BuilderStep, CamelError> {
     let on_missing_key = camel_processor::OnMissingKey::parse(def.on_missing_key.as_deref())?;
+    if let Some(ns) = def.namespace.as_deref() {
+        camel_processor::validate_idempotent_namespace(ns)?;
+    }
     let sub_steps = compile_declarative_steps(def.steps, stream_cache_threshold, resolve_manager)?;
     let eager = def.eager.unwrap_or(false);
     let (remove_on_failure, warn_at_most_once) =
@@ -1996,6 +1999,7 @@ fn compile_idempotent_consumer_step(
         eager,
         remove_on_failure,
         on_missing_key,
+        namespace: def.namespace,
     })
 }
 
@@ -8074,14 +8078,20 @@ rest:
     fn idempotent_step(
         steps: &[BuilderStep],
         index: usize,
-    ) -> (&bool, &bool, &camel_processor::OnMissingKey) {
+    ) -> (
+        &bool,
+        &bool,
+        &camel_processor::OnMissingKey,
+        &Option<String>,
+    ) {
         match &steps[index] {
             BuilderStep::IdempotentConsumer {
                 eager,
                 remove_on_failure,
                 on_missing_key,
+                namespace,
                 ..
-            } => (eager, remove_on_failure, on_missing_key),
+            } => (eager, remove_on_failure, on_missing_key, namespace),
             other => panic!("expected IdempotentConsumer, got {other:?}"),
         }
     }
@@ -8107,7 +8117,7 @@ routes:
 "#
             );
             let routes = crate::yaml::parse_yaml(&yaml).expect("valid on_missing_key must parse");
-            let (_, _, on_missing_key) = idempotent_step(routes[0].steps(), 0);
+            let (_, _, on_missing_key, _) = idempotent_step(routes[0].steps(), 0);
             assert_eq!(*on_missing_key, expected, "on_missing_key: {raw}");
         }
     }
@@ -8188,6 +8198,85 @@ idempotent_consumer:
     }
 
     #[test]
+    fn namespace_compile_accepts_valid_values() {
+        let values = vec![
+            "billing".to_string(),
+            "a".repeat(64),
+            "a.b-c_d".to_string(),
+            "A9._-".to_string(),
+        ];
+        for raw in values {
+            let yaml = format!(
+                r#"
+routes:
+  - id: idem-valid-namespace
+    from: "direct:in"
+    steps:
+      - idempotent_consumer:
+          repository: memory
+          expression: "${{header.messageId}}"
+          namespace: "{raw}"
+          steps:
+            - to: "log:info"
+"#
+            );
+            let routes = crate::yaml::parse_yaml(&yaml)
+                .unwrap_or_else(|e| panic!("valid namespace {raw:?} must compile: {e}"));
+            let (_, _, _, namespace) = idempotent_step(routes[0].steps(), 0);
+            assert_eq!(
+                namespace.as_deref(),
+                Some(raw.as_str()),
+                "compiled namespace: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_namespace_fails_at_compile() {
+        let values = [
+            "".to_string(),
+            " ".to_string(),
+            "a:b".to_string(),
+            "a".repeat(65),
+            "a/b".to_string(),
+        ];
+        for raw in values {
+            let yaml = format!(
+                r#"
+routes:
+  - id: idem-bad-namespace
+    from: "direct:in"
+    steps:
+      - idempotent_consumer:
+          repository: memory
+          expression: "${{header.messageId}}"
+          namespace: "{raw}"
+          steps:
+            - to: "log:info"
+"#
+            );
+            let mut routes = crate::yaml::parse_yaml_to_declarative(&yaml)
+                .expect("namespace parse must succeed; compile is the validation gate");
+            let step = routes.remove(0).steps.remove(0);
+            assert!(
+                matches!(&step, DeclarativeStep::IdempotentConsumer(_)),
+                "expected IdempotentConsumer, got {step:?}"
+            );
+            let err = compile_declarative_step(step)
+                .expect_err("invalid namespace must fail at compile")
+                .to_string();
+            assert!(
+                err.contains("namespace"),
+                "error must name the field for {raw:?}, got: {err}"
+            );
+            assert!(
+                err.contains("^[A-Za-z0-9._-]{1,64}$"),
+                "error must name the accepted shape for {raw:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn dsl_default_on_missing_key_is_fail() {
         let yaml = r#"
 routes:
@@ -8201,7 +8290,7 @@ routes:
             - to: "log:info"
 "#;
         let routes = crate::yaml::parse_yaml(yaml).expect("default route must parse");
-        let (_, _, on_missing_key) = idempotent_step(routes[0].steps(), 0);
+        let (_, _, on_missing_key, _) = idempotent_step(routes[0].steps(), 0);
         assert_eq!(*on_missing_key, camel_processor::OnMissingKey::Fail);
     }
 
@@ -8258,7 +8347,7 @@ routes:
             - to: "log:info"
 "#;
         let routes = crate::yaml::parse_yaml(yaml).expect("eager route must compile");
-        let (_, remove_on_failure, _) = idempotent_step(routes[0].steps(), 0);
+        let (_, remove_on_failure, _, _) = idempotent_step(routes[0].steps(), 0);
         assert!(
             *remove_on_failure,
             "eager without an explicit flag must default to rollback"

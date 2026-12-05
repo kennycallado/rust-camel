@@ -29,4 +29,12 @@ remove_on_failure: boolean | null,
  * fail compile (canonical/programmatic path) with an error naming the
  * field. `null` is valid and means the default.
  */
-on_missing_key: string | null, };
+on_missing_key: string | null, 
+/**
+ * Optional namespace prefix: when set, the step composes
+ * `{namespace}:{key}` for every repository operation and its
+ * pending-rollback state, so two steps with different namespaces never
+ * treat each other's keys as duplicates on a shared repository. Must
+ * match `^[A-Za-z0-9._-]{1,64}$`; invalid values fail route compile.
+ */
+namespace: string | null, };

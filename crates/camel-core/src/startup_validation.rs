@@ -622,6 +622,7 @@ mod tests {
                 eager: false,
                 remove_on_failure: false,
                 on_missing_key: camel_processor::OnMissingKey::Fail,
+                namespace: None,
             }],
         )
         .with_route_id("r".to_string());

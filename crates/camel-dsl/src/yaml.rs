@@ -1911,6 +1911,7 @@ pub(crate) fn route_step_to_declarative_step(
                     eager: body.eager,
                     remove_on_failure: body.remove_on_failure,
                     on_missing_key: body.on_missing_key,
+                    namespace: body.namespace,
                 },
             ))
         }
@@ -4827,6 +4828,30 @@ routes:
                     def.remove_on_failure, None,
                     "remove_on_failure default is None"
                 );
+                assert_eq!(def.namespace, None, "namespace default is None");
+            }
+            other => panic!("expected IdempotentConsumer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn idempotent_consumer_parses_namespace() {
+        let yaml = r#"
+routes:
+  - id: idem-namespace
+    from: "direct:in"
+    steps:
+      - idempotent_consumer:
+          repository: memory
+          expression: "${header.messageId}"
+          namespace: "billing"
+          steps:
+            - to: "log:info"
+"#;
+        let routes = parse_yaml_to_declarative(yaml).unwrap();
+        match &routes[0].steps[0] {
+            DeclarativeStep::IdempotentConsumer(def) => {
+                assert_eq!(def.namespace, Some("billing".to_string()));
             }
             other => panic!("expected IdempotentConsumer, got {other:?}"),
         }

@@ -1012,6 +1012,14 @@
           "description": "Simple-language expression that extracts the message-id (e.g. `\"${header.messageId}\"`).",
           "type": "string"
         },
+        "namespace": {
+          "default": null,
+          "description": "Optional namespace prefix: when set, the step composes\n`{namespace}:{key}` for every repository operation and its\npending-rollback state, so two steps with different namespaces never\ntreat each other's keys as duplicates on a shared repository. Must\nmatch `^[A-Za-z0-9._-]{1,64}$`; invalid values fail route compile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "on_missing_key": {
           "default": null,
           "description": "Missing-key policy: `\"fail\"` (default) or `\"process\"`. Invalid values\nfail compile (canonical/programmatic path) with an error naming the\nfield. `null` is valid and means the default.",

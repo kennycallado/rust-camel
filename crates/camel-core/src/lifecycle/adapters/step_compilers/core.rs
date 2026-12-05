@@ -125,6 +125,7 @@ impl StepCompiler for CoreCompiler {
                 eager,
                 remove_on_failure,
                 on_missing_key,
+                namespace,
             } => {
                 use crate::lifecycle::adapters::route_compiler::compose_outcome_segment;
 
@@ -157,8 +158,9 @@ impl StepCompiler for CoreCompiler {
                     eager,
                     remove_on_failure,
                     on_missing_key,
+                    namespace,
                     ctx.rt.clone(),
-                );
+                )?;
                 Ok(CompileOutcome::Matched(CompiledStep::Segment {
                     segment: camel_api::OutcomeSegment::new(Box::new(svc)),
                     body_contract: None,
@@ -965,7 +967,10 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use camel_api::{CamelError, Exchange, LanguageExpressionDef, Message, ProducerContext, Value};
+    use camel_api::{
+        CamelError, Exchange, IdempotentRepository, LanguageExpressionDef, Message,
+        ProducerContext, Value,
+    };
     use camel_bean::BeanRegistry;
     use camel_component_api::{
         ComponentContext, NoOpComponentContext, RuntimeObservability,
@@ -1048,6 +1053,7 @@ mod tests {
             eager: false,
             remove_on_failure: true,
             on_missing_key: camel_processor::OnMissingKey::Fail,
+            namespace: None,
         };
 
         let result = reg.compile_step(step, 0, &ctx);
@@ -1058,6 +1064,125 @@ mod tests {
         assert!(
             matches!(compiled, CompiledStep::Segment { .. }),
             "Expected CompiledStep::Segment, got {compiled:?}"
+        );
+    }
+
+    /// Middle-hop coverage for the namespace pass-through: the step compiler
+    /// is where a namespace could be silently dropped between the DSL and the
+    /// segment. Compiled with `Some("a")`, the repository must see `a:k` and
+    /// never `k`; compiled with `None`, it must see plain `k`.
+    #[tokio::test]
+    async fn compiled_namespace_reaches_the_segment_keys() {
+        // ── languages with simple language ──
+        let languages: SharedLanguageRegistry = {
+            let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+            map.insert(
+                "simple".to_string(),
+                Arc::new(camel_language_simple::SimpleLanguage::new()),
+            );
+            Arc::new(Mutex::new(map))
+        };
+
+        // ── one memory repository per namespace mode, handles kept ──
+        let namespaced: Arc<MemoryIdempotentRepository> =
+            Arc::new(MemoryIdempotentRepository::new("namespaced"));
+        let plain: Arc<MemoryIdempotentRepository> =
+            Arc::new(MemoryIdempotentRepository::new("plain"));
+        let idempotent_repositories = crate::IdempotentRegistry::new();
+        idempotent_repositories
+            .register(
+                "namespaced",
+                Arc::clone(&namespaced) as Arc<dyn camel_api::IdempotentRepository>,
+            )
+            .expect("register namespaced repo");
+        idempotent_repositories
+            .register(
+                "plain",
+                Arc::clone(&plain) as Arc<dyn camel_api::IdempotentRepository>,
+            )
+            .expect("register plain repo");
+        let claim_check_repositories = crate::ClaimCheckRegistry::new();
+        let cache_repositories = crate::CacheRegistry::new();
+
+        let mut reg = StepCompilerRegistry::new();
+        reg.register(Box::new(super::CoreCompiler));
+
+        // ── CompilationContext ──
+        let pc = ProducerContext::default();
+        let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+        let beans: Arc<Mutex<BeanRegistry>> = Arc::new(Mutex::new(BeanRegistry::new()));
+        let component_ctx: Arc<dyn ComponentContext> = Arc::new(NoOpComponentContext);
+        let staging = FunctionStagingMode::DirectAdd;
+
+        let ctx = CompilationContext {
+            producer_ctx: &pc,
+            rt,
+            languages: &languages,
+            beans: &beans,
+            function_invoker: None,
+            component_ctx,
+            route_id: None,
+            staging_mode: &staging,
+            idempotent_repositories: &idempotent_repositories,
+            claim_check_repositories: &claim_check_repositories,
+            cache_repositories: &cache_repositories,
+            transaction_managers: None,
+            transacted_block: None,
+            intercept: crate::intercept::InterceptRules::default(),
+        };
+
+        for (repository, namespace) in [("namespaced", Some("a".to_string())), ("plain", None)] {
+            let step = BuilderStep::IdempotentConsumer {
+                repository: repository.into(),
+                expression: LanguageExpressionDef {
+                    language: "simple".into(),
+                    source: "${header.id}".into(),
+                },
+                steps: vec![BuilderStep::Log {
+                    level: camel_processor::LogLevel::Info,
+                    message: "namespace hop".into(),
+                }],
+                eager: false,
+                remove_on_failure: false,
+                on_missing_key: camel_processor::OnMissingKey::Fail,
+                namespace,
+            };
+
+            let compiled = reg
+                .compile_step(step, 0, &ctx)
+                .expect("compilation should succeed")
+                .expect("should match");
+            let mut segment = match compiled {
+                CompiledStep::Segment { segment, .. } => segment,
+                other => panic!("Expected CompiledStep::Segment, got {other:?}"),
+            };
+
+            let mut exchange = Exchange::new(Message::new("payload"));
+            exchange.input.set_header("id", Value::String("k".into()));
+            let outcome = segment.run(exchange).await;
+            assert!(
+                matches!(outcome, camel_api::PipelineOutcome::Completed(_)),
+                "run against repository '{repository}' must complete, got {outcome:?}"
+            );
+        }
+
+        // The compiled namespace reached the repository: only `a:k` was seen.
+        assert!(
+            namespaced.contains("a:k").await.expect("check a:k"),
+            "the namespaced run must store 'a:k'"
+        );
+        assert!(
+            !namespaced.contains("k").await.expect("check k"),
+            "the namespaced run must never store the bare key"
+        );
+        // Control: no namespace -> plain `k`.
+        assert!(
+            plain.contains("k").await.expect("check k"),
+            "the un-namespaced run must store 'k'"
+        );
+        assert!(
+            !plain.contains("a:k").await.expect("check a:k"),
+            "the un-namespaced run must never compose a namespace"
         );
     }
 

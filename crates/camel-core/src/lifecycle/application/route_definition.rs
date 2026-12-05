@@ -362,6 +362,10 @@ pub enum BuilderStep {
         remove_on_failure: bool,
         /// Missing-key policy (`fail` default, or `process`); see ADR-0099.
         on_missing_key: camel_processor::OnMissingKey,
+        /// Optional namespace prefix composed as `{namespace}:{key}` before
+        /// every repository operation and pending-rollback use; validated at
+        /// DSL compile and re-checked by the segment constructor (bd rc-xmqo2).
+        namespace: Option<String>,
     },
     /// Cache step (EIP). Wraps a child sub-pipeline that runs only on cache
     /// miss; on hit the stored body is reconstructed and the child is skipped.
@@ -1827,9 +1831,10 @@ mod tests {
                     eager: true,
                     remove_on_failure: false,
                     on_missing_key: camel_processor::OnMissingKey::Fail,
+                    namespace: None,
                 }
             ),
-            "IdempotentConsumer { repository: \"myRepo\", expression: LanguageExpressionDef { language: \"simple\", source: \"${body}\" }, steps: [], eager: true, remove_on_failure: false, on_missing_key: Fail }"
+            "IdempotentConsumer { repository: \"myRepo\", expression: LanguageExpressionDef { language: \"simple\", source: \"${body}\" }, steps: [], eager: true, remove_on_failure: false, on_missing_key: Fail, namespace: None }"
         );
 
         // -- group L: DeclarativeDoTry -----------------------------------------

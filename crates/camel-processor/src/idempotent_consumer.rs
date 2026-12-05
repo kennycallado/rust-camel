@@ -120,6 +120,29 @@ impl OnMissingKey {
     }
 }
 
+/// Validate an idempotent-consumer namespace.
+///
+/// A namespace is composed as `{namespace}:{key}` before every repository
+/// operation and pending-rollback use. It must match `^[A-Za-z0-9._-]{1,64}$`:
+/// one to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, and `-`. Values are
+/// never trimmed or rewritten. This function is the single source of the rule:
+/// the DSL validates at route compile, and
+/// [`IdempotentConsumerSegment::new`] re-checks as a fail-closed constructor
+/// backstop.
+pub fn validate_idempotent_namespace(namespace: &str) -> Result<(), CamelError> {
+    if namespace.is_empty()
+        || namespace.len() > 64
+        || !namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(CamelError::Config(format!(
+            "idempotent_consumer: invalid namespace '{namespace}'; must match ^[A-Za-z0-9._-]{{1,64}}$"
+        )));
+    }
+    Ok(())
+}
+
 /// Keys whose eager rollback could not be completed, shared by every clone of
 /// the segment that owns them.
 ///
@@ -161,18 +184,21 @@ struct PendingRollbacks {
 /// 1. Extract message-id via `message_id(&exchange)`. `None` → resolve the
 ///    exchange through `on_missing_key` ([`OnMissingKey::Fail`] fails the step,
 ///    [`OnMissingKey::Process`] warns and forwards to the child).
-/// 2. Pending-rollback recovery, before any repository read: a key already
+/// 2. Compose `{namespace}:{key}` after the missing-key decision: every
+///    repository operation and pending/in-flight entry below uses this
+///    composed key.
+/// 3. Pending-rollback recovery, before any repository read: a key already
 ///    in flight fails loudly; a pending key is taken atomically and its
 ///    removal retried. On removal failure the key returns to pending and the
 ///    step fails with the removal error.
-/// 3. Check `repo.contains(&key)`:
+/// 4. Check `repo.contains(&key)`:
 ///    - `Ok(true)` → duplicate, return `Completed(exchange)` (skip child).
 ///    - `Ok(false)` → proceed.
 ///    - `Err(e)` → `Failed(e)` (contract C1).
-/// 4. If `eager`: `repo.add(&key)` before child. `Ok(false)` = race duplicate
+/// 5. If `eager`: `repo.add(&key)` before child. `Ok(false)` = race duplicate
 ///    → `Completed`. `Err` → `Failed`.
-/// 5. Run child pipeline.
-/// 6. Post-child:
+/// 6. Run child pipeline.
+/// 7. Post-child:
 ///    - `Completed` + non-eager → `repo.add(&key)` (best-effort).
 ///    - `Stopped` → no add (pipeline terminating).
 ///    - `Failed` + `eager` + `remove_on_failure` → `repo.remove(&key)`; a
@@ -196,6 +222,10 @@ pub struct IdempotentConsumerSegment {
     eager: bool,
     remove_on_failure: bool,
     on_missing_key: OnMissingKey,
+    /// Optional namespace prefix composed as `{namespace}:{key}` before every
+    /// repository operation and pending-rollback use. Validated at
+    /// construction. A fixed string from configuration, never an expression.
+    namespace: Option<String>,
     rt: Arc<dyn RuntimeObservability>,
     rollback_state: Arc<Mutex<PendingRollbacks>>,
 }
@@ -203,6 +233,13 @@ pub struct IdempotentConsumerSegment {
 impl IdempotentConsumerSegment {
     /// Build a new segment from a resolved repository, message-id extractor,
     /// child sub-pipeline, and behaviour flags.
+    ///
+    /// DSL route compile validates `namespace` first; this constructor
+    /// re-checks it as a fail-closed backstop, so an invalid namespace can
+    /// never reach the repository.
+    // The constructor signature is fixed by the step compiler's call site;
+    // grouping the flags would change the public contract.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repository: Arc<dyn IdempotentRepository>,
         message_id: MessageIdSource,
@@ -210,18 +247,23 @@ impl IdempotentConsumerSegment {
         eager: bool,
         remove_on_failure: bool,
         on_missing_key: OnMissingKey,
+        namespace: Option<String>,
         rt: Arc<dyn RuntimeObservability>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, CamelError> {
+        if let Some(namespace) = namespace.as_deref() {
+            validate_idempotent_namespace(namespace)?;
+        }
+        Ok(Self {
             repository,
             message_id,
             child_pipeline,
             eager,
             remove_on_failure,
             on_missing_key,
+            namespace,
             rt,
             rollback_state: Arc::new(Mutex::new(PendingRollbacks::default())),
-        }
+        })
     }
 
     /// Drop the in-flight marker for `key`, if set.
@@ -251,6 +293,7 @@ impl Clone for IdempotentConsumerSegment {
             eager: self.eager,
             remove_on_failure: self.remove_on_failure,
             on_missing_key: self.on_missing_key,
+            namespace: self.namespace.clone(),
             rt: Arc::clone(&self.rt),
             rollback_state: Arc::clone(&self.rollback_state),
         }
@@ -288,6 +331,14 @@ impl OutcomePipeline for IdempotentConsumerSegment {
                     }
                 },
                 Err(e) => return PipelineOutcome::Failed(e),
+            };
+
+            // Namespace composition (blessed spec: eip-idempotency, "Namespace
+            // partitions a shared idempotent repository"): every repository
+            // operation and the pending/in_flight sets below use this composed key.
+            let key = match &self.namespace {
+                Some(ns) => format!("{ns}:{key}"),
+                None => key,
             };
 
             // 2. Pending-rollback recovery (spec Requirement "Failed rollback

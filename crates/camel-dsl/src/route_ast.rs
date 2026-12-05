@@ -1490,6 +1490,13 @@ pub struct IdempotentConsumerBody {
     )]
     #[serde(default)]
     pub on_missing_key: Option<String>,
+    /// Optional namespace prefix: when set, the step composes
+    /// `{namespace}:{key}` for every repository operation and its
+    /// pending-rollback state, so two steps with different namespaces never
+    /// treat each other's keys as duplicates on a shared repository. Must
+    /// match `^[A-Za-z0-9._-]{1,64}$`; invalid values fail route compile.
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 /// Cache EIP step — puts/stores an exchange result in a `CacheRepository`.

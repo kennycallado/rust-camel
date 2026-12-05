@@ -24,8 +24,15 @@ struct MockRepo {
     fail_add: bool,
     /// `remove` fails with a synthetic error.
     fail_remove: bool,
+    /// `remove` fails with a synthetic error only for the first call, then
+    /// succeeds (namespace pending-rollback recovery tests only).
+    fail_remove_once: bool,
+    /// Counts `remove` invocations, for the `fail_remove_once` arm only.
+    remove_seen: std::sync::atomic::AtomicUsize,
     /// Ordered record of repository operations, for race-ordering asserts.
     ops: Mutex<Vec<&'static str>>,
+    /// Ordered record of `(operation, key)` pairs, for composed-key asserts.
+    keyed_ops: Mutex<Vec<(&'static str, String)>>,
     /// Parks the next `remove` mid-operation (raced-delivery tests only).
     remove_gate: std::sync::Mutex<Option<OpGate>>,
     /// Parks the next `add` mid-operation (raced-delivery tests only).
@@ -144,6 +151,14 @@ impl MockRepo {
         }
     }
 
+    /// The first `remove` fails with the synthetic error; later calls succeed.
+    fn failing_remove_once() -> Self {
+        Self {
+            fail_remove_once: true,
+            ..Self::default()
+        }
+    }
+
     async fn pre_add(&self, key: &str) {
         self.keys.lock().await.insert(key.to_string());
     }
@@ -159,6 +174,19 @@ impl MockRepo {
     async fn record_op(&self, op: &'static str) {
         self.ops.lock().await.push(op);
     }
+
+    async fn record_keyed_op(&self, op: &'static str, key: &str) {
+        self.keyed_ops.lock().await.push((op, key.to_string()));
+    }
+
+    async fn keyed_ops(&self) -> Vec<(String, String)> {
+        self.keyed_ops
+            .lock()
+            .await
+            .iter()
+            .map(|(op, key)| ((*op).to_string(), key.clone()))
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -169,6 +197,7 @@ impl IdempotentRepository for MockRepo {
 
     async fn contains(&self, key: &str) -> Result<bool, CamelError> {
         self.record_op("contains").await;
+        self.record_keyed_op("contains", key).await;
         if self.fail_contains {
             return Err(CamelError::ProcessorError(
                 "synthetic contains failure".into(),
@@ -179,6 +208,7 @@ impl IdempotentRepository for MockRepo {
 
     async fn add(&self, key: &str) -> Result<bool, CamelError> {
         self.record_op("add").await;
+        self.record_keyed_op("add", key).await;
         Self::pass_gate(&self.add_gate).await;
         if self.fail_add {
             return Err(CamelError::ProcessorError("synthetic add failure".into()));
@@ -192,8 +222,17 @@ impl IdempotentRepository for MockRepo {
 
     async fn remove(&self, key: &str) -> Result<(), CamelError> {
         self.record_op("remove").await;
+        self.record_keyed_op("remove", key).await;
         Self::pass_gate(&self.remove_gate).await;
+        let seen = self
+            .remove_seen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail_remove {
+            return Err(CamelError::ProcessorError(
+                "synthetic remove failure".into(),
+            ));
+        }
+        if self.fail_remove_once && seen == 0 {
             return Err(CamelError::ProcessorError(
                 "synthetic remove failure".into(),
             ));
@@ -324,8 +363,10 @@ fn build_segment_with_rt(
         eager,
         remove_on_failure,
         OnMissingKey::Fail,
+        None,
         rt,
-    );
+    )
+    .expect("built-in segments use a valid namespace");
     (segment, invoked)
 }
 
@@ -657,8 +698,10 @@ async fn message_id_async_error_propagates() {
         false,
         false,
         OnMissingKey::Fail,
+        None,
         Arc::new(NoopRuntimeObservability),
-    );
+    )
+    .expect("valid namespace");
 
     let outcome = segment.run(exchange_with_id("any")).await;
 
@@ -757,8 +800,10 @@ async fn missing_key_fail_is_default_async_arm() {
         false,
         false,
         OnMissingKey::Fail,
+        None,
         Arc::new(NoopRuntimeObservability),
-    );
+    )
+    .expect("valid namespace");
 
     let outcome = segment.run(exchange_with_id("any")).await;
 
@@ -795,8 +840,10 @@ async fn empty_key_treated_as_absent_sync_arm() {
         false,
         false,
         OnMissingKey::Fail,
+        None,
         Arc::new(NoopRuntimeObservability),
-    );
+    )
+    .expect("valid namespace");
 
     let outcome = segment.run(Exchange::new(Message::new("empty-key"))).await;
 
@@ -840,8 +887,10 @@ async fn empty_key_treated_as_absent_async_arm() {
         false,
         false,
         OnMissingKey::Process,
+        None,
         Arc::new(NoopRuntimeObservability),
-    );
+    )
+    .expect("valid namespace");
 
     let outcome = segment.run(exchange_with_id("any")).await;
 
@@ -877,8 +926,10 @@ async fn missing_key_process_forwards_with_warning() {
         false,
         false,
         OnMissingKey::Process,
+        None,
         Arc::new(NoopRuntimeObservability),
-    );
+    )
+    .expect("valid namespace");
 
     let (sync_sink, sync_guard) = capture_events();
     let sync_outcome = sync_segment.run(Exchange::new(Message::new("no-id"))).await;
@@ -924,8 +975,10 @@ async fn missing_key_process_forwards_with_warning() {
         false,
         false,
         OnMissingKey::Process,
+        None,
         Arc::new(NoopRuntimeObservability),
-    );
+    )
+    .expect("valid namespace");
 
     let (async_sink, async_guard) = capture_events();
     let async_outcome = async_segment.run(exchange_with_id("any")).await;
@@ -1893,4 +1946,285 @@ async fn dropped_future_leaves_the_key_wedged_until_restart() {
         repo.contains_key(KEY).await,
         "the restarted segment's eager reservation add must have stored the key"
     );
+}
+
+// ── Namespace composition (task 1.1) ────────────────────────────────
+
+#[tokio::test]
+async fn namespace_separates_two_routes_on_a_shared_repository() {
+    let repo = Arc::new(MockRepo::new());
+    let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+
+    let counter_a = InvocationCounter::new();
+    let child_a = ScriptedChild {
+        outcome: PipelineOutcome::Completed(Exchange::new(Message::new(""))),
+        invoked: counter_a.clone(),
+    };
+    let mut segment_a = IdempotentConsumerSegment::new(
+        repo.clone(),
+        header_message_id(),
+        OutcomeSegment::new(Box::new(child_a)),
+        false,
+        false,
+        OnMissingKey::Fail,
+        Some("a".into()),
+        rt.clone(),
+    )
+    .expect("valid namespace");
+
+    let counter_b = InvocationCounter::new();
+    let child_b = ScriptedChild {
+        outcome: PipelineOutcome::Completed(Exchange::new(Message::new(""))),
+        invoked: counter_b.clone(),
+    };
+    let mut segment_b = IdempotentConsumerSegment::new(
+        repo.clone(),
+        header_message_id(),
+        OutcomeSegment::new(Box::new(child_b)),
+        false,
+        false,
+        OnMissingKey::Fail,
+        Some("b".into()),
+        rt,
+    )
+    .expect("valid namespace");
+
+    let outcome_a = segment_a.run(exchange_with_id("k")).await;
+    let outcome_b = segment_b.run(exchange_with_id("k")).await;
+
+    assert!(
+        matches!(outcome_a, PipelineOutcome::Completed(_)),
+        "namespace 'a' must complete, got {outcome_a:?}"
+    );
+    assert!(
+        matches!(outcome_b, PipelineOutcome::Completed(_)),
+        "namespace 'b' must complete, got {outcome_b:?}"
+    );
+    assert_eq!(
+        counter_a.count(),
+        1,
+        "namespace 'a' child must run exactly once"
+    );
+    assert_eq!(
+        counter_b.count(),
+        1,
+        "namespace 'b' child must run exactly once"
+    );
+    assert!(
+        repo.contains_key("a:k").await,
+        "namespace 'a' must store the composed key"
+    );
+    assert!(
+        repo.contains_key("b:k").await,
+        "namespace 'b' must store the composed key"
+    );
+    assert!(
+        !repo.contains_key("k").await,
+        "the plain key must never reach the shared repository"
+    );
+    let ops = repo.keyed_ops().await;
+    for expected in [
+        ("contains", "a:k"),
+        ("add", "a:k"),
+        ("contains", "b:k"),
+        ("add", "b:k"),
+    ] {
+        assert!(
+            ops.iter()
+                .any(|(op, key)| op == expected.0 && key == expected.1),
+            "expected keyed op {expected:?} in {ops:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn namespace_key_reaches_pending_and_in_flight() {
+    let repo = Arc::new(MockRepo::failing_remove_once());
+    let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+    let invoked = InvocationCounter::new();
+    let child = ScriptedChild {
+        outcome: PipelineOutcome::Failed(stub_error()),
+        invoked: invoked.clone(),
+    };
+    let mut segment = IdempotentConsumerSegment::new(
+        repo.clone(),
+        header_message_id(),
+        OutcomeSegment::new(Box::new(child)),
+        true, // eager
+        true, // remove_on_failure
+        OnMissingKey::Fail,
+        Some("a".into()),
+        rt,
+    )
+    .expect("valid namespace");
+
+    let outcome = segment.run(exchange_with_id("k")).await;
+
+    assert!(
+        matches!(outcome, PipelineOutcome::Failed(_)),
+        "the failed rollback must fail the delivery, got {outcome:?}"
+    );
+    assert_eq!(
+        pending_keys(&segment.rollback_state),
+        vec!["a:k".to_string()],
+        "the pending set must hold the composed key, never the plain key"
+    );
+    assert!(
+        in_flight_keys(&segment.rollback_state).is_empty(),
+        "a queued key must not be left in flight"
+    );
+
+    let mut recovery = segment.clone();
+    let _recovery_outcome = recovery.run(exchange_with_id("k")).await;
+
+    let ops = repo.keyed_ops().await;
+    assert!(
+        ops.iter().any(|(op, key)| op == "remove" && key == "a:k"),
+        "the recovery remove must use the composed key: {ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|(op, key)| op == "remove" && key == "k"),
+        "the recovery remove must never use the plain key: {ops:?}"
+    );
+    assert!(
+        pending_keys(&segment.rollback_state).is_empty(),
+        "the successful recovery must consume the pending key"
+    );
+}
+
+#[tokio::test]
+async fn absent_namespace_keeps_the_key_unchanged() {
+    let repo = Arc::new(MockRepo::new());
+    let (mut segment, _invoked) = build_segment(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        false,
+        false,
+    );
+
+    let outcome = segment.run(exchange_with_id("k")).await;
+
+    assert!(
+        matches!(outcome, PipelineOutcome::Completed(_)),
+        "no namespace must complete, got {outcome:?}"
+    );
+    assert!(
+        repo.contains_key("k").await,
+        "no namespace must store the plain key"
+    );
+    let ops = repo.keyed_ops().await;
+    assert!(
+        ops.iter().any(|(op, key)| op == "add" && key == "k"),
+        "no namespace must add the plain key: {ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|(_, key)| key == "a:k"),
+        "no namespace must never compose a prefixed key: {ops:?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_key_is_still_missing_before_prefixing() {
+    let repo = Arc::new(MockRepo::new());
+    let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+    let invoked = InvocationCounter::new();
+    let child = ScriptedChild {
+        outcome: PipelineOutcome::Completed(stub_exchange()),
+        invoked: invoked.clone(),
+    };
+    let mut segment = IdempotentConsumerSegment::new(
+        repo.clone(),
+        header_message_id(),
+        OutcomeSegment::new(Box::new(child)),
+        false,
+        false,
+        OnMissingKey::Fail,
+        Some("a".into()),
+        rt,
+    )
+    .expect("valid namespace");
+
+    let mut exchange = Exchange::new(Message::new("empty-key"));
+    exchange
+        .input
+        .set_header("messageId", Value::String("".into()));
+    let outcome = segment.run(exchange).await;
+
+    match &outcome {
+        PipelineOutcome::Failed(e) => assert!(
+            e.to_string().contains("idempotent_consumer"),
+            "an empty key must fail through the missing-key policy, got: {e}"
+        ),
+        other => panic!("an empty key must fail before composition, got {other:?}"),
+    }
+    assert!(
+        repo.keyed_ops().await.is_empty(),
+        "the missing-key decision must happen before any repository operation"
+    );
+}
+
+#[test]
+fn namespace_validator_rejects_invalid_values() {
+    let cases = [
+        String::new(),
+        " ".to_string(),
+        "a:b".to_string(),
+        "a".repeat(65),
+        "a/b".to_string(),
+    ];
+    for case in cases {
+        let err = validate_idempotent_namespace(&case)
+            .expect_err("invalid namespace must be rejected")
+            .to_string();
+        assert!(
+            err.contains("namespace"),
+            "error must name the field for {case:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn namespace_validator_accepts_boundary_values() {
+    let cases = [
+        "a".to_string(),
+        "a".repeat(64),
+        "a.b-c_d".to_string(),
+        "A9._-".to_string(),
+        "0-._".to_string(),
+    ];
+    for case in cases {
+        assert!(
+            validate_idempotent_namespace(&case).is_ok(),
+            "valid namespace {case:?} must be accepted"
+        );
+    }
+}
+
+#[test]
+fn constructor_backstop_rejects_invalid_namespace() {
+    for invalid in ["a:b", "", " "] {
+        let repo = Arc::new(MockRepo::new());
+        let invoked = InvocationCounter::new();
+        let child = ScriptedChild {
+            outcome: PipelineOutcome::Completed(stub_exchange()),
+            invoked,
+        };
+        let err = match IdempotentConsumerSegment::new(
+            repo,
+            header_message_id(),
+            OutcomeSegment::new(Box::new(child)),
+            false,
+            false,
+            OnMissingKey::Fail,
+            Some(invalid.to_string()),
+            Arc::new(NoopRuntimeObservability),
+        ) {
+            Ok(_) => panic!("invalid namespace {invalid:?} must fail construction"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("namespace"),
+            "constructor error must name the field for {invalid:?}: {err}"
+        );
+    }
 }

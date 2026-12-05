@@ -1,0 +1,33 @@
+{
+  "kind": "holistic-review",
+  "change": "idempotent-namespace",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_db8863ab3ffePuWRPdZFLZUdF8",
+  "impl_hash": "sha256:8db3af8b941a026d2bd504992bb7d786418ab4807d86849e3622c34d26da4094",
+  "impl_head": "0dea1b00c",
+  "findings": [
+    {
+      "severity": "legitimate-minor",
+      "finding": "task(...) ledger commit type not in changelog EXCLUDED_TYPES — would leak into release notes as separate commits",
+      "resolution": "resolved by squash-merge itself: branch commits collapse into one feat(...) commit on main; merge commit message must use type feat (not task) and stay <=72 chars (also resolves the 73-char-subject absurd-minor)"
+    }
+  ],
+  "spec_coverage": "6/6 blessed scenarios mapped to named green tests",
+  "gates": {
+    "cargo fmt --check --all": 0,
+    "cargo build --workspace": "0 on clean rerun (first run transient E0463 stale artifact in dep cbc, self-healed; recorded per pre-existing-failure honesty rule)",
+    "AGENTS.md clippy registry (4 commands)": "PASS inside gates-local.sh",
+    "cargo test -p camel-processor": 0,
+    "cargo test -p camel-dsl": 0,
+    "cargo test -p camel-api": 0,
+    "cargo xtask schema --check": 0,
+    "cargo test --workspace --lib": "0 (0 failures across all suites)",
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test": "0 (33 passed)",
+    "cargo test -p camel-core --test expression_failure_propagation_test --features lang-rhai,lang-jsonpath,lang-xpath,lang-js": "0 (83 passed; rc-2co7z note: bare command exits 0 with 0 tests — feature set mandatory)",
+    "bash scripts/gates-local.sh": "exit 0 under systemd-run transient unit, polled in-turn (87 PASS, 0 FAIL, lanes camel-core/camel-processor/camel-dsl/camel-lint/xtask/camel-api/camel-test)",
+    "openspec validate idempotent-namespace --type change --json": "valid",
+    "skipped (CI-owned, declared)": "lint-commits (remote fetch; conductor-SKIP per flow), doc-guide-test, cargo-audit"
+  },
+  "date": "2026-12-05"
+}

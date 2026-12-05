@@ -391,6 +391,7 @@ fn failing_steps(key: &str) -> Vec<BuilderStep> {
             eager: false,
             remove_on_failure: false,
             on_missing_key: camel_processor::OnMissingKey::Fail,
+            namespace: None,
         }],
         "log" => vec![BuilderStep::DeclarativeLog {
             level: LogLevel::Info,

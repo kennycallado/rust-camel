@@ -14,6 +14,15 @@ The step fails an exchange whose key is absent or empty, and the error names the
 
 ADR-0099 also sets the eager default. With `eager` enabled, `remove_on_failure` defaults to `true`. The step removes the reservation when the child fails, so a route-level retry runs the child again. An explicit `remove_on_failure: false` keeps an at-most-once contract, and the route load emits a warning. A failed removal fails the exchange and returns the child error unchanged. The next delivery of that key retries the removal before it checks the repository. One delivery owns that recovery, and a concurrent delivery of the same key fails with an error ([ADR-0099](../adr/0099-idempotent-reservation-semantics.md)).
 
+## Namespace
+
+When `namespace` is set, the step uses `{namespace}:{key}` for every repository operation and for its pending-rollback state, so two steps with different namespaces never treat each other's keys as duplicates on a shared repository. When `namespace` is absent, the key is unchanged, and an invalid namespace fails at route compile time. The value must match `^[A-Za-z0-9._-]{1,64}$`, enforced at route compile.
+
+Two limitations are documented, not detected:
+
+- An un-namespaced key `a:x` equals key `x` under namespace `a`. Composition is plain concatenation, so a key that already spells another step's composed key collides with it.
+- `namespace` is unrelated to `idempotent_repo.key_prefix` (the Redis repository prefix, [ADR-0063](../adr/0063-redis-repository-service.md)). Adding `namespace` to an existing step changes every composed key, so its old un-prefixed keys become invisible to the step. They are not deleted; the backend still holds them until eviction or manual cleanup.
+
 ## Cancellation and the in-flight marker
 
 The in-flight marker is process-local. If the delivery future is dropped while it owns a pending-rollback recovery, the key stays in `in_flight`. Every later delivery of that key through the same segment or a clone sharing its marker fails with the recovery-in-progress error. A retry does not clear the marker. Restart the process to clear it. Discarding the marker does not itself change the repository; whether the deduplication keys survive the restart depends on the backend. Do not treat the error as a bug: the step fails loudly on purpose ([ADR-0090](../adr/0090-pre-1.0-compatibility-policy.md)), because restoring the key on drop could acknowledge a delivery whose repository write the dropped future never observed. Only `eager: true` steps have this reservation window; the default is lazy.
