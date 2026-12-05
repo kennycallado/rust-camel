@@ -27,7 +27,11 @@ Two limitations are documented, not detected:
 
 The in-flight marker is process-local. If the delivery future is dropped while it owns a pending-rollback recovery, the key stays in `in_flight`. Every later delivery of that key through the same segment or a clone sharing its marker fails with the recovery-in-progress error. A retry does not clear the marker. Restart the process to clear it. Discarding the marker does not itself change the repository; whether the deduplication keys survive the restart depends on the backend. Do not treat the error as a bug: the step fails loudly on purpose ([ADR-0090](../adr/0090-pre-1.0-compatibility-policy.md)), because restoring the key on drop could acknowledge a delivery whose repository write the dropped future never observed. Only `eager: true` steps have this reservation window; the default is lazy.
 
+## Duplicates and failures
+
 Duplicate skips are observable. A skipped exchange carries the `camel.idempotent.duplicate` property set to `true`, and the step increments the `camel.idempotent.duplicates` counter. The step reports both duplicate paths: a repository contains hit and a lost eager reservation race. A failed non-eager repository add keeps the exchange successful and increments `camel.idempotent.add_failures` ([ADR-0099](../adr/0099-idempotent-reservation-semantics.md)).
+
+## Choosing a backend
 
 Use the Idempotent Consumer when a route must tolerate redelivery without repeating work. Payment processing, order creation, and any at-least-once message source benefit from a deduplication gate. The example registers a memory-backed repository. A memory-backed repository loses its keys when the process exits. Two durable backends survive a restart. `"redb"` stores keys in an on-disk file. `"redis"` stores keys in a shared Redis keyspace ([ADR-0063](../adr/0063-redis-repository-service.md)). Configure the redis backend with `[default.idempotent_repo]`:
 
@@ -36,6 +40,8 @@ Use the Idempotent Consumer when a route must tolerate redelivery without repeat
 ```
 
 The redis repository registers under the name `"redis"`, so a route selects it with `repository = "redis"`. A redis repository also shares deduplication keys across processes.
+
+## Difference from Claim Check
 
 The Idempotent Consumer differs from the [Claim Check](claim-check.md). Both use a repository trait. The Idempotent Consumer stores only the key. The Claim Check stores the full payload. Per [ADR-0025](../adr/0025-outcome-aware-structural-eips.md), the consumer is an outcome-aware segment: it compiles into an `OutcomePipeline` segment (`CompiledStep::Segment`) executed inside the route's Tower service. The processor contract is documented in [camel-processor/CONTEXT.md](https://github.com/kennycallado/rust-camel/blob/main/crates/camel-processor/CONTEXT.md).
 
