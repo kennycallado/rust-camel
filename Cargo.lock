@@ -1380,6 +1380,7 @@ dependencies = [
  "criterion",
  "futures",
  "getrandom 0.4.3",
+ "gloo-timers",
  "opentelemetry",
  "quick-xml 0.42.0",
  "rand 0.10.3",
@@ -1395,7 +1396,7 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
- "wasmtimer",
+ "wasm-bindgen-futures",
  "web-time",
 ]
 
