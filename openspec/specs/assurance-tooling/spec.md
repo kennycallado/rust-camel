@@ -6,19 +6,25 @@ xtask mutants` wrapper refuses the main checkout, keeps instrumented builds
 under the worktree-local `target-mutants/`, and pins the baseline scope to the
 SSRF, mqtt, and jms redaction files. Survivors are reported informationally;
 no gate or threshold consumes a mutation score.
-
 ## Requirements
 ### Requirement: xtask mutants wrapper with main-checkout and disk isolation guards
 
-The project SHALL provide a `cargo xtask mutants [--file P | --diff] [--json]`
-subcommand that mirrors the shipped `xtask fuzz` wrapper discipline: it SHALL
-refuse to run when the working directory resolves to the main checkout (exit
-non-zero, instructive message, no build invoked), SHALL check for
-`cargo-mutants` and exit non-zero with an install hint when absent, and SHALL
-force `CARGO_TARGET_DIR` to the git-ignored worktree-local `target-mutants/`.
-The subcommand SHALL NOT appear in the `QUALITY GATES` block, and its exit
-status SHALL carry no gating semantics (exit 0 with survivors listed;
-non-zero only for operational failure).
+The project SHALL provide a `cargo xtask mutants [--file P | --diff]
+[--features LIST] [--json]` subcommand that mirrors the shipped `xtask fuzz`
+wrapper discipline: it SHALL refuse to run when the working directory resolves
+to the main checkout (exit non-zero, instructive message, no build invoked),
+SHALL check for `cargo-mutants` and exit non-zero with an install hint when
+absent, and SHALL force `CARGO_TARGET_DIR` to the git-ignored worktree-local
+`target-mutants/`. The `--features LIST` value SHALL be forwarded verbatim as
+the cargo-mutants top-level `--features` option (space or comma separated),
+SHALL compose with both source selectors (`--file` and `--diff`; probed on the
+pinned cargo-mutants 27.1.0), and SHALL be rejected with a usage error when
+present but empty or whitespace-only — the flag is never silently dropped. In
+`--json` mode the child's stderr SHALL be streamed live to the wrapper's
+stderr (not buffered until exit) while stdout continues to carry only the
+wrapper's survivor JSONL. The subcommand SHALL NOT appear in the
+`QUALITY GATES` block, and its exit status SHALL carry no gating semantics
+(exit 0 with survivors listed; non-zero only for operational failure).
 
 #### Scenario: Wrapper refuses the main checkout
 
@@ -50,7 +56,35 @@ non-zero only for operational failure).
 - **WHEN** testing the `mutants` subcommand
 - **THEN** unit tests SHALL pin the main-checkout refusal path (exit code +
   message), the missing-tool hint, the `CARGO_TARGET_DIR` value, and verbatim
-  `--file` flag mapping, without invoking real instrumented builds
+  `--file` flag mapping, without invoking real instrumented builds, and SHALL
+  additionally pin the `--features` argv mapping: forwarded verbatim when
+  set, omitted when unset, rejected when empty, and composed with `--file`,
+  and the `--json` child-stdout relay described below
+
+#### Scenario: JSON mode relays child stdout without dropping bytes
+
+- **GIVEN** the relay helper, a byte source with two complete lines, a final
+  unterminated line and one invalid UTF-8 sequence, and an in-memory sink
+- **WHEN** the helper drains the source into the sink
+- **THEN** it returns success and the sink equals the source converted with
+  `String::from_utf8_lossy`
+
+#### Scenario: Features are forwarded verbatim and compose with the selector
+
+- **GIVEN** the argv builder for the `mutants` subcommand
+- **WHEN** the caller passes `--features schema` together with
+  `--file crates/camel-dsl/src/route_ast.rs`
+- **THEN** the child argv SHALL contain `--features schema` AND
+  `--no-config --file crates/camel-dsl/src/route_ast.rs` simultaneously, with
+  the feature list forwarded verbatim (no reordering or dedup)
+
+#### Scenario: An empty features value is rejected loudly
+
+- **GIVEN** the argv builder for the `mutants` subcommand
+- **WHEN** the caller passes `--features ""` (or whitespace only)
+- **THEN** the builder SHALL return a usage error naming the empty feature
+  list, and no child process SHALL be spawned — a dropped flag must never
+  silently disable the features the caller asked for
 
 ### Requirement: Mutation scope pinned to the security module set, informational only
 
@@ -102,3 +136,4 @@ design fallback cascade applies only beyond that tolerance.
 - **WHEN** the result is triaged
 - **THEN** the rate and actionable survivors SHALL be recorded in bd rc-eba8,
   and no CI job, gate, or threshold SHALL consume the number
+
