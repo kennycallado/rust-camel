@@ -281,6 +281,10 @@ camel-component-rabbitmq | docker | cargo test -p camel-component-rabbitmq
 # --- camel-component-seda: inline src/lib.rs #[cfg(test)] modules (no tests/
 #     dir, no features), so the lane runs the lib + doc tests when touched
 camel-component-seda | local | cargo test -p camel-component-seda
+# --- camel-dataformat-protobuf: no tests/ surface today (rc-y7sqk); the row is
+#     declared so the sweep stops printing NO LANE and a future integration
+#     test is covered without editing this table again
+camel-dataformat-protobuf | local | cargo test -p camel-dataformat-protobuf
 ```
 
 ## NEW-CODE-ONLY STYLE NORMS (ADR-0091)
