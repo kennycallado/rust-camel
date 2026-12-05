@@ -159,6 +159,7 @@ fn steps_contain_stream_out(steps: &[BuilderStep]) -> bool {
         // variants (routing slip, recipient list, dynamic router) resolve
         // at runtime and are intentionally not scanned.
         BuilderStep::Processor(_)
+        | BuilderStep::Classified(_)
         | BuilderStep::Stop
         | BuilderStep::Log { .. }
         | BuilderStep::DeclarativeSetHeader { .. }

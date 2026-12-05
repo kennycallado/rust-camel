@@ -120,8 +120,19 @@ impl From<camel_api::StreamingSplitExpression> for StreamSplitExpression {
 /// A step in an unresolved route definition.
 #[derive(Debug, Clone)]
 pub enum BuilderStep {
-    /// A pre-built Tower processor service.
+    /// A pre-built Tower processor service whose needs are unknown.
+    ///
+    /// A restricted execution profile rejects it unless it explicitly accepts
+    /// unclassified steps. Prefer [`BuilderStep::Classified`] when the
+    /// constructor knows what the processor does.
     Processor(OpaqueProcessor),
+    /// A pre-built processor with declared requirements.
+    ///
+    /// Built-in lowerings (marshal, set_body, log, ...) classify at the point
+    /// they construct the processor, so every authoring entry point (YAML,
+    /// JSON, canonical routes, the Rust builder) yields the same
+    /// classification for the same step.
+    Classified(camel_api::ClassifiedProcessor),
     /// A destination URI — resolved at start time by CamelContext.
     To(String),
     /// A stop step that halts processing immediately.
@@ -486,7 +497,7 @@ impl BuilderStep {
     pub(crate) fn span_label(&self) -> Option<String> {
         match self {
             // Anonymous.
-            Self::Processor(_) | Self::Stop => None,
+            Self::Processor(_) | Self::Classified(_) | Self::Stop => None,
 
             Self::To(uri) => uri.contains(':').then(|| {
                 let scheme = uri.split(':').next().unwrap_or_default();
@@ -576,6 +587,7 @@ impl BuilderStep {
             // wildcard. A new BuilderStep variant fails to compile until it
             // is classified here.
             Self::Processor(..)
+            | Self::Classified(..)
             | Self::Stop
             | Self::Log { .. }
             | Self::DeclarativeSetHeader { .. }
@@ -661,6 +673,7 @@ impl BuilderStep {
             // wildcard. A new BuilderStep variant fails to compile until it
             // is classified here.
             Self::Processor(..)
+            | Self::Classified(..)
             | Self::Stop
             | Self::Log { .. }
             | Self::DeclarativeSetHeader { .. }
@@ -789,6 +802,15 @@ pub struct RouteDefinition {
     /// compiled. The resolved `CircuitBreakerConfig.fallback` (`BoxProcessor`)
     /// stays `None` until that compile — the DSL never constructs processors.
     pub(crate) circuit_breaker_fallback: Vec<BuilderStep>,
+    /// Requirements of the extension points the route holds outside its
+    /// steps: error-handler policy matchers and `on_steps` processors, a
+    /// pre-resolved circuit-breaker fallback processor, and the security
+    /// policy and authenticator. They are not `BuilderStep`s, so the
+    /// capability walk cannot see inside them. The
+    /// authoring boundary that built them declares what they need;
+    /// [`Requirements::Unknown`](camel_api::capability::Requirements::Unknown)
+    /// (the default) means nobody did.
+    pub(crate) extension_requirements: camel_api::capability::Requirements,
     pub(crate) security_policy: Option<SecurityPolicyConfig>,
     /// Optional token authenticator for validating JWT/OAuth tokens.
     pub(crate) security_authenticator: Option<Arc<dyn TokenAuthenticator>>,
@@ -834,6 +856,7 @@ impl RouteDefinition {
             error_handler: None,
             circuit_breaker: None,
             circuit_breaker_fallback: Vec::new(),
+            extension_requirements: camel_api::capability::Requirements::Unknown,
             security_policy: None,
             security_authenticator: None,
             provider_registry: None,
@@ -873,8 +896,15 @@ impl RouteDefinition {
     }
 
     /// Set a per-route error handler, overriding the global one.
+    ///
+    /// The handler's matchers and `on_steps` processors are code the walk
+    /// cannot see, so this resets the declared
+    /// [`extension_requirements`](Self::extension_requirements) to unknown;
+    /// call [`with_extension_requirements`](Self::with_extension_requirements)
+    /// afterwards if the caller built them and knows what they need.
     pub fn with_error_handler(mut self, config: ErrorHandlerConfig) -> Self {
         self.error_handler = Some(config);
+        self.extension_requirements = camel_api::capability::Requirements::Unknown;
         self
     }
 
@@ -884,7 +914,14 @@ impl RouteDefinition {
     }
 
     /// Set a circuit breaker for this route.
+    ///
+    /// A pre-resolved fallback processor in `config` is code the walk cannot
+    /// see, so it resets the declared extension requirements to unknown. A
+    /// config without one leaves them as they were.
     pub fn with_circuit_breaker(mut self, config: CircuitBreakerConfig) -> Self {
+        if config.fallback.is_some() {
+            self.extension_requirements = camel_api::capability::Requirements::Unknown;
+        }
         self.circuit_breaker = Some(config);
         self
     }
@@ -900,18 +937,48 @@ impl RouteDefinition {
         self
     }
 
+    /// Declare what the error handler's policy matchers, `on_steps`
+    /// processors and a pre-resolved circuit-breaker fallback need from the
+    /// host. Call it from the boundary that built them. Without it the route
+    /// reports them as unclassified, which a restricted host rejects.
+    pub fn with_extension_requirements(
+        mut self,
+        requirements: camel_api::capability::Requirements,
+    ) -> Self {
+        self.extension_requirements = requirements;
+        self
+    }
+
+    /// What the route's error-handler and circuit-breaker extension points
+    /// were declared to need (default: unknown).
+    pub fn extension_requirements(&self) -> &camel_api::capability::Requirements {
+        &self.extension_requirements
+    }
+
     /// Set a security policy for this route.
+    ///
+    /// The policy runs on every exchange and is code the capability walk
+    /// cannot see inside, so this resets the declared
+    /// [`extension_requirements`](Self::extension_requirements) to unknown;
+    /// call [`with_extension_requirements`](Self::with_extension_requirements)
+    /// afterwards if the caller knows what the policy needs.
     pub fn with_security_policy(mut self, config: SecurityPolicyConfig) -> Self {
         self.security_policy = Some(config);
+        self.extension_requirements = camel_api::capability::Requirements::Unknown;
         self
     }
 
     /// Set a token authenticator for this route.
+    ///
+    /// An authenticator may do I/O (key-set fetches, introspection), so like
+    /// [`with_security_policy`](Self::with_security_policy) this resets the
+    /// declared extension requirements to unknown.
     pub fn with_security_authenticator(
         mut self,
         authenticator: Arc<dyn TokenAuthenticator>,
     ) -> Self {
         self.security_authenticator = Some(authenticator);
+        self.extension_requirements = camel_api::capability::Requirements::Unknown;
         self
     }
 
@@ -1629,7 +1696,7 @@ mod tests {
                     steps: vec![BuilderStep::Stop],
                 }
             ),
-            "Split { config: SplitterConfig { expression: \"<split-expression>\", aggregation: LastWins, parallel: false, parallel_limit: None, stop_on_exception: true, max_fragments: 100000, trace_item_threshold: 100 }, steps: [Stop] }"
+            "Split { config: SplitterConfig { expression: \"<split-expression>\", aggregation: LastWins, parallel: false, parallel_limit: None, stop_on_exception: true, max_fragments: 100000, trace_item_threshold: 100, expression_requirements: Unknown }, steps: [Stop] }"
         );
 
         assert_eq!(

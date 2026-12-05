@@ -177,7 +177,10 @@ pub use camel_api::{RouteAction, RouteController, RouteStatus};
 
 impl From<lifecycle::domain::DomainError> for CamelError {
     fn from(e: lifecycle::domain::DomainError) -> Self {
-        CamelError::RouteError(e.to_string())
+        match e {
+            lifecycle::domain::DomainError::Capability(err) => CamelError::Capability(err),
+            other => CamelError::RouteError(other.to_string()),
+        }
     }
 }
 

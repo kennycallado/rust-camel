@@ -1566,7 +1566,7 @@ fn canonicalize_circuit_breaker(
 
 fn canonical_step_name(step: &BuilderStep) -> &'static str {
     match step {
-        BuilderStep::Processor(_) => "processor",
+        BuilderStep::Processor(_) | BuilderStep::Classified(_) => "processor",
         BuilderStep::To(_) => "to",
         BuilderStep::Stop => "stop",
         BuilderStep::Log { .. } => "log",

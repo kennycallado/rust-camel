@@ -50,6 +50,18 @@ impl StepCompiler for CoreCompiler {
                 to_uri: None,
             })),
 
+            // ── Pre-built processor with declared requirements ──
+            // Compiles exactly like `Processor`; the classification is only
+            // read by the capability walk.
+            BuilderStep::Classified(cp) => Ok(CompileOutcome::Matched(CompiledStep::Process {
+                kind_hint: SpanKindHint::Internal,
+                processor: cp.into_processor(),
+                body_contract: None,
+                lifecycle: None,
+                label: None,
+                to_uri: None,
+            })),
+
             // ── Stop ──
             BuilderStep::Stop => Ok(CompileOutcome::Matched(CompiledStep::Stop)),
 

@@ -629,6 +629,11 @@ impl DefaultRouteController {
     ) -> Result<ManagedRoute, CamelError> {
         let route_id = definition.route_id().to_string();
 
+        // Capability check first: registration must reject what the host
+        // cannot run, with the same typed error compilation raises.
+        self.route_compiler_ext()
+            .validate_capabilities(&definition)?;
+
         let definition_info = definition.to_info();
 
         // Security plan compilation (Task 1.8): consumer-backed routes get a
@@ -745,6 +750,7 @@ impl DefaultRouteController {
         } else {
             None
         };
+        let pipeline = self.route_compiler_ext().scope_branch_mode(pipeline);
 
         Ok(ManagedRoute {
             definition: definition_info,

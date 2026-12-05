@@ -1099,3 +1099,62 @@ async fn producer_path_receives_counter_spy() {
         );
     }
 }
+
+/// The aggregate-split post pipeline runs in the controller's forward task,
+/// which does not inherit the route pipeline's task-local. It needs its own
+/// branch-mode scope, or a parallel EIP after the aggregate silently falls
+/// back to `Tasks` on a cooperative host.
+#[tokio::test]
+async fn aggregate_split_post_pipeline_carries_the_hosts_branch_mode() {
+    use camel_api::branch_concurrency::{self, BranchConcurrency};
+
+    let captured: CapturedCtxs = Arc::new(Mutex::new(Vec::new()));
+    let mut controller = drain_controller(Arc::clone(&captured)).with_execution_profile(
+        crate::route_capability::ExecutionProfile::native()
+            .with_branch_concurrency(BranchConcurrency::Cooperative),
+    );
+
+    let seen: Arc<Mutex<Option<BranchConcurrency>>> = Arc::new(Mutex::new(None));
+    let probe = {
+        let seen = Arc::clone(&seen);
+        camel_api::ProcessorFn::new(move |ex: Exchange| {
+            let seen = Arc::clone(&seen);
+            async move {
+                *seen.lock().expect("seen lock") = Some(branch_concurrency::current());
+                Ok(ex)
+            }
+        })
+    };
+
+    let agg_config = AggregatorConfig::correlate_by("key")
+        .complete_on_size_or_timeout(1, Duration::from_secs(600))
+        .build()
+        .unwrap();
+    let route = RouteDefinition::new(
+        "capture:src",
+        vec![
+            BuilderStep::DeclarativeSetHeader {
+                key: "key".into(),
+                value: ValueSourceDef::Literal(Value::String("k1".into())),
+            },
+            BuilderStep::Aggregate { config: agg_config },
+            BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(probe))),
+        ],
+    )
+    .with_route_id("rt-agg-branch-mode");
+    controller.add_route(route).await.unwrap();
+    controller.start_route("rt-agg-branch-mode").await.unwrap();
+    controller.activate_cohort();
+
+    let ctx = await_capture(&captured).await;
+    ctx.send_and_wait(test_exchange("frag-1"))
+        .await
+        .expect("aggregated reply");
+
+    assert_eq!(
+        *seen.lock().expect("seen lock"),
+        Some(BranchConcurrency::Cooperative),
+        "the post pipeline must run in the host's branch mode"
+    );
+    controller.stop_route("rt-agg-branch-mode").await.unwrap();
+}
