@@ -1,0 +1,23 @@
+PASS  success: 200 + upstream echo
+PASS  credential not forwarded; only allowlisted headers cross
+PASS  conditional routing -> /priority-orders
+PASS  invalid amount: 400 shared business envelope, upstream untouched
+PASS  malformed JSON in an authored step: 500 conversion_failed (ADR-0096, as native)
+PASS  no credential: 401 + WWW-Authenticate: Bearer
+PASS  bad credential: 401
+PASS  wrong role: 403
+PASS  public route needs no credential
+PASS  method restriction: 405 + Allow
+PASS  unknown route: 404
+PASS  upstream 500: 502, no upstream detail leaked
+PASS  upstream 409: 502, no upstream detail leaked
+PASS  upstream redirect refused: 502, no upstream detail leaked
+PASS  oversized upstream response: 502, no upstream detail leaked
+PASS  upstream timeout: 504 within the 300ms deadline
+PASS  timeout aborted the upstream request (observed by upstream)
+PASS  client abort observed by caller
+PASS  client abort propagated to the upstream (abort count increased)
+PASS  concurrency: 300 parallel mixed-principal requests, 0 cross-talk
+concurrent batch wall time 577ms; upstream-deadline 504s under load: 0
+
+20/20 passed

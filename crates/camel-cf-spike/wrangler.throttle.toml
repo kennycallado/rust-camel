@@ -1,0 +1,13 @@
+name = "camel-cf-spike-throttle"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["enable_request_signal", "request_signal_passthrough"]
+
+[vars]
+UPSTREAM_BINDINGS = "UPSTREAM"
+ROUTES_VARIANT = "throttle"
+INSTANCE_LOCAL_STATE = "accept"
+
+[[services]]
+binding = "UPSTREAM"
+service = "upstream-fixture"

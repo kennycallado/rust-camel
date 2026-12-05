@@ -1,0 +1,5 @@
+PASS  delay: 150ms sleep completes
+PASS  parallel split: ordered aggregate
+PASS  parallel multicast: aggregate returned
+PASS  throttle (delay strategy, 2/s): 5 calls take >= ~1s (took 1523ms; per-call 23,8,493,499,502)
+4/4 passed

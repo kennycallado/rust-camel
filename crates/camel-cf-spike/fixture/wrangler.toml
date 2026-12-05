@@ -1,0 +1,4 @@
+name = "upstream-fixture"
+main = "index.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["enable_request_signal"]
