@@ -40,6 +40,16 @@ impl From<SplitExpression> for SplitSource {
 }
 
 impl SplitSource {
+    /// Whether both sources are the same expression (pointer identity), not
+    /// merely equivalent ones.
+    fn is_same_expression(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sync(a), Self::Sync(b)) => Arc::ptr_eq(a, b),
+            (Self::Async(a), Self::Async(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Split `exchange` into fragments, propagating evaluation failures.
     pub async fn split(&self, exchange: &Exchange) -> Result<Vec<Exchange>, CamelError> {
         match self {
@@ -364,7 +374,16 @@ pub struct SplitterConfig {
     pub max_fragments: usize,
     /// Threshold above which split fragments start new traces (0 = off).
     pub trace_item_threshold: usize,
+    /// What `expression` needs from the host, as claimed by the code that
+    /// built it; see [`SplitterConfig::expression_requirements`].
+    expression_requirements: crate::capability::Requirements,
+    /// The expression the claim was made for. The claim only holds while
+    /// `expression` is still that same expression.
+    vouched_expression: Option<SplitSource>,
 }
+
+static UNKNOWN_REQUIREMENTS: crate::capability::Requirements =
+    crate::capability::Requirements::Unknown;
 
 impl std::fmt::Debug for SplitterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -376,6 +395,7 @@ impl std::fmt::Debug for SplitterConfig {
             .field("stop_on_exception", &self.stop_on_exception)
             .field("max_fragments", &self.max_fragments)
             .field("trace_item_threshold", &self.trace_item_threshold)
+            .field("expression_requirements", self.expression_requirements())
             .finish()
     }
 }
@@ -391,6 +411,53 @@ impl SplitterConfig {
             stop_on_exception: true,
             max_fragments: DEFAULT_MAX_FRAGMENTS,
             trace_item_threshold: DEFAULT_TRACE_ITEM_THRESHOLD,
+            expression_requirements: crate::capability::Requirements::Unknown,
+            vouched_expression: None,
+        }
+    }
+
+    /// Split the body on lines. The expression is built in and needs nothing
+    /// from the host, so it is classified.
+    pub fn body_lines() -> Self {
+        Self::new(split_body_lines())
+            .with_expression_requirements(crate::capability::Requirements::none())
+    }
+
+    /// Split a JSON array body into its elements. Built in and classified,
+    /// like [`SplitterConfig::body_lines`].
+    pub fn body_json_array() -> Self {
+        Self::new(split_body_json_array())
+            .with_expression_requirements(crate::capability::Requirements::none())
+    }
+
+    /// Declare what the split expression needs from the host. Only the code
+    /// that built the expression can know.
+    ///
+    /// The claim is bound to the expression the config holds now: assigning a
+    /// different `expression` afterwards makes the claim lapse and
+    /// [`SplitterConfig::expression_requirements`] reports unknown again.
+    pub fn with_expression_requirements(
+        mut self,
+        requirements: crate::capability::Requirements,
+    ) -> Self {
+        self.expression_requirements = requirements;
+        self.vouched_expression = Some(self.expression.clone());
+        self
+    }
+
+    /// What the split expression needs from the host.
+    ///
+    /// A closure cannot be inspected, so this is
+    /// [`Requirements::Unknown`](crate::capability::Requirements::Unknown)
+    /// unless the code that built the config vouched for the expression it
+    /// holds now: [`SplitterConfig::body_lines`] and
+    /// [`SplitterConfig::body_json_array`] do for the built-in splitters.
+    pub fn expression_requirements(&self) -> &crate::capability::Requirements {
+        match &self.vouched_expression {
+            Some(vouched) if vouched.is_same_expression(&self.expression) => {
+                &self.expression_requirements
+            }
+            _ => &UNKNOWN_REQUIREMENTS,
         }
     }
 
@@ -1051,5 +1118,26 @@ mod tests {
         assert_eq!(trace_item_threshold, &None);
 
         assert_ne!(with_threshold, without_threshold);
+    }
+    #[test]
+    fn a_classified_splitter_claim_lapses_when_the_expression_is_replaced() {
+        use crate::capability::Requirements;
+        let mut config = SplitterConfig::body_lines();
+        assert_eq!(config.expression_requirements(), &Requirements::none());
+        assert_eq!(
+            config.clone().expression_requirements(),
+            &Requirements::none(),
+            "a clone shares the vouched expression"
+        );
+        config.expression = SplitSource::Sync(Arc::new(|_| Ok(Vec::new())));
+        assert!(
+            config.expression_requirements().is_unknown(),
+            "the claim was made for the built-in expression, not this closure"
+        );
+        assert!(
+            SplitterConfig::new(split_body_lines())
+                .expression_requirements()
+                .is_unknown()
+        );
     }
 }

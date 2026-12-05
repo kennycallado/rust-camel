@@ -70,6 +70,66 @@ impl std::fmt::Debug for OpaqueProcessor {
     }
 }
 
+/// A pre-built processor together with a statement of what it needs from the
+/// host that runs it.
+///
+/// [`OpaqueProcessor`] says nothing about its contents, so a restricted host
+/// has to treat it as unknown. A `ClassifiedProcessor` is built by code that
+/// knows what the processor does (a built-in lowering, or an author who
+/// vouches for a custom one) and records it as [`Requirements`](crate::capability::Requirements). Declaring
+/// [`Requirements::none`](crate::capability::Requirements::none) means "needs nothing"; it is a claim by the
+/// constructor and is only as trustworthy as that constructor, so classify at
+/// the boundary that creates the processor, not downstream.
+///
+/// [`OpaqueProcessor`] stays unchanged for compatibility; a route step holding
+/// one is unclassified.
+#[derive(Clone)]
+pub struct ClassifiedProcessor {
+    processor: BoxProcessor,
+    requirements: crate::capability::Requirements,
+}
+
+impl ClassifiedProcessor {
+    /// Pair a processor with its declared requirements.
+    #[must_use]
+    pub fn new(processor: BoxProcessor, requirements: crate::capability::Requirements) -> Self {
+        Self {
+            processor,
+            requirements,
+        }
+    }
+
+    /// A processor declared to need nothing from the host.
+    #[must_use]
+    pub fn pure(processor: BoxProcessor) -> Self {
+        Self::new(processor, crate::capability::Requirements::none())
+    }
+
+    /// What the processor was declared to need.
+    #[must_use]
+    pub fn requirements(&self) -> &crate::capability::Requirements {
+        &self.requirements
+    }
+
+    /// The wrapped processor.
+    #[must_use]
+    pub fn processor(&self) -> &BoxProcessor {
+        &self.processor
+    }
+
+    /// Take the wrapped processor, dropping the classification.
+    #[must_use]
+    pub fn into_processor(self) -> BoxProcessor {
+        self.processor
+    }
+}
+
+impl std::fmt::Debug for ClassifiedProcessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BoxProcessor(..) needs {:?}", self.requirements)
+    }
+}
+
 /// Shareable wrapper for [`BoxProcessor`].
 ///
 /// `BoxProcessor` (`BoxCloneSyncService`) is `Send + Sync`, so this wrapper
