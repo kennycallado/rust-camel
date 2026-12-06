@@ -1,0 +1,46 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "expert": "@experts/e_glm",
+  "hash": "sha256:341ccd6020438eb5fc8c439520df1dce569eaff3f3f66fc85e7ca996fed2d142",
+  "rounds": 3,
+  "note": "e_gpt hit provider usage limit after plan round 1 dispatch; switched once to e_glm per mission order (recorded 2026-12-06).",
+  "history": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "@experts/e_gpt",
+      "hash": "sha256:60631baea62b575afdd02e3b042d624b1ba841425b98bd2440cce6b1385297a8",
+      "findings": [
+        "commit whole guest fixture (manifest/source/.gitignore/lockfile) + wasm in one test(wasm) commit",
+        "executable negative check: fixture aside -> --ignored fails with diagnostic -> restore -> pass",
+        "systemd-run --user --scope --collect synchronous gate run, exit recorded directly"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "@experts/e_glm",
+      "hash": "sha256:6589da4efc8d4a869a6f9885cc72cb9cf5af5b3c73471174a4ade164985ec",
+      "findings": [
+        "IMPORTANT: standalone guest workspace lacks root debug=0; dev build is 4 MiB DWARF with /home/ paths -> build --release (~100 KiB), copy from release/, verify no .debug_ strings + size < 512 KiB",
+        "PyYAML unavailable in bare env -> nix-shell -p python3Packages.pyyaml YAML parse check",
+        "rustup fallback: stop-and-escalate if rustup unavailable; CI copy source stays debug/ (dev profile proves compilation)"
+      ]
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS",
+      "expert": "@experts/e_glm",
+      "hash": "sha256:341ccd6020438eb5fc8c439520df1dce569eaff3f3f66fc85e7ca996fed2d142",
+      "findings": [],
+      "non_blocking_notes": [
+        "lint-ignore skips //, /// and //! lines (guidance stays safe)",
+        "nix-shell YAML check restarts shared sccache server; run from /tmp with absolute ci.yml path to avoid the dev-shell hook",
+        "CamelError has no PartialEq -> exact assertion must be a match with field binds (error_abi.rs pattern)",
+        "worker reference: release sha256 b3be6671ade9...e282992 from reviewer scratch build"
+      ]
+    }
+  ],
+  "date": "2026-12-06"
+}

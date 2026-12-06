@@ -1,0 +1,13 @@
+[package]
+name = "domain-error-guest"
+description = "WASM plugin guest probe — calls host.domain-error and returns the yielded wasm-error (rc-iqtf0)"
+version = "0.8.1"
+edition = "2024"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.58"

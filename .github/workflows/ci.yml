@@ -639,11 +639,19 @@ jobs:
                        examples/security-wasm-policy/guest \
                        examples/security-wasm-policy/guest-init-check \
                        examples/wasm-example/guest \
-                       crates/components/camel-component-wasm/tests/fixtures/conflicting-bind-guest; do
+                       crates/components/camel-component-wasm/tests/fixtures/conflicting-bind-guest \
+                       crates/components/camel-component-wasm/tests/fixtures/domain-error-guest; do
             echo "::group::Building $guest"
             (cd "$guest" && cargo build --target wasm32-wasip2 2>&1)
             echo "::endgroup::"
           done
+      - name: Install fresh domain-error probe fixture
+        run: |
+          # The committed artifact is the fallback for non-CI consumers.
+          # CI just rebuilt the guest above, so use that fresh build to
+          # prove it still matches the current WIT.
+          test -f crates/components/camel-component-wasm/tests/fixtures/domain-error-guest.wasm || { echo "committed fixture missing; build the guest and commit the artifact"; exit 1; }
+          cp crates/components/camel-component-wasm/tests/fixtures/domain-error-guest/target/wasm32-wasip2/debug/domain_error_guest.wasm crates/components/camel-component-wasm/tests/fixtures/domain-error-guest.wasm
       - name: WASM integration tests (per-target, --ignored)
         run: |
           # Run buildable #[ignore] tests per cargo test target.

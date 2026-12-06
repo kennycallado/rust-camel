@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-12-06
+# skip_specs: integration proof only (bd rc-iqtf0, discovered-from rc-1d1ix).
+# This change adds a guest fixture, a prebuilt artifact, one #[ignore] test
+# target and CI wiring; it changes no requirement, scenario, capability,
+# public behaviour, configuration key or runtime output. The proved behaviour
+# is already normative from the wasm-guest-error-abi change (host.domain-error
+# on camel:plugin@1.1.0; the reserved processor-error payload maps to
+# CamelError::Business with code/kind preserved and data None).
+skip_specs: true

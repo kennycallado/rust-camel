@@ -1,0 +1,15 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "impl_hash": "20aa3ccbf573dbb41de73b88d148e643cd90ce5fae41efc0527f55ecb998fd63  -",
+  "date": "2026-12-06",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "missing-fixture diagnostic carried a broken -p build recipe (standalone crate not addressable via -p)",
+      "resolution": "fixed pre-merge: message now gives the standalone-crate recipe (commit 7f340bad7); README staleness tracked as bd rc-vztyo"
+    }
+  ],
+  "notes": "No critical/important findings. Spec 1:1 with diff; constraint compliance verified (no WIT/host changes, error_abi.rs untouched, artifact = release build output); proof independently reproduced by the reviewer."
+}
