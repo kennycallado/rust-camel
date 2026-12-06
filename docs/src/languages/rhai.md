@@ -137,6 +137,16 @@ At thousands of entries the difference is orders of magnitude. The loop-in-scrip
 
 Splitting steps by reach also pays. A step whose script never mentions the big buffer avoids the buffer's inbound conversion, scope binding, and write-back diff. The step now moves the exchange containers into the evaluation dispatch and restores or commits them without a whole-container copy on the completed path, so the saving covers the caller-side clone as well as conversion, binding, and diff. A timeout or cancellation restore can still deep-clone a container from its `Arc` while the evaluation worker holds a handle.
 
+### Big buffers as JSON-string properties
+
+A property that holds a JSON document *as a string* binds as one native string:
+no per-entry conversion, no scope map, no write-back diff. When a step needs only
+part of the data, keep the buffer as a string between steps and call `parse_json`
+inside the script only on the evaluations that need it, writing the buffer back
+with `to_json` once at the end. Use this shape when a buffer is too large to
+split by reach, or when the same buffer is read and written on every iteration.
+JSON-string properties and scalars always bind eagerly.
+
 ### Limits a loop script needs
 
 A script that iterates over a large map usually needs both limits raised. Set them in `[languages.rhai.limits]`:
