@@ -1,0 +1,18 @@
+{
+  "kind": "plan",
+  "change": "split-panic-containment",
+  "verdict": "BLESS-WITH-FIXES",
+  "expert": "experts/e_gpt",
+  "session": "ses_db35ccaeeffexFLWl5ZpiIiYtr",
+  "hash_at_plan_dispatch": "sha256:aa74eac1c075bddf6cf99c8ff2d3bd76e71dcf1a9b805b886d9aa5883d0a87f3",
+  "hash_after_fixes_final": "sha256:8676300a3befc1d254fde8911085f7e35e2bb75ba1d8d659a9fbddb419c98f7b",
+  "date": "2026-12-06",
+  "covers": "plan + spec + design + proposal (single covering expert verdict per mission dispatch cap; spec fixes from the first dispatch were in this grill's scope)",
+  "fixes_applied": [
+    "Stopped+panicked test: both bodies rendezvous on the same 2-party barrier after their pre-start gates; either task may resume first — deleted the false 'panic precedes Stop CAS by construction' claim from tasks.md/design.md/spec GIVEN; test run bounded with a 5s test-only timeout (rendezvous failure fails loudly, never hangs)",
+    "proposal.md acceptance: Failed error is the one the EXISTING index policy selects (lowest idx fail-fast / highest idx LastWins); panic representative asserted only when the panicked branch wins selection; containment limited to unwinding panics of parallel fragment sub-pipelines",
+    "tasks.md steps: FutureExt/AssertUnwindSafe scoped inside parallel_split (ADR-0091 locally-scoped trait imports); catch note downgraded from /// doc comment to regular // comment (unused_doc_comments under -D warnings)"
+  ],
+  "supersedes": "spec blessing recorded below in this file's history (first dispatch ses_db36ec52effePJHIsZU3gnQ355, hash 6d326e30..., BLESS-WITH-FIXES, 5 fixes applied)",
+  "mission": "689"
+}

@@ -236,6 +236,8 @@ async fn parallel_split(
     parallel_limit: Option<usize>,
     stop_on_exception: bool,
 ) -> PipelineOutcome {
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
     use tokio::sync::Semaphore;
 
     let stopped_seen = Arc::new(AtomicBool::new(false));
@@ -280,35 +282,60 @@ async fn parallel_split(
             if stopped_seen.load(Ordering::SeqCst) {
                 return (idx, None);
             }
-            let outcome = body.run(frag).await;
-            if let PipelineOutcome::Stopped(_) = &outcome {
-                // Lower-the-value CAS: ensures lowest-branch-index wins
-                // even under simultaneous Stop (spec §5.2.2 line 497).
-                // Loop until our idx is recorded or a lower idx has already
-                // claimed it.
-                loop {
-                    let cur = stopped_idx.load(Ordering::SeqCst);
-                    if idx >= cur {
-                        break; // a lower index already won
-                    }
-                    match stopped_idx.compare_exchange_weak(
-                        cur,
-                        idx,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => {
-                            // CAS failed — `actual` is the new cur; loop and
-                            // retry with updated value.
-                            if actual <= idx {
-                                break;
+            // Run body; the Stop CAS stays inside the caught future so a
+            // Stopped branch is observed before any unwind mapping.
+            //
+            // bd rc-f88o / rc-u1cak.1: a panicking parallel branch is
+            // zero-success attempted work under ADR-0058 and maps to a
+            // representative Failed(ProcessorError) instead of being dropped
+            // from outcome/accounting/last_error (an uncaught panic surfaces
+            // as a JoinError, which the drain loop below discards, losing the
+            // branch index). mem::forget avoids a second panic from the
+            // payload's Drop outside catch_unwind — that would recreate the
+            // dropped-JoinError defect; multicast_segment.rs carries the same
+            // discipline.
+            let outcome = async {
+                let outcome = body.run(frag).await;
+                if let PipelineOutcome::Stopped(_) = &outcome {
+                    // Lower-the-value CAS: ensures lowest-branch-index wins
+                    // even under simultaneous Stop (spec §5.2.2 line 497).
+                    // Loop until our idx is recorded or a lower idx has already
+                    // claimed it.
+                    loop {
+                        let cur = stopped_idx.load(Ordering::SeqCst);
+                        if idx >= cur {
+                            break; // a lower index already won
+                        }
+                        match stopped_idx.compare_exchange_weak(
+                            cur,
+                            idx,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => {
+                                // CAS failed — `actual` is the new cur; loop and
+                                // retry with updated value.
+                                if actual <= idx {
+                                    break;
+                                }
                             }
                         }
                     }
+                    stopped_seen.store(true, Ordering::SeqCst);
                 }
-                stopped_seen.store(true, Ordering::SeqCst);
-            }
+                outcome
+            };
+            let outcome = match AssertUnwindSafe(outcome).catch_unwind().await {
+                Ok(outcome) => outcome,
+                Err(panic_payload) => {
+                    let failure = PipelineOutcome::Failed(CamelError::ProcessorError(format!(
+                        "split branch {idx} panicked"
+                    )));
+                    std::mem::forget(panic_payload);
+                    failure
+                }
+            };
             (idx, Some(outcome))
         });
     }
@@ -475,6 +502,70 @@ mod tests {
             Box::pin(async move {
                 exchange.input.body = Body::Text("mutated-by-body".to_string());
                 PipelineOutcome::Stopped(exchange)
+            })
+        }
+    }
+
+    /// Helper: OutcomePipeline body that panics for configured fragments.
+    ///
+    /// Dispatch is by fragment body text (`"frag-0"`, `"frag-1"`, ...):
+    /// - `panic_on` fragments await `barrier` (if any), set `ran`, and panic
+    ///   immediately — there is no await between the flag store and the panic.
+    /// - `stop_on` fragments await `barrier`, then return `Stopped` carrying
+    ///   the configured stop body.
+    /// - `fail_on` fragments await `barrier`, then return a normal
+    ///   `Failed(ProcessorError(message))`.
+    /// - anything else returns `Completed(exchange)`.
+    #[derive(Clone, Default)]
+    struct PanickingBody {
+        panic_on: Vec<String>,
+        stop_on: Option<(String, String)>,
+        fail_on: Vec<(String, String)>,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        ran: Arc<AtomicBool>,
+    }
+    impl camel_api::OutcomePipeline for PanickingBody {
+        fn clone_box(&self) -> Box<dyn camel_api::OutcomePipeline> {
+            Box::new(self.clone())
+        }
+        fn run<'a>(
+            &'a mut self,
+            exchange: Exchange,
+        ) -> Pin<Box<dyn Future<Output = PipelineOutcome> + Send + 'a>> {
+            let body_text = exchange.input.body.as_text().unwrap_or("").to_string();
+            let should_panic = self
+                .panic_on
+                .iter()
+                .any(|t| t.as_str() == body_text.as_str());
+            let stop_body = self
+                .stop_on
+                .as_ref()
+                .filter(|(t, _)| t.as_str() == body_text.as_str())
+                .map(|(_, stop_body)| stop_body.clone());
+            let fail_message = self
+                .fail_on
+                .iter()
+                .find(|(t, _)| t.as_str() == body_text.as_str())
+                .map(|(_, message)| message.clone());
+            let barrier = self.barrier.clone();
+            let ran = Arc::clone(&self.ran);
+            Box::pin(async move {
+                if let Some(barrier) = &barrier {
+                    barrier.wait().await;
+                }
+                if should_panic {
+                    ran.store(true, Ordering::SeqCst);
+                    panic!("boom");
+                }
+                if let Some(stop_body) = stop_body {
+                    let mut exchange = exchange;
+                    exchange.input.body = Body::Text(stop_body);
+                    return PipelineOutcome::Stopped(exchange);
+                }
+                if let Some(message) = fail_message {
+                    return PipelineOutcome::Failed(CamelError::ProcessorError(message));
+                }
+                PipelineOutcome::Completed(exchange)
             })
         }
     }
@@ -741,6 +832,187 @@ mod tests {
                 );
             }
             other => panic!("Expected Stopped with fragment-0 body, got {other:?}"),
+        }
+    }
+
+    // ── Tests: parallel split — panicking branches are contained ─────────
+    //
+    // bd rc-u1cak.1: a panicking parallel branch surfaces as a
+    // `JoinError`, which the drain loop drops. Before the fix the split
+    // silently returned `Completed` built only from the surviving
+    // fragments. A panicking branch is zero-success attempted work under
+    // ADR-0058 and must map to a representative `Failed(ProcessorError)`.
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_split_panicked_branch_is_failed_not_silent_drop() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let body = PanickingBody {
+            panic_on: vec!["frag-1".to_string()],
+            ran: Arc::clone(&ran),
+            ..Default::default()
+        };
+
+        let mut seg = SplitSegment {
+            splitter: n_fragment_splitter(3),
+            body: OutcomeSegment::new(Box::new(body)),
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: false,
+            max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+            aggregation: AggregationStrategy::LastWins,
+        };
+
+        let ex = Exchange::new(Message::new("test"));
+        let result = camel_api::OutcomePipeline::run(&mut seg, ex).await;
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "the panicking fragment must have run (non-vacuous reproduction)"
+        );
+        match result {
+            PipelineOutcome::Failed(err) => assert!(
+                err.to_string().contains("split branch 1 panicked"),
+                "expected branch-1 panic to map to Failed, got error: {err}"
+            ),
+            other => {
+                panic!("panicking branch was silently dropped: expected Failed, got {other:?}")
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_split_all_fragments_panicked_returns_representative_failed() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let body = PanickingBody {
+            panic_on: vec!["frag-0".to_string(), "frag-1".to_string()],
+            ran: Arc::clone(&ran),
+            ..Default::default()
+        };
+
+        let mut seg = SplitSegment {
+            splitter: n_fragment_splitter(2),
+            body: OutcomeSegment::new(Box::new(body)),
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: false,
+            max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+            aggregation: AggregationStrategy::LastWins,
+        };
+
+        let ex = Exchange::new(Message::new("test"));
+        let result = camel_api::OutcomePipeline::run(&mut seg, ex).await;
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "at least one panicking fragment must have run"
+        );
+        match result {
+            PipelineOutcome::Failed(err) => assert!(
+                err.to_string().contains("split branch 1 panicked"),
+                "stop_on_exception=false is last-wins after the index sort; \
+                 expected the branch-1 panic, got: {err}"
+            ),
+            PipelineOutcome::Stopped(_) => {
+                panic!("no fragment stops in this test; got Stopped")
+            }
+            other => panic!("expected a representative Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_split_stopped_wins_over_panicked_branch() {
+        use tokio::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let frag1_ran = Arc::new(AtomicBool::new(false));
+        let body = PanickingBody {
+            panic_on: vec!["frag-1".to_string()],
+            stop_on: Some(("frag-0".to_string(), "stopped-by-frag-0".to_string())),
+            barrier: Some(Arc::clone(&barrier)),
+            ran: Arc::clone(&frag1_ran),
+            ..Default::default()
+        };
+
+        let mut seg = SplitSegment {
+            splitter: n_fragment_splitter(2),
+            body: OutcomeSegment::new(Box::new(body)),
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: false,
+            max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+            aggregation: AggregationStrategy::LastWins,
+        };
+
+        let ex = Exchange::new(Message::new("test"));
+        // Rendezvous guarantees both fragments are in-flight before either
+        // produces an outcome; a barrier failure must fail loudly, not hang.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            camel_api::OutcomePipeline::run(&mut seg, ex),
+        )
+        .await
+        .expect("rendezvous timed out: both fragments must reach the barrier");
+
+        assert!(
+            frag1_ran.load(Ordering::SeqCst),
+            "the panicking fragment must have run (non-vacuous guard)"
+        );
+        // Either task may resume first after the barrier: the panic may
+        // precede or follow fragment 0's Stop-CAS record. The intentional
+        // halt always wins (ADR-0025 §3), order-agnostic.
+        match result {
+            PipelineOutcome::Stopped(ex) => assert_eq!(
+                ex.input.body.as_text(),
+                Some("stopped-by-frag-0"),
+                "lowest-index intentional halt must win over the panic"
+            ),
+            PipelineOutcome::Failed(err) => {
+                panic!("panic must not win over an intentional Stop; got Failed: {err}")
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_split_fail_fast_propagates_lowest_index_panic() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let body = PanickingBody {
+            panic_on: vec!["frag-0".to_string()],
+            fail_on: vec![("frag-1".to_string(), "normal failure-1".to_string())],
+            ran: Arc::clone(&ran),
+            ..Default::default()
+        };
+
+        let mut seg = SplitSegment {
+            splitter: n_fragment_splitter(2),
+            body: OutcomeSegment::new(Box::new(body)),
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: true,
+            max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+            aggregation: AggregationStrategy::LastWins,
+        };
+
+        let ex = Exchange::new(Message::new("test"));
+        let result = camel_api::OutcomePipeline::run(&mut seg, ex).await;
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "the panicking fragment must have run (non-vacuous guard)"
+        );
+        match result {
+            PipelineOutcome::Failed(err) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("split branch 0 panicked"),
+                    "fail-fast must propagate the lowest-index panic, got: {message}"
+                );
+                assert!(
+                    !message.contains("normal failure-1"),
+                    "the normal branch-1 failure must lose to the branch-0 panic, got: {message}"
+                );
+            }
+            other => panic!("expected Failed from the panicking branch, got {other:?}"),
         }
     }
 

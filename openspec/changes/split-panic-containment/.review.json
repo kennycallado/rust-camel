@@ -1,0 +1,16 @@
+{
+  "kind": "holistic",
+  "change": "split-panic-containment",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_db350efd5ffeGnzoTT4D59AMTt",
+  "diff_base": "ab3ec72e0",
+  "impl_hash": "sha256:8676300a3befc1d254fde8911085f7e35e2bb75ba1d8d659a9fbddb419c98f7b",
+  "date": "2026-12-06",
+  "findings_resolved": [
+    "MINOR (legitimate, fixed): crates/camel-processor/CONTEXT.md SplitSegment row now documents the panic-containment failure policy mirroring the multicast rc-f88o row (commit rides the archive)",
+    "ABSURD-MINOR (fixed opportunistically): design.md audit split self-citation now marks the pre-fix line range and the post-fix location"
+  ],
+  "dimension_checks": "intra-file coherence, spec drift (delta MODIFIED block byte-identical on all 10 multicast scenarios; archive-ready), missing coverage (none; 4/4 scenarios owned), docs/examples alignment (no invalidated text), ADR-0091 code quality — all pass",
+  "mission": "689"
+}
