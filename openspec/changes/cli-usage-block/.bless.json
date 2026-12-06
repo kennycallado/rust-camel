@@ -1,0 +1,7 @@
+{
+  "verdict": "TRIVIAL",
+  "hash": "sha256:b4dbe5390d85c9d92a9b41e75690a2d0f79d0bcbfb6eb53e6b3946bb0743844f",
+  "expert": "conductor",
+  "kind": "trivial",
+  "rationale": "Documentation-only diff (14 lines in one README), no .rs file touched, content copied verbatim from the built binary's --help."
+}

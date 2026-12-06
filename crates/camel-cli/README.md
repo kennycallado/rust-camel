@@ -11,15 +11,22 @@ cargo install camel-cli
 ## Usage
 
 ```
-camel <COMMAND>
+Command-line interface for the rust-camel runtime
+
+Usage: camel <COMMAND>
 
 Commands:
-  new      Scaffold a new Camel project
-  run      Start a Camel context from route files (YAML or JSON) with hot-reload
+  run      Start a Camel context from YAML route files
   journal  Inspect a runtime journal file
+  new      Scaffold a new Camel project
   plugin   Manage WASM plugins (processors and beans)
   openapi  Generate OpenAPI document from REST route files
-  help     Print help
+  lint     Lint a route file or directory tree against the production component catalog
+  test     Run declarative mock tests from *.test.yaml documents
+  job      Run one job from a *.job.yaml document with an `execute:` section
+  lsp      Start Language Server Protocol server over stdio
+  compile  Compile a single route/job document into a self-contained executable artifact (native Linux preview)
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
