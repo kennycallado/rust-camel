@@ -1,0 +1,7 @@
+{
+  "verdict": "TRIVIAL",
+  "hash": "",
+  "expert": "conductor",
+  "kind": "trivial",
+  "rationale": "Lock-only patch bump (42 changed lines, all sha2 version swaps), no source, no manifest. audit proves the yanked warning dropped and the lock stays coherent."
+}

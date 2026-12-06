@@ -1,0 +1,4 @@
+schema: expert-gated
+created: 2026-12-06
+# skip_specs: lock-only patch bump.
+skip_specs: true
