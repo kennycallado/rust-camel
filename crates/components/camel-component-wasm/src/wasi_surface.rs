@@ -141,21 +141,146 @@ mod tests {
         register_command_adapter_wasi(&mut linker).expect("command-adapter surface registers");
     }
 
+    /// Link-time denial proof (ADR-0050, wasmtime 50 migration).
+    ///
+    /// Two probe components each import ONE resource-owning WASI interface at
+    /// its exact versioned name and export a fresh instance of the resource
+    /// that interface owns. `instantiate_pre` resolves imports before any
+    /// guest code runs, so it is the link-time surface:
+    ///
+    /// * PRODUCTION linker (`register_command_adapter_wasi` only — clocks +
+    ///   random + the command-adapter surface) MUST reject each probe with an
+    ///   unresolved-import error naming the exact versioned interface.
+    /// * CONTROL linker (production wiring PLUS the two probed interfaces on
+    ///   this test-only linker) MUST accept each probe, proving the denial
+    ///   comes from non-registration and not from a malformed probe.
+    ///
+    /// The control registrations exist only here; production registration and
+    /// the hardened `WasiCtx` are untouched (no new permissions).
+    #[test]
+    fn unregistered_wasi_imports_fail_at_link() {
+        use wasmtime::component::Component;
+        use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView};
+        use wasmtime_wasi::p2::bindings;
+        use wasmtime_wasi::sockets::{WasiSockets, WasiSocketsView};
+
+        // Versioned names + owned resources exactly as wasmtime-wasi 50.0.4
+        // declares them: `wasi:filesystem/types@0.2.12` owns `descriptor`
+        // (filesystem.wit:300); `wasi:sockets/network@0.2.12` owns `network`
+        // (sockets.wit:12).
+        const FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.12";
+        const SOCKETS_NETWORK: &str = "wasi:sockets/network@0.2.12";
+
+        // Probes: each imports ONE resource-owning interface at its exact
+        // versioned name, aliases the resource that interface OWNS, and
+        // exports a fresh instance of it. The export is a real resource type
+        // export whose definition comes from the import, so the probe is
+        // nonempty without any function export — a dangling import cannot
+        // stand in for a well-formed probe.
+        let filesystem_probe = wat::parse_str(format!(
+            r#"(component
+                 (import "{FILESYSTEM_TYPES}"
+                   (instance $types (export "descriptor" (type (sub resource)))))
+                 (alias export $types "descriptor" (type $descriptor))
+                 (export "descriptor" (type $descriptor))
+               )"#
+        ))
+        .expect("filesystem probe WAT parses");
+        let network_probe = wat::parse_str(format!(
+            r#"(component
+                 (import "{SOCKETS_NETWORK}"
+                   (instance $net (export "network" (type (sub resource)))))
+                 (alias export $net "network" (type $network))
+                 (export "network" (type $network))
+               )"#
+        ))
+        .expect("sockets probe WAT parses");
+
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.concurrency_support(true);
+        let engine = wasmtime::Engine::new(&config).expect("engine");
+        let filesystem_probe =
+            Component::from_binary(&engine, &filesystem_probe).expect("filesystem probe compiles");
+        let network_probe =
+            Component::from_binary(&engine, &network_probe).expect("sockets probe compiles");
+
+        type State = crate::runtime::WasmHostState;
+
+        // PRODUCTION wiring: exactly what `WasmRuntime::new` installs.
+        let mut production: wasmtime::component::Linker<State> =
+            wasmtime::component::Linker::new(&engine);
+        register_command_adapter_wasi(&mut production).expect("production WASI surface registers");
+
+        // CONTROL wiring: production surface + the two probed interfaces, on
+        // this linker only. Control is test-only scaffolding.
+        let mut control: wasmtime::component::Linker<State> =
+            wasmtime::component::Linker::new(&engine);
+        register_command_adapter_wasi(&mut control).expect("control WASI surface registers");
+        bindings::filesystem::types::add_to_linker::<State, WasiFilesystem>(
+            &mut control,
+            <State as WasiFilesystemView>::filesystem,
+        )
+        .expect("control: wasi:filesystem/types registers");
+        bindings::sockets::network::add_to_linker::<State, WasiSockets>(
+            &mut control,
+            &bindings::sockets::network::LinkOptions::default(),
+            <State as WasiSocketsView>::sockets,
+        )
+        .expect("control: wasi:sockets/network registers");
+
+        for (name, component) in [
+            (FILESYSTEM_TYPES, &filesystem_probe),
+            (SOCKETS_NETWORK, &network_probe),
+        ] {
+            // Production: unresolved import, exact versioned name, link time.
+            let err = match production.instantiate_pre(component) {
+                Ok(_) => {
+                    panic!("production linker must deny `{name}`: the interface is unregistered")
+                }
+                Err(e) => e,
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("component imports instance `{name}`")),
+                "production error must name the exact versioned interface `{name}`, got: {msg}"
+            );
+
+            // Control: the very same component resolves once the interface is
+            // registered — the denial above is non-registration, not a
+            // malformed probe.
+            control.instantiate_pre(component).unwrap_or_else(|e| {
+                panic!("control linker must resolve `{name}` for the same probe: {e}")
+            });
+        }
+    }
+
     /// Regression guard: the WASI surface must NOT register `wasi:filesystem`
     /// or `wasi:sockets` — these are the denial boundary (ADR-0050). Even
     /// though the hardened `WasiCtx` grants no preopens or network, admitting
     /// the host implementations would let a defective guest create host file
     /// descriptors and socket objects (DoS / attack surface).
+    ///
+    /// Only the PRODUCTION half of the file is inspected: the link-time denial
+    /// test below deliberately registers both interfaces on a CONTROL linker
+    /// (test-only scaffolding) to prove the denial is non-registration.
     #[test]
     fn test_no_filesystem_or_sockets_registration() {
         let src = include_str!("wasi_surface.rs");
+        // Anchor on the single `mod tests` declaration (a `#[cfg(test)]`
+        // anchor would be ambiguous: a future test-gated item above the module
+        // would silently cut production code out of the guard).
+        let production = src
+            .split("\nmod tests")
+            .next()
+            .expect("split always yields at least the production half");
         // Build the needles dynamically so the guard does not match its own
         // source text (which necessarily mentions these interface names).
         let fs: String = ["filesystem", "::"].concat();
         let sock: String = ["sockets", "::"].concat();
         assert!(
-            !src.contains(&fs) && !src.contains(&sock),
-            "wasi_surface.rs must not register wasi:filesystem or wasi:sockets"
+            !production.contains(&fs) && !production.contains(&sock),
+            "wasi_surface.rs production paths must not register wasi:filesystem or wasi:sockets"
         );
     }
 }

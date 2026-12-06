@@ -1,0 +1,29 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_db4b8bf60ffeM7PlziA004GOBf",
+  "date": "2026-12-06",
+  "impl_head_at_review": "b218a777f",
+  "range_reviewed": "db634fdb(merge-base main)...b218a777f",
+  "findings": [
+    {
+      "severity": "minor (park-report accuracy only, no repo artifact)",
+      "note": "Lock-movement arithmetic: by package name 39 version-changed + 7 removed (cap-primitives stack); by (name,version) triple 37-45 depending on parallel-version treatment (io-lifetimes held 2.0.4+3.0.1). Substance identical in both reviewers' independent derivations: closure contained, zero additions, wasmtimer unmoved, single 50.0.4 resolution. Park must carry both counts with the methodological note."
+    }
+  ],
+  "verifications_independent": [
+    "full diff read (15 files), every hunk maps to a spec line — zero drift",
+    "guest contract frozen: no .wasm/wit diff, production registration untouched, hardened WasiCtx untouched",
+    "closure containment re-derived (39/7/0 by name), wasmtimer unmoved, parallel wasm-encoder/wasmparser 0.263.0 preserved",
+    "no stale 1.89/1.96 in user-facing surfaces; ADR history exempt",
+    "no workspace-internal consumer of the wasmtime-50 type break (peel_concurrent zero external callers)",
+    "CONTEXT-MAP.md ADR-0050 posture intact, now pinned by the link-denial test",
+    "audit.toml untouched, wasmtime-free warnings; acceptance sweep all SATISFIED"
+  ],
+  "residual_risks": [
+    "wasmtime 50 finite window — PR 83 owns the 51 line",
+    "1.97.0-exact floor proof lands only in CI msrv-check; failure there reopens this park"
+  ],
+  "bd": "rc-6yspc"
+}

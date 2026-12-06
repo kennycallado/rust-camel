@@ -13,7 +13,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use wasmtime::component::{Accessor, AccessorTask, HasSelf, Linker, Resource, ResourceTable};
+use wasmtime::component::{Accessor, HasSelf, Linker, Resource, ResourceTable};
 
 use camel_api::security_policy::{AccessMode, RouteSecurityPlan};
 use camel_api::{Body, CamelError, Exchange, ExchangePattern, Message, StreamBody, Value};
@@ -443,12 +443,26 @@ impl crate::source_bindings::camel::plugin::source_host::HostWithStore<SourceHos
             // fail fast by writing the terminal error the drain would have
             // written; chunk_tx drops inside spawn, closing the channel.
             // write_terminal is poison-safe: the error always surfaces.
-            if let Err(spawn_err) = accessor.spawn(SubmitExchangeDrain {
-                stream_reader,
-                terminal,
-                chunk_tx,
-                coord,
-            }) {
+            // wasmtime 50: `AccessorTask` is implemented for async closures
+            // (a manual impl would have to implement the unstable
+            // `AsyncFnOnce` supertrait), so the drain body is a closure.
+            if let Err(spawn_err) = accessor.spawn(
+                async move |accessor: &Accessor<SourceHostState, HasSelf<SourceHostState>>| {
+                    drain_guest_stream::<SourceWasmError, SourceHostState>(
+                        accessor,
+                        stream_reader,
+                        terminal,
+                        chunk_tx,
+                        coord,
+                    )
+                    .await;
+                    // Terminal errors are surfaced through the chunk channel
+                    // (`DrainEvent::Error`), not the task return — the
+                    // downstream `Body::Stream` reader observes them. Returning
+                    // `Ok` keeps the event loop's task accounting clean.
+                    Ok(())
+                },
+            ) {
                 write_terminal(
                     &source_terminal,
                     Err(CamelError::ProcessorError(format!(
@@ -490,44 +504,20 @@ impl crate::source_bindings::camel::plugin::source_host::HostWithStore<SourceHos
     }
 }
 
-// ─── submit-exchange background drain (AccessorTask) ──────────────────────
-
-/// `AccessorTask` driving the guest→host body drain for a streaming
-/// `submit-exchange`.
-///
-/// Unlike the plugin/bean return path (`spawn_return_drain`), the source world
-/// CANNOT `tokio::spawn` a moved store and open a fresh `run_concurrent` — the
-/// source `run` is already inside `run_concurrent` and `check_recursive_run`
-/// panics on a nested call. `Accessor::spawn` instead registers this task on
-/// the SAME event loop already driving `run`, so the drain progresses
-/// concurrently with the guest fiber (and the guest's `spawn_local` writer).
-struct SubmitExchangeDrain {
-    stream_reader: wasmtime::component::StreamReader<u8>,
-    terminal: wasmtime::component::FutureReader<Result<(), SourceWasmError>>,
-    chunk_tx: mpsc::Sender<DrainEvent>,
-    coord: DrainCoord,
-}
-
-impl AccessorTask<SourceHostState, HasSelf<SourceHostState>> for SubmitExchangeDrain {
-    async fn run(
-        self,
-        accessor: &Accessor<SourceHostState, HasSelf<SourceHostState>>,
-    ) -> wasmtime::Result<()> {
-        drain_guest_stream::<SourceWasmError, SourceHostState>(
-            accessor,
-            self.stream_reader,
-            self.terminal,
-            self.chunk_tx,
-            self.coord,
-        )
-        .await;
-        // Terminal errors are surfaced through the chunk channel
-        // (`DrainEvent::Error`), not the task return — the downstream
-        // `Body::Stream` reader observes them. Returning `Ok` keeps the
-        // event loop's task accounting clean.
-        Ok(())
-    }
-}
+// ─── submit-exchange background drain (AccessorTask closure) ──────────────
+//
+// The `AccessorTask` driving the guest→host body drain for a streaming
+// `submit-exchange` is spawned inline in `WasmSourceConsumer::submit_exchange`
+// (as an async closure; wasmtime 50 implements `AccessorTask` for async
+// closures, and a manual impl would have to implement the unstable
+// `AsyncFnOnce` supertrait).
+//
+// Unlike the plugin/bean return path (`spawn_return_drain`), the source world
+// CANNOT `tokio::spawn` a moved store and open a fresh `run_concurrent` — the
+// source `run` is already inside `run_concurrent` and `check_recursive_run`
+// panics on a nested call. `Accessor::spawn` instead registers the task on the
+// SAME event loop already driving `run`, so the drain progresses concurrently
+// with the guest fiber (and the guest's `spawn_local` writer).
 
 // ─── source WasmExchange → native Exchange conversion ──────────────────────
 

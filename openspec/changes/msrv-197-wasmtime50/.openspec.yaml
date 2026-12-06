@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-06
+# skip_specs: dependency/MSRV floor move; no runtime requirement, scenario,
+# or capability surface changes. The decision record is the ADR-0095
+# amendment (see proposal.md "Spec impact" and design.md).
+skip_specs: true

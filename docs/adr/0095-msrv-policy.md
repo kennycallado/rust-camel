@@ -63,3 +63,27 @@ ADR exists because the contract must match reality and be enforced.
   ratified.
 - The `msrv-check` job keeps the declared floor honest: a bump that
   silently exceeds 1.96 fails CI on the pinned toolchain.
+
+## Amendment 2026-12-06: floor 1.96 → 1.97 (wasmtime 50)
+
+This amendment revises Decision 1 (bd `rc-6yspc`, owner decision
+2026-12-06). The floor moves from 1.96 to 1.97. Decisions 3 and 4, the
+exact-floor rule, and the rest of this ADR are unchanged; only the number
+they carry moves.
+
+The trigger is the wasmtime 49 line reaching end of life with 14 open
+advisories still against it. No 49.x release carries the fixes. The
+advisory ranges leave two windows: `>=48.0.11, <49`, which is a downgrade
+from 49 and was rejected, or `>=50.0.4` and `>=51.0.1`, which both declare
+MSRV 1.97. This amendment takes 50.0.4. The move to the 51 line is owned
+by Dependabot PR 83 and is out of scope here.
+
+Every published crate inherits the new floor through the workspace
+`rust-version` (Decision 3), so the public contract moves with the
+dependency rather than ahead of it. The `msrv-check` CI job pins `1.97.0`
+exactly and keeps running `cargo check --workspace --locked` on it, per
+the exact-floor rule in Decision 4.
+
+The `wasmtime 50 needs 1.97` item in the Consequences list above is no
+longer parked: it lands with this revision. `mail-parser 1.0` (1.98)
+stays parked.

@@ -5,7 +5,7 @@ that moves messages between two endpoints.
 
 ## Prerequisites
 
-You need the Rust toolchain (1.89 or newer). For the YAML path, also install
+You need the Rust toolchain (1.97 or newer). For the YAML path, also install
 the CLI with `cargo install camel-cli`. See [Installation](installation.md).
 
 ## Choose a path

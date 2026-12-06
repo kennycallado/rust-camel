@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kennycallado/rust-camel/actions/workflows/ci.yml/badge.svg)](https://github.com/kennycallado/rust-camel/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](https://www.rust-lang.org)
 [![Status](https://img.shields.io/badge/status-pre--release-orange.svg)](#status--roadmap)
 
 Build integration routes in Rust or YAML using Tower-native pipelines.
@@ -15,7 +15,7 @@ Patterns (EIP) without a JVM. Producers and the top-level route pipeline are
 segments inside it.
 
 > **Status:** Pre-release. APIs may change.
-> Requires **Rust 1.89** or newer (stable).
+> Requires **Rust 1.97** or newer (stable).
 
 rust-camel is an independent project; Apache Camel is a trademark of the Apache Software Foundation, and this project is not affiliated with or endorsed by the ASF.
 

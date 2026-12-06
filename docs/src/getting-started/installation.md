@@ -6,7 +6,7 @@ crates in a Rust application, or run YAML routes with the CLI.
 ## Prerequisites
 
 Install the Rust toolchain with [rustup](https://rustup.rs). rust-camel
-requires Rust 1.89 or newer. The workspace pins edition 2024, and the Tokio
+requires Rust 1.97 or newer. The workspace pins edition 2024, and the Tokio
 async runtime needs a current stable release.
 
 Confirm your toolchain:
@@ -130,7 +130,7 @@ certificates. Two ways through:
 
 | Symptom | Fix |
 |---------|-----|
-| `rustc 1.xx is unsupported` | Run `rustup update stable`. rust-camel needs 1.89 or newer. |
+| `rustc 1.xx is unsupported` | Run `rustup update stable`. rust-camel needs 1.97 or newer. |
 | `camel: command not found` | `cargo install` puts binaries in `~/.cargo/bin`. Add it to your `PATH`. |
 | `error[E0658]` on edition 2024 features | Your rustc is too old. See the first row. |
 | Startup `warn` about webpki fallback on Termux | Platform CA store is empty. Run `pkg install ca-certificates` and export `SSL_CERT_FILE="$PREFIX/etc/tls/ca-bundle.crt"` to use the Termux-maintained roots. |
