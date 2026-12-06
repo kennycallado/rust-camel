@@ -1,0 +1,19 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVED-WITH-FIXES",
+  "round": 1,
+  "expert": "experts/e_glm",
+  "primary": "experts/e_gpt",
+  "fallback_reason": "PATTERN-V2: provider usage limit on the e_gpt plan dispatch (session ses_db4fe3bb3ffe6Sda7xsDXS2Ijh, error: 'The usage limit has been reached'); exactly one fallback switch per the mission order",
+  "sessionID": "ses_db4fdd145ffe3YS96RIVzLBzgi",
+  "date": "2026-12-06",
+  "hash": "sha256:56fff44dbe77775a35b58c77ab0ab5b03ebebbd53ee84e1d9ae2f16c796237b8",
+  "hash_scope": "bless-hash.sh over the change dir INCLUDING tasks.md; supersedes the spec bless (05dad914…). Fixes below are post-verdict edits; implementation proceeds under this verdict with the fixes applied verbatim (all wording/acceptance-level, no behavioural findings)",
+  "fixes_ordered": [
+    "tasks.md Task 1.2 step 1: pinned Usage comment spelled out (no ellipsis): GATES_REQUIRE_INFRA=1 bash scripts/gates-local.sh # exit 2 if lane detection is disabled or a touched crate's docker row was skipped",
+    "tasks.md Task 1.2 acceptance 3: GATES_ONLY=lanes (lane phase actually selected) + exact single-line report assertion on this worktree",
+    "tasks.md Task 1.2 step 1 (optional, taken): also document strict exit 2 in the # Exit: header comment"
+  ],
+  "reviewer_loop": "r_glm round 1 REJECT (2 critical, 1 important, 1 minor — all fixed), round 2 APPROVE (session ses_db504281effeze3C9TyXdOTJhp)",
+  "pre_verification_by_expert": "expert rebuilt the plan in a scratch copy: red phase 50 PASS + 5 FAIL exit 1; green trajectory 55/55 exit 0; defaults byte-identical probes; tab-in-command survives"
+}

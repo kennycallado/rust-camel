@@ -298,7 +298,7 @@ run_sweep() {
     ARGV="$RUNS/argv-$RUN.log"
     (
         cd "$REPO" || exit 90
-        env -u GATES_ONLY -u GATES_SKIP -u GATES_LANES \
+        env -u GATES_ONLY -u GATES_SKIP -u GATES_LANES -u GATES_REQUIRE_INFRA \
             PATH="${EXTRA_BIN:+$EXTRA_BIN:}$STUB_BIN:$PATH" \
             STUB_ARGV_LOG="$ARGV" \
             STUB_META="$META" \
@@ -2341,6 +2341,217 @@ EOF
     assert_argv_empty
 }
 
+# 51. required-infra report, default env: a touched crate's skipped docker row
+#     is named on stdout, with the opt-in remedy or — when the crate itself is
+#     skipped — the GATES_SKIP remedy. Both stay exit 0 without strict mode.
+case_51() {
+    fixture_new 51-required-infra-default || return 1
+    fixture_init_repo || return 1
+    fixture_agents 'camel-test | docker | cargo test -p camel-test --features integration-tests --test redis_test' || return 1
+    crate_seed crates/test camel-test || return 1
+    mkdir -p "$REPO/crates/test/tests" || return 1
+    printf '#[test]\nfn basic() {}\n' >"$REPO/crates/test/tests/basic.rs" || return 1
+    fixture_base_commit || return 1
+    printf '// touched\n' >>"$REPO/crates/test/src/lib.rs" || return 1
+    commit_work "touch test" || return 1
+    fixture_meta 'camel-test:crates/test:lib,test' || return 1
+
+    run_sweep GATES_ONLY=lanes
+    assert_rc 0 || return 1
+    assert_out_has '──── required infra ────' || return 1
+    assert_out_has 'docker lane camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — skipped (GATES_LANES=all would run it)' || return 1
+    assert_out_order '──── required infra ────' 'docker lane camel-test' || return 1
+    assert_out_has_re '^lanes skipped: +1( |$)' || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_SKIP=camel-test
+    assert_rc 0 || return 1
+    assert_out_has 'docker lane camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — skipped (remove camel-test from GATES_SKIP to run it; set GATES_LANES=all if not already set)'
+}
+
+# 52. GATES_REQUIRE_INFRA=1 turns every invisible docker lane into a named
+#     exit 2 — skipped rows (opt-in and crate skip) and a disabled lane phase
+#     alike — while the report still prints. The same selectors without the
+#     strict flag keep their default exit 0.
+case_52() {
+    fixture_new 52-required-infra-strict || return 1
+    fixture_init_repo || return 1
+    fixture_agents 'camel-test | docker | cargo test -p camel-test --features integration-tests --test redis_test' || return 1
+    crate_seed crates/test camel-test || return 1
+    mkdir -p "$REPO/crates/test/tests" || return 1
+    printf '#[test]\nfn basic() {}\n' >"$REPO/crates/test/tests/basic.rs" || return 1
+    fixture_base_commit || return 1
+    printf '// touched\n' >>"$REPO/crates/test/src/lib.rs" || return 1
+    commit_work "touch test" || return 1
+    fixture_meta 'camel-test:crates/test:lib,test' || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_REQUIRE_INFRA=1
+    assert_rc 2 || return 1
+    assert_err_has 'gates-local: GATES_REQUIRE_INFRA=1: docker lane skipped for camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — run with GATES_LANES=all (Docker required)' || return 1
+    assert_out_has '──── required infra ────' || return 1
+    assert_out_has 'docker lane camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — skipped (GATES_LANES=all would run it)' || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_REQUIRE_INFRA=1 GATES_SKIP=camel-test
+    assert_rc 2 || return 1
+    assert_err_has 'gates-local: GATES_REQUIRE_INFRA=1: docker lane skipped for camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — remove camel-test from GATES_SKIP (then GATES_LANES=all if Docker lanes are still opt-in)' || return 1
+
+    run_sweep GATES_LANES=0 GATES_REQUIRE_INFRA=1
+    assert_rc 2 || return 1
+    assert_err_has 'gates-local: GATES_REQUIRE_INFRA=1: the lane phase is disabled (GATES_LANES=0) — strict mode requires lane detection' || return 1
+    assert_out_has 'component lanes: DISABLED (GATES_LANES=0)' || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_SKIP=lanes GATES_REQUIRE_INFRA=1
+    assert_rc 2 || return 1
+    assert_err_has 'gates-local: GATES_REQUIRE_INFRA=1: the lane phase is disabled (GATES_SKIP=lanes) — strict mode requires lane detection' || return 1
+
+    run_sweep GATES_ONLY="fmt check" GATES_REQUIRE_INFRA=1
+    assert_rc 2 || return 1
+    assert_err_has 'gates-local: GATES_REQUIRE_INFRA=1: the lane phase is disabled (GATES_ONLY) — strict mode requires lane detection' || return 1
+
+    # Default twins: the same selectors without the strict flag keep exit 0.
+    run_sweep GATES_LANES=0
+    assert_rc 0 || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_SKIP=lanes
+    assert_rc 0 || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY="fmt check"
+    assert_rc 0 || return 1
+    assert_argv_empty
+}
+
+# 53. only local rows on the touched crate: the report collapses to the single
+#     no-docker line, and an untouched crate's docker row is not reported.
+case_53() {
+    fixture_new 53-required-infra-local-only || return 1
+    fixture_init_repo || return 1
+    fixture_agents \
+        'camel-test | local | cargo test -p camel-test' \
+        'camel-component-redis | docker | true' || return 1
+    crate_seed crates/test camel-test || return 1
+    mkdir -p "$REPO/crates/test/tests" || return 1
+    printf '#[test]\nfn basic() {}\n' >"$REPO/crates/test/tests/basic.rs" || return 1
+    crate_seed crates/redis camel-component-redis || return 1
+    fixture_base_commit || return 1
+    printf '// touched\n' >>"$REPO/crates/test/src/lib.rs" || return 1
+    commit_work "touch test" || return 1
+    fixture_meta 'camel-test:crates/test:lib,test' 'camel-component-redis:crates/redis:lib' || return 1
+    run_sweep GATES_ONLY=lanes
+    assert_rc 0 || return 1
+    assert_out_has 'PASS lane camel-test' || return 1
+    assert_argv_exact 'test -p camel-test' || return 1
+    assert_out_line 'required infra: no docker lane for touched crates — nothing skipped' || return 1
+    assert_out_lacks '──── required infra ────' || return 1
+    assert_out_lacks 'docker lane camel-test' || return 1
+    assert_out_lacks 'docker lane camel-component-redis'
+}
+
+# 54. no touched crates (tooling-only tree): the single no-docker line prints
+#     and nothing is executed, with or without strict mode — nothing to demand.
+case_54() {
+    fixture_new 54-required-infra-no-touched-crates || return 1
+    fixture_init_repo || return 1
+    fixture_agents 'camel-test | docker | cargo test -p camel-test --features integration-tests --test redis_test' || return 1
+    crate_seed crates/test camel-test || return 1
+    mkdir -p "$REPO/crates/test/tests" || return 1
+    printf '#[test]\nfn basic() {}\n' >"$REPO/crates/test/tests/basic.rs" || return 1
+    fixture_base_commit || return 1
+    mkdir -p "$REPO/scripts" || return 1
+    printf '#!/usr/bin/env bash\ntrue\n' >"$REPO/scripts/x" || return 1
+    chmod +x "$REPO/scripts/x" || return 1
+    printf '\n<!-- touched -->\n' >>"$REPO/AGENTS.md" || return 1
+    commit_work "tooling only" || return 1
+    fixture_meta 'camel-test:crates/test:lib,test' || return 1
+
+    run_sweep GATES_ONLY=lanes
+    assert_rc 0 || return 1
+    assert_out_line 'required infra: no docker lane for touched crates — nothing skipped' || return 1
+    assert_out_lacks '──── required infra ────' || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_REQUIRE_INFRA=1
+    assert_rc 0 || return 1
+    assert_out_line 'required infra: no docker lane for touched crates — nothing skipped'
+}
+
+# 55. GATES_LANES=all executes the docker row: the report says `— ran`, a
+#     failing command is an executed-lane failure (exit 1 exactly, not the
+#     strict 2), and strict mode stays silent because nothing was skipped.
+case_55() {
+    fixture_new 55-required-infra-ran || return 1
+    fixture_init_repo || return 1
+    fixture_agents 'camel-test | docker | false' || return 1
+    crate_seed crates/test camel-test || return 1
+    mkdir -p "$REPO/crates/test/tests" || return 1
+    printf '#[test]\nfn basic() {}\n' >"$REPO/crates/test/tests/basic.rs" || return 1
+    fixture_base_commit || return 1
+    printf '// touched\n' >>"$REPO/crates/test/src/lib.rs" || return 1
+    commit_work "touch test" || return 1
+    fixture_meta 'camel-test:crates/test:lib,test' || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_LANES=all
+    assert_rc 1 || return 1
+    assert_out_has 'FAIL lane camel-test :: false' || return 1
+    assert_out_has 'docker lane camel-test :: false — ran' || return 1
+    assert_out_lacks '— skipped' || return 1
+    assert_out_line 'required infra: no docker lane skipped for touched crates' || return 1
+    assert_argv_empty || return 1
+
+    run_sweep GATES_ONLY=lanes GATES_LANES=all GATES_REQUIRE_INFRA=1
+    assert_rc 1 || return 1
+    assert_err_lacks 'GATES_REQUIRE_INFRA'
+}
+
+# 56. strict mode wins over a failing registry gate: exit 2 (fail-closed class)
+#     rather than the gate-failure exit 1, with the FAIL line AND the required
+#     infra report both still on stdout. The default twin stays exit 1.
+case_56() {
+    fixture_new 56-strict-wins-over-gate-failure || return 1
+    fixture_init_repo || return 1
+    cat >"$REPO/AGENTS.md" <<'EOF'
+# gates-lanes-test fixture
+
+## QUALITY GATES
+
+```
+- name: bad
+  run: 'false'
+```
+
+## COMPONENT LANES
+
+```
+camel-test | docker | cargo test -p camel-test --features integration-tests --test redis_test
+```
+EOF
+    crate_seed crates/test camel-test || return 1
+    mkdir -p "$REPO/crates/test/tests" || return 1
+    printf '#[test]\nfn basic() {}\n' >"$REPO/crates/test/tests/basic.rs" || return 1
+    fixture_base_commit || return 1
+    printf '// touched\n' >>"$REPO/crates/test/src/lib.rs" || return 1
+    commit_work "touch test" || return 1
+    fixture_meta 'camel-test:crates/test:lib,test' || return 1
+
+    # (i) strict mode: the skip demands exit 2, even though the registry failed.
+    run_sweep GATES_REQUIRE_INFRA=1
+    assert_rc 2 || return 1
+    assert_out_has 'FAIL bad' || return 1
+    assert_out_has '──── required infra ────' || return 1
+    assert_out_has 'docker lane camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — skipped (GATES_LANES=all would run it)' || return 1
+    assert_err_has 'gates-local: GATES_REQUIRE_INFRA=1: docker lane skipped for camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — run with GATES_LANES=all (Docker required)' || return 1
+
+    # (ii) default twin: the gate failure alone decides — exit 1, no strict line.
+    run_sweep
+    assert_rc 1 || return 1
+    assert_out_has 'FAIL bad' || return 1
+    assert_out_has 'docker lane camel-test :: cargo test -p camel-test --features integration-tests --test redis_test — skipped (GATES_LANES=all would run it)' || return 1
+    assert_err_lacks 'GATES_REQUIRE_INFRA'
+}
+
 # ── driver ──────────────────────────────────────────────────────────────────
 CASES=(
     "touched crate with lane + tests/ executes the lane"
@@ -2393,6 +2604,12 @@ CASES=(
     "registry: summary counts on pass/fail/skip"
     "workspace-unification lane: production declaration, allowlist override, blank/wildcard guard, failure aggregation, skip, malformed row"
     "lanes: unreadable lane table is a named exit 2 (read/decode guard)"
+    "required infra report: default env names the skipped row, exit 0"
+    "GATES_REQUIRE_INFRA=1: named exit 2 for skipped rows and disabled lane detection; defaults unchanged"
+    "required infra: local-only touched rows print the single no-docker line, exit 0"
+    "required infra: no touched crates print the single no-docker line, exit 0"
+    "GATES_LANES=all: failing docker row reports ran, exit 1 exactly, strict mode does not fire"
+    "GATES_REQUIRE_INFRA=1 wins over a failing registry gate: exit 2 with FAIL and report both visible"
 )
 
 main() {

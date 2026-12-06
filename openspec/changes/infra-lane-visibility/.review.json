@@ -1,0 +1,14 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "rounds": 2,
+  "reviewer": "reviewers/r_glm",
+  "sessionID": "ses_db47dae6cffeZUGzsWHHH7w19R",
+  "date": "2026-12-06",
+  "round1_verdict": "APPROVE-WITH-FINDINGS",
+  "round1_finding": "minor: strict-exit-2-over-exit-1 precedence (strict + concurrent registry gate failure) implemented but unpinned",
+  "round1_resolution": "case_56 added (commit 6f8e7e057): strict+gate-failure exits 2 with FAIL + report visible; default twin exits 1. Suite 56/56 green.",
+  "round2_verdict": "APPROVE — no remaining findings; 'Holistic gate for mission 682 closes clean; residual risk: none known'",
+  "impl_hash": "sha256:b8eb5a7b9bc55e384eabe3597bb0de613edf5dee9aa58e9b8fbfee855abe53cf",
+  "impl_hash_scope": "bless-hash.sh over the change dir at review time (pre-.review.json), includes the final checked tasks.md"
+}

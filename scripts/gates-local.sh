@@ -17,6 +17,7 @@
 #   GATES_SKIP="" bash scripts/gates-local.sh   # also run the skipped ones
 #   GATES_LANES=0 bash scripts/gates-local.sh   # skip the component-lane phase
 #   GATES_LANES=all bash scripts/gates-local.sh # also run infra (docker) lanes
+#   GATES_REQUIRE_INFRA=1 bash scripts/gates-local.sh # exit 2 if lane detection is disabled or a touched crate's docker row was skipped
 #   Lane rows may embed a default suite list overridable by an env var
 #   (camel-test's CAMEL_TEST_WORKSPACE_SUITES, rc-4xka4); the parser needs
 #   no change — it splits on the first two `|` and runs the rest verbatim.
@@ -29,13 +30,17 @@
 # After the registry sweep AND its summary, the COMPONENT LANES phase (AGENTS.md
 # `## COMPONENT LANES`) runs the integration lane of every workspace crate the
 # tree touches; its own summary follows the registry one, so a lane parse or
-# execution error can never suppress the registry report.
+# execution error can never suppress the registry report. After the lane
+# summary, the REQUIRED INFRA section names every touched crate's docker row and
+# whether it ran or was skipped.
 # `GATES_SKIP`/`GATES_ONLY` treat it as gate name `lanes`, and a package name in
 # GATES_SKIP drops its rows. `lanes passed/failed/skipped` count ROWS, not
 # crates: two docker rows skipped is `lanes skipped: 2`.
 #
 # Exit: 0 only when every executed gate passed, no lane failed, and no touched
-# crate with an integration surface lacks a lane.
+# crate with an integration surface lacks a lane. With `GATES_REQUIRE_INFRA=1`,
+# exit 2 also when lane detection is disabled or a touched crate's docker row
+# was skipped.
 set -uo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -449,16 +454,28 @@ printf 'ran:     %d of %d\n' "$ran" "$total"
 # cannot fail a sweep that never asked for lanes.
 LANES_ENV="${GATES_LANES:-1}"
 lane_phase=on
+lane_disable_reason=''
 
 if [[ "$LANES_ENV" == "0" ]]; then
     echo 'component lanes: DISABLED (GATES_LANES=0)'
     lane_phase=off
+    lane_disable_reason='GATES_LANES=0'
 elif [[ " $SKIP " == *" lanes "* ]]; then
     echo 'component lanes: DISABLED (GATES_SKIP=lanes)'
     lane_phase=off
+    lane_disable_reason='GATES_SKIP=lanes'
 elif [[ -n "$ONLY" && " $ONLY " != *" lanes "* ]]; then
     echo 'component lanes: not selected (GATES_ONLY)'
     lane_phase=off
+    lane_disable_reason='GATES_ONLY'
+fi
+
+# Strict mode cannot be satisfied by a phase that never looked at the tree:
+# without detection there is no way to prove no docker row was skipped.
+if [[ "$lane_phase" == off && "${GATES_REQUIRE_INFRA:-}" == "1" ]]; then
+    printf 'gates-local: GATES_REQUIRE_INFRA=1: the lane phase is disabled (%s) — strict mode requires lane detection\n' \
+        "$lane_disable_reason" >&2
+    exit 2
 fi
 
 lane_rows=()
@@ -468,6 +485,8 @@ lane_failed=0
 lane_failed_list=()
 lane_skipped=()      # deduped labels for the summary line
 lane_skipped_rows=0  # counted skips: one per skipped ROW (see below)
+infra_rows=()        # state/crate/command TSV per touched docker row
+infra_skipped=0
 no_lane=()
 no_lane_blocking=0
 
@@ -766,6 +785,10 @@ PY
 
         if [[ " $SKIP " == *" $crate "* ]]; then
             lane_skipped_rows=$(( lane_skipped_rows + 1 ))
+            if [[ "$mode" == "docker" ]]; then
+                infra_rows+=("crateskip"$'\t'"$crate"$'\t'"$command")
+                infra_skipped=$(( infra_skipped + 1 ))
+            fi
             if [[ -z "${skip_printed[$crate]:-}" ]]; then
                 echo "component lanes: SKIP $crate (GATES_SKIP)"
                 skip_printed["$crate"]=1
@@ -780,6 +803,8 @@ PY
         if [[ "$mode" == "docker" && "$LANES_ENV" != "all" ]]; then
             printf 'SKIP lane %s :: %s — docker opt-in (GATES_LANES=all; CI owns)\n' \
                 "$crate" "$command"
+            infra_rows+=("optout"$'\t'"$crate"$'\t'"$command")
+            infra_skipped=$(( infra_skipped + 1 ))
             lane_skipped_rows=$(( lane_skipped_rows + 1 ))
             key="$crate (docker opt-in)"
             if [[ -z "${lane_skip_label[$key]:-}" ]]; then
@@ -789,6 +814,9 @@ PY
             continue
         fi
 
+        # Recorded before the dispatch: a docker row that runs and fails still
+        # RAN, and the report must not depend on the command's exit status.
+        [[ "$mode" == "docker" ]] && infra_rows+=("ran"$'\t'"$crate"$'\t'"$command")
         printf '\n=== lane %s :: %s\n' "$crate" "$command"
         if ( cd "$ROOT" && bash -euo pipefail -c "$command" ); then
             printf 'PASS lane %s :: %s\n' "$crate" "$command"
@@ -842,6 +870,60 @@ if [[ "$lane_phase" == on ]]; then
         printf 'no-lane:       0\n'
     else
         printf 'no-lane:       %d — %s (blocking: %d)\n' "${#no_lane[@]}" "${no_lane[*]}" "$no_lane_blocking"
+    fi
+fi
+
+# REQUIRED INFRA: every touched crate's docker row named with its fate. A row
+# that is skipped is the reason a green sweep can still hide untested code, so
+# this section never says "nothing skipped" by omission — only after counting.
+if [[ "$lane_phase" == on ]]; then
+    if [[ ${#infra_rows[@]} -eq 0 ]]; then
+        printf '\nrequired infra: no docker lane for touched crates — nothing skipped\n'
+    else
+        printf '\n──── required infra ────\n'
+        for entry in "${infra_rows[@]}"; do
+            state="${entry%%$'\t'*}"
+            rest="${entry#*$'\t'}"
+            crate="${rest%%$'\t'*}"
+            command="${rest#*$'\t'}"
+            case "$state" in
+                ran)
+                    printf 'docker lane %s :: %s — ran\n' "$crate" "$command"
+                    ;;
+                optout)
+                    printf 'docker lane %s :: %s — skipped (GATES_LANES=all would run it)\n' \
+                        "$crate" "$command"
+                    ;;
+                crateskip)
+                    printf 'docker lane %s :: %s — skipped (remove %s from GATES_SKIP to run it; set GATES_LANES=all if not already set)\n' \
+                        "$crate" "$command" "$crate"
+                    ;;
+            esac
+        done
+        if [[ "$infra_skipped" -eq 0 ]]; then
+            printf 'required infra: no docker lane skipped for touched crates\n'
+        fi
+    fi
+    # Strict mode: the report above already printed, then each skipped row is
+    # named on stderr with its remedy — one line per row, never a count.
+    if [[ "${GATES_REQUIRE_INFRA:-}" == "1" && "$infra_skipped" -gt 0 ]]; then
+        for entry in "${infra_rows[@]}"; do
+            state="${entry%%$'\t'*}"
+            rest="${entry#*$'\t'}"
+            crate="${rest%%$'\t'*}"
+            command="${rest#*$'\t'}"
+            case "$state" in
+                optout)
+                    printf 'gates-local: GATES_REQUIRE_INFRA=1: docker lane skipped for %s :: %s — run with GATES_LANES=all (Docker required)\n' \
+                        "$crate" "$command" >&2
+                    ;;
+                crateskip)
+                    printf 'gates-local: GATES_REQUIRE_INFRA=1: docker lane skipped for %s :: %s — remove %s from GATES_SKIP (then GATES_LANES=all if Docker lanes are still opt-in)\n' \
+                        "$crate" "$command" "$crate" >&2
+                    ;;
+            esac
+        done
+        exit 2
     fi
 fi
 

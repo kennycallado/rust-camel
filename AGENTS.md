@@ -128,6 +128,8 @@ parsing the block above (it cannot drift). Network and docs-toolchain gates
 default and left to CI; `GATES_ONLY=`/`GATES_SKIP=` narrow or widen the run.
 The merge gate and any release bump require exit 0.
 
+**Required infra**: `GATES_REQUIRE_INFRA=1` makes `scripts/gates-local.sh` exit 2 when the lane phase is disabled or when a `docker` lane of a touched crate was skipped instead of run (the report names each row and its remedy). Set it when a mission order requires the infra-backed suites of the touched components to have actually executed before parking; a machine without Docker must not set it. The park report must state the required-infra outcome.
+
 ## COMPONENT LANES
 
 Every workspace crate a change touches must declare its integration lane in the table below. `--lib` alone never compiles `tests/` or feature-gated test files — rc-2co7z: `tests/decision_http_resilience.rs` is `#![cfg(feature = "decisions")]`, so a `--lib` run stays green while the suite never builds.
