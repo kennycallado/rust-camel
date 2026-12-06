@@ -18,8 +18,6 @@ aligned-vec feature "std"
 aligned-vec v0.6.4
 allocator-api2 feature "alloc"
 allocator-api2 v0.2.21
-ambient-authority feature "default"
-ambient-authority v0.0.2
 amq-protocol feature "rustls--ring"
 amq-protocol feature "rustls-native-certs"
 amq-protocol feature "tokio"
@@ -354,8 +352,6 @@ camel-xj feature "default"
 camel-xj v0.72.0
 camel-xslt feature "default"
 camel-xslt v0.72.0
-cap-primitives feature "default"
-cap-primitives v4.0.3
 cbc feature "alloc"
 cbc feature "block-padding"
 cbc feature "default"
@@ -482,14 +478,14 @@ cpufeatures feature "default"
 cpufeatures v0.2.17
 cpufeatures v0.3.1
 cranelift-assembler-x64 feature "default"
-cranelift-assembler-x64 v0.136.7
+cranelift-assembler-x64 v0.137.4
 cranelift-assembler-x64-meta feature "default"
-cranelift-assembler-x64-meta v0.136.7
+cranelift-assembler-x64-meta v0.137.4
 cranelift-bforest feature "default"
-cranelift-bforest v0.136.7
+cranelift-bforest v0.137.4
 cranelift-bitset feature "default"
 cranelift-bitset feature "enable-serde"
-cranelift-bitset v0.136.7
+cranelift-bitset v0.137.4
 cranelift-codegen feature "enable-serde"
 cranelift-codegen feature "gimli"
 cranelift-codegen feature "host-arch"
@@ -503,29 +499,29 @@ cranelift-codegen feature "sha2"
 cranelift-codegen feature "std"
 cranelift-codegen feature "timing"
 cranelift-codegen feature "unwind"
-cranelift-codegen v0.136.7
+cranelift-codegen v0.137.4
 cranelift-codegen-meta feature "default"
 cranelift-codegen-meta feature "pulley"
-cranelift-codegen-meta v0.136.7
+cranelift-codegen-meta v0.137.4
 cranelift-codegen-shared feature "default"
-cranelift-codegen-shared v0.136.7
+cranelift-codegen-shared v0.137.4
 cranelift-control feature "fuzz"
-cranelift-control v0.136.7
+cranelift-control v0.137.4
 cranelift-entity feature "default"
 cranelift-entity feature "enable-serde"
 cranelift-entity feature "serde"
 cranelift-entity feature "serde_derive"
-cranelift-entity v0.136.7
+cranelift-entity v0.137.4
 cranelift-frontend feature "default"
 cranelift-frontend feature "std"
-cranelift-frontend v0.136.7
+cranelift-frontend v0.137.4
 cranelift-isle feature "default"
-cranelift-isle v0.136.7
+cranelift-isle v0.137.4
 cranelift-native feature "default"
 cranelift-native feature "std"
-cranelift-native v0.136.7
+cranelift-native v0.137.4
 cranelift-srcgen feature "default"
-cranelift-srcgen v0.136.7
+cranelift-srcgen v0.137.4
 crc feature "default"
 crc v3.4.0
 crc-catalog feature "default"
@@ -766,8 +762,6 @@ fraction v0.17.0
 fs-err feature "default"
 fs-err feature "tokio"
 fs-err v3.3.1
-fs-set-times feature "default"
-fs-set-times v0.20.3
 fs4 feature "default"
 fs4 feature "sync"
 fs4 v1.1.0
@@ -996,11 +990,6 @@ inout v0.1.4
 intrusive-collections feature "alloc"
 intrusive-collections feature "default"
 intrusive-collections v0.10.3
-io-extras feature "default"
-io-extras v0.19.0
-io-lifetimes feature "default"
-io-lifetimes v2.0.4
-io-lifetimes v3.0.1
 ipnet feature "default"
 ipnet feature "std"
 ipnet v2.12.2
@@ -1181,8 +1170,6 @@ matchers feature "default"
 matchers v0.2.0
 matchit feature "default"
 matchit v0.8.4
-maybe-owned feature "default"
-maybe-owned v0.3.4
 md-5 v0.11.0
 memchr feature "alloc"
 memchr feature "default"
@@ -1547,9 +1534,9 @@ pulley-interpreter feature "disas"
 pulley-interpreter feature "encode"
 pulley-interpreter feature "interp"
 pulley-interpreter feature "std"
-pulley-interpreter v49.0.7
+pulley-interpreter v50.0.4
 pulley-macros feature "default"
-pulley-macros v49.0.7 (proc-macro)
+pulley-macros v50.0.4 (proc-macro)
 quick-error feature "default"
 quick-error v1.2.3
 quick-xml feature "default"
@@ -1763,9 +1750,7 @@ rustix feature "fs"
 rustix feature "mm"
 rustix feature "net"
 rustix feature "param"
-rustix feature "process"
 rustix feature "std"
-rustix feature "termios"
 rustix feature "thread"
 rustix feature "time"
 rustix v1.1.6
@@ -2462,14 +2447,14 @@ walkdir feature "default"
 walkdir v2.5.1
 want feature "default"
 want v0.3.2
-wasm-compose v0.258.3
+wasm-compose v0.261.0
 wasm-encoder feature "component-model"
 wasm-encoder feature "default"
 wasm-encoder feature "std"
 wasm-encoder feature "wasmparser"
-wasm-encoder v0.258.3
+wasm-encoder v0.261.0
 wasm-encoder v0.263.0
-wasm-metadata v0.258.3
+wasm-metadata v0.261.0
 wasmparser feature "component-model"
 wasmparser feature "features"
 wasmparser feature "hash-collections"
@@ -2477,11 +2462,11 @@ wasmparser feature "serde"
 wasmparser feature "simd"
 wasmparser feature "std"
 wasmparser feature "validate"
-wasmparser v0.258.3
+wasmparser v0.261.0
 wasmprinter feature "component-model"
 wasmprinter feature "default"
 wasmprinter feature "validate"
-wasmprinter v0.258.3
+wasmprinter v0.261.0
 wasmtime feature "addr2line"
 wasmtime feature "anyhow"
 wasmtime feature "async"
@@ -2513,7 +2498,7 @@ wasmtime feature "wasmtime-jit-icache-coherence"
 wasmtime feature "wasmtime-unwinder"
 wasmtime feature "wat"
 wasmtime feature "wit-parser"
-wasmtime v49.0.7
+wasmtime v50.0.4
 wasmtime-environ feature "anyhow"
 wasmtime-environ feature "backtrace"
 wasmtime-environ feature "compile"
@@ -2527,50 +2512,50 @@ wasmtime-environ feature "gc-null"
 wasmtime-environ feature "stack-switching"
 wasmtime-environ feature "std"
 wasmtime-environ feature "threads"
-wasmtime-environ v49.0.7
+wasmtime-environ v50.0.4
 wasmtime-internal-component-macro feature "async"
 wasmtime-internal-component-macro feature "component-model-async"
 wasmtime-internal-component-macro feature "default"
-wasmtime-internal-component-macro v49.0.7 (proc-macro)
+wasmtime-internal-component-macro v50.0.4 (proc-macro)
 wasmtime-internal-component-util feature "default"
-wasmtime-internal-component-util v49.0.7
+wasmtime-internal-component-util v50.0.4
 wasmtime-internal-core feature "anyhow"
 wasmtime-internal-core feature "backtrace"
 wasmtime-internal-core feature "default"
 wasmtime-internal-core feature "serde"
 wasmtime-internal-core feature "std"
-wasmtime-internal-core v49.0.7
+wasmtime-internal-core v50.0.4
 wasmtime-internal-cranelift feature "default"
 wasmtime-internal-cranelift feature "pulley"
-wasmtime-internal-cranelift v49.0.7
+wasmtime-internal-cranelift v50.0.4
 wasmtime-internal-fiber feature "default"
 wasmtime-internal-fiber feature "std"
-wasmtime-internal-fiber v49.0.7
+wasmtime-internal-fiber v50.0.4
 wasmtime-internal-jit-debug feature "default"
 wasmtime-internal-jit-debug feature "gdb_jit_int"
 wasmtime-internal-jit-debug feature "object"
 wasmtime-internal-jit-debug feature "perf_jitdump"
 wasmtime-internal-jit-debug feature "rustix"
 wasmtime-internal-jit-debug feature "std"
-wasmtime-internal-jit-debug v49.0.7
+wasmtime-internal-jit-debug v50.0.4
 wasmtime-internal-jit-icache-coherence feature "default"
-wasmtime-internal-jit-icache-coherence v49.0.7
+wasmtime-internal-jit-icache-coherence v50.0.4
 wasmtime-internal-unwinder feature "cranelift"
 wasmtime-internal-unwinder feature "default"
-wasmtime-internal-unwinder v49.0.7
+wasmtime-internal-unwinder v50.0.4
 wasmtime-internal-versioned-export-macros feature "default"
-wasmtime-internal-versioned-export-macros v49.0.7 (proc-macro)
+wasmtime-internal-versioned-export-macros v50.0.4 (proc-macro)
 wasmtime-internal-wit-bindgen feature "async"
 wasmtime-internal-wit-bindgen feature "component-model-async"
 wasmtime-internal-wit-bindgen feature "default"
-wasmtime-internal-wit-bindgen v49.0.7
+wasmtime-internal-wit-bindgen v50.0.4
 wasmtime-wasi feature "default"
 wasmtime-wasi feature "p1"
 wasmtime-wasi feature "p2"
 wasmtime-wasi feature "p3"
-wasmtime-wasi v49.0.7
+wasmtime-wasi v50.0.4
 wasmtime-wasi-io feature "std"
-wasmtime-wasi-io v49.0.7
+wasmtime-wasi-io v50.0.4
 wast feature "component-model"
 wast feature "wasm-module"
 wast v263.0.0
@@ -2583,11 +2568,11 @@ webpki-roots v1.0.12
 whoami feature "std"
 whoami v2.1.3
 wiggle feature "wasmtime"
-wiggle v49.0.7
+wiggle v50.0.4
 wiggle-generate feature "default"
-wiggle-generate v49.0.7
+wiggle-generate v50.0.4
 wiggle-macro feature "default"
-wiggle-macro v49.0.7 (proc-macro)
+wiggle-macro v50.0.4 (proc-macro)
 winnow feature "alloc"
 winnow feature "ascii"
 winnow feature "binary"
@@ -2597,13 +2582,13 @@ winnow feature "std"
 winnow v0.7.15
 winnow v1.0.4
 wit-component feature "default"
-wit-component v0.258.3
+wit-component v0.261.0
 wit-parser feature "decoding"
 wit-parser feature "default"
 wit-parser feature "serde"
 wit-parser feature "serde_json"
 wit-parser feature "std"
-wit-parser v0.258.3
+wit-parser v0.261.0
 witx feature "default"
 witx v0.9.1
 write16 feature "alloc"

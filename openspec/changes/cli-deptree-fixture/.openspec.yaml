@@ -1,0 +1,4 @@
+schema: expert-gated
+created: 2026-12-06
+# skip_specs: generated fixture data; no requirement surface changes.
+skip_specs: true
