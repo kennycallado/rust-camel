@@ -1,12 +1,14 @@
 //! Repo-wide positioning guard (bd rc-y7wug, ADR-0046): no source or doc
-//! surface under `crates/` or `docs/src/` may claim this runtime is
+//! surface under `crates/`, `docs/src/`, `examples/`, `docs/adr/`, `site/`,
+//! `fuzz/`, or the repo-root `*.md` files may claim this runtime is
 //! "Apache Camel Rust" or "Apache Camel in Rust". Apache Camel is a
 //! design-inspiration corpus, not an affiliation; rust-camel is an
 //! independent runtime.
 //!
 //! Semantics (blessed design):
-//! - Roots: exactly `<repo>/crates` and `<repo>/docs/src`. A missing or
-//!   unreadable root fails the test.
+//! - Roots: exactly `<repo>/crates`, `<repo>/docs/src`, `<repo>/examples`,
+//!   `<repo>/docs/adr`, `<repo>/site`, `<repo>/fuzz`, plus the repo-root
+//!   `*.md` files. A missing or unreadable root fails the test.
 //! - Every regular file is scanned; only non-UTF-8 files are skipped.
 //!   Directories named `target` or `.git` are pruned. Symlinks are never
 //!   followed.
@@ -14,8 +16,6 @@
 //!   `crates/camel-cli/tests/help_positioning_test.rs` (negative
 //!   assertions — nominative use) and this file (it embeds the literals
 //!   as match patterns).
-//! - Known blind spots by design (bd rc-0m11p): `examples/**`,
-//!   `docs/adr/**`, `site/**`, `fuzz/**`, root `*.md` outside the roots.
 //! - Known limits: wrapped lines and case variants of the claim are not
 //!   caught (blessed design, "Known limits").
 
@@ -45,18 +45,117 @@ fn no_module_doc_claims_apache_camel() {
         .and_then(|crates_dir| crates_dir.parent())
         .expect("CARGO_MANIFEST_DIR must sit two levels below the repo root");
 
-    let mut hits: Vec<String> = Vec::new();
-    for root in ["crates", "docs/src"] {
-        let root_path = repo_root.join(root);
-        walk(&root_path, repo_root, &mut hits);
-    }
-
-    hits.sort();
+    let hits = collect_hits(repo_root);
     assert!(
         hits.is_empty(),
         "positioning claim literals found (bd rc-y7wug, ADR-0046):\n{}",
         hits.join("\n")
     );
+}
+
+/// Collects sorted `relative/path:line` hits. Fails closed like `walk`.
+fn collect_hits(repo_root: &Path) -> Vec<String> {
+    let mut hits: Vec<String> = Vec::new();
+    for root in ["crates", "docs/src", "examples", "docs/adr", "site", "fuzz"] {
+        let root_path = repo_root.join(root);
+        walk(&root_path, repo_root, &mut hits);
+    }
+
+    let entries = fs::read_dir(repo_root).unwrap_or_else(|err| {
+        panic!(
+            "root markdown dir unreadable: {}: {err}",
+            repo_root.display()
+        )
+    });
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!(
+                "root markdown entry unreadable in {}: {err}",
+                repo_root.display()
+            )
+        });
+        let file_type = entry
+            .file_type()
+            .unwrap_or_else(|err| panic!("file_type failed for {}: {err}", entry.path().display()));
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension() == Some(OsStr::new("md")) {
+            scan_file(&path, repo_root, &mut hits);
+        }
+    }
+
+    hits.sort();
+    hits
+}
+
+#[test]
+fn reports_hits_in_every_new_root_shape() {
+    let tmp = tempfile::tempdir().expect("tempdir must be creatable");
+    let root = tmp.path();
+    plant_tree(root, true);
+
+    assert_eq!(
+        collect_hits(root),
+        [
+            "README.md:1",
+            "docs/adr/0001-x.md:1",
+            "examples/readme.md:1",
+            "fuzz/fuzz_targets/x.rs:1",
+            "site/index.html:1",
+        ]
+        .map(str::to_owned)
+    );
+}
+
+#[test]
+fn empty_control_tree_reports_no_hits() {
+    let tmp = tempfile::tempdir().expect("tempdir must be creatable");
+    let root = tmp.path();
+    plant_tree(root, false);
+
+    assert_eq!(collect_hits(root), Vec::<String>::new());
+}
+
+/// The single planted tree shape both tests share: `(relative_path,
+/// needle_index)`, where `None` marks filler content. Single-sourcing the
+/// list keeps the hit and empty-control trees in lockstep when a root is
+/// added.
+const PLANTED_TREE: [(&str, Option<usize>); 9] = [
+    ("examples/readme.md", Some(0)),
+    ("docs/adr/0001-x.md", Some(1)),
+    ("site/index.html", Some(0)),
+    ("fuzz/fuzz_targets/x.rs", Some(1)),
+    ("README.md", Some(0)),
+    ("crates/app/src/lib.rs", None),
+    ("docs/src/guide.md", None),
+    ("examples/app/guest/target/plant.md", Some(0)),
+    ("fuzz/target/plant.md", Some(1)),
+];
+
+const FILLER_LINE: &str = "no claim here";
+
+/// Plants the shared nine-entry tree. With `needles == false` every path
+/// receives the needle-free filler line, yielding the empty control tree.
+fn plant_tree(root: &Path, needles: bool) {
+    for (rel, needle_idx) in PLANTED_TREE {
+        let first_line = match (needles, needle_idx) {
+            (true, Some(idx)) => NEEDLES[idx],
+            _ => FILLER_LINE,
+        };
+        plant_file(root, rel, first_line);
+    }
+}
+
+/// Writes a one-line fixture file, creating its parent directories.
+fn plant_file(repo_root: &Path, rel: &str, first_line: &str) {
+    let path = repo_root.join(rel);
+    let parent = path.parent().expect("planted file must have a parent");
+    fs::create_dir_all(parent)
+        .unwrap_or_else(|err| panic!("fixture dir uncreatable {}: {err}", parent.display()));
+    fs::write(&path, format!("{first_line}\n"))
+        .unwrap_or_else(|err| panic!("fixture file unwritable {}: {err}", path.display()));
 }
 
 /// Fails closed: any traversal or read error other than non-UTF-8 file

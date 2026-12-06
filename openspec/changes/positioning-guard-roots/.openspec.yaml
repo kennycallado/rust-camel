@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-06
+# skip_specs: test-only change (one guard test file); no requirement,
+# scenario, or capability surface changes — a guard's coverage root is
+# tooling; the durable contract is ADR-0046 plus the test (bd rc-0m11p).
+skip_specs: true
