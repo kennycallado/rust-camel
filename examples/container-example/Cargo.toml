@@ -14,7 +14,7 @@ camel-component-container = { workspace = true }
 camel-component-timer.workspace = true
 camel-component-log.workspace = true
 camel-component-direct.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "signal", "time", "full"] }
 tracing-subscriber.workspace = true
 bollard = { workspace = true }
 futures = { workspace = true }

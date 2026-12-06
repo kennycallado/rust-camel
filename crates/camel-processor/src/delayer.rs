@@ -48,7 +48,7 @@ impl Service<Exchange> for DelayerService {
         let delay_ms = self.effective_delay_ms(&exchange);
         Box::pin(async move {
             if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                camel_api::clock::sleep(Duration::from_millis(delay_ms)).await;
             }
             Ok(exchange)
         })

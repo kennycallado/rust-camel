@@ -9,9 +9,12 @@ pub mod aggregator;
 pub mod backoff;
 pub mod body;
 pub mod body_converter;
+pub mod branch_concurrency;
 pub mod cache;
+pub mod capability;
 pub mod circuit_breaker;
 pub mod claim_check;
+pub mod clock;
 pub mod component_metadata;
 pub mod component_metrics;
 pub mod config_instruments;
@@ -142,8 +145,8 @@ pub use platform::{
     ReadinessGate,
 };
 pub use processor::{
-    BoxProcessor, BoxProcessorExt, IdentityProcessor, OpaqueProcessor, Processor, ProcessorFn,
-    SyncBoxProcessor,
+    BoxProcessor, BoxProcessorExt, ClassifiedProcessor, IdentityProcessor, OpaqueProcessor,
+    Processor, ProcessorFn, SyncBoxProcessor,
 };
 pub use producer::ProducerContext;
 pub use resequencer::{

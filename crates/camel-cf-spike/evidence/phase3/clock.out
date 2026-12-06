@@ -1,0 +1,4 @@
+PASS  huge delay waits instead of firing early
+PASS  isolate still serves after abandoning a huge sleep
+PASS  a normal delay still completes afterwards
+3/3 passed

@@ -13,6 +13,7 @@ use camel_api::aggregator::{
 };
 use camel_api::body::Body;
 use camel_api::body_converter::BodyType;
+use camel_api::capability::Requirements;
 use camel_api::circuit_breaker::CircuitBreakerConfig;
 use camel_api::dynamic_router::DynamicRouterConfig;
 use camel_api::error_handler::{ErrorHandlerConfig, RedeliveryPolicy};
@@ -24,9 +25,9 @@ use camel_api::routing_slip::RoutingSlipConfig;
 use camel_api::splitter::SplitterConfig;
 use camel_api::throttler::{ThrottleStrategy, ThrottlerConfig};
 use camel_api::{
-    BoxProcessor, CamelError, CanonicalRouteSpec, EndpointUri, Exchange, FilterPredicate,
-    IdentityProcessor, LanguageExpressionDef, LayerFactory, OpaqueProcessor, ProcessorFn,
-    ProcessorLayer, Value,
+    BoxProcessor, CamelError, CanonicalRouteSpec, ClassifiedProcessor, EndpointUri, Exchange,
+    FilterPredicate, IdentityProcessor, LanguageExpressionDef, LayerFactory, OpaqueProcessor,
+    ProcessorFn, ProcessorLayer, Value,
     runtime::{
         CanonicalAggregateSpec, CanonicalAggregateStrategySpec, CanonicalCircuitBreakerSpec,
         CanonicalSplitAggregationSpec, CanonicalSplitExpressionSpec, CanonicalStepSpec,
@@ -78,12 +79,27 @@ pub trait StepAccumulator: Sized {
         self
     }
 
+    /// Add a pre-built processor together with what it needs from the host.
+    ///
+    /// [`process`](Self::process) and [`process_fn`](Self::process_fn) hold
+    /// code the builder cannot see into, so a restricted execution profile
+    /// treats them as unclassified. Use this when you know what the
+    /// processor does and want it accepted: the declaration is your claim.
+    fn process_classified(mut self, processor: BoxProcessor, requirements: Requirements) -> Self {
+        self.steps_mut()
+            .push(BuilderStep::Classified(ClassifiedProcessor::new(
+                processor,
+                requirements,
+            )));
+        self
+    }
+
     fn set_header(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         let svc = SetHeader::new(IdentityProcessor, key, value);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -115,9 +131,9 @@ pub trait StepAccumulator: Sized {
             }
         });
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -226,9 +242,9 @@ pub trait StepAccumulator: Sized {
     fn convert_body_to(mut self, target: BodyType) -> Self {
         let svc = ConvertBodyTo::new(IdentityProcessor, target);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -236,9 +252,9 @@ pub trait StepAccumulator: Sized {
         let config = camel_api::stream_cache::StreamCacheConfig::new(threshold);
         let svc = StreamCacheService::new(IdentityProcessor, config);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -265,9 +281,9 @@ pub trait StepAccumulator: Sized {
             .ok_or_else(|| CamelError::Config(format!("unknown data format: '{name}'")))?;
         let svc = MarshalService::new(IdentityProcessor, df);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         Ok(self)
     }
 
@@ -287,9 +303,9 @@ pub trait StepAccumulator: Sized {
             .ok_or_else(|| CamelError::Config(format!("unknown data format: '{name}'")))?;
         let svc = UnmarshalService::new(IdentityProcessor, df);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         Ok(self)
     }
 
@@ -1566,7 +1582,7 @@ fn canonicalize_circuit_breaker(
 
 fn canonical_step_name(step: &BuilderStep) -> &'static str {
     match step {
-        BuilderStep::Processor(_) => "processor",
+        BuilderStep::Processor(_) | BuilderStep::Classified(_) => "processor",
         BuilderStep::To(_) => "to",
         BuilderStep::Stop => "stop",
         BuilderStep::Log { .. } => "log",
@@ -2211,7 +2227,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -2249,7 +2265,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(definition.steps().len(), 3); // set_header + Filter + To("mock:result")
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_))); // set_header
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_))); // set_header
         assert!(matches!(&definition.steps()[1], BuilderStep::Filter { .. })); // filter
         assert!(matches!(&definition.steps()[2], BuilderStep::To(uri) if uri == "mock:result"));
     }
@@ -2839,7 +2855,7 @@ mod tests {
             .set_body("fixed")
             .build()
             .unwrap();
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -2890,12 +2906,10 @@ mod tests {
         let pipeline = compose_pipeline(
             def.steps()
                 .iter()
-                .filter_map(|s| {
-                    if let BuilderStep::Processor(op) = s {
-                        Some(op.0.clone())
-                    } else {
-                        None
-                    }
+                .filter_map(|s| match s {
+                    BuilderStep::Processor(op) => Some(op.0.clone()),
+                    BuilderStep::Classified(cp) => Some(cp.processor().clone()),
+                    _ => None,
                 })
                 .map(|p| CompiledStep::Process {
                     kind_hint: SpanKindHint::Internal,
@@ -2926,12 +2940,10 @@ mod tests {
         let pipeline = compose_pipeline(
             def.steps()
                 .iter()
-                .filter_map(|s| {
-                    if let BuilderStep::Processor(op) = s {
-                        Some(op.0.clone())
-                    } else {
-                        None
-                    }
+                .filter_map(|s| match s {
+                    BuilderStep::Processor(op) => Some(op.0.clone()),
+                    BuilderStep::Classified(cp) => Some(cp.processor().clone()),
+                    _ => None,
                 })
                 .map(|p| CompiledStep::Process {
                     kind_hint: SpanKindHint::Internal,
@@ -2966,12 +2978,10 @@ mod tests {
         let pipeline = compose_pipeline(
             def.steps()
                 .iter()
-                .filter_map(|s| {
-                    if let BuilderStep::Processor(op) = s {
-                        Some(op.0.clone())
-                    } else {
-                        None
-                    }
+                .filter_map(|s| match s {
+                    BuilderStep::Processor(op) => Some(op.0.clone()),
+                    BuilderStep::Classified(cp) => Some(cp.processor().clone()),
+                    _ => None,
                 })
                 .map(|p| CompiledStep::Process {
                     kind_hint: SpanKindHint::Internal,
@@ -3548,7 +3558,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -3559,7 +3569,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -3569,7 +3579,7 @@ mod tests {
             .stream_cache(1024)
             .build()
             .unwrap();
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -3718,7 +3728,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(matches!(&route.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&route.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -4142,7 +4152,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]

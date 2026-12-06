@@ -14,7 +14,7 @@ camel-builder.workspace = true
 camel-component-surrealdb.workspace = true
 camel-component-log.workspace = true
 camel-component-timer.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "full"] }
 tracing-subscriber.workspace = true
 serde_json.workspace = true
 testcontainers.workspace = true

@@ -8,7 +8,7 @@
 //!    `RouteDefinition` steps.
 //! 2. Each compiled step is driven in declared order over an in-memory
 //!    exchange with the production processors the runtime uses (the
-//!    negotiation gate and form unmarshal/marshal are `BuilderStep::Processor`
+//!    negotiation gate and form unmarshal/marshal are `BuilderStep::Classified`
 //!    services; header steps compile via `common::compile_header_step`; the
 //!    user `set_body` compiles like camel-core's step compiler).
 //! 3. Cases A/D observe the exchange right after the user step — the
@@ -118,7 +118,7 @@ fn compiled_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
 /// `set_body` compiles exactly like the core declarative set-body compiler.
 fn compile_step_for_drive(step: &BuilderStep) -> camel_api::BoxProcessor {
     match step {
-        BuilderStep::Processor(op) => op.0.clone(),
+        BuilderStep::Classified(op) => op.processor().clone(),
         BuilderStep::DeclarativeSetHeader { .. }
         | BuilderStep::DeclarativeSetHeaderIfAbsent { .. } => compile_header_step(step),
         BuilderStep::DeclarativeSetBody { value } => match value {

@@ -20,7 +20,7 @@ camel-component-http.workspace = true
 camel-component-mock.workspace = true
 camel-component-controlbus.workspace = true
 camel-processor.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 serde_json.workspace = true
 

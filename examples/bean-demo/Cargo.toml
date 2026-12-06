@@ -14,7 +14,7 @@ camel-builder.workspace = true
 camel-dsl.workspace = true
 camel-component-log.workspace = true
 camel-component-timer.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -98,7 +98,7 @@ fn stream_cache_compiles_to_processor() {
     let step = DeclarativeStep::StreamCache(StreamCacheStepDef { threshold: None });
     let result = compile_declarative_step(step);
     assert!(result.is_ok());
-    assert!(matches!(result.unwrap(), BuilderStep::Processor(_)));
+    assert!(matches!(result.unwrap(), BuilderStep::Classified(_)));
 }
 
 #[test]

@@ -77,7 +77,7 @@ fn mid_route_unmarshal_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
         steps[SET_BODY_STEP_INDEX]
     );
     assert!(
-        matches!(&steps[AUTHORED_UNMARSHAL_INDEX], BuilderStep::Processor(_)),
+        matches!(&steps[AUTHORED_UNMARSHAL_INDEX], BuilderStep::Classified(_)),
         "step 3 must be the authored unmarshal, got: {:?}",
         steps[AUTHORED_UNMARSHAL_INDEX]
     );

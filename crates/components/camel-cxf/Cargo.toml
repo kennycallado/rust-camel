@@ -17,7 +17,7 @@ test-util = []
 
 [dependencies]
 camel-api           = { workspace = true }
-camel-component-api = { workspace = true }
+camel-component-api = { workspace = true, features = ["tls"] }
 camel-bridge        = { workspace = true }
 tonic           = { workspace = true }
 tonic-prost     = { workspace = true }

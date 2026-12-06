@@ -346,6 +346,7 @@ pub(crate) struct RouteCompilerExt<'a> {
     pub(crate) transaction_managers: Arc<crate::TransactionManagerRegistry>,
     /// Route send-point interception rules captured at compile time.
     pub(crate) intercept: &'a InterceptRules,
+    pub(crate) execution_profile: &'a crate::route_capability::ExecutionProfile,
     /// Context-global accepted-not-completed gauge (drainclaim): the
     /// controller's `in_flight_total` — every `ControllerComponentContext`
     /// this extension builds (step resolution, error handler, UoW hooks)
@@ -533,10 +534,10 @@ impl RouteCompilerExt<'_> {
                 Some(route_id),
                 staging_mode,
             )?;
-            let pre_pipeline = super::pipeline_runtime::new_shared_pipeline(compose_pipeline(
-                pre_pairs,
-                build_pipeline_ctx(self.tracer_metrics, route_id),
-            ));
+            let pre_pipeline =
+                super::pipeline_runtime::new_shared_pipeline(self.scope_branch_mode(
+                    compose_pipeline(pre_pairs, build_pipeline_ctx(self.tracer_metrics, route_id)),
+                ));
 
             let post_pairs = self.resolve_steps(
                 post_steps,
@@ -545,10 +546,12 @@ impl RouteCompilerExt<'_> {
                 Some(route_id),
                 staging_mode,
             )?;
-            let post_pipeline = super::pipeline_runtime::new_shared_pipeline(compose_pipeline(
-                post_pairs,
-                build_pipeline_ctx(self.tracer_metrics, route_id),
-            ));
+            let post_pipeline = super::pipeline_runtime::new_shared_pipeline(
+                self.scope_branch_mode(compose_pipeline(
+                    post_pairs,
+                    build_pipeline_ctx(self.tracer_metrics, route_id),
+                )),
+            );
 
             return Ok((
                 Some(AggregateSplitInfo {
@@ -597,11 +600,11 @@ impl RouteCompilerExt<'_> {
                 ));
             }
 
-            let post_continuation = compose_pipeline_with_contracts(
+            let post_continuation = self.scope_branch_mode(compose_pipeline_with_contracts(
                 post_compiled,
                 None,
                 build_pipeline_ctx(self.tracer_metrics, route_id),
-            );
+            ));
 
             // Create the resequencer policy from the config
             let policy: Arc<dyn ResequencePolicy> = match &reseq_info.policy_config.mode {
@@ -707,6 +710,44 @@ impl RouteCompilerExt<'_> {
         Ok((None, resolved))
     }
 
+    /// Carry the host's branch mode to the parallel EIPs of a compiled
+    /// pipeline (a task-local installed around every exchange). The default
+    /// mode is left unwrapped.
+    ///
+    /// A task-local does not cross `tokio::spawn`, so every pipeline that
+    /// runs in a task of its own needs its own scope: the route pipeline
+    /// (registration and compilation), the aggregate-split pre and post
+    /// pipelines, and the resequencer continuation.
+    pub(crate) fn scope_branch_mode(&self, pipeline: BoxProcessor) -> BoxProcessor {
+        let mode = self.execution_profile.branch_concurrency();
+        if mode == camel_api::branch_concurrency::BranchConcurrency::default() {
+            pipeline
+        } else {
+            super::branch_mode::BranchModeScope::wrap(pipeline, mode)
+        }
+    }
+
+    /// Check a route, and the controller's global error handler, against the
+    /// host's execution profile. Every path that turns a definition into a
+    /// running route (registration and compilation alike) calls this first, so
+    /// the typed [`CamelError::Capability`] is raised before anything is
+    /// resolved or staged.
+    pub(crate) fn validate_capabilities(&self, def: &RouteDefinition) -> Result<(), CamelError> {
+        crate::route_capability::validate_route_capabilities(def, self.execution_profile)?;
+        // The global handler only applies to routes without their own.
+        if def.error_handler_config().is_none()
+            && let Some(handler) = self.global_error_handler
+        {
+            crate::route_capability::validate_error_handler_capabilities(
+                handler,
+                def.route_id(),
+                &camel_api::capability::Requirements::Unknown,
+                self.execution_profile,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Shared implementation body for route compilation.
     /// The only difference between `compile_route_definition` and
     /// `compile_route_definition_with_generation` is the `FunctionStagingMode`.
@@ -720,6 +761,7 @@ impl RouteCompilerExt<'_> {
         staging_mode: &super::step_resolution::FunctionStagingMode,
     ) -> Result<crate::lifecycle::domain::CompiledPipeline, CamelError> {
         let route_id = def.route_id().to_string();
+        self.validate_capabilities(&def)?;
         let transport = transport_from_uri(def.from_uri());
         // Reply ownership (bd rc-c3vds) is keyed on the consumer SCHEME, not
         // on the mapping: an HTTP consumer finalizes every reply (plain and
@@ -825,6 +867,8 @@ impl RouteCompilerExt<'_> {
 
             pipeline = BoxProcessor::new(uow_layer.layer(pipeline));
         }
+
+        let pipeline = self.scope_branch_mode(pipeline);
 
         Ok(crate::lifecycle::domain::CompiledPipeline {
             processor: pipeline,

@@ -467,6 +467,12 @@ pub enum CamelError {
     #[error(transparent)]
     Transaction(#[from] crate::transaction::TransactionError),
 
+    /// Typed load-time failure: a route needs something the host that runs it
+    /// does not provide. Carries every violation with its location, so
+    /// registration and compilation callers can match on it.
+    #[error(transparent)]
+    Capability(#[from] crate::capability::CapabilityError),
+
     /// Typed load-time failure from the `metric` step grammar
     /// (user-telemetry-metrics capability). Carries the offending instrument
     /// name and, where one exists, the label or value so operators can
@@ -599,6 +605,7 @@ impl Clone for CamelError {
                 data: data.clone(),
             },
             Self::Transaction(e) => Self::Transaction(e.clone()),
+            Self::Capability(e) => Self::Capability(e.clone()),
             Self::UserMetric(e) => Self::UserMetric(e.clone()),
             Self::ConfigInstrument(e) => Self::ConfigInstrument(e.clone()),
             Self::WithCleanup {
@@ -651,6 +658,7 @@ impl CamelError {
             Self::NotAcceptable { .. } => "not_acceptable",
             Self::Business { .. } => "business",
             Self::Transaction(_) => "transaction",
+            Self::Capability(_) => "capability",
             Self::UserMetric(_) => "config",
             Self::ConfigInstrument(_) => "config",
             Self::WithCleanup { .. } => self.primary().classify(),
@@ -700,6 +708,7 @@ impl CamelError {
             Self::ExpressionFailed { .. } => "ExpressionFailed",
             Self::Business { .. } => "Business",
             Self::Transaction(_) => "Transaction",
+            Self::Capability(_) => "Capability",
             Self::UserMetric(_) => "UserMetric",
             Self::ConfigInstrument(_) => "ConfigInstrument",
             Self::WithCleanup { .. } => self.primary().variant_name(),

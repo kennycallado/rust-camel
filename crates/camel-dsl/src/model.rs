@@ -14,6 +14,11 @@ pub struct SecurityCompileContext {
     /// when camel-cli wiring attached one. Route compilation prefers it over a
     /// freshly built [`provider_registry`](Self::provider_registry).
     pub provider_reg: Option<std::sync::Arc<camel_auth::ProviderRegistry>>,
+    /// What the host's authenticators need from the host (default: unknown).
+    /// An authenticator is code the host supplies, so only the host can say
+    /// whether it does I/O or needs a clock; a restricted execution profile
+    /// rejects a route that uses one until this is declared.
+    pub authenticator_requirements: camel_api::capability::Requirements,
 }
 
 impl Clone for SecurityCompileContext {
@@ -24,6 +29,7 @@ impl Clone for SecurityCompileContext {
             evaluator_registry: self.evaluator_registry.clone(),
             provider_bindings: self.provider_bindings.clone(),
             provider_reg: self.provider_reg.clone(),
+            authenticator_requirements: self.authenticator_requirements.clone(),
         }
     }
 }
@@ -45,7 +51,19 @@ impl SecurityCompileContext {
             evaluator_registry: None,
             provider_bindings: std::collections::HashMap::new(),
             provider_reg: None,
+            authenticator_requirements: camel_api::capability::Requirements::Unknown,
         }
+    }
+
+    /// Declare what the authenticators in this context need from the host.
+    /// Without it, routes with a `roles` or `scopes` policy are unclassified.
+    #[must_use]
+    pub fn with_authenticator_requirements(
+        mut self,
+        requirements: camel_api::capability::Requirements,
+    ) -> Self {
+        self.authenticator_requirements = requirements;
+        self
     }
 
     /// Register a named authenticator provider.

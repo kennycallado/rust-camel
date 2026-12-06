@@ -12,7 +12,6 @@ use camel_api::error_handler::ErrorHandlerConfig;
 use camel_api::multicast::{MulticastConfig, MulticastStrategy};
 use camel_api::splitter::{
     AggregationStrategy as SplitAggregation, DEFAULT_TRACE_ITEM_THRESHOLD, SplitterConfig,
-    split_body_json_array, split_body_lines,
 };
 use camel_api::{
     BoxProcessor, CamelError, CanonicalConcurrencySpec, CanonicalFieldLoss, CanonicalLossReport,
@@ -114,6 +113,11 @@ struct CompiledSecurityPolicy {
     authenticator: Option<std::sync::Arc<dyn camel_auth::TokenAuthenticator>>,
     plan_provider: Option<String>,
     plan_audiences: Option<Vec<String>>,
+    /// What the policy and its authenticator need from the host. Built-in
+    /// role and scope policies need nothing themselves; the authenticator is
+    /// the host's, and registry-resolved policies (`ref`, `wasm`,
+    /// `permission`) are code the DSL cannot see inside, so they are unknown.
+    requirements: camel_api::capability::Requirements,
 }
 
 fn compile_security_policy(
@@ -137,6 +141,7 @@ fn compile_security_policy(
                 authenticator: Some(auth),
                 plan_provider: provider,
                 plan_audiences: audiences,
+                requirements: ctx.authenticator_requirements.clone(),
             })
         }
         crate::model::DeclarativeSecurityPolicy::Scopes {
@@ -155,6 +160,7 @@ fn compile_security_policy(
                 authenticator: Some(auth),
                 plan_provider: provider,
                 plan_audiences: audiences,
+                requirements: ctx.authenticator_requirements.clone(),
             })
         }
         crate::model::DeclarativeSecurityPolicy::Ref { name } => {
@@ -174,6 +180,7 @@ fn compile_security_policy(
                 authenticator: None,
                 plan_provider: None,
                 plan_audiences: None,
+                requirements: camel_api::capability::Requirements::Unknown,
             })
         }
         crate::model::DeclarativeSecurityPolicy::Wasm { path, config } => {
@@ -201,6 +208,7 @@ fn compile_security_policy(
                 authenticator: None,
                 plan_provider: None,
                 plan_audiences: None,
+                requirements: camel_api::capability::Requirements::Unknown,
             })
         }
         crate::model::DeclarativeSecurityPolicy::Permission {
@@ -245,6 +253,7 @@ fn compile_security_policy(
                 authenticator: None,
                 plan_provider: None,
                 plan_audiences: None,
+                requirements: camel_api::capability::Requirements::Unknown,
             })
         }
     }
@@ -348,9 +357,16 @@ fn compile_declarative_route_body(
         };
     }
 
+    // The lowering built every extension point of this route itself, so it
+    // can declare what they need: nothing, unless an error-handler `on_steps`
+    // pipeline holds processors that need more, or the security policy and
+    // authenticator do. The declaration is made after the last `with_*` that
+    // attaches such code, because each of those resets it to unknown.
+    let mut extension_requirements = camel_api::capability::Requirements::none();
     if let Some(error_handler) = route.error_handler {
-        definition = definition
-            .with_error_handler(compile_error_handler_with(error_handler, resolve_manager)?);
+        let (config, declared) = compile_error_handler_with(error_handler, resolve_manager)?;
+        extension_requirements = declared;
+        definition = definition.with_error_handler(config);
     }
 
     // Business-error-model Task 2.2: the rest-lowering seam carriage rides
@@ -375,6 +391,7 @@ fn compile_declarative_route_body(
 
     if let Some(sp) = route.security_policy {
         let compiled = compile_security_policy(sp, &security_ctx)?;
+        extension_requirements = extension_requirements.union(&compiled.requirements);
         definition = definition.with_security_policy(compiled.config);
         if let Some(auth) = compiled.authenticator {
             definition = definition.with_security_authenticator(auth);
@@ -409,7 +426,7 @@ fn compile_declarative_route_body(
         definition = definition.with_unit_of_work(uow);
     }
 
-    Ok(definition)
+    Ok(definition.with_extension_requirements(extension_requirements))
 }
 
 pub fn compile_declarative_route_to_canonical(
@@ -786,7 +803,7 @@ fn compile_canonical_split_at(
     let compiled_steps = compile_canonical_steps_at(steps, stream_cache_threshold, block_depth)?;
     match expression {
         CanonicalSplitExpressionSpec::BodyLines => {
-            let config = SplitterConfig::new(split_body_lines())
+            let config = SplitterConfig::body_lines()
                 .aggregation(aggregation)
                 .parallel(parallel)
                 .stop_on_exception(stop_on_exception);
@@ -803,7 +820,7 @@ fn compile_canonical_split_at(
             })
         }
         CanonicalSplitExpressionSpec::BodyJsonArray => {
-            let config = SplitterConfig::new(split_body_json_array())
+            let config = SplitterConfig::body_json_array()
                 .aggregation(aggregation)
                 .parallel(parallel)
                 .stop_on_exception(stop_on_exception);
@@ -933,17 +950,25 @@ fn compile_canonical_aggregate(config: CanonicalAggregateSpec) -> Result<Builder
 /// [`compile_error_handler_with`].
 #[cfg(test)]
 fn compile_error_handler(def: DeclarativeErrorHandler) -> Result<ErrorHandlerConfig, CamelError> {
-    compile_error_handler_with(def, None)
+    compile_error_handler_with(def, None).map(|(config, _)| config)
 }
 
 /// [`compile_error_handler`] with the manager-resolution seam: the
 /// on_exceptions clause lowering reaches the same `BuilderStep::Transacted`
 /// arm and walk as the route body, so the route entry threads the resolver
 /// here too.
+///
+/// Also returns what the handler's extension points need from the host. The
+/// policy matchers are closures built here from `code`/`kind`/`message_contains`
+/// strings (pure, they only inspect the error); the `on_steps` pipelines are
+/// composed from lowered processors, so their needs are the union of those
+/// processors' declarations. The route carries the result so a restricted host
+/// can check what its [`ErrorHandlerConfig`] cannot show.
 fn compile_error_handler_with(
     def: DeclarativeErrorHandler,
     resolve_manager: ResolveManager<'_>,
-) -> Result<ErrorHandlerConfig, CamelError> {
+) -> Result<(ErrorHandlerConfig, camel_api::capability::Requirements), CamelError> {
+    let mut extension_requirements = camel_api::capability::Requirements::none();
     let mut config = if let Some(uri) = def.dead_letter_channel {
         ErrorHandlerConfig::dead_letter_channel(uri)
     } else {
@@ -1028,13 +1053,22 @@ fn compile_error_handler_with(
                     ));
                 }
                 let total = compiled_steps.len();
+                let mut step_requirements = camel_api::capability::Requirements::none();
                 let processors: Vec<camel_api::BoxProcessor> = compiled_steps
                     .into_iter()
                     .filter_map(|step| match step {
-                        camel_core::route::BuilderStep::Processor(op) => Some(op.0),
+                        camel_core::route::BuilderStep::Processor(op) => {
+                            step_requirements = camel_api::capability::Requirements::Unknown;
+                            Some(op.0)
+                        }
+                        camel_core::route::BuilderStep::Classified(cp) => {
+                            step_requirements = step_requirements.union(cp.requirements());
+                            Some(cp.into_processor())
+                        }
                         _ => None,
                     })
                     .collect();
+                extension_requirements = extension_requirements.union(&step_requirements);
                 let filtered = total - processors.len();
                 if filtered > 0 {
                     tracing::warn!(
@@ -1098,7 +1132,7 @@ fn compile_error_handler_with(
 
     // Copy the declarative flag once after all policy branches.
     config.use_original_message = def.use_original_message;
-    Ok(config)
+    Ok((config, extension_requirements))
 }
 
 /// Whether any step in `steps` is a transacted block, at any depth.
@@ -1366,6 +1400,18 @@ fn reject_protobuf_config(config: &Option<serde_json::Value>) -> Result<(), Came
     Ok(())
 }
 
+/// What an `unmarshal`, `marshal` or response `marshal` of `format` needs from
+/// the host. The built-in formats are pure data conversion; the protobuf
+/// format loads descriptors through a separate crate nobody has classified
+/// yet, in both directions, so it stays unknown.
+fn data_format_requirements(format: &str) -> camel_api::capability::Requirements {
+    if format.starts_with("protobuf:") {
+        camel_api::capability::Requirements::Unknown
+    } else {
+        camel_api::capability::Requirements::none()
+    }
+}
+
 fn compile_declarative_step_with_threshold(
     step: DeclarativeStep,
     stream_cache_threshold: usize,
@@ -1382,12 +1428,11 @@ fn compile_declarative_step_with_threshold(
                         serde_json::Value::String(s) => s,
                         other => other.to_string(),
                     };
-                    Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                        camel_api::BoxProcessor::new(camel_processor::LogProcessor::new(
-                            compiled_level,
-                            s,
+                    Ok(BuilderStep::Classified(
+                        camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                            camel_processor::LogProcessor::new(compiled_level, s),
                         )),
-                    )))
+                    ))
                 }
                 ValueSourceDef::Expression(_) => Ok(BuilderStep::DeclarativeLog {
                     level: compiled_level,
@@ -1416,11 +1461,11 @@ fn compile_declarative_step_with_threshold(
             let check = std::sync::Arc::new(move |ct: Option<&str>, acc: Option<&str>| {
                 crate::media::check_request(if ct_enabled { ct } else { None }, acc, &contract)
             });
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(camel_processor::ContentNegotiationProcessor::new(
-                    check,
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                    camel_processor::ContentNegotiationProcessor::new(check),
                 )),
-            )))
+            ))
         }
         DeclarativeStep::RemoveHeader(RemoveHeaderStepDef { key }) => {
             Ok(BuilderStep::DeclarativeRemoveHeader { key })
@@ -1434,12 +1479,11 @@ fn compile_declarative_step_with_threshold(
         }
         DeclarativeStep::StreamCache(def) => {
             let config = stream_cache_config(def.threshold, stream_cache_threshold);
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(StreamCacheService::new(
-                    camel_api::IdentityProcessor,
-                    config,
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                    StreamCacheService::new(camel_api::IdentityProcessor, config),
                 )),
-            )))
+            ))
         }
         DeclarativeStep::Stop => Ok(BuilderStep::Stop),
         DeclarativeStep::Filter(def) => compile_filter_step(
@@ -1630,12 +1674,14 @@ fn compile_declarative_step_with_threshold(
                 BodyTypeDef::Xml => BodyType::Xml,
                 BodyTypeDef::Empty => BodyType::Empty,
             };
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(StreamCacheService::new(
-                    ConvertBodyTo::new(IdentityProcessor, target),
-                    camel_api::stream_cache::StreamCacheConfig::new(stream_cache_threshold),
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                    StreamCacheService::new(
+                        ConvertBodyTo::new(IdentityProcessor, target),
+                        camel_api::stream_cache::StreamCacheConfig::new(stream_cache_threshold),
+                    ),
                 )),
-            )))
+            ))
         }
         DeclarativeStep::Bean(BeanStepDef { name, method }) => {
             Ok(BuilderStep::Bean { name, method })
@@ -1666,9 +1712,15 @@ fn compile_declarative_step_with_threshold(
             request_borne: _,
         }) => {
             let df = resolve_marshal_data_format(&format, &config)?;
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(MarshalService::new(camel_api::IdentityProcessor, df)),
-            )))
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::new(
+                    camel_api::BoxProcessor::new(MarshalService::new(
+                        camel_api::IdentityProcessor,
+                        df,
+                    )),
+                    data_format_requirements(&format),
+                ),
+            ))
         }
         DeclarativeStep::ResponseMarshal(DataFormatDef {
             format,
@@ -1677,12 +1729,15 @@ fn compile_declarative_step_with_threshold(
             request_borne: _,
         }) => {
             let df = resolve_marshal_data_format(&format, &config)?;
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(MarshalService::for_response(
-                    camel_api::IdentityProcessor,
-                    df,
-                )),
-            )))
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::new(
+                    camel_api::BoxProcessor::new(MarshalService::for_response(
+                        camel_api::IdentityProcessor,
+                        df,
+                    )),
+                    data_format_requirements(&format),
+                ),
+            ))
         }
         DeclarativeStep::Unmarshal(DataFormatDef {
             format,
@@ -1744,7 +1799,9 @@ fn compile_declarative_step_with_threshold(
                     camel_api::stream_cache::StreamCacheConfig::new(stream_cache_threshold),
                 ))
             };
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(inner)))
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::new(inner, data_format_requirements(&format)),
+            ))
         }
         DeclarativeStep::Delay(DelayStepDef {
             delay_ms,
@@ -2313,7 +2370,7 @@ fn compile_split_step(
 
     match def.expression {
         SplitExpressionDef::BodyLines => {
-            let config = SplitterConfig::new(split_body_lines())
+            let config = SplitterConfig::body_lines()
                 .aggregation(aggregation)
                 .parallel(def.parallel)
                 .stop_on_exception(def.stop_on_exception);
@@ -2336,7 +2393,7 @@ fn compile_split_step(
             })
         }
         SplitExpressionDef::BodyJsonArray => {
-            let config = SplitterConfig::new(split_body_json_array())
+            let config = SplitterConfig::body_json_array()
                 .aggregation(aggregation)
                 .parallel(def.parallel)
                 .stop_on_exception(def.stop_on_exception);
@@ -2826,6 +2883,19 @@ fn validate_redelivery_policy(policy: &DeclarativeRedeliveryPolicy) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn data_format_requirements_keep_protobuf_unknown() {
+        use camel_api::capability::Requirements;
+        for format in ["json", "xml", "csv", "form", "zip", "tar", "gzip", "tar.gz"] {
+            assert_eq!(
+                data_format_requirements(format),
+                Requirements::none(),
+                "{format}"
+            );
+        }
+        assert!(data_format_requirements("protobuf:a.proto#M").is_unknown());
+    }
+
     use super::*;
     use crate::model::{
         AggregateStrategyDef, BeanStepDef, BodyTypeDef, CacheClearStepDef, CacheInvalidateStepDef,
@@ -2859,7 +2929,7 @@ mod tests {
             check_content_type: true,
         });
         let result = compile_declarative_step(step);
-        assert!(matches!(result, Ok(BuilderStep::Processor(_))));
+        assert!(matches!(result, Ok(BuilderStep::Classified(_))));
     }
 
     #[tokio::test]
@@ -2872,14 +2942,16 @@ mod tests {
             })
         }
 
-        let BuilderStep::Processor(strict_op) = compile_declarative_step(def(true)).unwrap() else {
+        let BuilderStep::Classified(strict_op) = compile_declarative_step(def(true)).unwrap()
+        else {
             panic!("check_content_type=true must emit a processor");
         };
-        let camel_api::OpaqueProcessor(strict) = strict_op;
-        let BuilderStep::Processor(loose_op) = compile_declarative_step(def(false)).unwrap() else {
+        let strict = strict_op.into_processor();
+        let BuilderStep::Classified(loose_op) = compile_declarative_step(def(false)).unwrap()
+        else {
             panic!("check_content_type=false must emit a processor");
         };
-        let camel_api::OpaqueProcessor(loose) = loose_op;
+        let loose = loose_op.into_processor();
 
         let mut msg = camel_api::Message::default();
         msg.set_header("Content-Type", "text/plain");
@@ -4450,7 +4522,7 @@ mod tests {
         });
         let result = compile_declarative_step(step);
         assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), BuilderStep::Processor(_)));
+        assert!(matches!(result.unwrap(), BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -4463,7 +4535,7 @@ mod tests {
         });
         let result = compile_declarative_step(step);
         assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), BuilderStep::Processor(_)));
+        assert!(matches!(result.unwrap(), BuilderStep::Classified(_)));
     }
 
     #[tokio::test]
@@ -4487,7 +4559,7 @@ rest:
         let routes = crate::yaml::parse_yaml(yaml).expect("REST YAML must parse + compile");
         assert_eq!(routes.len(), 1, "expected exactly one lowered route");
         let steps = routes[0].steps();
-        let BuilderStep::Processor(op) = &steps[1] else {
+        let BuilderStep::Classified(op) = &steps[1] else {
             panic!("expected the binding unmarshal processor at index 1, got: {steps:?}");
         };
 
@@ -4496,11 +4568,12 @@ rest:
         let exchange = camel_api::Exchange::new(camel_api::Message::new(camel_api::Body::Text(
             "not json".to_string(),
         )));
-        let err =
-            op.0.clone()
-                .oneshot(exchange)
-                .await
-                .expect_err("malformed JSON must fail the binding unmarshal");
+        let err = op
+            .processor()
+            .clone()
+            .oneshot(exchange)
+            .await
+            .expect_err("malformed JSON must fail the binding unmarshal");
         match err {
             CamelError::ValidationError(msg) => assert!(
                 msg.contains("request body rejected"),
@@ -4529,13 +4602,14 @@ rest:
         let routes = crate::yaml::parse_yaml(yaml).expect("REST YAML must parse + compile");
         assert_eq!(routes.len(), 1, "expected exactly one lowered route");
         let steps = routes[0].steps();
-        let BuilderStep::Processor(op) = &steps[1] else {
+        let BuilderStep::Classified(op) = &steps[1] else {
             panic!("expected the binding unmarshal processor at index 1, got: {steps:?}");
         };
 
         use tower::ServiceExt;
 
-        op.0.clone()
+        op.processor()
+            .clone()
             .oneshot(camel_api::Exchange::new(camel_api::Message::new(
                 camel_api::Body::Text("not json".to_string()),
             )))
@@ -4565,13 +4639,14 @@ rest:
         let routes = crate::yaml::parse_yaml(yaml).expect("REST YAML must parse + compile");
         assert_eq!(routes.len(), 1, "expected exactly one lowered route");
         let steps = routes[0].steps();
-        let BuilderStep::Processor(op) = &steps[3] else {
+        let BuilderStep::Classified(op) = &steps[3] else {
             panic!("expected the authored unmarshal processor at index 3, got: {steps:?}");
         };
 
         use tower::ServiceExt;
 
-        op.0.clone()
+        op.processor()
+            .clone()
             .oneshot(camel_api::Exchange::new(camel_api::Message::new(
                 camel_api::Body::Text("not json".to_string()),
             )))
@@ -4790,7 +4865,7 @@ rest:
         });
         let result = compile_declarative_step(step);
         assert!(
-            matches!(result, Ok(BuilderStep::Processor(_))),
+            matches!(result, Ok(BuilderStep::Classified(_))),
             "response marshal must compile to a processor, got {result:?}"
         );
     }
@@ -4806,12 +4881,12 @@ rest:
             config: None,
             request_borne: false,
         });
-        let BuilderStep::Processor(op) =
+        let BuilderStep::Classified(op) =
             compile_declarative_step(step).expect("compile response marshal")
         else {
             panic!("expected a processor step");
         };
-        let camel_api::OpaqueProcessor(processor) = op;
+        let processor = op.into_processor();
 
         use tower::ServiceExt;
         let exchange = camel_api::Exchange::new(camel_api::Message::new(camel_api::Body::Json(
@@ -4853,7 +4928,7 @@ rest:
     #[tokio::test]
     async fn compile_authored_marshal_xml_multi_root_is_type_conversion_failed() {
         // Step-side Marshal keeps the raw TypeConversionFailed (→ 400).
-        let BuilderStep::Processor(op) =
+        let BuilderStep::Classified(op) =
             compile_declarative_step(DeclarativeStep::Marshal(DataFormatDef {
                 format: "xml".to_string(),
                 schema: None,
@@ -4864,7 +4939,7 @@ rest:
         else {
             panic!("expected a processor step");
         };
-        let camel_api::OpaqueProcessor(processor) = op;
+        let processor = op.into_processor();
 
         use tower::ServiceExt;
         let mut exchange = camel_api::Exchange::new(camel_api::Message::default());
@@ -4951,7 +5026,7 @@ rest:
         let step = DeclarativeStep::StreamCache(StreamCacheStepDef { threshold: None });
         let result = compile_declarative_step(step);
         assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), BuilderStep::Processor(_)));
+        assert!(matches!(result.unwrap(), BuilderStep::Classified(_)));
         assert_eq!(
             stream_cache_config(
                 None,

@@ -46,6 +46,7 @@ impl SsrfClientOptions {
 ///
 /// The returned client also has `.no_proxy()`, hardened timeouts, and
 /// redirect disabled.
+#[cfg(feature = "remote")]
 pub async fn build_ssrf_pinned_client(
     uri: &str,
     label: &str,

@@ -48,6 +48,7 @@ pub struct CamelContextBuilder {
     health_registry: Option<Arc<HealthCheckRegistry>>,
     template_registry: Option<Arc<TemplateRegistry>>,
     intercept_rules: Option<InterceptRules>,
+    execution_profile: Option<crate::route_capability::ExecutionProfile>,
 }
 
 /// Push `camel_uptime_seconds` onto the collector every 60s.
@@ -96,6 +97,7 @@ impl CamelContextBuilder {
             health_registry: None,
             template_registry: None,
             intercept_rules: None,
+            execution_profile: None,
         }
     }
 
@@ -114,6 +116,16 @@ impl CamelContextBuilder {
         factory: impl Fn(RouteControllerHandle) -> Arc<dyn RuntimeExecutionPort> + Send + Sync + 'static,
     ) -> Self {
         self.execution_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Declare what the host that runs the routes provides. Every route
+    /// registered on the built context is checked against it at compile time
+    /// and rejected with [`camel_api::CamelError::Capability`] when it needs
+    /// more. Unset, the context uses the native profile, which accepts every
+    /// route.
+    pub fn execution_profile(mut self, profile: crate::route_capability::ExecutionProfile) -> Self {
+        self.execution_profile = Some(profile);
         self
     }
 
@@ -366,6 +378,9 @@ impl CamelContextBuilder {
                 if let Some(rules) = self.intercept_rules.clone() {
                     controller_impl = controller_impl.with_intercept_rules(rules);
                 }
+                if let Some(profile) = self.execution_profile.clone() {
+                    controller_impl = controller_impl.with_execution_profile(profile);
+                }
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
@@ -403,6 +418,9 @@ impl CamelContextBuilder {
                 }
                 if let Some(rules) = self.intercept_rules.clone() {
                     controller_impl = controller_impl.with_intercept_rules(rules);
+                }
+                if let Some(profile) = self.execution_profile.clone() {
+                    controller_impl = controller_impl.with_execution_profile(profile);
                 }
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));

@@ -10,7 +10,7 @@ license.workspace = true
 camel-api.workspace = true
 camel-bundles.workspace = true
 camel-config.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 
 [lints]
 workspace = true

@@ -194,7 +194,7 @@ routes:
                 _ => panic!("unexpected ValueSourceDef variant"),
             }
         }
-        BuilderStep::Processor(_) => {
+        BuilderStep::Classified(_) => {
             panic!(
                 "expected BuilderStep::DeclarativeLog, got static Processor (LogProcessor). \
                  This means the log message was treated as a literal instead of an expression."

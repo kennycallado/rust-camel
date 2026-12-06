@@ -15,7 +15,7 @@ camel-template.workspace = true
 camel-language-api.workspace = true
 camel-component-timer.workspace = true
 camel-component-log.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 
 [lints]

@@ -12,7 +12,7 @@ homepage.workspace = true
 [dependencies]
 tonic = { workspace = true }
 prost = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process", "rt-multi-thread"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }

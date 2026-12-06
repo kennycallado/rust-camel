@@ -12,7 +12,7 @@ axum.workspace = true
 # `features = ["full"]`, which would inflate this fixture's dep graph. The
 # bare server needs only the multi-thread runtime, the attribute macro, and
 # TcpListener (net).
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "full"] }
 
 # Workspace member of the parent rust-camel workspace (see root Cargo.toml
 # `members`), but excluded from `default-members` so `cargo build` at root

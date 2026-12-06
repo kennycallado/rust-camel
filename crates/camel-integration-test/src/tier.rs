@@ -230,6 +230,7 @@ fn walk_steps<'a>(steps: &'a [BuilderStep], uris: &mut Vec<&'a str>, dynamic_dis
 
             // Leaf variants: hold no URI and no nested step list.
             BuilderStep::Processor(_)
+            | BuilderStep::Classified(_)
             | BuilderStep::Stop
             | BuilderStep::Log { .. }
             | BuilderStep::DeclarativeSetHeader { .. }

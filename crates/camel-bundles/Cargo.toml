@@ -61,7 +61,7 @@ camel-component-wasm = { workspace = true, optional = true }
 # Security builder (task 2.2): auth stack behind the `security` feature.
 # serde_json is needed by the moved builder (`native_principal` constructs
 # the empty claims object), so it rides the same optional gate.
-camel-auth = { workspace = true, optional = true }
+camel-auth = { workspace = true, optional = true, features = ["remote"] }
 camel-component-keycloak = { workspace = true, optional = true }
 camel-dsl = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

@@ -1,16 +1,27 @@
 use async_trait::async_trait;
+#[cfg(feature = "remote")]
 use serde::Deserialize;
+#[cfg(feature = "remote")]
 use serde::de::Deserializer;
+#[cfg(feature = "remote")]
 use std::fmt;
+#[cfg(feature = "remote")]
 use std::time::{Duration, Instant};
+#[cfg(feature = "remote")]
 use tokio::sync::{Mutex, RwLock};
+#[cfg(feature = "remote")]
 use zeroize::Zeroizing;
 
+#[cfg(feature = "remote")]
 use camel_api::SsrfPolicy;
 
-use crate::http_client::{SsrfClientOptions, build_ssrf_pinned_client};
+#[cfg(feature = "remote")]
+use crate::http_client::SsrfClientOptions;
+#[cfg(feature = "remote")]
+use crate::http_client::build_ssrf_pinned_client;
 use crate::types::AuthError;
 
+#[cfg(feature = "remote")]
 fn deserialize_zeroizing_string<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -19,6 +30,7 @@ where
     Ok(Zeroizing::new(s))
 }
 
+#[cfg(feature = "remote")]
 const DEFAULT_SKEW: Duration = Duration::from_secs(30);
 
 #[async_trait]
@@ -26,6 +38,7 @@ pub trait TokenProvider: Send + Sync + std::fmt::Debug {
     async fn get_token(&self) -> Result<String, AuthError>;
 }
 
+#[cfg(feature = "remote")]
 /// ADR-0051 credential boundary: manual-redaction
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -36,6 +49,7 @@ struct TokenResponse {
     expires_in: u64,
 }
 
+#[cfg(feature = "remote")]
 impl fmt::Debug for TokenResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenResponse")
@@ -46,6 +60,7 @@ impl fmt::Debug for TokenResponse {
     }
 }
 
+#[cfg(feature = "remote")]
 /// ADR-0051 credential boundary: manual-redaction
 struct CachedToken {
     access_token: Zeroizing<String>,
@@ -54,6 +69,7 @@ struct CachedToken {
     refresh_at: Instant,
 }
 
+#[cfg(feature = "remote")]
 impl CachedToken {
     fn new(access_token: Zeroizing<String>, expires_in: Duration, skew: Duration) -> Self {
         let expires_at = Instant::now() + expires_in;
@@ -70,6 +86,7 @@ impl CachedToken {
 }
 
 /// ADR-0051 credential boundary: manual-redaction
+#[cfg(feature = "remote")]
 pub struct ClientCredentialsProvider {
     token_endpoint: String,
     client_id: String,
@@ -81,6 +98,7 @@ pub struct ClientCredentialsProvider {
     http: reqwest::Client,
 }
 
+#[cfg(feature = "remote")]
 impl std::fmt::Debug for ClientCredentialsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientCredentialsProvider")
@@ -92,6 +110,7 @@ impl std::fmt::Debug for ClientCredentialsProvider {
     }
 }
 
+#[cfg(feature = "remote")]
 impl ClientCredentialsProvider {
     /// Creates a production OAuth2 provider with HTTPS enforcement,
     /// SSRF guard, DNS-rebinding protection, and hardened timeouts.
@@ -202,6 +221,7 @@ impl ClientCredentialsProvider {
 }
 
 #[async_trait]
+#[cfg(feature = "remote")]
 impl TokenProvider for ClientCredentialsProvider {
     async fn get_token(&self) -> Result<String, AuthError> {
         {

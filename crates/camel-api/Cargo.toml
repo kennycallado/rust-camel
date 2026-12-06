@@ -23,7 +23,7 @@ blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true, features = ["serde"] }
@@ -40,7 +40,7 @@ schema = []
 [dev-dependencies]
 criterion.workspace = true
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [[bench]]
 name = "exchange"
@@ -56,3 +56,15 @@ harness = false
 
 [lints]
 workspace = true
+
+# `wasm32-unknown-unknown` has no OS entropy source: select the JS one. The
+# JavaScript backend is `target_os = "unknown"`; the WASI targets keep the
+# standard library and Tokio clocks, so they must not pull these in.
+# The matching `--cfg getrandom_backend="wasm_js"` rustflag is set by the
+# platform adapter that builds for this target, not by this crate.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+web-time = "1"
+gloo-timers = { version = "0.3", features = ["futures"] }
+wasm-bindgen-futures = "0.4"
+uuid = { workspace = true, features = ["rng-getrandom"] }

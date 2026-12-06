@@ -1,8 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use camel_api::CAMEL_STOP;
+use camel_api::clock::Instant;
 use camel_api::{CamelError, ConfigValidationError, ThrottleStrategy, ThrottlerConfig};
 
 pub struct RateLimiter {
@@ -139,7 +140,7 @@ impl camel_api::OutcomePipeline for ThrottleSegment {
                             limiter.time_until_next_token()
                         };
                         if wait_time > Duration::ZERO {
-                            tokio::time::sleep(wait_time).await;
+                            camel_api::clock::sleep(wait_time).await;
                         }
                         let acquired = {
                             let mut limiter = self.limiter.lock().unwrap(); // allow-unwrap

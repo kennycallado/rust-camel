@@ -443,7 +443,7 @@ impl RouteErrorHandler for DefaultRouteErrorHandler {
 
         for attempt in 0..backoff.max_attempts {
             let delay = backoff.delay_for(attempt);
-            tokio::time::sleep(delay).await;
+            camel_api::clock::sleep(delay).await;
             // Between attempts again: a dispatch cancelled during the
             // backoff sleep skips this redelivery (pre-invoke hook).
             if step.dispatch_cancelled() {
@@ -887,7 +887,7 @@ where
                 {
                     for attempt in 0..backoff.max_attempts {
                         let delay = backoff.delay_for(attempt);
-                        tokio::time::sleep(delay).await;
+                        camel_api::clock::sleep(delay).await;
 
                         // Set redelivery headers
                         let mut ex = original.branch_clone();

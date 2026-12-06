@@ -19,7 +19,10 @@ impl RuntimeExecutionAdapter {
 }
 
 fn to_domain(e: CamelError) -> DomainError {
-    DomainError::InvalidState(e.to_string())
+    match e {
+        CamelError::Capability(err) => DomainError::Capability(err),
+        other => DomainError::InvalidState(other.to_string()),
+    }
 }
 
 #[async_trait]

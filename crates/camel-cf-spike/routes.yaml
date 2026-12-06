@@ -1,0 +1,80 @@
+routes:
+  - id: create-order
+    from: "http://worker/orders?httpMethodRestrict=POST"
+    security_policy:
+      roles: ["order-writer"]
+    steps:
+      - unmarshal: json
+      - filter:
+          simple: "${body.amount} <= 0"
+          steps:
+            - throw:
+                code: INVALID_AMOUNT
+                kind: invalid-argument
+      - choice:
+          when:
+            - simple: "${body.tier} == 'gold'"
+              steps:
+                - marshal: json
+                - to: "cfbinding:UPSTREAM?path=/priority-orders&timeoutMs=1000"
+          otherwise:
+            - marshal: json
+            - to: "cfbinding:UPSTREAM?path=/orders&timeoutMs=1000"
+      - set_body:
+          simple: '{"accepted":true,"upstream":${body}}'
+      - set_header:
+          key: Content-Type
+          value: application/json
+
+  - id: slow-order
+    from: "http://worker/slow?httpMethodRestrict=POST"
+    security_policy:
+      roles: ["order-writer"]
+    steps:
+      - to: "cfbinding:UPSTREAM?path=/slow&timeoutMs=300"
+
+  - id: health
+    from: "http://worker/health"
+    steps:
+      - set_body:
+          value: ok
+
+  - id: delay
+    from: "http://worker/delay"
+    steps:
+      - delay:
+          delay_ms: 150
+      - set_body:
+          value: delayed
+
+  # Clock diagnostic (probes/clock.mjs): a delay beyond the 32-bit `setTimeout` limit (~24.8 days) must wait, not
+  # fire early.
+  - id: delay-huge
+    from: "http://worker/delay-huge"
+    steps:
+      - delay:
+          delay_ms: 4000000000
+      - set_body:
+          value: fired-early
+
+  - id: parallel-split
+    from: "http://worker/parallel-split"
+    steps:
+      - split:
+          expression: body_lines
+          parallel: true
+          aggregation: collect_all
+          steps:
+            - set_body:
+                simple: "item:${body}"
+
+  - id: fan-out
+    from: "http://worker/fan-out"
+    steps:
+      - multicast:
+          parallel: true
+          steps:
+            - set_body:
+                value: a
+            - set_body:
+                value: b

@@ -1,0 +1,8 @@
+== clippy workspace all-features
+RC1=0
+== clippy kafka
+RC2=0
+== clippy camel-cli
+RC3=0
+== clippy camel-cli regular+exec
+RC4=0

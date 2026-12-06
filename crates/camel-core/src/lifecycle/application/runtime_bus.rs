@@ -360,6 +360,7 @@ impl RouteRegistrationPort for RuntimeBus {
         match handle_register_internal(&deps, def).await {
             Ok(_) => Ok(()),
             Err(CamelError::Transaction(err)) => Err(CamelError::Transaction(err)),
+            Err(CamelError::Capability(err)) => Err(CamelError::Capability(err)),
             Err(CamelError::RouteError(msg)) => {
                 Err(CamelError::RouteError(format!("invalid state: {msg}")))
             }

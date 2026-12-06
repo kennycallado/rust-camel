@@ -1,4 +1,5 @@
 pub(crate) mod body_coercing;
+pub(crate) mod branch_mode;
 pub(crate) mod composite_step_lifecycle;
 pub(crate) mod consumer_management;
 pub(crate) mod controller_actor;

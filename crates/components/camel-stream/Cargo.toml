@@ -17,7 +17,7 @@ camel-api.workspace = true
 camel-component-api.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tower.workspace = true
 tracing.workspace = true
 

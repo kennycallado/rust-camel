@@ -80,6 +80,7 @@ pub use registry::{RegistryError, TransactionManagerRegistry, resolve_transactio
 #[cfg(test)]
 pub(crate) use registry::test_support;
 pub mod intercept;
+pub mod route_capability;
 pub(crate) mod shared;
 pub mod startup_validation;
 pub mod step;
@@ -135,6 +136,10 @@ pub use crate::lifecycle::adapters::redb_journal::{
     JournalDurability, JournalEntry, JournalInspectFilter, RedbJournalOptions,
     RedbRuntimeEventJournal,
 };
+/// Compiles a route's [`camel_api::security_policy::RouteSecurityPlan`] for transports
+/// that live outside this crate (a host-specific ingress needs the same plan the
+/// built-in consumers get).
+pub use crate::lifecycle::adapters::route_security::compile_route_security_plan;
 
 #[cfg(feature = "export-internal-adapters")]
 pub use crate::lifecycle::adapters::route_controller::DefaultRouteController;
@@ -172,7 +177,10 @@ pub use camel_api::{RouteAction, RouteController, RouteStatus};
 
 impl From<lifecycle::domain::DomainError> for CamelError {
     fn from(e: lifecycle::domain::DomainError) -> Self {
-        CamelError::RouteError(e.to_string())
+        match e {
+            lifecycle::domain::DomainError::Capability(err) => CamelError::Capability(err),
+            other => CamelError::RouteError(other.to_string()),
+        }
     }
 }
 
