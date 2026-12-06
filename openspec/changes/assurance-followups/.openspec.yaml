@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-12-06
+# skip_specs: tooling-only change — wrapper classifier, workflow retry,
+# harness scripts, camel-dsl test module. The assurance-tooling spec's
+# normative exit-status statements keep holding (exit 0 informational,
+# non-zero only operational / did-not-complete). Durable contract: the
+# AGENTS.md mutants-harness paragraph — see proposal.md "Spec impact".
+skip_specs: true

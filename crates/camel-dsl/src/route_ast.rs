@@ -2687,6 +2687,38 @@ rest:
         );
     }
 
+    #[cfg(feature = "schema")]
+    #[test]
+    fn schema_permission_value_source_oneof_exactly_one_of() {
+        let value =
+            serde_json::to_value(schemars::schema_for!(RouteDslPermissionValueSource)).unwrap();
+        let branches = value
+            .pointer("/oneOf")
+            .and_then(serde_json::Value::as_array)
+            .expect("/oneOf must be an array");
+        assert_eq!(
+            branches.len(),
+            3,
+            "permission value source must have exactly three branches"
+        );
+        let fields = ["literal", "header", "property"];
+        for (i, field) in fields.iter().enumerate() {
+            let branch = &branches[i];
+            assert_eq!(
+                branch["required"],
+                serde_json::json!([*field]),
+                "branch {i} must require exactly `{field}`"
+            );
+            for sibling in fields.iter().filter(|other| *other != field) {
+                assert_eq!(
+                    branch["properties"][*sibling]["type"],
+                    serde_json::json!("null"),
+                    "branch {i} sibling `{sibling}` must be null"
+                );
+            }
+        }
+    }
+
     #[test]
     fn resequence_stream_defaults_are_pinned() {
         let yaml = r#"

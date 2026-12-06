@@ -289,6 +289,35 @@ camel-component-seda | local | cargo test -p camel-component-seda
 camel-dataformat-protobuf | local | cargo test -p camel-dataformat-protobuf
 ```
 
+## MUTANTS HARNESS (INFORMATIONAL)
+
+cargo-mutants is informational. It is never a gate, and it has no threshold:
+survivors are triage material, not a red build. The xtask wrapper owns the
+exit contract (`scripts/xtask/src/mutants.rs`, cargo-mutants pinned to 27.1.0):
+
+- All mutants caught: exit 0.
+- Survivors: exit 0, plus survivor JSONL on stdout.
+- Completed with timeouts (exit 3 with finalized outcomes naming at least one
+  timed-out mutant): exit 0, plus one stderr line naming each timed-out
+  mutant (file, function, mutation).
+- Did not complete or operational failure: exit non-zero. A run without
+  finalized outcomes is never a success.
+- Zero-mutant no-op: exit 0 with no outcomes file (NotFound) is the
+  legitimate no-op: the only shape where a missing outcomes file is not an
+  error.
+
+Equivalent mutants go in `.cargo/mutants-equivalents.toml` with file, line,
+function, and the equivalence argument. An argument-less entry is a review
+rejection. No `--exclude` is derived from the file; listed mutants keep
+running.
+
+`assurance-monthly` retries a failed `mutants-baseline` once at job level:
+`mutants-baseline-retry` runs when
+`needs.mutants-baseline.result == 'failure'`, uses the same emitted matrix,
+and marks its summary `(RETRY)` with retry-suffixed artifacts. In-step retry
+loops stay banned. `mutants-rotating` records its exit code and leg summary;
+it does not retry.
+
 ## NEW-CODE-ONLY STYLE NORMS (ADR-0091)
 
 These norms apply to new code. Existing code is grandfathered; do not retrofit in a feature PR. Full policy: `docs/adr/0091-rust-style-policy.md`.

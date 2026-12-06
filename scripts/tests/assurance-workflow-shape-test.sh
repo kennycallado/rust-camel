@@ -13,7 +13,10 @@
 # Usage: bash scripts/tests/assurance-workflow-shape-test.sh
 #
 # Recorded limit (by design): the rotating evidence upload is presence-only —
-# no assertion beyond the ones below covers its contents.
+# these checks assert the evidence record and/or capture exist, never what the
+# files contain. The baseline retry is job-level (a second matrix job, design
+# D5), never an in-step loop; check_exit_record and check_retry_job both ban
+# the loop, so the retry can only ever be the whole job.
 
 set -euo pipefail
 
@@ -247,6 +250,114 @@ check_summary_and_slug() {
   fi
 }
 
+# g. job-level retry (design D5): a second matrix job over the SAME emitted
+#    legs, gated on the base job's failure, marked RETRY, and still loop-free.
+check_retry_job() {
+  ASSERTION="baseline retry job (design D5)"
+  extract_job "$WORKFLOW" mutants-baseline-retry "$WORK/retry.job"
+  if [[ ! -s "$WORK/retry.job" ]]; then
+    fail "$ASSERTION" "job mutants-baseline-retry not found in $WORKFLOW"
+  fi
+
+  local needs_line
+  needs_line="$(grep -E '^    needs:' "$WORK/retry.job" || true)"
+  if [[ -z "$needs_line" ]]; then
+    fail "$ASSERTION" "retry job has no needs: line"
+  fi
+  if ! grep -Fq 'mutants-baseline-matrix' <<<"$needs_line"; then
+    fail "$ASSERTION" \
+      "retry job needs does not include mutants-baseline-matrix (matrix source)"
+  fi
+  if ! sed 's/mutants-baseline-matrix//g' <<<"$needs_line" | grep -Fq 'mutants-baseline'; then
+    fail "$ASSERTION" \
+      "retry job needs does not include mutants-baseline (the gated base job)"
+  fi
+
+  require "$ASSERTION" \
+    "retry job gating must be the literal always() && failure expression" \
+    "if: always() && needs.mutants-baseline.result == 'failure'" "$WORK/retry.job"
+  require "$ASSERTION" \
+    "retry job lacks fail-fast: false (one dead leg must not cancel the others)" \
+    'fail-fast: false' "$WORK/retry.job"
+  require "$ASSERTION" \
+    "retry job matrix does not read the emitter job output (no hand copy of legs)" \
+    'file: ${{ fromJSON(needs.mutants-baseline-matrix.outputs.matrix).file }}' \
+    "$WORK/retry.job"
+  require "$ASSERTION" \
+    "retry summary heading lacks the (RETRY) leg marker" \
+    'leg (RETRY)' "$WORK/retry.job"
+  require "$ASSERTION" \
+    "retry upload does not use the retry artifact prefix" \
+    'art-mutants-baseline-retry-' "$WORK/retry.job"
+  if grep -qE 'for[[:space:]]+attempt' "$WORK/retry.job"; then
+    fail "$ASSERTION" "retry job has an in-step retry loop (for attempt); the retry is the job"
+  fi
+  if grep -qE '(^|[^[:alnum:]_])while[[:space:]]' "$WORK/retry.job"; then
+    fail "$ASSERTION" "retry job has a while loop; the retry is the job"
+  fi
+}
+
+# h. rotating evidence parity (design D7): the baseline run-step record minus
+#    the retry, plus an always-on summary and the two new upload paths.
+check_rotating_evidence() {
+  ASSERTION="rotating evidence parity (design D7)"
+  extract_job "$WORKFLOW" mutants-rotating "$WORK/rotating.job"
+  if [[ ! -s "$WORK/rotating.job" ]]; then
+    fail "$ASSERTION" "job mutants-rotating not found in $WORKFLOW"
+  fi
+
+  require "$ASSERTION" \
+    "rotating run step does not write target-mutants/exit-code" \
+    'echo "exit=$ec" > target-mutants/exit-code' "$WORK/rotating.job"
+  require "$ASSERTION" \
+    'rotating run step does not capture the pipeline exit (|| ec=$?)' \
+    '|| ec=$?' "$WORK/rotating.job"
+  require "$ASSERTION" \
+    "rotating run step does not capture stderr to target-mutants/stderr.log" \
+    '2> >(tee target-mutants/stderr.log' "$WORK/rotating.job"
+
+  split_steps "$WORK/rotating.job" "$WORK/rotating-steps"
+  local step found_summary=0 found_upload=0
+  for step in "$WORK"/rotating-steps/step-*; do
+    [[ -f "$step" ]] || continue
+    if grep -Fq 'GITHUB_STEP_SUMMARY' "$step" && grep -Fq 'if: always()' "$step"; then
+      found_summary=1
+    fi
+    if grep -Fq 'actions/upload-artifact' "$step" &&
+      grep -Fq 'target-mutants/exit-code' "$step" &&
+      grep -Fq 'target-mutants/stderr.log' "$step"; then
+      found_upload=1
+    fi
+  done
+  if [[ "$found_summary" -eq 0 ]]; then
+    fail "$ASSERTION" \
+      "no if: always() step writes GITHUB_STEP_SUMMARY in mutants-rotating"
+  fi
+  if [[ "$found_upload" -eq 0 ]]; then
+    fail "$ASSERTION" \
+      "rotating upload list lacks target-mutants/exit-code or target-mutants/stderr.log"
+  fi
+}
+
+# i. report wiring: the retry job is a report dependency and its raw result is
+#    passed to the body script (design D5/D6).
+check_report_needs_retry() {
+  ASSERTION="report needs retry"
+  extract_job "$WORKFLOW" report "$WORK/report.job"
+  if [[ ! -s "$WORK/report.job" ]]; then
+    fail "$ASSERTION" "job report not found in $WORKFLOW"
+  fi
+
+  local needs_line
+  needs_line="$(grep -E '^    needs:' "$WORK/report.job" || true)"
+  if ! grep -Fq 'mutants-baseline-retry' <<<"$needs_line"; then
+    fail "$ASSERTION" "report job needs does not list mutants-baseline-retry"
+  fi
+  require "$ASSERTION" \
+    "report job does not pass RETRY_RESULT to the body script" \
+    'RETRY_RESULT: ${{ needs.mutants-baseline-retry.result }}' "$WORK/report.job"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -269,6 +380,9 @@ main() {
     check_cache_keys
     check_exit_record
     check_summary_and_slug
+    check_retry_job
+    check_rotating_evidence
+    check_report_needs_retry
   )
 
   local name

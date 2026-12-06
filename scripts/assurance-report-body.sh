@@ -22,6 +22,7 @@
 #   ARTIFACTS_ROOT  (.)    root where download-artifact placed art-* dirs
 #   FUZZ_RESULT     (unknown)
 #   BASE_RESULT     (unknown)
+#   RETRY_RESULT    (unknown)
 #   ROT_RESULT      (unknown)
 #   FUZZ_SECS       (900)
 #   OUT_BODY        (required) issue body output path (overwritten)
@@ -32,6 +33,7 @@ set -euo pipefail
 ARTIFACTS_ROOT="${ARTIFACTS_ROOT:-.}"
 FUZZ_RESULT="${FUZZ_RESULT:-unknown}"
 BASE_RESULT="${BASE_RESULT:-unknown}"
+RETRY_RESULT="${RETRY_RESULT:-unknown}"
 ROT_RESULT="${ROT_RESULT:-unknown}"
 FUZZ_SECS="${FUZZ_SECS:-900}"
 
@@ -98,19 +100,118 @@ is_present() {
 
 # rc-adxy9: baseline split per file — presence alone lies (a SIGTERM'd run
 # flushes parseable-but-partial outcomes); exit-code=0 is the evidence bar.
-# Legs resolve by NAME under art-mutants-baseline-<slug>/ (slug = glob with
-# '/' -> '-', mirroring the workflow's steps.slug). A missing dir yields an
-# empty list; an empty list is never passed to jq -s (it would read stdin).
+# Expected legs come from .cargo/mutants.toml's examine_globs (the matrix the
+# workflow emitted) and are read BEFORE the merge: with a known matrix the
+# resolver below picks ONE dir per leg, without it the legacy glob merge is
+# the only option.
+expected_legs="$(python3 -c "import tomllib; print('\n'.join(tomllib.load(open('$ARTIFACTS_ROOT/.cargo/mutants.toml','rb'))['examine_globs']))" 2>/dev/null || true)"
+
+# Retry-aware evidence resolution (design D5/D6). After a base failure the
+# job-level retry re-runs EVERY leg, so one leg can have two candidate dirs:
+# art-mutants-baseline-<slug> (base) and art-mutants-baseline-retry-<slug>
+# (retry), slug = glob with '/' -> '-'. A flat glob over both would
+# double-count the leg and the base `exit=1` record would flag PARTIAL
+# forever. Rank each candidate by evidence, never by recency:
+#   2 = complete  outcomes.json present AND exit-code record exactly `exit=0`
+#   1 = partial   outcomes.json present, record missing or non-zero (a
+#                 SIGTERM'd run flushes parseable-but-partial outcomes)
+#   0 = absent    no outcomes at all
+# The highest rank wins; retry wins ties WITHIN a rank (a re-run that
+# completed is the fresher complete evidence). Keeping the survivor dir at
+# rank 0 below rank 1 is what keeps the base-partial-vs-retry-stderr-only
+# case honest: a completeness-only rule would discard the only outcomes file
+# and misreport MISSING where the truth is PARTIAL.
+
+# Single source of the design-D6 completeness rule: a leg dir is complete
+# only when it holds outcomes.json AND its exit-code record is exactly
+# `exit=0`. Both the rank-2 arm in leg_rank and the evidence bar's PARTIAL
+# check call this, so the merged evidence and the printed verdict can never
+# disagree.
+dir_is_complete() {
+  local dir="$1" out rec
+  out="$(find_artifact "$dir" outcomes.json)"
+  if ! is_present "$out"; then
+    return 1
+  fi
+  rec="$(find_artifact "$dir" exit-code)"
+  if is_present "$rec" && [[ "$(cat "$rec")" == "exit=0" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+leg_rank() {
+  local dir="$1" out
+  out="$(find_artifact "$dir" outcomes.json)"
+  if ! is_present "$out"; then
+    printf '0'
+    return 0
+  fi
+  if dir_is_complete "$dir"; then
+    printf '2'
+  else
+    printf '1'
+  fi
+}
+
+# Winning candidate dir name for one expected glob; prints nothing when no
+# candidate has outcomes (the evidence bar then reports the leg MISSING).
+resolve_leg_dir() {
+  local glob="$1" slug base retry rank_base rank_retry
+  slug="${glob//\//-}"
+  base="art-mutants-baseline-$slug"
+  retry="art-mutants-baseline-retry-$slug"
+  rank_base="$(leg_rank "$base")"
+  rank_retry="$(leg_rank "$retry")"
+  if [[ "$rank_retry" -gt 0 && "$rank_retry" -ge "$rank_base" ]]; then
+    printf '%s\n' "$retry"
+  elif [[ "$rank_base" -gt 0 ]]; then
+    printf '%s\n' "$base"
+  fi
+}
+
+# Legs resolve by NAME under art-mutants-baseline-<slug>/. A missing dir
+# yields an empty list; an empty list is never passed to jq -s (it would read
+# stdin). Two modes, both merged through BASELINE_MERGE_FILTER below:
+#   ranked (expected list known)  — one dir per expected glob, retry-aware;
+#                                   a candidate dir whose glob is NOT in
+#                                   examine_globs is stale (the matrix no
+#                                   longer emits it) and is ignored.
+#   legacy (no readable .cargo/mutants.toml) — every art-mutants-baseline-*/
+#                                   dir with outcomes.json, EXCLUDING
+#                                   *-retry-* dirs: retry evidence without a
+#                                   leg config cannot be attributed to a
+#                                   glob and would merge as a second leg.
+#                                   baseline_gaps stays set (the matrix is
+#                                   unverifiable, so the infra gap stands),
+#                                   and the malformed-JSON exit-4 path stays
+#                                   reachable on every merged file.
 # shellcheck disable=SC2016 # $o is jq syntax, not a bash expression.
 BASELINE_MERGE_FILTER='[.[].outcomes[]] as $o | ([$o[] | select(.scenario == "Baseline")] | .[0]) as $b | {outcomes: ([$o[] | select(.scenario != "Baseline")] + (if $b != null then [$b] else [] end))}'
 baseline_legs=()
-for d in "$ARTIFACTS_ROOT"/art-mutants-baseline-*/; do
-  [[ -d "$d" ]] || continue
-  out="$(find_artifact "${d#"$ARTIFACTS_ROOT"/}" outcomes.json)"
-  if is_present "$out"; then
-    baseline_legs+=("$out")
-  fi
-done
+declare -A resolved_dir_by_slug=()
+if [[ -n "$expected_legs" ]]; then
+  while IFS= read -r g; do
+    d="$(resolve_leg_dir "$g")"
+    if [[ -n "$d" ]]; then
+      resolved_dir_by_slug["${g//\//-}"]="$d"
+      baseline_legs+=("$(find_artifact "$d" outcomes.json)")
+    fi
+  done <<<"$expected_legs"
+else
+  for d in "$ARTIFACTS_ROOT"/art-mutants-baseline-*/; do
+    [[ -d "$d" ]] || continue
+    dname="${d#"$ARTIFACTS_ROOT"/}"
+    dname="${dname%/}"
+    if [[ "$dname" == *-retry-* ]]; then
+      continue
+    fi
+    out="$(find_artifact "$dname" outcomes.json)"
+    if is_present "$out"; then
+      baseline_legs+=("$out")
+    fi
+  done
+fi
 BASE_DOC=""
 if [[ ${#baseline_legs[@]} -ne 0 ]]; then
   OUT_BASE="${baseline_legs[0]}"
@@ -123,7 +224,6 @@ if [[ ${#baseline_legs[@]} -ne 0 ]]; then
 else
   OUT_BASE=""
 fi
-expected_legs="$(python3 -c "import tomllib; print('\n'.join(tomllib.load(open('$ARTIFACTS_ROOT/.cargo/mutants.toml','rb'))['examine_globs']))" 2>/dev/null || true)"
 
 OUT_ROT="$(find_artifact art-mutants-rotating outcomes.json)"
 FUZZF="$(find_artifact art-fuzz-deep fuzz-findings.txt)"
@@ -141,7 +241,11 @@ STAMP="$(date -u +%Y-%m)"
   printf '| job | result |\n'
   printf '|---|---|\n'
   printf '| fuzz-deep | %s |\n' "$FUZZ_RESULT"
+  # Results stay RAW (design D6): the failed base job and the retry job each
+  # show their own GitHub conclusion; evidence recovery below never rewrites
+  # them. A failed retry therefore stays visible even when its evidence won.
   printf '| mutants-baseline | %s |\n' "$BASE_RESULT"
+  printf '| mutants-baseline-retry | %s |\n' "$RETRY_RESULT"
   printf '| mutants-rotating | %s |\n' "$ROT_RESULT"
   printf '\n'
   printf 'failure here means infrastructure, not findings.\n'
@@ -192,20 +296,25 @@ STAMP="$(date -u +%Y-%m)"
       | .scenario.Mutant.name' "$f" | sort -u
     printf '```\n'
     printf '\n'
-    # Evidence bar per expected leg: absent dir = MISSING, absent/non-zero
-    # exit record = PARTIAL (a SIGTERM'd run flushes parseable outcomes).
+    # Evidence bar per expected leg: no resolved dir = MISSING, resolved dir
+    # without an `exit=0` record = PARTIAL (a SIGTERM'd run flushes parseable
+    # outcomes). Resolution already preferred the retry on equal-or-higher
+    # rank, so this loop judges the ONE dir whose evidence the merge used —
+    # a retry that died before flushing never hides the base outcomes.
     if [[ "$name" == baseline && -n "$expected_legs" ]]; then
       while IFS= read -r g; do
         slug="${g//\//-}"
-        ldir="art-mutants-baseline-$slug"
-        lout="$(find_artifact "$ldir" outcomes.json)"
-        lrec="$(find_artifact "$ldir" exit-code)"
-        if ! is_present "$lout"; then
+        ldir="${resolved_dir_by_slug[$slug]:-}"
+        if [[ -z "$ldir" ]]; then
           printf 'MISSING baseline leg: %s\n' "$g"
           baseline_gaps=1
-        elif ! is_present "$lrec" || [[ "$(cat "$lrec")" != "exit=0" ]]; then
-          printf 'PARTIAL baseline leg: %s (run did not complete)\n' "$g"
-          baseline_gaps=1
+        else
+          # PARTIAL is the negation of the SAME predicate leg_rank used for
+          # rank 2 — keep one rule so the printed verdict matches the merge.
+          if ! dir_is_complete "$ldir"; then
+            printf 'PARTIAL baseline leg: %s (run did not complete)\n' "$g"
+            baseline_gaps=1
+          fi
         fi
       done <<<"$expected_legs"
     fi

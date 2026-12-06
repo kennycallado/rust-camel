@@ -1,0 +1,30 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:7db3f7bf1cd501fccdad02675cf3309642ab992c61ed7df63fbdf7750a53ab70",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-06",
+  "spec_bless": "sha256:fdb74558b2fc31d42633122e6568009436512c313d33cca71c61618550f0e5b6",
+  "reviewer_loop": "r_glm APPROVE-WITH-FINDINGS (6 minors; 5 resolved in tasks.md, 1 minor-absurd skipped: per-block shared command fields)",
+  "rounds": [
+    {
+      "round": 1,
+      "hash": "sha256:72100af4da9e0f19cc735411e4863e36615d67155c785996d388c5621a12af05",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "merge tasks 1.1+1.2 into one atomic classifier dispatch (call-site compiles only after full change) + non-NotFound read test",
+        "report: legacy base-only merge fallback when examine_globs absent; ranked two-leg fixtures with distinct survivors; tie-break fixture",
+        "kill test: ban executable exclusions only; add camel-dsl lane + clippy --features schema",
+        "workflow: YAML check via verified Nix pyyaml invocation"
+      ]
+    },
+    {
+      "round": 2,
+      "hash": "sha256:7db3f7bf1cd501fccdad02675cf3309642ab992c61ed7df63fbdf7750a53ab70",
+      "verdict": "BLESS",
+      "notes_nonblocking": [
+        "AGENTS.md paragraph must state the zero-mutant no-op exception explicitly (exit 0 + NotFound only) — folded into Task 1.5 worker dispatch"
+      ]
+    }
+  ]
+}

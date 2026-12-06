@@ -1,0 +1,22 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "date": "2026-12-06",
+  "impl_hash": "sha256:a3d4e1e6f798156eb2d2d7568384d481639e6e4502daaf6f07cdbe9a12147a41",
+  "base": "fa96aa9bd17af8415ae6340c38f13d0ef215af5e",
+  "head": "4aa8b0ed36e88d17005f88244fa620de77486193",
+  "rounds": [
+    {
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "IMPORTANT: outcomes_evidence vs timeout_entries contradictory verdicts on null-Mutant Timeout entries — RESOLVED by deletion (one parser, one verdict; drift fails loudly before classification); commit 4aa8b0ed3",
+        "minor-legitimate: stale 'No automatic retry' comment inside the retry job — RESOLVED in-commit",
+        "minor-absurd: outcomes parsed twice on immutable post-exit bytes — no action"
+      ]
+    },
+    {
+      "verdict": "APPROVE",
+      "note": "scoped re-review of the fix delta; cargo test -p xtask exit 0 (908 ok), shape test 11/11 exit 0"
+    }
+  ]
+}

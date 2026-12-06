@@ -1,0 +1,17 @@
+# Equivalent-mutant triage record (bd rc-wnw98, mission 685).
+# NOT an exclusion list: cargo-mutants never reads this file, no --exclude
+# is derived from it, and the mutants below keep running and stay
+# reportable in every run. An entry without a concrete equivalence
+# argument is a review-rejection.
+[[equivalent]]
+file = "crates/camel-dsl/src/route_ast.rs"
+line = 111
+function = "visit_unit"
+mutation = "replace the `BTreeMap::new()` call with `Default::default()`"
+argument = "`BTreeMap::new()` and `Default::default()` construct the identical empty map (std implements Default for BTreeMap as new()); the visitor's Value is BTreeMap<String, String>, so no input can distinguish the mutant — equivalent, not uncovered."
+[[equivalent]]
+file = "crates/camel-dsl/src/route_ast.rs"
+line = 118
+function = "visit_none"
+mutation = "replace the `BTreeMap::new()` call with `Default::default()`"
+argument = "same as :111 — both forms build the same empty BTreeMap; behavior is identical for every input."

@@ -33,6 +33,16 @@ LEG_SURV_SSRF="crates/camel-api/src/ssrf.rs:10: replace a with b"
 LEG_SURV_MQTT="crates/components/camel-mqtt/src/config.rs:20: replace x with y"
 LEG_SURV_JMS="crates/components/camel-jms/src/config.rs:30: replace p with q"
 
+# Retry fixtures (design D5/D6): each leg/variant carries a DISTINCT survivor
+# name so the merged marker block proves which candidate dir was resolved —
+# rank decides, not upload recency.
+RETRY_A_BASE="crates/camel-api/src/ssrf.rs:11: replace base a with retry b"
+RETRY_A_RETRY="crates/camel-api/src/ssrf.rs:12: replace base c with retry d"
+RETRY_B_BASE="crates/components/camel-mqtt/src/config.rs:21: replace base x with retry y"
+RETRY_B_RETRY="crates/components/camel-mqtt/src/config.rs:22: replace base z with retry w"
+RETRY_TIE_BASE="crates/camel-api/src/ssrf.rs:13: replace tie base with tie retry"
+RETRY_TIE_RETRY="crates/camel-api/src/ssrf.rs:14: replace tie retry with tie base"
+
 ROOT="$(mktemp -d)"
 trap 'rm -rf "$ROOT"' EXIT
 
@@ -87,6 +97,38 @@ make_baseline_leg() {
 ]}
 JSON
   printf 'exit=%s\n' "$code" >"$dir/exit-code"
+}
+
+# One baseline RETRY leg as the retry job uploads it (design D5/D6): artifact
+# root art-mutants-baseline-retry-<slug> (slug = file with '/' -> '-').
+#   with_outcomes 0  -> no outcomes.json (a retry that died before flushing
+#                       uploads only stderr.log)
+#   exit_record none -> no exit-code file (died before the record was written)
+# Both are the cases the ranked resolver must not turn into MISSING.
+make_retry_leg() {
+  local root="$1" file="$2" survivor="$3" with_outcomes="$4" exit_record="$5"
+  local dir="$root/art-mutants-baseline-retry-${file//\//-}"
+  mkdir -p "$dir/mutants.out"
+  printf 'runner lost; retrying leg %s\n' "$file" >"$dir/stderr.log"
+  if [[ "$with_outcomes" == 1 ]]; then
+    cat >"$dir/mutants.out/outcomes.json" <<JSON
+{"outcomes":[
+  {"scenario":"Baseline","summary":"Success"},
+  {"summary":"MissedMutant","scenario":{"Mutant":{"name":"$survivor"}}},
+  {"summary":"CaughtMutant","scenario":{"Mutant":{"name":"$file:30: replace 1 with 0"}}},
+  {"summary":"UnviableMutant","scenario":{"Mutant":{"name":"$file:40: replace 2 with 3"}}}
+]}
+JSON
+  fi
+  case "$exit_record" in
+    0) printf 'exit=0\n' >"$dir/exit-code" ;;
+    1) printf 'exit=1\n' >"$dir/exit-code" ;;
+    none) ;;
+    *)
+      printf 'make_retry_leg: bad exit_record %s\n' "$exit_record" >&2
+      return 1
+      ;;
+  esac
 }
 
 # .cargo/mutants.toml at the artifacts root: the report script reads
@@ -319,6 +361,7 @@ run_body_to() {
     OUT_ENV="$WORK/env.out" \
     FUZZ_RESULT="${SCEN_FUZZ_RESULT:-unknown}" \
     BASE_RESULT="${SCEN_BASE_RESULT:-unknown}" \
+    RETRY_RESULT="${SCEN_RETRY_RESULT:-unknown}" \
     ROT_RESULT="${SCEN_ROT_RESULT:-unknown}" \
     bash "$BODY_SCRIPT" >"$WORK/stdout.log" 2>"$WORK/stderr.log"
   STATUS=$?
@@ -432,6 +475,36 @@ assert_env_value() {
     FAIL_DETAIL="env $key expected '$want', got '$actual'; env=[$(tr '\n' '|' <"$WORK/env.out")]"
     return 1
   fi
+}
+
+# Assert a space-separated env list (INFRA_MISSING) names the given token.
+assert_env_token() {
+  local key="$1" want="$2" actual tok
+  actual="$(env_value "$key")"
+  local -a tokens=()
+  read -ra tokens <<<"$actual"
+  for tok in "${tokens[@]}"; do
+    if [[ "$tok" == "$want" ]]; then
+      return 0
+    fi
+  done
+  FAIL_DETAIL="env $key expected token '$want', got '$actual'"
+  return 1
+}
+
+# Assert a space-separated env list (INFRA_MISSING) does NOT name the token.
+assert_env_no_token() {
+  local key="$1" unwanted="$2" actual tok
+  actual="$(env_value "$key")"
+  local -a tokens=()
+  read -ra tokens <<<"$actual"
+  for tok in "${tokens[@]}"; do
+    if [[ "$tok" == "$unwanted" ]]; then
+      FAIL_DETAIL="env $key must not name '$unwanted'; got '$actual'"
+      return 1
+    fi
+  done
+  return 0
 }
 
 assert_body_starts_with_stamp_heading() {
@@ -681,6 +754,106 @@ t_baseline_legs_partial() {
   assert_env_value INFRA_MISSING baseline || return 1
 }
 
+# --- retry-aware leg resolution (design D6) --------------------------------
+
+# Two legs, opposite outcomes: rank (not recency) must pick base for A and
+# retry for B. Distinct survivors prove which dir each leg merged.
+t_retry_complementary_success() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT"
+  # Leg A: base complete (rank 2), retry partial (rank 1) -> base.
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_BASE" 0
+  make_retry_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_RETRY" 1 1
+  # Leg B: base partial (rank 1), retry complete (rank 2) -> retry.
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$RETRY_B_BASE" 1
+  make_retry_leg "$WORK/artifacts" "$LEG_MQTT" "$RETRY_B_RETRY" 1 0
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_not_contains "PARTIAL baseline leg" || return 1
+  assert_body_not_contains "MISSING baseline leg" || return 1
+  # Resolved legs only: 2 legs x 3 mutant entries + 1 unmutated baseline.
+  assert_body_line "tested=7 caught=2 missed=2 unviable=2" || return 1
+  assert_markers_exactly "$RETRY_A_BASE" "$RETRY_B_RETRY" || return 1
+  assert_env_no_token INFRA_MISSING baseline || return 1
+}
+
+# Base and retry BOTH complete: equal rank goes to the retry. A stale-glob
+# duplicate merge would show BOTH survivors, so one marker proves the choice.
+t_retry_tie_goes_to_retry() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_TIE_BASE" 0
+  make_retry_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_TIE_RETRY" 1 0
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_markers_exactly "$RETRY_TIE_RETRY" || return 1
+  assert_body_not_contains "$RETRY_TIE_BASE" || return 1
+  assert_body_not_contains "PARTIAL baseline leg" || return 1
+  # RETRY_RESULT unset: the raw row defaults to unknown (never rewritten).
+  assert_body_line "| mutants-baseline-retry | unknown |" || return 1
+  assert_env_no_token INFRA_MISSING baseline || return 1
+}
+
+# Base partial, retry uploaded only stderr.log: rank 1 beats rank 0, so the
+# base outcomes stay the evidence and the leg is PARTIAL, never MISSING.
+t_retry_stderr_only_keeps_partial() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_BASE" 1
+  make_retry_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_RETRY" 0 none
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_contains "PARTIAL baseline leg: $LEG_SSRF (run did not complete)" || return 1
+  assert_body_not_contains "MISSING baseline leg" || return 1
+  assert_body_contains "$RETRY_A_BASE" || return 1
+  assert_body_not_contains "$RETRY_A_RETRY" || return 1
+  assert_env_token INFRA_MISSING baseline || return 1
+}
+
+# Both attempts partial: nothing recovered, the leg stays red. Equal rank
+# prefers the retry's flushed outcomes.
+t_retry_unrecovered() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_BASE" 1
+  make_retry_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_RETRY" 1 1
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_contains "PARTIAL baseline leg: $LEG_SSRF (run did not complete)" || return 1
+  assert_markers_exactly "$RETRY_A_RETRY" || return 1
+  assert_env_token INFRA_MISSING baseline || return 1
+}
+
+# No .cargo/mutants.toml in the artifacts root: expected legs are unknowable,
+# so the legacy base-only merge stands and *-retry-* dirs never enter it.
+# The missing matrix keeps the infra gap, without aborting the publication.
+t_retry_no_config_falls_back_to_legacy() {
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_BASE" 1
+  make_retry_leg "$WORK/artifacts" "$LEG_SSRF" "$RETRY_A_RETRY" 1 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_markers_exactly "$RETRY_A_BASE" || return 1
+  assert_body_not_contains "$RETRY_A_RETRY" || return 1
+  assert_env_value INFRA_MISSING baseline || return 1
+}
+
+# Raw job conclusions: the failed base and the retry show their own results,
+# in that order — evidence recovery never rewrites the workflow conclusion.
+t_retry_table_row() {
+  mkdir -p "$WORK/artifacts"
+  SCEN_BASE_RESULT=failure
+  SCEN_RETRY_RESULT=failure
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_line "| mutants-baseline | failure |" || return 1
+  assert_body_line "| mutants-baseline-retry | failure |" || return 1
+  local following
+  following="$(awk '/^\| mutants-baseline \|/ { getline; print; exit }' "$WORK/body.md")"
+  if [[ "$following" != "| mutants-baseline-retry | failure |" ]]; then
+    FAIL_DETAIL="retry row must directly follow the base row, got '$following'"
+    return 1
+  fi
+}
+
 t_malformed_present_file() {
   local dir="$WORK/artifacts/art-mutants-baseline-crates-camel-api-src-ssrf.rs/mutants.out/run-2026-11"
   mkdir -p "$dir"
@@ -846,6 +1019,12 @@ main() {
     t_baseline_legs_all_present
     t_baseline_legs_one_missing
     t_baseline_legs_partial
+    t_retry_complementary_success
+    t_retry_tie_goes_to_retry
+    t_retry_stderr_only_keeps_partial
+    t_retry_unrecovered
+    t_retry_no_config_falls_back_to_legacy
+    t_retry_table_row
     t_malformed_present_file
     t_unwritable_output
     t_usage_errors
@@ -866,7 +1045,7 @@ main() {
     FAIL_DETAIL=""
     SKIP_DETAIL=""
     BODY_SOURCE=""
-    unset SCEN_FUZZ_RESULT SCEN_BASE_RESULT SCEN_ROT_RESULT
+    unset SCEN_FUZZ_RESULT SCEN_BASE_RESULT SCEN_RETRY_RESULT SCEN_ROT_RESULT
     unset STAMP OUT_BASE OUT_ROT FUZZF INFRA_MISSING
     rc=0
     "$name" || rc=$?
