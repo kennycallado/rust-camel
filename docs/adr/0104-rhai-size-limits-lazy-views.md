@@ -1,8 +1,9 @@
 # ADR-0104: Rhai size limits bound values served by lazy property views
 
 - Date: 2026-12-06
-- Status: Accepted (2026-12-06); implementation in change `rhai-lazy-properties`
-  (bd `rc-m01r9`)
+- Status: Accepted, conditional (2026-12-06); not implemented. `rc-m01r9` closed
+  wontfix by the second ruling of `@experts/e_opus`. The Decision binds any future
+  lazy property view; none ships today.
 - Source: expert ruling `@experts/e_opus`, session
   `ses_db39dfc35ffewYBRPfHcFoiS7L`; brief
   `.opencode/fleet/inbox/reference/m01r9-rhai-lazy-decision-brief-2026-12-06.md`
@@ -67,15 +68,21 @@ read path.
   schedule, and it asks rhai to weaken a deliberate safety check. It remains
   available as a later, optional request if an operator needs oversized values
   served without raising the limit.
-- **Keep eager binding and close the ticket as wontfix.** Rejected: it leaves a
-  measured 2.7x-3.5x slowdown on the reported workload to protect an edge case
-  that the limits already describe.
+- **Keep eager binding and close the ticket as wontfix.** First rejected, then
+  adopted on 2026-12-06: rhai 1.27 sizes custom types as zero (`calc_data_sizes`),
+  so a view typed `map` escapes the receiver-aggregate dot-write check, the
+  compound-assign getter check (whose error rhai drops in the indexer fallback,
+  overwriting the leaf silently), and the cross-slot item check. Reopen only with
+  a design that serves native rhai values, or with an upstream size hook for
+  custom types.
 - **Serve oversized leaves through a cache or a shared value.** Rejected in the
   design phase: a cross-evaluation cache is stale on external `set_property`,
   and a rhai `Shared` nested in a map panics rhai's size calculator.
 
 ## Consequences
 
+- Until a view ships, no script-visible change occurs; the behaviour change below
+  applies only if this decision is implemented.
 - **Script-visible behaviour change:** a route that reads an individual value
   over a configured limit out of a property now fails the evaluation instead of
   loading it. The release note records it as a behaviour change.
