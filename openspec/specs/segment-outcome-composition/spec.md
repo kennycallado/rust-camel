@@ -184,23 +184,13 @@ With `stop_on_exception=true`, the existing fail-fast behavior is
 unchanged: the first `Failed` branch (lowest branch index in parallel
 mode) propagates.
 
-**Panicked branch classification (bd rc-f88o).** A parallel-mode branch
-whose sub-pipeline panics (including a panic that occurs inside the
-per-branch timeout window before the timeout elapses) SHALL be treated as
-a branch that executed and returned `Failed`: the panic SHALL be mapped to
-a representative `CamelError::ProcessorError` identifying the panicked
-branch, the branch SHALL count toward any discarded-failure accounting of
-rule 2, its representative error SHALL be eligible as `last_error` under
-the parallel last-error determinism requirement, and an all-panicked run
-SHALL fire the zero-success guard of rule 1. A panicked branch SHALL NOT
-be silently dropped from the outcome, the accounting, or the
-representative-error selection. This mirrors the `recipient_list`
-panic-handling contract: a panic is zero-success attempted work under
-ADR-0058 and MUST NOT launder to success. Task cancellation (e.g. the
-Stop path aborting in-flight branches) is NOT a panic and remains
-excluded from failure accounting. These clauses apply to unwinding panics.
-An aborting panic terminates the process and cannot produce a
-`PipelineOutcome`.
+**Panicked branch classification (bd rc-f88o).** Multicast's parallel mode
+is governed by the `Panicked parallel branch classification` requirement: a
+branch whose sub-pipeline panics — including a panic inside the per-branch
+timeout window before the timeout elapses — maps to a branch-identifying
+representative `CamelError::ProcessorError`, counts toward the
+discarded-failure accounting of rule 2, and an all-panicked run fires the
+zero-success guard of rule 1.
 
 #### Scenario: multicast sequential all-branches-failed returns Failed
 
@@ -373,4 +363,75 @@ body intact.
 - **WHEN** `call(exchange)` is invoked and the result propagates to the caller
 - **THEN** the caller observes HTTP status 403 AND the response body content
   from the upstream error response
+
+### Requirement: Panicked parallel branch classification
+
+The normative subjects of this requirement are the parallel-mode
+OutcomePipeline Segments `split` and `multicast`: a fragment or branch whose
+sub-pipeline panics SHALL be treated as a branch that executed and returned
+`Failed`. The panic SHALL be mapped to a representative
+`CamelError::ProcessorError` identifying the panicked branch (a
+segment-scoped message naming the branch index, e.g. `multicast branch {idx}
+panicked` or `split branch {idx} panicked`, is the established form; the
+contract is branch identification, not literal wording). The panicked branch
+SHALL count as a failed branch in the Segment's failure accounting and
+failure policy, and a non-empty all-panicked run SHALL report `Failed`, not
+`Completed` (ADR-0058: a panic is zero-success attempted work and MUST NOT
+launder to success). A panicked branch SHALL NOT be silently dropped from the
+outcome, the accounting, or the representative-error selection.
+
+For parallel `split` specifically, whose failure policy has no
+partial-success aggregation: with no `Stopped` fragment present, any failed
+fragment — returned `Failed` or panicked — fails the split, and the
+representative error SHALL be selected by branch index after the index sort
+(lowest failed fragment's index with `stop_on_exception=true`; highest with
+`stop_on_exception=false`, the LastWins rule). A parallel `split` SHALL NOT
+report `Completed` built from surviving fragments when another fragment
+panicked. A `Stopped` fragment retains its precedence over a panicked one
+(intentional halt per ADR-0025 §3, lowest branch index in parallel mode).
+`recipient_list` satisfies the zero-success invariant through its Tower
+`Result → PipelineOutcome` adapter and retains its own panic policy (its
+panic-mapped error participates as an ordinary recipient failure; this
+requirement does not restate it).
+
+Containment applies to unwinding panics escaping the parallel fragment
+sub-pipelines: the caller SHALL receive a `PipelineOutcome`, not an
+unwinding panic. Task cancellation (e.g. a pre-start gate skipping
+not-yet-started fragments after a `Stopped` fragment was recorded) is NOT a
+panic and remains excluded from failure accounting. An aborting panic
+terminates the process and cannot produce a `PipelineOutcome`.
+(Generalization of the multicast-scoped clause introduced by bd rc-f88o;
+split coverage added by bd rc-u1cak.1.)
+
+#### Scenario: split parallel mixed completed and panicked fragments return Failed
+
+- **GIVEN** a parallel `split` Segment with `stop_on_exception=false` over
+  three fragments whose sub-pipeline completes fragments 0 and 2 and panics
+  on fragment 1
+- **WHEN** the split runs
+- **THEN** the outcome is `Failed` carrying the representative
+  `ProcessorError` `split branch 1 panicked` (highest failed index, LastWins
+  after the index sort), and is NOT `Completed` built from the surviving
+  fragments
+
+#### Scenario: split parallel all-fragments-panicked returns Failed with the representative error
+
+- **GIVEN** a parallel `split` Segment with `stop_on_exception=false` whose
+  fragment sub-pipelines all panic
+- **WHEN** the split runs
+- **THEN** the outcome is `Failed` carrying the highest-index panicked
+  fragment's representative `ProcessorError` (LastWins after the index
+  sort), and is NOT `Completed(_)` and NOT `Stopped(_)`
+
+#### Scenario: split Stopped fragment wins over a panicked fragment
+
+- **GIVEN** a parallel `split` Segment where fragment 1's sub-pipeline
+  panics and fragment 0 returns `Stopped(ex)` — both fragments executed
+  (both passed the pre-start gate; the panicked fragment's representative
+  `Failed` is present in the branch results; either fragment may complete
+  its outcome first, and the outcome is order-agnostic because the
+  intentional halt always wins)
+- **WHEN** the split runs
+- **THEN** the outcome is `Stopped(ex)` (intentional halt wins per ADR-0025
+  §3, lowest branch index), and is NOT `Failed(_)` and NOT `Completed(_)`
 
