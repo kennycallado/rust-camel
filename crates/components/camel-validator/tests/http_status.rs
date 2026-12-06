@@ -62,6 +62,27 @@ fn write_schema() -> tempfile::NamedTempFile {
     file
 }
 
+/// Minimal protobuf schema requiring a string `name` and int32 `age`.
+const PROTO_PERSON: &[u8] = br#"
+syntax = "proto3";
+package test.v1;
+message Person {
+  string name = 1;
+  int32 age = 2;
+}
+"#;
+
+fn write_proto() -> tempfile::NamedTempFile {
+    use std::io::Write;
+
+    let mut file = tempfile::Builder::new()
+        .suffix(".proto")
+        .tempfile()
+        .expect("create temp proto");
+    file.write_all(PROTO_PERSON).expect("write temp proto");
+    file
+}
+
 /// Boot a context with the two routes: `/validate` (no payload limit) and
 /// `/oversized` (`maxPayloadBytes=16`). Both materialize the request body with
 /// `stream_cache` before the validator, because the HTTP consumer delivers
@@ -220,6 +241,89 @@ async fn processor_error_from_the_validator_answers_500() {
         200,
         "the same body on the unlimited route must pass, body: {}",
         String::from_utf8_lossy(&unlimited.body)
+    );
+
+    ctx.stop().await.expect("stop context");
+}
+
+/// Regression proof for validator-error-boundary: an `http ->
+/// validator(protobuf)` route without a conversion step used to answer
+/// 400 (ValidationError) for the unconverted stream; it must answer the
+/// 5xx class (plain `Internal Server Error` fallback body). The
+/// converted paths keep 200 / 400.
+#[tokio::test(flavor = "multi_thread")]
+async fn protobuf_unconverted_stream_answers_500_and_converted_body_flows() {
+    let port = stage_listener().await;
+    let proto = write_proto();
+    let yaml = format!(
+        r#"
+routes:
+  - id: pb-nostream
+    from: "http://127.0.0.1:{port}/nostream"
+    steps:
+      - to: "validator:{proto}?message=test.v1.Person"
+  - id: pb-valid
+    from: "http://127.0.0.1:{port}/valid"
+    steps:
+      - stream_cache: true
+      - to: "validator:{proto}?message=test.v1.Person"
+  - id: pb-invalid
+    from: "http://127.0.0.1:{port}/invalid"
+    steps:
+      - stream_cache: true
+      - to: "validator:{proto}?message=test.v1.Person"
+"#,
+        port = port,
+        proto = proto.path().display()
+    );
+
+    let mut ctx = CamelContext::builder()
+        .build()
+        .await
+        .expect("build context");
+    ctx.register_component(ValidatorComponent::new());
+    ctx.register_component(HttpComponent::new());
+    for def in parse_yaml(&yaml).expect("parse route YAML") {
+        ctx.add_route_definition(def).await.expect("add route");
+    }
+    ctx.start().await.expect("start context");
+
+    let valid_body = br#"{"name":"Ann","age":1}"#;
+    let nostream = post_json(port, "/nostream", valid_body).await;
+    assert_eq!(
+        nostream.status,
+        500,
+        "unconverted stream must answer the 5xx class, body: {}",
+        String::from_utf8_lossy(&nostream.body)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&nostream.body),
+        "Internal Server Error",
+        "the 500 fallback body is plain text, no JSON code"
+    );
+
+    let valid = post_json(port, "/valid", valid_body).await;
+    assert_eq!(
+        valid.status,
+        200,
+        "a converted valid body must pass, body: {}",
+        String::from_utf8_lossy(&valid.body)
+    );
+
+    let invalid = post_json(port, "/invalid", br#"{"name":123}"#).await;
+    assert_eq!(
+        invalid.status,
+        400,
+        "a descriptor-violating payload must answer 400, body: {}",
+        String::from_utf8_lossy(&invalid.body)
+    );
+    let invalid_json: serde_json::Value =
+        serde_json::from_slice(&invalid.body).expect("400 body must be the JSON error reply");
+    assert_eq!(
+        invalid_json["error"],
+        "validation_error",
+        "400 body must carry the validation_error code, got: {}",
+        String::from_utf8_lossy(&invalid.body)
     );
 
     ctx.stop().await.expect("stop context");

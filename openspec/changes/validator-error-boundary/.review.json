@@ -1,0 +1,12 @@
+{
+  "kind": "holistic-review",
+  "change": "validator-error-boundary",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_db45abd26ffe8Rv1vSlCppG5Sl",
+  "impl_head": "df63b7b7f",
+  "blessed_plan_hash": "sha256:bc7fc83595391b0409086e18310906cbfd62d8aedf09112fb3ef2d05bad4b740",
+  "date": "2026-12-06",
+  "findings_summary": "No critical/important. Minor 1 (pre-existing): delta scenario 'route-build schema fault stays an endpoint creation error' (S9) has no test in the crate — resolution: bd follow-up discovered-from rc-wnrum + park disclosure (blessed design scoped it out; post-bless test additions would deviate from the blessed plan). Minor 2 (pre-existing): JSON/YAML unsupported-variant arms are unpinned (protobuf + XSD pinned) — same resolution, rides the realignment mission. Absurd-minors discarded: inner #[cfg(test)] mod proof is load-bearing (satisfies lint-component-deps per-file test-scope scanner); ValidatorConfig test-literal duplication deferred to follow-up cleanup.",
+  "merge_condition_status": "park carries the XSD PIN exception disclosure + owner-approval requirement per .bless.json merge_condition"
+}

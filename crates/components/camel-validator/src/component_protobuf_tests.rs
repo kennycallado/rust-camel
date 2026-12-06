@@ -308,24 +308,54 @@ async fn protobuf_null_and_missing_fields_follow_proto3_defaults() {
 }
 
 #[tokio::test]
-async fn protobuf_unsupported_body_variant_rejected() {
+async fn protobuf_unsupported_body_variant_is_processor_error() {
     let f = proto_file();
     let ep = protobuf_endpoint(f.path(), "");
     let producer = ep.create_producer(rt(), &ProducerContext::new()).unwrap();
-    let exchange = Exchange::new(Message::new(camel_component_api::Body::Xml(
-        "<a/>".to_string(),
-    )));
+    let stream = tokio_stream::iter(vec![Ok::<_, camel_component_api::CamelError>(
+        "<a/>".into(),
+    )]);
+    let body = camel_component_api::Body::Stream(camel_api::StreamBody {
+        stream: std::sync::Arc::new(tokio::sync::Mutex::new(Some(Box::pin(stream)))),
+        metadata: Default::default(),
+    });
     let err = producer
-        .oneshot(exchange)
+        .oneshot(Exchange::new(Message::new(body)))
         .await
-        .expect_err("XML body must be rejected by the protobuf validator");
+        .expect_err("an unconverted stream body must fail validation");
     assert!(
-        matches!(&err, CamelError::ValidationError(_)),
-        "expected CamelError::ValidationError, got: {err}"
+        matches!(&err, CamelError::ProcessorError(_)),
+        "expected CamelError::ProcessorError, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("stream_cache"),
+        "the message must name the conversion mechanism: {err}"
     );
     assert!(
         err.to_string()
             .contains("requires Body::Json, Body::Text, or Body::Bytes"),
+        "the message must name the accepted variants: {err}"
+    );
+}
+
+#[tokio::test]
+async fn protobuf_invalid_payload_stays_validation_error() {
+    let f = proto_file();
+    let ep = protobuf_endpoint(f.path(), "");
+    let producer = ep.create_producer(rt(), &ProducerContext::new()).unwrap();
+    let exchange = Exchange::new(Message::new(camel_component_api::Body::Json(
+        serde_json::json!({"name": 123}), // name is string; wrong scalar type
+    )));
+    let err = producer
+        .oneshot(exchange)
+        .await
+        .expect_err("a descriptor-violating payload must fail validation");
+    assert!(
+        matches!(&err, CamelError::ValidationError(_)),
+        "a genuine validation failure must stay ValidationError, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("protobuf validation failed"),
         "got: {err}"
     );
 }

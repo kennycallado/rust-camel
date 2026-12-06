@@ -1,0 +1,12 @@
+{
+  "kind": "plan",
+  "change": "validator-error-boundary",
+  "verdict": "BLESSED",
+  "expert": "experts/e_gpt",
+  "session": "ses_db49910e0ffesTaPEYN2jiQPiK",
+  "hash": "sha256:bc7fc83595391b0409086e18310906cbfd62d8aedf09112fb3ef2d05bad4b740",
+  "rounds": 2,
+  "date": "2026-12-06",
+  "notes": "Supersedes the spec bless (spec hash sha256:e8c99c63...4532a, e_gpt session ses_db4a97766ffevm0odnmmpqJwMV). Plan round 1 BLESS-WITH-FIXES: E0283 .into() on ValidatorError::validation; -p camel-component-http crate name; missing - [ ] 1.3 checkbox; 400 body JSON error-field assertion + /xsd-reject exact body; tokio-stream reuse instead of new futures/bytes deps. All applied; round 2 BLESSED for implementation. MERGE CONDITION carried from spec bless: owner approval of the XSD PIN exception (design.md §B mission-order tension) must be recorded in the park before merge. r_glm plan review: APPROVE-WITH-FINDINGS (ses_db49d22f6ffeaxQb2Z9gBkkQsq), findings applied before bless.",
+  "merge_condition": "owner approval of XSD PIN exception recorded in park before merge"
+}

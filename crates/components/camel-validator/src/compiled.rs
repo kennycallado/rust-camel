@@ -664,8 +664,8 @@ impl CompiledValidator {
                 ))
             })?),
             _ => {
-                return Err(CamelError::ValidationError(
-                    "protobuf validator requires Body::Json, Body::Text, or Body::Bytes"
+                return Err(CamelError::ProcessorError(
+                    "protobuf validator requires Body::Json, Body::Text, or Body::Bytes; a stream body must be converted first (stream_cache)"
                         .to_string(),
                 ));
             }
@@ -769,6 +769,125 @@ mod tests {
             .expect_err("expected validate to fail due to registration error");
         assert!(matches!(err, CamelError::Config(_)));
         assert!(err.to_string().contains("COMPILATION_FAILED"));
+    }
+
+    #[tokio::test]
+    async fn xsd_document_rejection_is_processor_error_while_bridge_conflates() {
+        use std::io::Write;
+        let mut schema = tempfile::Builder::new().suffix(".xsd").tempfile().unwrap();
+        schema.write_all(b"<xs:schema/>").unwrap();
+
+        let cfg = ValidatorConfig {
+            schema_path: schema.path().to_path_buf(),
+            schema_type: SchemaType::Xml,
+            message: None,
+            max_payload_bytes: None,
+            schema_cache_max_entries: DEFAULT_SCHEMA_CACHE_MAX_ENTRIES,
+            fail_on_null_body: true,
+            header_name: None,
+            fail_on_null_header: true,
+            validate_formats: DEFAULT_VALIDATE_FORMATS,
+            schema_aliases: BTreeMap::new(),
+        };
+        let bridge = Arc::new(MockBridge {
+            register_err: None,
+            // Collector-path shape the Java bridge emits for a document the
+            // XSD schema rejects (VALIDATION_FAILED, shared with parser faults).
+            validate_err: Some(ValidatorError::validation(
+                "XSD validation failed:\n1:4: element 'x' not allowed".to_string(),
+            )),
+        });
+        let compiled = CompiledValidator::compile(&cfg, bridge).expect("compile should succeed");
+
+        let err = compiled
+            .validate(&Body::Xml("<a/>".to_string()))
+            .await
+            .expect_err("a rejected document must fail validation");
+        assert!(
+            matches!(err, CamelError::ProcessorError(_)),
+            "document rejection shares VALIDATION_FAILED with parser faults, \
+             so it must stay ProcessorError (500), got: {err}"
+        );
+        assert!(
+            err.to_string().contains("XSD validation failed"),
+            "the processor error must carry the bridge message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn xsd_parser_fault_is_processor_error_conflated_with_rejection() {
+        use std::io::Write;
+        let mut schema = tempfile::Builder::new().suffix(".xsd").tempfile().unwrap();
+        schema.write_all(b"<xs:schema/>").unwrap();
+
+        let cfg = ValidatorConfig {
+            schema_path: schema.path().to_path_buf(),
+            schema_type: SchemaType::Xml,
+            message: None,
+            max_payload_bytes: None,
+            schema_cache_max_entries: DEFAULT_SCHEMA_CACHE_MAX_ENTRIES,
+            fail_on_null_body: true,
+            header_name: None,
+            fail_on_null_header: true,
+            validate_formats: DEFAULT_VALIDATE_FORMATS,
+            schema_aliases: BTreeMap::new(),
+        };
+        let bridge = Arc::new(MockBridge {
+            register_err: None,
+            // The Java SAXException path emits the same kind with a
+            // "VALIDATION_ERROR: " message prefix; it must stay in the 5xx class.
+            validate_err: Some(ValidatorError::Validation(
+                "VALIDATION_ERROR: parser setup failed".to_string(),
+            )),
+        });
+        let compiled = CompiledValidator::compile(&cfg, bridge).expect("compile should succeed");
+
+        let err = compiled
+            .validate(&Body::Xml("<a/>".to_string()))
+            .await
+            .expect_err("a parser fault must fail validation");
+        assert!(
+            matches!(err, CamelError::ProcessorError(_)),
+            "a parser/setup fault must not be reclassified to a 4xx, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn xsd_unsupported_variant_is_processor_error() {
+        use std::io::Write;
+        let mut schema = tempfile::Builder::new().suffix(".xsd").tempfile().unwrap();
+        schema.write_all(b"<xs:schema/>").unwrap();
+
+        let cfg = ValidatorConfig {
+            schema_path: schema.path().to_path_buf(),
+            schema_type: SchemaType::Xml,
+            message: None,
+            max_payload_bytes: None,
+            schema_cache_max_entries: DEFAULT_SCHEMA_CACHE_MAX_ENTRIES,
+            fail_on_null_body: true,
+            header_name: None,
+            fail_on_null_header: true,
+            validate_formats: DEFAULT_VALIDATE_FORMATS,
+            schema_aliases: BTreeMap::new(),
+        };
+        let bridge = Arc::new(MockBridge {
+            register_err: None,
+            validate_err: None,
+        });
+        let compiled = CompiledValidator::compile(&cfg, bridge).expect("compile should succeed");
+
+        let err = compiled
+            .validate(&Body::Json(serde_json::json!({})))
+            .await
+            .expect_err("a JSON body is not a consumable XSD body");
+        assert!(
+            matches!(err, CamelError::ProcessorError(_)),
+            "an unconsumable XSD body must stay a processor error, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("Body::Xml"),
+            "the XSD message must name Body::Xml: {err}"
+        );
     }
 
     fn write_temp_schema(suffix: &str, content: &str) -> tempfile::NamedTempFile {

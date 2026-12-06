@@ -770,3 +770,7 @@ mod tests {
         assert_eq!(ep.uri(), uri);
     }
 }
+
+#[cfg(test)]
+#[path = "component/xsd_http_status_tests.rs"]
+mod xsd_http_status_tests;
