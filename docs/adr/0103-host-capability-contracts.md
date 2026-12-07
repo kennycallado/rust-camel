@@ -69,6 +69,13 @@ name that cannot be read as either.
    (beans, languages, strategies) are classified by the host that
    registered them; built-in languages are classified by the engine.
 
+   *Clarified 2026-12-07 (rc-fm2rl.1):* For extensions resolved by name through a
+   host registry, the declaration is stored in the registry entry together with
+   the object. Registering without a declaration records `Unknown`. A host
+   profile holds no name-keyed classifications: a name is not an object.
+   Strategies selected by name from a fixed engine set are built-ins and are
+   classified by the engine.
+
 4. **Two kinds of host profile.** `HostProfile::native()` is open-world:
    everything is available and unclassified code is accepted. It is the
    default, and native behaviour is unchanged. A restricted profile is an
