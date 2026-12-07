@@ -1,0 +1,22 @@
+{
+  "kind": "holistic-review",
+  "change": "recipient-panic-stop",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "date": "2026-12-07",
+  "impl_hash": "sha256:615727aa8ab48fe1b6282772d21d2e90f06d548f505f3203cf6bb9062b1a95ef",
+  "impl_head": "c91a7aa0a911c0316e943e45312b1502e49991d3",
+  "diff_base": "198b0ddeb",
+  "blessed_plan_hash": "sha256:4b8e6d0122b8f739b368dea4058aab6f40d1fab9b7123ff2763fca551490b47a",
+  "gates": {
+    "gates_local_sh": "GATES_EXIT=0 (2026-12-07, transient unit gates-recipient-panic-stop, ~11m44s wall; registry all PASS incl. fmt, clippy, doc-build, schema-check, xtask lints; camel-processor lane PASS 1/1, no-lane 0; log: /home/shared/tmp/recipient-panic-stop/gates-local.log)",
+    "openspec_validate": "valid, no issues",
+    "tests": "6/6 new + 21 pre-existing = 27 passed under recipient_list::tests::; crate lane 996 lib + 4 doc exit 0; before/after evidence at /home/shared/tmp/recipient-panic-stop/{before,after}-tests.log",
+    "lint_commits": "skipped per conductor policy (needs git fetch; satisfied structurally by squash-message.txt: fix(processor)!: + BREAKING CHANGE footer + Bd: rc-u1cak.2)"
+  },
+  "findings": [
+    "absurd-minor (ledger only): design.md:34 'byte-identical' means behaviourally identical for the stop_on_exception=false branch (error value and format string identical; textual reshaping) — no action",
+    "absurd-minor (ledger only): recipient_list.rs crossed 1k lines (~1455) via ~490 inline test lines — inline-module choice adjudicated at the plan gate, documented in design.md Test design"
+  ],
+  "notes": "All 7 delta scenarios covered by implementation + tests; refusal criteria clean (no abort-on-cancellation, no lost primary failure, stop_on_exception=false unambiguous); docs aligned in 3 files with parallel-mode scoping; no example relies on the old true-mode panic behaviour; no CONTEXT-MAP/GLOSSARY update required (crate-CONTEXT-row pattern)."
+}

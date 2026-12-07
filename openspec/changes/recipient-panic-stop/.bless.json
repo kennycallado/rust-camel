@@ -1,0 +1,16 @@
+{
+  "kind": "plan",
+  "change": "recipient-panic-stop",
+  "verdict": "BLESSED",
+  "expert": "@experts/e_glm",
+  "expert_note": "primary expert @experts/e_gpt hit its provider usage limit at the plan gate (recorded per mission order); switched ONCE to @experts/e_glm",
+  "hash": "sha256:4b8e6d0122b8f739b368dea4058aab6f40d1fab9b7123ff2763fca551490b47a",
+  "rounds": 2,
+  "dispatches": 2,
+  "date": "2026-12-06",
+  "history": [
+    "round 1 (e_glm, after e_gpt usage-limit switch) BLESS-WITH-FIXES: F1 gated mock:panic on a test-held oneshot (LIFO-slot race, measured 61/200); F2 added the DropGuard dropped_incomplete probe; N1-N7 applied",
+    "round 2 BLESSED (token typo'd BLESSSED; body confirms): 19,000-iteration scratch probe, 0 deviations; worker briefs must carry: never drop() the never-sent release senders; run the N4 hunk check before staging (or with git diff -U0 HEAD --)"
+  ],
+  "supersedes_spec_hash": "sha256:eab0d3b7b2c8296a4278f9a5997b614eedfcdc272b077ae1b7e2d2ec27c88cf7"
+}

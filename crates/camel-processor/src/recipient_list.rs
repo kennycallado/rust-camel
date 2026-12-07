@@ -108,15 +108,26 @@ impl Service<Exchange> for RecipientListService {
                             last_parallel_error = Some(e);
                         }
                         Err(join_err) if join_err.is_panic() => {
-                            // A recipient task panicked. ADR-0058: a panic is
-                            // zero-success attempted work and MUST NOT launder to
-                            // Ok(original); convert to a representative error so
-                            // the zero-success guard fires. (Cancellation is
-                            // handled separately below — it is often self-induced
-                            // by stop_on_exception's abort_all.)
-                            last_parallel_error = Some(CamelError::ProcessorError(format!(
+                            // OD-2 (bd rc-u1cak.2): a panicking recipient is a
+                            // failed recipient — under stop_on_exception=true it
+                            // follows the same fail-fast path as an ordinary
+                            // recipient error: abort the outstanding recipients
+                            // and return the first failure observed by
+                            // join_next (the primary failure is preserved; a
+                            // later panic never replaces an already-returned
+                            // ordinary error). The zero-success guard below
+                            // still covers stop_on_exception=false (ADR-0058):
+                            // the panic-mapped error participates in the
+                            // representative-error accounting and the remaining
+                            // recipients continue.
+                            let err = CamelError::ProcessorError(format!(
                                 "recipient task panicked: {join_err}"
-                            )));
+                            ));
+                            if config.stop_on_exception {
+                                join_set.abort_all();
+                                return Err(err);
+                            }
+                            last_parallel_error = Some(err);
                         }
                         Err(_) => {} // Cancellation (JoinSet abort); ignore.
                     }
@@ -228,10 +239,50 @@ mod tests {
     use camel_api::{BoxProcessor, BoxProcessorExt, CamelError, Message};
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use tokio::sync::Mutex;
     use tokio::time::sleep;
+
+    /// Panics when dropped unless the thread is already unwinding.
+    ///
+    /// Stores the detonation flag *before* panicking so the test can observe
+    /// that the drop actually ran. Used to prove that a panicking future-local
+    /// drop is contained at the task boundary instead of aborting the process.
+    struct DropBomb {
+        detonated: Arc<AtomicBool>,
+    }
+
+    impl DropBomb {
+        fn armed(detonated: Arc<AtomicBool>) -> Self {
+            Self { detonated }
+        }
+    }
+
+    impl Drop for DropBomb {
+        fn drop(&mut self) {
+            self.detonated.store(true, Ordering::SeqCst);
+            // A panic while already unwinding is a double panic and aborts the
+            // process; keep every detonation a first, containable panic.
+            if !std::thread::panicking() {
+                panic!("drop bomb detonated");
+            }
+        }
+    }
+
+    /// Future-local guard that records an incomplete (aborted) execution.
+    struct DropGuard {
+        completed: Arc<AtomicBool>,
+        dropped_incomplete: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            if !self.completed.load(Ordering::SeqCst) {
+                self.dropped_incomplete.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 
     fn mock_resolver() -> camel_api::EndpointResolver {
         Arc::new(|uri: &str| {
@@ -961,6 +1012,444 @@ mod tests {
             resolver_calls.load(Ordering::SeqCst),
             0,
             "no endpoint may be resolved when the recipient expression fails"
+        );
+    }
+
+    // ── recipient-panic-stop: panics under stop_on_exception ──────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_stop_on_exception_panicking_recipient_aborts_the_rest() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_tx = Arc::new(Mutex::new(Some(release_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel::<()>();
+        let fire_rx = Arc::new(Mutex::new(Some(fire_rx)));
+        let completed = Arc::new(AtomicBool::new(false));
+        let dropped_incomplete = Arc::new(AtomicBool::new(false));
+
+        let resolver: camel_api::EndpointResolver = {
+            let started_tx = started_tx.clone();
+            let release_tx = release_tx.clone();
+            let release_rx = release_rx.clone();
+            let fire_rx = fire_rx.clone();
+            let completed = completed.clone();
+            let dropped_incomplete = dropped_incomplete.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:slow" {
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    let completed = completed.clone();
+                    let dropped_incomplete = dropped_incomplete.clone();
+                    Some(BoxProcessor::from_fn(move |ex| {
+                        let started_tx = started_tx.clone();
+                        let release_rx = release_rx.clone();
+                        let completed = completed.clone();
+                        let dropped_incomplete = dropped_incomplete.clone();
+                        Box::pin(async move {
+                            if let Some(tx) = started_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            let guard = DropGuard {
+                                completed: completed.clone(),
+                                dropped_incomplete,
+                            };
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            let _keep = guard;
+                            completed.store(true, Ordering::SeqCst);
+                            Ok(ex)
+                        })
+                    }))
+                } else if uri == "mock:panic" {
+                    let fire_rx = fire_rx.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let fire_rx = fire_rx.clone();
+                        Box::pin(async move {
+                            // Gated on the test: an un-gated panic can be polled
+                            // and observed before mock:slow is ever polled.
+                            if let Some(rx) = fire_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            panic!("recipient panicked");
+                        })
+                    }))
+                } else if uri == "mock:probe" {
+                    let release_tx = release_tx.clone();
+                    Some(BoxProcessor::from_fn(move |ex| {
+                        let release_tx = release_tx.clone();
+                        Box::pin(async move {
+                            if let Some(tx) = release_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(ex)
+                        })
+                    }))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:slow,mock:panic,mock:probe".to_string(),
+        )))
+        .parallel(true)
+        .parallel_limit(2)
+        .stop_on_exception(true);
+
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let ex = Exchange::new(Message::new("inbound"));
+        let handle = tokio::spawn(async move { svc.ready().await.unwrap().call(ex).await });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("mock:slow must start within 2s")
+            .expect("mock:slow start sender dropped");
+        let _ = fire_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("recipient list call must not hang")
+            .expect("call task must not panic");
+        let completed_now = completed.load(Ordering::SeqCst);
+        assert!(
+            matches!(
+                &result,
+                Err(CamelError::ProcessorError(msg)) if msg.contains("recipient task panicked")
+            ) && !completed_now,
+            "a panicking recipient under stop_on_exception must abort the rest and return a panic error; got result {result:?}, completed={completed_now}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if dropped_incomplete.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mock:slow must be dropped before completing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_panic_and_error_race_first_failure_wins() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let started_rx = Arc::new(Mutex::new(Some(started_rx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let resolver: camel_api::EndpointResolver = {
+            let started_tx = started_tx.clone();
+            let started_rx = started_rx.clone();
+            let release_rx = release_rx.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:slow-panic" {
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let started_tx = started_tx.clone();
+                        let release_rx = release_rx.clone();
+                        Box::pin(async move {
+                            if let Some(tx) = started_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            panic!("late panic");
+                        })
+                    }))
+                } else if uri == "mock:err" {
+                    let started_rx = started_rx.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let started_rx = started_rx.clone();
+                        Box::pin(async move {
+                            // Gate the primary error on the panicking task's
+                            // start so the first failure is deterministic.
+                            if let Some(rx) = started_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            Err(CamelError::ProcessorError("boom".to_string()))
+                        })
+                    }))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:err,mock:slow-panic".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(true);
+
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let ex = Exchange::new(Message::new("inbound"));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            svc.ready().await.unwrap().call(ex).await
+        })
+        .await
+        .expect("recipient list call must not hang");
+        assert!(
+            matches!(result, Err(CamelError::ProcessorError(ref m)) if m == "boom"),
+            "the first observed failure must be returned, not the later panic; got: {result:?}"
+        );
+        // Keep the never-sent release sender bound so the aborted slow task
+        // cannot resume and panic.
+        let _ = release_tx;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_stop_on_exception_false_panicking_recipient_others_complete() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let completed = Arc::new(AtomicBool::new(false));
+
+        let resolver: camel_api::EndpointResolver = {
+            let release_rx = release_rx.clone();
+            let completed = completed.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:panic" {
+                    Some(BoxProcessor::from_fn(|_ex| {
+                        Box::pin(async move {
+                            panic!("recipient panicked");
+                        })
+                    }))
+                } else if uri == "mock:slow-ok" {
+                    let release_rx = release_rx.clone();
+                    let completed = completed.clone();
+                    Some(BoxProcessor::from_fn(move |mut ex| {
+                        let release_rx = release_rx.clone();
+                        let completed = completed.clone();
+                        Box::pin(async move {
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            completed.store(true, Ordering::SeqCst);
+                            ex.input.body = Body::Text("ok-body".to_string());
+                            Ok(ex)
+                        })
+                    }))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:panic,mock:slow-ok".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(false)
+        .strategy(MulticastStrategy::LastWins);
+
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let ex = Exchange::new(Message::new("inbound"));
+        let handle = tokio::spawn(async move { svc.ready().await.unwrap().call(ex).await });
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let _ = release_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("recipient list call must not hang")
+            .expect("call task must not panic");
+        assert!(
+            result.is_ok(),
+            "stop_on_exception=false must let the remaining recipient complete; got: {result:?}"
+        );
+        assert_eq!(
+            result.unwrap().input.body.as_text(),
+            Some("ok-body"),
+            "the successful recipient's body must be aggregated via LastWins"
+        );
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "the remaining recipient must be allowed to complete"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_panicking_endpoint_drop_does_not_escape_and_does_not_launder_ok() {
+        let detonated = Arc::new(AtomicBool::new(false));
+
+        let resolver: camel_api::EndpointResolver = {
+            let detonated = detonated.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:bomb-ok" {
+                    let detonated = detonated.clone();
+                    Some(BoxProcessor::from_fn(move |ex| {
+                        // Arm as a local of the returned future, never on the
+                        // endpoint instance: the pipeline cache clones the
+                        // endpoint on insert and a Drop-armed clone would
+                        // detonate outside the task at service drop.
+                        let bomb = DropBomb::armed(detonated.clone());
+                        Box::pin(async move {
+                            let _keep = bomb;
+                            Ok(ex)
+                        })
+                    }))
+                } else if uri == "mock:ok" {
+                    Some(BoxProcessor::from_fn(|ex| Box::pin(async move { Ok(ex) })))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:bomb-ok,mock:ok".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(true);
+
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let ex = Exchange::new(Message::new("inbound"));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            svc.ready().await.unwrap().call(ex).await
+        })
+        .await
+        .expect("recipient list call must not hang");
+        assert!(
+            matches!(
+                &result,
+                Err(CamelError::ProcessorError(msg)) if msg.contains("recipient task panicked")
+            ),
+            "a panicking recipient drop must surface as an error, not launder the other Ok to a partial result; got: {result:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if detonated.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the drop bomb must detonate inside the task");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_aborted_panicking_drop_does_not_abort_the_process() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let started_rx = Arc::new(Mutex::new(Some(started_rx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let detonated = Arc::new(AtomicBool::new(false));
+
+        let resolver: camel_api::EndpointResolver = {
+            let started_tx = started_tx.clone();
+            let started_rx = started_rx.clone();
+            let release_rx = release_rx.clone();
+            let detonated = detonated.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:bomb-slow" {
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    let detonated = detonated.clone();
+                    Some(BoxProcessor::from_fn(move |ex| {
+                        // Future-local bomb: detonates when the abort drops the
+                        // task future, not when the test's endpoint is dropped.
+                        let bomb = DropBomb::armed(detonated.clone());
+                        let started_tx = started_tx.clone();
+                        let release_rx = release_rx.clone();
+                        Box::pin(async move {
+                            let _keep = bomb;
+                            if let Some(tx) = started_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            Ok(ex)
+                        })
+                    }))
+                } else if uri == "mock:err" {
+                    let started_rx = started_rx.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let started_rx = started_rx.clone();
+                        Box::pin(async move {
+                            // Gate the primary error on the bomb task running.
+                            if let Some(rx) = started_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            Err(CamelError::ProcessorError("boom".to_string()))
+                        })
+                    }))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:bomb-slow,mock:err".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(true);
+
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let ex = Exchange::new(Message::new("inbound"));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            svc.ready().await.unwrap().call(ex).await
+        })
+        .await
+        .expect("recipient list call must not hang");
+        assert!(
+            matches!(result, Err(CamelError::ProcessorError(ref m)) if m == "boom"),
+            "the primary failure must survive the aborted bomb task; got: {result:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if detonated.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the aborted task must drop its bomb inside the task");
+        // Keep the never-sent release sender bound (not dropped): the test
+        // must observe the abort path, not a released sender.
+        let _ = release_tx;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_success_results_follow_completion_order() {
+        let resolver: camel_api::EndpointResolver = Arc::new(|uri: &str| {
+            let body = match uri {
+                "mock:a" => "A",
+                "mock:b" => "B",
+                _ => return None,
+            };
+            Some(BoxProcessor::from_fn(move |mut ex| {
+                ex.input.body = Body::Text(body.to_string());
+                Box::pin(async move { Ok(ex) })
+            }))
+        });
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:a,mock:b".to_string(),
+        )))
+        .parallel(true)
+        .parallel_limit(1)
+        .strategy(MulticastStrategy::CollectAll);
+
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let ex = Exchange::new(Message::new("inbound"));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            svc.ready().await.unwrap().call(ex).await
+        })
+        .await
+        .expect("recipient list call must not hang")
+        .expect("both recipients succeed");
+        assert_eq!(
+            result.input.body,
+            Body::Json(Value::Array(vec![
+                Value::String("A".to_string()),
+                Value::String("B".to_string()),
+            ])),
+            "collect-all parallel results must follow completion order"
         );
     }
 }

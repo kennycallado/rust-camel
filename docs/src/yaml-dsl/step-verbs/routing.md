@@ -100,13 +100,20 @@ Resolve recipients from an expression and send to each.
 | `delimiter` | string | no | `,` | URI delimiter |
 | `parallel` | bool | no | `false` | Send in parallel |
 | `parallel_limit` | integer | no | — | Max parallel sends |
-| `stop_on_exception` | bool | no | `false` | Stop on first error |
+| `stop_on_exception` | bool | no | `false` | Stop on first error or recipient panic |
 | `strategy` | string | no | — | Aggregation strategy |
 
 ```yaml
 - recipient_list:
     simple: "${header.recipients}"
 ```
+
+A panicking parallel recipient used to let the remaining recipients finish. With
+`stop_on_exception` set to `true`, the step now stops at the panic. It cancels
+the remaining recipients and fails with a `recipient task panicked` error
+(spec: `segment-outcome-composition`, bd rc-u1cak.2).
+Routes that need the old partial-success behaviour keep the default
+`stop_on_exception: false`.
 
 ## `routing_slip`
 Route through a list of endpoints carried on the exchange.
