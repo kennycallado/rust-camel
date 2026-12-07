@@ -17,7 +17,7 @@ camel-component-api = { workspace = true }
 camel-api       = { workspace = true }
 camel-otel      = { workspace = true, optional = true }
 rdkafka         = { version = "0.39", features = ["tokio"] }
-tokio           = { workspace = true }
+tokio           = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 async-trait     = { workspace = true }
 tower           = { workspace = true }
 serde_json      = { workspace = true }

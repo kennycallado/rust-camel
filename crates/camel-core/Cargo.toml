@@ -31,7 +31,7 @@ camel-bean.workspace = true
 camel-auth.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tower.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
@@ -71,7 +71,7 @@ internal-adapters = ["export-internal-adapters"]
 [dev-dependencies]
 camel-component-api = { workspace = true, features = ["test-support"] }
 # `time::pause` / `time::advance` in reload-loop tests require tokio test-util.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tempfile = { workspace = true }
 camel-component-timer.workspace = true
 camel-component-sql.workspace = true

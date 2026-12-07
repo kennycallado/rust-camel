@@ -18,7 +18,7 @@ camel-bridge    = { workspace = true }
 tonic           = { workspace = true }
 tonic-prost     = { workspace = true }
 prost           = { workspace = true }
-tokio           = { workspace = true }
+tokio           = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 async-trait     = { workspace = true }
 tower           = { workspace = true }
 tracing         = { workspace = true }
@@ -48,6 +48,7 @@ rustls           = { workspace = true }
 # Test-only: compile/execute schemas/jms-pool-health-config.json against the
 # runtime health contract. Never a production dependency.
 jsonschema       = { workspace = true }
+tokio            = { workspace = true, features = ["net", "process"] }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

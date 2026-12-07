@@ -22,7 +22,7 @@ camel-bridge        = { workspace = true }
 tonic           = { workspace = true }
 tonic-prost     = { workspace = true }
 prost           = { workspace = true }
-tokio           = { workspace = true }
+tokio           = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 async-trait     = { workspace = true }
 tower           = { workspace = true }
 tracing         = { workspace = true }

@@ -17,7 +17,7 @@ camel-dataformat-protobuf.workspace = true
 tonic.workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tower.workspace = true
 thiserror.workspace = true

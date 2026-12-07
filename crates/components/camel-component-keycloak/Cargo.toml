@@ -24,7 +24,7 @@ tracing.workspace = true
 async-trait.workspace = true
 indexmap.workspace = true
 tokio-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
 base64.workspace = true
 url.workspace = true
 
@@ -32,6 +32,7 @@ url.workspace = true
 camel-component-api = { workspace = true, features = ["test-support"] }
 wiremock.workspace = true
 base64.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [lints]
 workspace = true

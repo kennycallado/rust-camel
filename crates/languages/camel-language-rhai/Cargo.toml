@@ -27,6 +27,7 @@ indexmap = { workspace = true }
 tempfile = { workspace = true }
 futures = { workspace = true }
 bytes = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [lints]
 workspace = true

@@ -23,7 +23,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 camel-component-timer.workspace = true
 camel-component-direct.workspace = true
 camel-component-mock.workspace = true

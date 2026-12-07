@@ -21,7 +21,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
 
 [[bench]]
 name = "expression_eval"

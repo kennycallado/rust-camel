@@ -16,7 +16,7 @@ categories.workspace = true
 camel-api = { workspace = true }
 camel-component-api = { workspace = true }
 surrealdb = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 async-trait = { workspace = true }
 tower = { workspace = true }
 futures = { workspace = true }

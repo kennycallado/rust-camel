@@ -15,7 +15,7 @@ categories = ["network-programming", "asynchronous"]
 [dependencies]
 camel-component-api = { workspace = true }
 camel-api           = { workspace = true }
-tokio               = { workspace = true }
+tokio               = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 async-trait         = { workspace = true }
 tower               = { workspace = true }
 bytes               = { workspace = true }

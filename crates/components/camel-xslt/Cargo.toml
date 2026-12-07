@@ -24,7 +24,7 @@ camel-bridge = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 prost = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
 sha2 = { workspace = true }
@@ -42,6 +42,7 @@ camel-component-api = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 rustls = { workspace = true }
 tokio-stream = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net"] }
 
 [lints]
 workspace = true

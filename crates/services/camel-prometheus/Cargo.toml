@@ -17,7 +17,7 @@ camel-api.workspace = true
 camel-health.workspace = true
 prometheus = { workspace = true }
 axum.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
@@ -30,6 +30,7 @@ serde_json.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tower = { workspace = true, features = ["util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true

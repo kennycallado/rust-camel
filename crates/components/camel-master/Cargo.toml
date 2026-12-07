@@ -13,7 +13,7 @@ camel-api.workspace = true
 camel-component-api.workspace = true
 camel-language-api.workspace = true
 async-trait = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 toml = { workspace = true }

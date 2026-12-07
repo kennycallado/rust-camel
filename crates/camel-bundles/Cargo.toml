@@ -21,7 +21,7 @@ camel-api.workspace = true
 camel-config.workspace = true
 camel-component-api.workspace = true
 camel-core.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 tracing.workspace = true
 camel-component-container = { workspace = true, optional = true }
@@ -76,6 +76,7 @@ tracing-subscriber.workspace = true
 # timestamp claims); never linked into the library.
 chrono.workspace = true
 jsonwebtoken.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 default = ["grpc", "wasm", "http-static", "llm", "surrealdb", "mqtt", "rabbitmq", "mail", "mcp", "jms", "sql", "redis", "opensearch", "ws", "cxf", "xj", "xslt"]

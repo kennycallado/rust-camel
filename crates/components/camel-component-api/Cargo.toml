@@ -19,7 +19,7 @@ camel-language-api.workspace = true
 camel-endpoint.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 futures.workspace = true
 toml.workspace = true
@@ -45,6 +45,7 @@ traced-test-capture = ["test-support", "dep:tracing-test"]
 
 [dev-dependencies]
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 # Path-only self dev-dep (cargo strips it on publish). `workspace = true`
 # here would inherit `version = "=0.26.0"` and break publish — match the
 # camel-component-cxf pattern. See xtask publish-order self-ref filter.

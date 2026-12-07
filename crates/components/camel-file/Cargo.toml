@@ -18,7 +18,7 @@ camel-endpoint.workspace = true
 camel-language-api.workspace = true
 camel-language-simple.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 libc = { workspace = true }
 tower.workspace = true
@@ -38,6 +38,7 @@ dashmap.workspace = true
 camel-api.workspace = true
 camel-component-api = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

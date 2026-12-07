@@ -1,0 +1,11 @@
+{
+  "kind": "holistic-review",
+  "change": "tokio-features-per-crate",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "verdict_detail": "All checklist results verified: no spec drift (fixture diff vs merge-base empty; resolved-record identity 2628==2628; attribution 49->1 explained), cross-task consistency holds (mock correction in 3 places, audit-exact manifests, 3 left-bare trio = bd rc-j7nkf), refusal list clean (full only in camel-cli deps + 8 pre-existing dev-deps + examples; no .rs/.github/.opencode changes; Cargo.lock untouched), docs contradict nothing, commit hygiene conforms. Three minors, all resolved: (1) stale axum-bare benchmark comment -> bd rc-6nqyt (in-branch edit would violate Task 2.4 benchmarks-untouched acceptance); (2) gate-table lint-bridge-releases row added; (3) flavor-full librdkafka claim reconciled in gate-table (cmake-build feature path vs plain rdkafka default path, exact error recorded).",
+  "reviewer": "@reviewers/r_glm",
+  "reviewed_at_head": "6dac88bbd04652aa46be55632a59b64e9235d577",
+  "impl_diff_sha256": "f7a95a3b3d0e5ba97c5edbde371cae91fe1582ac3ac5174b225c731cd67f36ee (git diff $(git merge-base HEAD main)...HEAD at review time)",
+  "note": "Findings fixed after verdict in commit 'docs(tokio-features-per-crate): holistic review minors'; the diff digest above is the reviewed state. Residual risk recorded by reviewer: branch un-rebased onto moved main; run merge-green/CI after rebase.",
+  "date": "2026-12-07"
+}

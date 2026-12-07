@@ -14,7 +14,7 @@ categories.workspace = true
 
 [dependencies]
 camel-api = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "process", "macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "time"] }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

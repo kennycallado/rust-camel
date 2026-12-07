@@ -21,7 +21,7 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 http = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 serde = { workspace = true }
@@ -46,7 +46,7 @@ camel-dsl = { workspace = true }
 futures = { workspace = true }
 rustls = { workspace = true }
 # `start_paused` in the connect-timeout unit test requires tokio test-util.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 tokio-util = { workspace = true }
 tracing-subscriber = { workspace = true }
 

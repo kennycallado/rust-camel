@@ -19,7 +19,7 @@ camel-json-schema.workspace = true
 camel-matchers.workspace = true
 serde_json.workspace = true
 tower.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 regex.workspace = true
 
@@ -28,7 +28,7 @@ camel-component-api = { workspace = true, features = ["test-support"] }
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
 [package.metadata.docs.rs]
 all-features = true

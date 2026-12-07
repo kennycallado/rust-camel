@@ -14,7 +14,7 @@ categories = ["network-programming", "asynchronous"]
 [dependencies]
 camel-component-api = { workspace = true }
 camel-api           = { workspace = true }
-tokio               = { workspace = true }
+tokio               = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util          = { workspace = true }
 tower               = { workspace = true }
 async-trait         = { workspace = true }
@@ -50,7 +50,7 @@ lapin.workspace = true
 
 [dev-dependencies]
 # `start_paused` (deterministic timeout tests) requires tokio's test-util
-# feature, which the workspace `full` set does not include.
+# feature, declared on this crate's tokio dev line.
 tokio = { workspace = true, features = ["full", "test-util"] }
 # `RecordingRuntimeObservability` (publish-outcome mapping) lives behind the
 # component-api `test-support` feature and must never reach production.

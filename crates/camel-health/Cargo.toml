@@ -15,7 +15,7 @@ categories.workspace = true
 [dependencies]
 camel-api.workspace = true
 axum.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing.workspace = true
 async-trait.workspace = true
 serde.workspace = true
@@ -26,6 +26,7 @@ chrono.workspace = true
 tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true, features = ["json"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true

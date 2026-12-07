@@ -287,6 +287,25 @@ camel-component-seda | local | cargo test -p camel-component-seda
 #     declared so the sweep stops printing NO LANE and a future integration
 #     test is covered without editing this table again
 camel-dataformat-protobuf | local | cargo test -p camel-dataformat-protobuf
+# --- tokio-features-per-crate: touched declarers that had no lane row and do
+#     have an integration surface (tests/**). Dispatch expected 12; camel-bean
+#     and camel-component-exec needed no manifest change, so they are absent.
+camel-bridge | local | cargo test -p camel-bridge
+camel-component-keycloak | local | cargo test -p camel-component-keycloak
+camel-component-log | local | cargo test -p camel-component-log
+camel-component-mqtt | local | cargo test -p camel-component-mqtt
+camel-component-timer | local | cargo test -p camel-component-timer
+camel-language-minijinja | local | cargo test -p camel-language-minijinja
+camel-lsp | local | cargo test -p camel-lsp
+camel-master | local | cargo test -p camel-master
+camel-template | local | cargo test -p camel-template
+# camel-function: protocol.rs spawns `deno` (runner-tests), docker.rs spawns
+# `docker` (docker-tests); docker mode per the Task 3.1 directive. A
+# default-features local row would run the ungated suites but skip both gated
+# ones.
+# Same two rows as the dispatch audit; docker-mode like other infra lanes.
+camel-function | docker | cargo test -p camel-function --features runner-tests
+camel-function | docker | cargo test -p camel-function --features docker-tests
 ```
 
 ## MUTANTS HARNESS (INFORMATIONAL)

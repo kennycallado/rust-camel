@@ -17,7 +17,7 @@ camel-api.workspace = true
 camel-auth.workspace = true
 camel-component-api.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tower.workspace = true
 thiserror.workspace = true
@@ -45,7 +45,7 @@ otel = ["dep:camel-otel"]
 [dev-dependencies]
 camel-component-api = { workspace = true, features = ["test-support"] }
 camel-language-api.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tokio-util.workspace = true
 tracing-subscriber = { workspace = true }
 rustls.workspace = true

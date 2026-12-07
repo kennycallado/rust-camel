@@ -17,7 +17,7 @@ camel-api.workspace = true
 camel-component-api.workspace = true
 async-trait.workspace = true
 tower.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
@@ -27,3 +27,4 @@ workspace = true
 [dev-dependencies]
 camel-api.workspace = true
 camel-component-api = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["macros", "sync"] }

@@ -44,7 +44,7 @@ serde_json.workspace = true
 # in library code, so this is a regular dependency, not a dev one.
 tempfile = { workspace = true }
 tokio-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 toml.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true
@@ -144,7 +144,7 @@ serde_json.workspace = true
 toml.workspace = true
 ron = { workspace = true }
 # job tests run the real entry under `#[tokio::test(start_paused = true)]`
-# (deterministic batch-drain verdicts); the workspace `full` tokio set
+# (deterministic batch-drain verdicts); camel-cli's own `full` tokio set
 # does not include test-util (same shape as camel-processor/camel-http).
 tokio = { workspace = true, features = ["test-util"] }
 # compiled_artifact_test free-space probe (statvfs) for the fixture-root

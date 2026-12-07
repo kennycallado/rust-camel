@@ -25,7 +25,7 @@ camel-core.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 http-body-util = "0.1"
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tower.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -45,7 +45,7 @@ camel-component-log.workspace = true
 camel-language-api.workspace = true
 opentelemetry = { workspace = true }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true
 wat = "1"
 zeroize.workspace = true

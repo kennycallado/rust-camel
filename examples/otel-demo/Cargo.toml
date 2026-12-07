@@ -14,7 +14,7 @@ camel-otel = { workspace = true }
 camel-component-http = { workspace = true, features = ["otel"] }
 camel-component-log.workspace = true
 camel-component-timer.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 opentelemetry-appender-tracing.workspace = true

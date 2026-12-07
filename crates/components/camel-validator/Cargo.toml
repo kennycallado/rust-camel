@@ -27,7 +27,7 @@ tonic-prost = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
 noyalib = { workspace = true }
 serde_json.workspace = true
 percent-encoding.workspace = true
@@ -51,7 +51,7 @@ camel-component-direct.workspace = true
 # A workspace crate, no production edge (lint-publish-cycles guards the graph).
 camel-component-http = { workspace = true }
 tokio-stream = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

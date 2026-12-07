@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "change": "tokio-features-per-crate",
+  "verdict": "APPROVE",
+  "verdict_detail": "BLESS-WITH-FIXES granted conditional blessing: apply plan-bless-fixes.patch verbatim, no re-bless needed. Patch applied (sha256 0ecb6cd7f305ccf940a3f288e2faa4b31d8ddbfec453519415944c0bef921002); post-patch tasks.md digest matches the expert's stated c3bd09ad9323551ae6f8b7e60ef197e50b12593b92bb845657490adfebdafe0c. Blocking findings fixed by patch: macros triggers (select!/join!/try_join!) added to audit grep + derivation rule; Task 2.3 counts corrected to 38 bare + 20 explicit (camel-api is explicit); camel-builder declared dev-only; Task 2.1 captures default-prefix attribution view before edit with after-set assertion {camel-cli}.",
+  "expert": "@experts/e_glm",
+  "expert_note": "e_gpt was the ordered first channel; it hit a provider usage limit during the spec gate (recorded in spec .bless.json) and the mission order authorized a one-time switch to e_glm — continued on that channel for the plan gate.",
+  "review_loop": [
+    {"round": 1, "reviewer": "@reviewers/r_glm", "verdict": "APPROVE-WITH-FINDINGS (5 Important + 6 Minor, all applied)"},
+    {"round": 2, "reviewer": "@reviewers/r_glm", "verdict": "APPROVE-WITH-FINDINGS (2 Minor: brace-form count factoid, audit.md back-propagation — both applied)"}
+  ],
+  "hash_bless_script": "sha256:4adc88719859c0567daba878255f8646c8476dd5b6b5fb9b6191ce89c2a30803 (pre-patch; supersedes spec blessing)",
+  "file_digests": {
+    "tasks.md": "c3bd09ad9323551ae6f8b7e60ef197e50b12593b92bb845657490adfebdafe0c"
+  },
+  "date": "2026-12-06"
+}

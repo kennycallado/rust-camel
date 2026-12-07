@@ -14,7 +14,7 @@ camel-component-timer.workspace = true
 camel-component-log.workspace = true
 camel-language-xpath.workspace = true
 camel-language-api.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true
 
 [features]

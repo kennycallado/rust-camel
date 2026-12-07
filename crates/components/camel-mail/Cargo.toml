@@ -19,7 +19,7 @@ test-support = []
 [dependencies]
 camel-component-api = { workspace = true }
 camel-api           = { workspace = true }
-tokio               = { workspace = true }
+tokio               = { workspace = true, features = ["io-util", "macros", "net", "time"] }
 async-trait         = { workspace = true }
 tracing             = { workspace = true }
 serde               = { workspace = true }

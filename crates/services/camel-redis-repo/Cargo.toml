@@ -18,14 +18,14 @@ camel-component-redis = { workspace = true, features = ["sentinel"] }
 camel-core.workspace = true
 tracing.workspace = true
 redis = { workspace = true, features = ["tokio-comp", "aio", "sentinel"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 async-trait.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 # `tokio::time::pause()` in the connection tests (virtual-time response
 # deadline ordering) requires test-util; regular builds never enable it.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
 
 [features]
 default = []

@@ -11,7 +11,7 @@ camel-api.workspace = true
 camel-core.workspace = true
 camel-builder.workspace = true
 camel-component-direct.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

@@ -12,7 +12,7 @@ camel-config.workspace = true
 camel-health.workspace = true
 camel-component-timer.workspace = true
 camel-component-log.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "full"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true }
 
