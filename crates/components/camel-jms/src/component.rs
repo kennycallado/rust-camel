@@ -5480,8 +5480,20 @@ mod tests {
 
         assert!(matches!(ack.outcome, ProbeOutcome::Timeout), "{ack:?}");
         let elapsed = entered.elapsed();
+        // Timer-floor slack, not a weakened contract: the configured deadline is
+        // 50 ms, and a tokio deadline can complete early relative to `Instant`
+        // (millisecond clock granularity, wake lag, and the post-gate
+        // observation point). Measured floor: 46.246955 ms without deliberate
+        // load (mission 695 before-fix baseline, deepest undershoot 3.753 ms) and
+        // 49.29969 ms (mission 654, bd rc-tlhv3) — CPU load masks the flake,
+        // and the run without deliberate load reproduces it. The 10 ms slack is
+        // 2.7x the deepest
+        // observed undershoot. The measured span is the probe wait plus the
+        // replacement install, so a zero-wait probe or a deadline shaved below
+        // 40 ms (fast install) still fails; the upper bound and the outcome
+        // assertions carry the rest.
         assert!(
-            elapsed >= Duration::from_millis(50),
+            elapsed >= Duration::from_millis(40),
             "the probe must wait the configured deadline: {elapsed:?}"
         );
         assert!(
@@ -5541,8 +5553,12 @@ mod tests {
         let third = fx.next_probe().await;
         let fourth = fx.next_probe().await;
         let elapsed = start.elapsed();
+        // Three 20 ms periods, nominal 60 ms; 10 ms timer-floor slack
+        // (measured undershoot class: 3.753 ms deepest observed, mission 695;
+        // 49.29969 ms at 50 ms in mission 654); still fails any schedule that
+        // fires the three probes without waiting the periods.
         assert!(
-            elapsed >= Duration::from_millis(20) * 3,
+            elapsed >= Duration::from_millis(20) * 3 - Duration::from_millis(10),
             "at least three real periods must elapse: {elapsed:?}"
         );
         assert!(
@@ -5607,8 +5623,12 @@ mod tests {
         let third = fx.next_probe().await;
         let fourth = fx.next_probe().await;
         let elapsed = start.elapsed();
+        // Three 20 ms periods, nominal 60 ms; 10 ms timer-floor slack
+        // (measured undershoot class: 3.753 ms deepest observed, mission 695;
+        // 49.29969 ms at 50 ms in mission 654); still fails any schedule that
+        // fires the three probes without waiting the periods.
         assert!(
-            elapsed >= Duration::from_millis(20) * 3,
+            elapsed >= Duration::from_millis(20) * 3 - Duration::from_millis(10),
             "at least three real periods must elapse: {elapsed:?}"
         );
 

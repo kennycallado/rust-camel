@@ -6143,8 +6143,10 @@ mod tests {
         .expect("the helper must return within the two-second deadline plus one second margin");
         let elapsed = start.elapsed();
         assert_eq!(outcome, RecoveryOutcome::Continue);
+        // Two-second production deadline, 10 ms timer-floor slack; still proves
+        // the deadline was not shortened by more than 10 ms.
         assert!(
-            elapsed >= Duration::from_secs(2),
+            elapsed >= Duration::from_millis(1990),
             "the production deadline must not be shortened: {elapsed:?}"
         );
         assert!(

@@ -1,0 +1,19 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "kind": "holistic",
+  "reviewer": "@reviewers/r_glm",
+  "change": "jms-deadline-assertions",
+  "date": "2026-12-07",
+  "impl_hash_note": "final plan bless hash sha256:710c4cf06087a3a916dd38047563902ae8d3fc996689cbbe47825946200e6b23 covers proposal/design/tasks at bless time; implementation = 4 lower-bound relaxations (component.rs t3 50->40ms, two t6 20ms*3 -> 20ms*3-10ms, consumer.rs connector 2000->1990ms) + comments, committed in a42247145..384ae3561",
+  "findings": [
+    "Minor (fixed): audit.md line-drift note — pre-fix line numbers now carry an explicit post-fix mapping (component.rs:5496/5561/5631, consumer.rs:6149).",
+    "Minor (no fix required): design.md 'margin 0' vs audit.md 'margin 3.753 ms' phrasing — same decision rule (margin < 5 ms), already reconciled in audit.md."
+  ],
+  "per_task_verdicts": {
+    "1.1": "APPROVE-WITH-FINDINGS (fixes applied)",
+    "1.2": "APPROVE-WITH-FINDINGS (fixes applied)",
+    "1.3": "APPROVE",
+    "1.4": "APPROVE-WITH-FINDINGS (fixes applied)"
+  },
+  "notes": "Test-only change; skip_specs: true (verified against openspec/specs/jms/spec.md 'T3 configured deadline' — classification-only, no wall-clock bound). No production code, no upper bound touched, no sleeps, no other crates. Evidence chain reconciles: before-fix 1/6 idle failure at 46.246955 ms (deepest undershoot 3.753 ms; CPU load masks), after-fix 57/57 green with the no-deliberate-load batch as discriminating proof, audit 48 rows (4 relax / 9 keep / 35 out-of-class)."
+}

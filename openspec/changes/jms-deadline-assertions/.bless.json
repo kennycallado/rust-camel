@@ -1,0 +1,18 @@
+{
+  "verdict": "BLESS",
+  "kind": "plan",
+  "expert": "@experts/e_gpt",
+  "hash": "sha256:710c4cf06087a3a916dd38047563902ae8d3fc996689cbbe47825946200e6b23",
+  "change": "jms-deadline-assertions",
+  "rounds": 4,
+  "round_history": [
+    {"round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:9750344fcba88c1634375c81d829fd73c288d2b0660f78d35f6d70fb6b07dac3"},
+    {"round": 2, "verdict": "BLESS", "hash": "sha256:fdc4d5812be4d6f7d6b1ee62c09691b2dbf997d0f26fb818b8c9e5d028db5119"},
+    {"round": 3, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:38c9e551a3e9be0f5f342a3190112067bbb8e17ca624f7ea03595d6826335baa"},
+    {"round": 4, "verdict": "BLESS", "hash": "sha256:710c4cf06087a3a916dd38047563902ae8d3fc996689cbbe47825946200e6b23"}
+  ],
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_verdicts": ["APPROVE-WITH-FINDINGS", "APPROVE-WITH-FINDINGS (minors fixed)"],
+  "date": "2026-12-07",
+  "notes": "Spec blessing superseded (kind: plan). Rounds 3-4 are the evidence-driven amendment after task 1.1 REPRODUCED the flake at 46.246955 ms without deliberate load (deepest undershoot 3.753 ms) and showed CPU load masks it — the plan's original load-sensitive premise was inverted and was corrected in proposal/design/tasks; no bound decision changed (40/50/50/1990 ms, 10 ms slack = 2.7x deepest observed undershoot). Round cap for this gate reached at 4 dispatches; expert pre-committed to BLESS on round 4 with finding 1 fixed."
+}
