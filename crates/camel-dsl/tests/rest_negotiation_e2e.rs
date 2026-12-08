@@ -116,7 +116,7 @@ rest:
 
 /// The FIRST compiled step of the operation's lowered route: the
 /// content-negotiation gate, already wired to its media contract
-/// (`BuilderStep::Processor`). Panics with a clear message if lowering
+/// (`BuilderStep::Classified`). Panics with a clear message if lowering
 /// ever stops injecting the gate first — the position is part of the
 /// contract (negotiation precedes unmarshal).
 fn compiled_gate(doc: &str, op_id: &str) -> camel_api::BoxProcessor {
@@ -126,7 +126,7 @@ fn compiled_gate(doc: &str, op_id: &str) -> camel_api::BoxProcessor {
         .find(|r| r.route_id() == op_id)
         .unwrap_or_else(|| panic!("operation '{op_id}' must lower to exactly one route"));
     match route.steps().first() {
-        Some(BuilderStep::Processor(op)) => op.0.clone(),
+        Some(BuilderStep::Classified(cp)) => cp.processor().clone(),
         other => {
             panic!("first compiled step of '{op_id}' must be the negotiation gate, got: {other:?}")
         }
@@ -143,6 +143,7 @@ fn compiled_gate(doc: &str, op_id: &str) -> camel_api::BoxProcessor {
 fn compile_step_for_drive(step: &BuilderStep) -> camel_api::BoxProcessor {
     match step {
         BuilderStep::Processor(op) => op.0.clone(),
+        BuilderStep::Classified(cp) => cp.processor().clone(),
         BuilderStep::DeclarativeSetHeader { key, value } => match value {
             ValueSourceDef::Literal(v) => camel_api::BoxProcessor::new(SetHeader::new(
                 IdentityProcessor,
@@ -174,6 +175,106 @@ async fn drive_compiled_steps(
         exchange = compile_step_for_drive(step).oneshot(exchange).await?;
     }
     Ok(exchange)
+}
+
+/// One operation per swept driver — `form`, `xml`, `json` — each authoring
+/// the harmless `set_header` user step those fixtures use, so every route
+/// lowers to the same six-step layout the sweep pins.
+const SWEEP_LOWERING_DOC: &str = r#"
+rest:
+  - host: 127.0.0.1
+    port: 18110
+    path: /sweep
+    operations:
+      - method: POST
+        path: /form
+        operation_id: sweepForm
+        binding: form
+        consumes: application/x-www-form-urlencoded
+        produces: application/x-www-form-urlencoded
+        steps:
+          - set_header:
+              key: X-Sweep-Form
+              value: "1"
+      - method: POST
+        path: /xml
+        operation_id: sweepXml
+        binding: xml
+        consumes: application/xml
+        produces: application/xml
+        steps:
+          - set_header:
+              key: X-Sweep-Xml
+              value: "1"
+      - method: POST
+        path: /json
+        operation_id: sweepJson
+        binding: json
+        consumes: application/json
+        produces: application/json
+        steps:
+          - set_header:
+              key: X-Sweep-Json
+              value: "1"
+"#;
+
+/// Task 3a.3 pin: the assertion sweep must not drift from the actual
+/// lowered step kinds. One route per swept driver (`rest_form_e2e`,
+/// `rest_negotiation_e2e`, `rest_xml_e2e` and the shared
+/// `tests/common/mod.rs` drivers) is lowered through the same `parse_yaml`
+/// path the drivers use: the content-negotiation gate is
+/// `BuilderStep::Classified`, the binding unmarshal/marshal lowerings stay
+/// `BuilderStep::Processor`, and every header step stays declarative.
+/// No catch-all arm: a layout change fails this test by name.
+#[test]
+fn rest_e2e_lowering_assertions_hold() {
+    for (op_id, media) in [
+        ("sweepForm", "application/x-www-form-urlencoded"),
+        ("sweepXml", "application/xml"),
+        ("sweepJson", "application/json"),
+    ] {
+        // The shared `tests/common/mod.rs` driver pins the six-step layout
+        // every rest e2e rig assumes and asserts each step kind.
+        let steps = common::compiled_rest_steps(SWEEP_LOWERING_DOC, op_id, "Marshal");
+
+        // Now-Classified literal lowering: the content-negotiation gate.
+        assert!(
+            matches!(&steps[0], BuilderStep::Classified(_)),
+            "{op_id} ({media}): step 0 must stay BuilderStep::Classified, got {:?}",
+            steps[0]
+        );
+        // Processor-staying lowerings: the binding unmarshal and marshal.
+        assert!(
+            matches!(&steps[1], BuilderStep::Processor(_)),
+            "{op_id} ({media}): step 1 must stay BuilderStep::Processor (unmarshal), got {:?}",
+            steps[1]
+        );
+        assert!(
+            matches!(&steps[3], BuilderStep::Processor(_)),
+            "{op_id} ({media}): step 3 must stay BuilderStep::Processor (response marshal), got {:?}",
+            steps[3]
+        );
+        // Declarative carriers are neither Classified nor Processor.
+        assert!(
+            matches!(&steps[2], BuilderStep::DeclarativeSetHeader { .. }),
+            "{op_id} ({media}): step 2 must stay the user set_header, got {:?}",
+            steps[2]
+        );
+        assert!(
+            matches!(&steps[4], BuilderStep::DeclarativeSetHeader { .. }),
+            "{op_id} ({media}): step 4 must stay the Content-Type set_header, got {:?}",
+            steps[4]
+        );
+        assert!(
+            matches!(&steps[5], BuilderStep::DeclarativeSetHeaderIfAbsent { .. }),
+            "{op_id} ({media}): step 5 must stay the status set_header_if_absent, got {:?}",
+            steps[5]
+        );
+    }
+
+    // The file-local driver resolves the gate through `Classified(cp)` with
+    // no other arm; it must accept every swept route.
+    let _gate = compiled_gate(SWEEP_LOWERING_DOC, "sweepJson");
 }
 
 // ===========================================================================

@@ -481,6 +481,13 @@ pub enum CamelError {
     #[error(transparent)]
     ConfigInstrument(#[from] crate::config_instruments::ConfigInstrumentError),
 
+    /// Typed load-time failure: a route needs host capabilities the deployment
+    /// profile does not provide (host-capability-contracts capability).
+    /// Carries the profile name and every violation so operators can
+    /// discriminate programmatically instead of parsing text.
+    #[error(transparent)]
+    HostCapability(#[from] crate::host_capability::HostCapabilityError),
+
     /// Cleanup-context carry: a primary pipeline failure plus the typed
     /// finalization uncertainty observed after it.
     ///
@@ -601,6 +608,7 @@ impl Clone for CamelError {
             Self::Transaction(e) => Self::Transaction(e.clone()),
             Self::UserMetric(e) => Self::UserMetric(e.clone()),
             Self::ConfigInstrument(e) => Self::ConfigInstrument(e.clone()),
+            Self::HostCapability(e) => Self::HostCapability(e.clone()),
             Self::WithCleanup {
                 primary,
                 cleanup,
@@ -653,6 +661,7 @@ impl CamelError {
             Self::Transaction(_) => "transaction",
             Self::UserMetric(_) => "config",
             Self::ConfigInstrument(_) => "config",
+            Self::HostCapability(_) => "host_capability",
             Self::WithCleanup { .. } => self.primary().classify(),
             _ => "unknown",
         }
@@ -702,6 +711,7 @@ impl CamelError {
             Self::Transaction(_) => "Transaction",
             Self::UserMetric(_) => "UserMetric",
             Self::ConfigInstrument(_) => "ConfigInstrument",
+            Self::HostCapability(_) => "HostCapability",
             Self::WithCleanup { .. } => self.primary().variant_name(),
         }
     }
@@ -1591,11 +1601,18 @@ mod variant_name_tests {
                 ),
                 "ConfigInstrument",
             ),
+            (
+                CamelError::HostCapability(crate::host_capability::HostCapabilityError {
+                    profile: "worker".into(),
+                    violations: Vec::new(),
+                }),
+                "HostCapability",
+            ),
         ];
 
         assert_eq!(
             cases.len(),
-            32,
+            33,
             "variant_name_covers_all_variants must cover every CamelError variant; \
              extend this table and the camel-dsl classification guard"
         );

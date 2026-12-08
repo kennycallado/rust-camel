@@ -151,7 +151,9 @@ fn build_controller_with_timer() -> DefaultRouteController {
 fn register_simple_language(controller: &mut DefaultRouteController) {
     controller.languages.lock().expect("languages lock").insert(
         "simple".into(),
-        Arc::new(camel_language_simple::SimpleLanguage::new()),
+        camel_processor::aggregator::LanguageEntry::registered(Arc::new(
+            camel_language_simple::SimpleLanguage::new(),
+        )),
     );
 }
 
@@ -294,7 +296,9 @@ fn resolve_steps_covers_declarative_and_eip_variants() {
     register_simple_language(&mut controller);
     controller.languages.lock().expect("languages lock").insert(
         "testmut".into(),
-        Arc::new(crate::lifecycle::adapters::step_resolution::MutatingTestLanguage),
+        camel_processor::aggregator::LanguageEntry::registered(Arc::new(
+            crate::lifecycle::adapters::step_resolution::MutatingTestLanguage,
+        )),
     );
 
     let expr = |source: &str| LanguageExpressionDef {
@@ -1142,11 +1146,10 @@ fn resolve_steps_error_paths_unknown_scheme_and_language() {
 
     let mut controller = build_controller_with_components();
     register_simple_language(&mut controller);
-    controller
-        .languages
-        .lock()
-        .expect("languages lock")
-        .insert("failing".into(), Arc::new(FailingMutatingLanguage));
+    controller.languages.lock().expect("languages lock").insert(
+        "failing".into(),
+        camel_processor::aggregator::LanguageEntry::registered(Arc::new(FailingMutatingLanguage)),
+    );
 
     let producer_ctx = ProducerContext::new();
 
@@ -3969,7 +3972,9 @@ async fn wired_bus_and_controller(
     // rejected by capability (not by an unresolved-language error).
     controller.languages.lock().expect("languages lock").insert(
         "simple".into(),
-        Arc::new(camel_language_simple::SimpleLanguage::new()),
+        camel_processor::aggregator::LanguageEntry::registered(Arc::new(
+            camel_language_simple::SimpleLanguage::new(),
+        )),
     );
     let (ctrl_handle, _actor_join) = spawn_controller_actor(controller);
     let store = InMemoryRuntimeStore::default();

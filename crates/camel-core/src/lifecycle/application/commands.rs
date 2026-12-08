@@ -247,9 +247,16 @@ async fn handle_register(
                     }
                 }
             }
-            return Err(CamelError::RouteError(format!(
-                "runtime registration failed for route '{route_id}': {failure_text}"
-            )));
+            // Host admission rejected the route: the typed variant crosses
+            // this command boundary intact. The Failed aggregate keeps the
+            // rendered text as state, but the caller that issued
+            // `RegisterRoute` must be able to match the error.
+            return Err(match runtime_err {
+                DomainError::HostCapability(err) => CamelError::HostCapability(err),
+                _ => CamelError::RouteError(format!(
+                    "runtime registration failed for route '{route_id}': {failure_text}"
+                )),
+            });
         }
     }
 
@@ -309,6 +316,7 @@ pub(crate) async fn handle_register_internal(
         // text into a second prefix at the context surface.
         return Err(match domain_err {
             DomainError::InvalidState(msg) => CamelError::RouteError(msg),
+            DomainError::HostCapability(err) => CamelError::HostCapability(err),
             other => other.into(),
         });
     }

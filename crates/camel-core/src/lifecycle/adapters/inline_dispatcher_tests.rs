@@ -1282,7 +1282,9 @@ async fn published_dispatcher_implies_non_identity_pipeline() {
         // exactly as route_controller_tests does.
         controller.languages.lock().expect("languages lock").insert(
             "simple".into(),
-            Arc::new(camel_language_simple::SimpleLanguage::new()),
+            camel_processor::aggregator::LanguageEntry::registered(Arc::new(
+                camel_language_simple::SimpleLanguage::new(),
+            )),
         );
 
         let (processor, parts) = probe_processor(ProbeMode::Tag("canary"));

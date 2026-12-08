@@ -429,7 +429,12 @@ fn build_languages() -> LangMap {
     use camel_language_xpath::XPathLanguage;
 
     let registry = camel_core::languages_from_config(&LanguagesConfig::default());
-    let mut map = registry.lock().expect("language registry lock").clone();
+    let mut map: LangMap = registry
+        .lock()
+        .expect("language registry lock")
+        .iter()
+        .map(|(name, entry)| (name.clone(), Arc::clone(entry.language())))
+        .collect();
 
     map.insert("jsonpath".to_string(), Arc::new(JsonPathLanguage::new()));
     map.insert("xpath".to_string(), Arc::new(XPathLanguage::new()));

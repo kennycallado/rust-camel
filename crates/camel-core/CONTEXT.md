@@ -136,6 +136,22 @@ does not fail fast on Immediate errors. Explicit bind failures still do.
 The detached watcher spawned with each Explicit-class consumer start, resume, and aggregate start after the startup handshake resolves Ok. A task-local drop guard signals termination in every mode (return, panic unwind, abort); the watcher publishes the route failure (crash notification + FailRoute) only when the task ended Pending — no body path accounted the outcome (failure published or normal finally-stop completed) — and the consumer cancel token was not fired. Stop-owned and rollback terminations stay silent. Established by bd rc-a7rh.
 _Avoid_: consumer watchdog, join monitor
 
+**Host profile / host admission**:
+The runtime admission contract an embedding host installs, plus the check that applies it
+(`host_profile.rs`, ADR-0103). `struct HostProfile` is either `native()` (open-world: every host
+capability available, unclassified code accepted, endpoint schemes left to the registry, no
+restricting mutator) or a `restricted(name)` allowlist built through `struct RestrictedProfile`
+(capabilities, consumer schemes, component schemes, unclassified acceptance). The check is one
+exhaustive walk over `BuilderStep` returning located needs, compared with the profile; named
+extension points (beans, language entries) are not profile entries but resolve through
+`trait NamedExtensions` at admission time — `struct RegistryExtensions` holds the live registry
+handles, never a snapshot, so an entry registered after a context is built is visible to the next
+admission and a rebuilt registry never inherits an old declaration. `fn validate_route_admission`
+combines the route's own verdict with the inherited global error handler; the managed build
+(`build_managed_route`) and the compile-only path both call it before compiling, so native hosts
+admit everything they did before.
+_Avoid_: permission set, capability list (unqualified), build-time snapshot
+
 ## Compiled Step Variants
 
 **Process**:

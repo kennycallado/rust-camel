@@ -214,6 +214,8 @@ camel-api | local | cargo test -p camel-api
 camel-dsl | local | cargo test -p camel-dsl
 camel-builder | local | cargo test -p camel-builder
 camel-lint | local | cargo test -p camel-lint
+# --- host-capability-contracts: bean registry records host requirements
+camel-bean | local | cargo test -p camel-bean
 # WITH the security feature: the bundle boot-rejection fixture cfg's out without it
 camel-bundles | local | cargo test -p camel-bundles --features security
 

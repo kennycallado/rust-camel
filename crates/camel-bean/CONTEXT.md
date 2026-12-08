@@ -16,6 +16,15 @@ The named registry of `BeanProcessor` trait objects. Registration rejects blank 
 names. A successful registration does not replace an existing object.
 _Avoid_: service locator, dependency-injection container
 
+**Bean declaration (host requirements)**:
+Every entry carries the host requirements it was registered with, so a name is never the claim.
+`register` records `HostRequirements::Unknown` (a plain caller has not classified the bean);
+`register_classified` records the declaration its caller vouches for, with the same duplicate-name
+and blank-name error contract. `declared_requirements` returns the entry's declaration, or `Unknown`
+for an absent name, and host admission reads it through the live registry at admission time
+(ADR-0103).
+_Avoid_: bean metadata, bean permission
+
 **Bean binding (EIP)**:
 The route behavior that selects a registered object and method, then maps Exchange data to method
 parameters. This is the Apache Camel EIP concept. It is not the macro syntax that exposes a method.

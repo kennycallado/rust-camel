@@ -1044,3 +1044,47 @@ routes:
         Ok(ids) => panic!("the duplicate add must fail, registered {ids:?}"),
     }
 }
+
+/// Host admission follows the transacted-load-gate precedent: a route the
+/// installed profile rejects crosses the `camel run` fail-closed seam as the
+/// typed [`camel_api::CamelError::HostCapability`], not as flattened
+/// `RouteError` text.
+#[tokio::test]
+async fn run_seam_preserves_the_typed_host_capability_error() {
+    let profile: camel_core::HostProfile = camel_core::HostProfile::restricted("t")
+        .with_consumer_schemes(["direct"])
+        .into();
+    let ctx = camel_core::CamelContext::builder()
+        .host_profile(profile)
+        .build()
+        .await
+        .expect("test context must build"); // allow-unwrap
+
+    let def = camel_core::RouteDefinition::new(
+        "direct:in",
+        vec![camel_core::BuilderStep::Throttle {
+            config: camel_api::ThrottlerConfig::new(5, std::time::Duration::from_secs(1))
+                .strategy(camel_api::ThrottleStrategy::Reject),
+            steps: vec![],
+        }],
+    )
+    .with_route_id("unadmitted-route");
+
+    match add_routes_fail_closed(&ctx, vec![def]).await {
+        Err(LifecycleFailure::Boot(camel_api::CamelError::HostCapability(error))) => {
+            assert_eq!(error.profile, "t");
+            assert!(
+                error.violations.iter().any(|violation| {
+                    violation.requirement
+                        == camel_api::HostRequirement::Capability(
+                            camel_api::HostCapability::InstanceLocalState,
+                        )
+                        && violation.route_id == "unadmitted-route"
+                }),
+                "the typed rejection must keep its violations: {error}"
+            );
+        }
+        Err(_) => panic!("expected the typed host-capability rejection"),
+        Ok(ids) => panic!("host admission must fail closed, registered {ids:?}"),
+    }
+}

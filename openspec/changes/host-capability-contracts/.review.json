@@ -1,0 +1,34 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm (holistic session ses_daa4d5597ffeGIjY1T5vadcrP5; fix verification same session)",
+  "impl_hash": "sha256:git-91eb0e859e2f9a53b530704502a693236af8c324",
+  "reviewed_diff": "git diff 0fb662edb..91eb0e859 (complete implementation, 0fb662edb = blessed-plan commit)",
+  "date": "2026-12-08",
+  "gate_evidence": {
+    "gates_local": "exit 0 (log /home/shared/tmp/host-capability-contracts/logs/final-gates-local-2026-12-08.log; 0 lanes failed, 3 docker opt-in lanes skipped — CI owns; no-lane camel-bench non-blocking)",
+    "cargo_build_workspace": "exit 0 (10m05s, log final-build-workspace-lib-2026-12-08.log)",
+    "cargo_test_workspace_lib": "exit 0, 74 suites ok",
+    "openspec_validate": "valid (1/1)",
+    "lint_context_citations": "OK (0 violations)",
+    "lint_doc_links": "OK (852 links / 154 pages)"
+  },
+  "findings": [
+    {
+      "severity": "legitimate-minor",
+      "finding": "proposal.md 'Affected crates' list omits camel-processor, whose public SharedLanguageRegistry surface changed (LanguageEntry/LanguageOrigin/EngineLanguageKind) in task 2b.2",
+      "disposition": "ERRATUM RECORDED, blessed artifact NOT edited (the plan blessing hash sha256:b0da5b9b covers the change dir; a post-bless edit would invalidate it). Carried into the archive/merge record: camel-processor IS an affected crate with a source-breaking registry-element type change (migrated in 2b.2, commit e480f5d83, `!:`)."
+    },
+    {
+      "severity": "legitimate-minor",
+      "finding": "crates/camel-processor/CONTEXT.md lacked the glossary line for its new public surface",
+      "disposition": "FIXED in commit 91eb0e859 (one glossary entry following the file convention; lint-context-citations + lint-doc-links green; verified by the reviewer)."
+    }
+  ],
+  "binding_rulings_on_record": [
+    "RULING 1 (3a.2 plan-defect disposition): set_body/set_header/throw literal lowerings remain DECLARATIVE carriers with walked literal values (spike + delta-spec R3 authoritative over tasks.md 3a.2/3a.5 wording). Classified literal lowerings: DSL log-literal, content-negotiation, stream_cache, convert_body_to; builder set_header, literal set_body, convert_body_to, stream_cache.",
+    "RULING 2 (2b.1 review assignment): typed HostCapability carrying at commands.rs handle_register and camel-cli add_routes_fail_closed (Boot set joins Transaction), landed in 2b.3 with mutation-pinned tests — beyond 2b.3's declared Files list by conductor ruling.",
+    "RULING 3: per-task reviews via reviewers/r_glm; 1 REJECT total (2b.2 unmigrated registry consumer — fixed same task); 0 expert escalations used."
+  ],
+  "notes": "Native behaviour unchanged throughout (HostProfile::native() never rejects; native admits every route — pinned by tests at 2a.1/2a.5/2a.6/2b.3). Walker exhaustive over 57 BuilderStep variants with no catch-all (E0004 mutation evidence in task 2a.4 record/KB). Integration suites requiring Docker/native bridges deferred to CI per mission order (gates-local docker opt-in lanes skipped: camel-bundles kafka, camel-test integration-tests + sql_transacted)."
+}

@@ -14,8 +14,8 @@ use camel_api::error_handler::{ErrorHandlerConfig, ExceptionDisposition, Excepti
 use camel_api::metrics::MetricsCollector;
 use camel_api::security_policy::{SecurityPolicyConfig, TransportId};
 use camel_api::{
-    BoxProcessor, CamelError, FunctionInvoker, IdentityProcessor, InFlightGauge, NoOpMetrics,
-    PlatformService, ProducerContext, RuntimeHandle, StepLifecycle, UnitOfWorkConfig,
+    BoxProcessor, CamelError, FunctionInvoker, HostRequirements, IdentityProcessor, InFlightGauge,
+    NoOpMetrics, PlatformService, ProducerContext, RuntimeHandle, StepLifecycle, UnitOfWorkConfig,
 };
 use camel_bean::BeanRegistry;
 use camel_component_api::{ComponentContext, RuntimeObservability};
@@ -327,6 +327,10 @@ pub(crate) type FallbackLifecycle = Vec<Arc<dyn StepLifecycle>>;
 pub(crate) struct RouteCompilerExt<'a> {
     pub(crate) registry: &'a Arc<std::sync::Mutex<Registry>>,
     pub(crate) languages: &'a SharedLanguageRegistry,
+    /// Live named-extension lookup for host-admission checks at compile time.
+    pub(crate) extensions: &'a Arc<crate::host_profile::RegistryExtensions>,
+    /// Host profile admission validates against.
+    pub(crate) host_profile: &'a crate::host_profile::HostProfile,
     pub(crate) beans: &'a Arc<std::sync::Mutex<BeanRegistry>>,
     pub(crate) function_invoker: &'a Option<Arc<dyn FunctionInvoker>>,
     pub(crate) tracer_gating: TracerPipelineGating,
@@ -335,6 +339,9 @@ pub(crate) struct RouteCompilerExt<'a> {
     pub(crate) platform_service: &'a Arc<dyn PlatformService>,
     pub(crate) runtime: &'a Option<Weak<dyn RuntimeHandle>>,
     pub(crate) global_error_handler: &'a Option<ErrorHandlerConfig>,
+    /// The host-side declaration installed with the global error handler
+    /// (consulted only for routes without a handler of their own).
+    pub(crate) global_error_handler_declaration: &'a HostRequirements,
     pub(crate) health_registry: &'a Option<Arc<HealthCheckRegistry>>,
     pub(crate) route_registry: &'a RouteRegistry,
     pub(crate) idempotent_repositories: crate::SharedIdempotentRegistry,
@@ -719,6 +726,23 @@ impl RouteCompilerExt<'_> {
         def: RouteDefinition,
         staging_mode: &super::step_resolution::FunctionStagingMode,
     ) -> Result<crate::lifecycle::domain::CompiledPipeline, CamelError> {
+        // Host admission: the ONE compile-only hook. Direct compilation and
+        // dry run reach the checker here; hot-reload prepare arrives through
+        // `build_managed_route` instead, so this is not a second check on that
+        // path. A route without a handler of its own also inherits the global
+        // handler's declaration; both parts are reported in the same error.
+        let global_handler = self
+            .global_error_handler
+            .as_ref()
+            .map(|handler| (handler, self.global_error_handler_declaration));
+        crate::host_profile::validate_route_admission(
+            &def,
+            global_handler,
+            self.host_profile,
+            self.extensions.as_ref(),
+        )
+        .map_err(CamelError::HostCapability)?;
+
         let route_id = def.route_id().to_string();
         let transport = transport_from_uri(def.from_uri());
         // Reply ownership (bd rc-c3vds) is keyed on the consumer SCHEME, not

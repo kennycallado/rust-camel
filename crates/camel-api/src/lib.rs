@@ -31,6 +31,7 @@ pub mod filter;
 pub mod from_body;
 pub mod function;
 pub mod health;
+pub mod host_capability;
 pub mod http_error_mapping;
 
 pub mod idempotent;
@@ -120,6 +121,10 @@ pub use function::{
     FunctionInvoker, FunctionInvokerSync, PatchBody,
 };
 pub use health::{AsyncHealthCheck, CheckResult, HealthReport, HealthSource, ServiceHealth};
+pub use host_capability::{
+    ClassifiedProcessor, HostCapability, HostCapabilityError, HostCapabilityViolation,
+    HostRequirement, HostRequirements, Unavailability,
+};
 pub use http_error_mapping::{
     DEFAULT_BUSINESS_STATUS, HttpErrorMapping, HttpErrorMappingError, MAX_MAPPED_STATUS,
     MIN_MAPPED_STATUS, MappingTable, business_status, default_kind_status, is_mapped_status,

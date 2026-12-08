@@ -12,7 +12,7 @@ use tower::Service;
 
 use async_trait::async_trait;
 use camel_api::{
-    CamelError, MetricsCollector, StepLifecycle, StepShutdownReason,
+    CamelError, HostRequirements, MetricsCollector, StepLifecycle, StepShutdownReason,
     aggregator::{
         AggregationStrategy, AggregatorConfig, CompletionCondition, CompletionMode,
         CompletionReason, CorrelationStrategy,
@@ -24,7 +24,116 @@ use camel_api::{
 use camel_component_api::InFlightClaim;
 use camel_language_api::{Expression, Language, Predicate};
 
-pub type SharedLanguageRegistry = Arc<std::sync::Mutex<HashMap<String, Arc<dyn Language>>>>;
+/// The engine languages the processor crate can name.
+///
+/// Defined here, beside [`LanguageEntry`], so the registry storage owns its
+/// provenance vocabulary without a `camel-processor` → `camel-core` edge.
+/// `camel-core` maps these identities to its own `EngineLanguage` when it
+/// resolves an engine-origin entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum EngineLanguageKind {
+    /// The `simple` language.
+    Simple,
+    /// The `jsonpath` language.
+    JsonPath,
+    /// The `xpath` language.
+    XPath,
+    /// The `rhai` language.
+    Rhai,
+    /// The `js` and `javascript` languages.
+    JavaScript,
+    /// The `minijinja` language.
+    MiniJinja,
+}
+
+/// Where a registry entry's implementation came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageOrigin {
+    /// The engine installed this implementation as a built-in.
+    Engine(EngineLanguageKind),
+    /// A caller registered this implementation.
+    Registered,
+}
+
+/// One language registry entry: the implementation, its origin and its
+/// declaration travel together.
+///
+/// Replacing the entry under a key replaces all three. There is deliberately
+/// no parallel metadata map: a name alone never carries an engine claim or a
+/// declaration.
+#[derive(Clone)]
+pub struct LanguageEntry {
+    language: Arc<dyn Language>,
+    origin: LanguageOrigin,
+    declaration: HostRequirements,
+}
+
+impl LanguageEntry {
+    /// An entry with explicit provenance.
+    #[must_use]
+    pub fn new(
+        language: Arc<dyn Language>,
+        origin: LanguageOrigin,
+        declaration: HostRequirements,
+    ) -> Self {
+        Self {
+            language,
+            origin,
+            declaration,
+        }
+    }
+
+    /// A caller-registered entry: `Registered` origin, unknown declaration.
+    #[must_use]
+    pub fn registered(language: Arc<dyn Language>) -> Self {
+        Self::new(
+            language,
+            LanguageOrigin::Registered,
+            HostRequirements::Unknown,
+        )
+    }
+
+    /// An engine-installed entry with an unknown declaration.
+    #[must_use]
+    pub fn engine(language: Arc<dyn Language>, kind: EngineLanguageKind) -> Self {
+        Self::new(
+            language,
+            LanguageOrigin::Engine(kind),
+            HostRequirements::Unknown,
+        )
+    }
+
+    /// The registered implementation.
+    #[must_use]
+    pub fn language(&self) -> &Arc<dyn Language> {
+        &self.language
+    }
+
+    /// Where the implementation came from.
+    #[must_use]
+    pub fn origin(&self) -> LanguageOrigin {
+        self.origin
+    }
+
+    /// The declaration recorded with the implementation.
+    #[must_use]
+    pub fn declaration(&self) -> &HostRequirements {
+        &self.declaration
+    }
+}
+
+impl std::fmt::Debug for LanguageEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanguageEntry")
+            .field("language", &self.language.name())
+            .field("origin", &self.origin)
+            .field("declaration", &self.declaration)
+            .finish()
+    }
+}
+
+pub type SharedLanguageRegistry = Arc<std::sync::Mutex<HashMap<String, LanguageEntry>>>;
 
 /// Correlation strategy resolved at construction: the language expression is
 /// compiled once and held as a shareable trait object, so the hot path never
@@ -831,7 +940,12 @@ impl AggregatorService {
 /// under a single lock and drops the guard immediately; compilation is
 /// synchronous, so no guard ever spans an await.
 fn snapshot_languages(registry: &SharedLanguageRegistry) -> HashMap<String, Arc<dyn Language>> {
-    registry.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(name, entry)| (name.clone(), Arc::clone(entry.language())))
+        .collect()
 }
 
 /// Compile the correlation strategy once at construction.
@@ -1202,7 +1316,9 @@ mod tests {
         let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
         registry.lock().unwrap().insert(
             "simple".to_string(),
-            Arc::new(camel_language_simple::SimpleLanguage::new()) as Arc<dyn Language>,
+            LanguageEntry::registered(
+                Arc::new(camel_language_simple::SimpleLanguage::new()) as Arc<dyn Language>
+            ),
         );
         registry
     }

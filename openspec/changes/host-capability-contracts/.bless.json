@@ -1,0 +1,31 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "expert_opus (rounds 3, 4); expert_gpt (rounds 1, 2)",
+  "hash": "sha256:b0da5b9bc6b31620de7eabf576ad72462b1912ab4203db4ee0ad56c64d555110",
+  "conductor_record": {
+    "by": "master conductor",
+    "date": "2026-12-07",
+    "basis": "The plan gate converged (4 -> 4 -> 5 -> 1 findings in four dispatches; the single round-4 finding was applied verbatim from the expert's wording and the expert verified both sites against the code). The expert's closing statement: 'With that applied, I see nothing left that blocks implementing any of the 23 tasks.' The conductor re-computed the artifact hash after the fix: it equals the mission's post_fix_hash_unverified (sha256:b0da5b9b...), so the blessed artifacts are exactly the post-fix ones. BLESS-WITH-FIXES -> fix -> BLESS is the flow's own path; the cap stopped further re-dispatching, not the verdict's meaning.",
+    "not_done": "No fifth expert dispatch. If implementation surfaces a plan defect, reviewers and the per-task loop handle it; a spec-level defect parks the mission."
+  },
+  "budget": "4 of 4 dispatches on this gate instance (initial + 3 re-blesses)",
+  "gate_history": [
+    {
+      "gate": "spec",
+      "final": "APPROVE",
+      "hash": "e98d23994c9821b44375fedfec9d712375255d7db75cda40b1ac6b9eb21a13c2",
+      "commit": "409ab7e7f"
+    },
+    {
+      "gate": "plan",
+      "rounds": [
+        "c5efdad0 REJECTED (4 findings, applied)",
+        "2b2da72e REJECTED (4 findings, applied)",
+        "5b50d790 BLESS-WITH-FIXES (5 findings, applied + code-checked)",
+        "85f1d9bf BLESS-WITH-FIXES (1 finding, applied verbatim, sites verified) -> BLESSED here at b0da5b9b"
+      ]
+    }
+  ],
+  "date": "2026-12-07"
+}

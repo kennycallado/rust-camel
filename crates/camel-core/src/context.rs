@@ -9,14 +9,19 @@ use camel_api::StepLifecycle;
 use camel_api::component_metadata::ComponentMetadata;
 use camel_api::error_handler::ErrorHandlerConfig;
 use camel_api::{
-    CamelError, FunctionInvoker, HealthReport, InFlightGauge, Lifecycle, MetricsCollector,
-    MetricsHandle, PlatformIdentity, PlatformService, ReadinessGate, RouteTemplateSpec,
-    RuntimeCommandBus, RuntimeQueryBus, TemplateInstanceRecord,
+    CamelError, FunctionInvoker, HealthReport, HostRequirements, InFlightGauge, Lifecycle,
+    MetricsCollector, MetricsHandle, PlatformIdentity, PlatformService, ReadinessGate,
+    RouteTemplateSpec, RuntimeCommandBus, RuntimeQueryBus, TemplateInstanceRecord,
 };
 use camel_component_api::{Component, ComponentContext, ComponentRegistrar};
 use camel_language_api::Language;
+use camel_processor::aggregator::{LanguageEntry, LanguageOrigin};
 
 use crate::health_registry::HealthCheckRegistry;
+use crate::host_profile::{
+    ExtensionKind, HostProfile, NamedExtensions, ResolvedExtension, SharedBeanRegistry,
+    resolve_named_extension,
+};
 use crate::intercept::InterceptRules;
 use crate::language_registry::LanguageRegistryError;
 use crate::lifecycle::adapters::controller_actor::RouteControllerHandle;
@@ -68,6 +73,10 @@ pub struct CamelContext {
     // Platform ports
     platform_service: Arc<dyn PlatformService>,
     languages: SharedLanguageRegistry,
+    /// Shared bean registry: the live source of bean declarations for the
+    /// named-extension lookup. The SAME handle the route controller compiles
+    /// `bean:` steps against, so one registration is visible to both.
+    beans: SharedBeanRegistry,
     shutdown_timeout: std::time::Duration,
     /// Graceful drain budget propagated to each route's consumer settle wait
     /// on context stop. Mirrors camel-config `default_drain_timeout_ms`
@@ -98,6 +107,19 @@ pub struct CamelContext {
     /// is installed into the route controller, so consumers, producers,
     /// and the inline dispatcher all mint claims against one gauge.
     in_flight_total: Arc<InFlightGauge>,
+    /// The host profile this context admits routes against (default: native).
+    /// Installed on the controller (and through it the compiler) at build
+    /// time.
+    host_profile: HostProfile,
+}
+
+impl std::fmt::Debug for CamelContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CamelContext")
+            .field("host_profile", &self.host_profile.name())
+            .field("build_version", &self.build_version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parts bag used by [`CamelContextBuilder::build`] to construct a [`CamelContext`]
@@ -113,6 +135,7 @@ pub(crate) struct FromParts {
     pub(crate) metrics: Arc<MetricsHandle>,
     pub(crate) platform_service: Arc<dyn PlatformService>,
     pub(crate) languages: SharedLanguageRegistry,
+    pub(crate) beans: SharedBeanRegistry,
     pub(crate) shutdown_timeout: std::time::Duration,
     pub(crate) drain_timeout: std::time::Duration,
     pub(crate) services: Vec<Box<dyn Lifecycle>>,
@@ -128,6 +151,7 @@ pub(crate) struct FromParts {
     pub(crate) build_git_sha: &'static str,
     pub(crate) build_started_at: std::time::Instant,
     pub(crate) in_flight_total: Arc<InFlightGauge>,
+    pub(crate) host_profile: HostProfile,
 }
 
 impl CamelContext {
@@ -144,6 +168,7 @@ impl CamelContext {
             metrics_levers: MetricsLeversConfig::default(),
             platform_service: parts.platform_service,
             languages: parts.languages,
+            beans: parts.beans,
             shutdown_timeout: parts.shutdown_timeout,
             drain_timeout: parts.drain_timeout,
             services: parts.services,
@@ -159,6 +184,7 @@ impl CamelContext {
             build_git_sha: parts.build_git_sha,
             build_started_at: parts.build_started_at,
             in_flight_total: parts.in_flight_total,
+            host_profile: parts.host_profile,
         }
     }
 }
@@ -487,9 +513,41 @@ impl CamelContext {
         CamelContextBuilder::new()
     }
 
+    /// The host profile this context admits routes against.
+    #[must_use]
+    pub fn host_profile(&self) -> &HostProfile {
+        &self.host_profile
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_controller_handle_for_test(&self) -> &RouteControllerHandle {
+        &self.route_controller
+    }
+
     /// Set a global error handler applied to all routes without a per-route handler.
+    ///
+    /// A replacement is new code from the walk's point of view, so the
+    /// declaration installed with the previous handler lapses to unknown; use
+    /// [`set_error_handler_classified`](Self::set_error_handler_classified) to
+    /// install a replacement together with its declaration.
     pub async fn set_error_handler(&mut self, config: ErrorHandlerConfig) {
         let _ = self.route_controller.set_error_handler(config).await;
+    }
+
+    /// Set a global error handler together with the host requirements it
+    /// declares.
+    ///
+    /// The declaration is consulted at admission only for routes that rely on
+    /// the handler (no handler of their own).
+    pub async fn set_error_handler_classified(
+        &mut self,
+        config: ErrorHandlerConfig,
+        requirements: HostRequirements,
+    ) {
+        let _ = self
+            .route_controller
+            .set_error_handler_classified(config, requirements)
+            .await;
     }
 
     /// Install per-bind public-exposure acknowledgements (ADR-0061).
@@ -620,6 +678,23 @@ impl CamelContext {
         name: impl Into<String>,
         lang: Box<dyn Language>,
     ) -> Result<(), LanguageRegistryError> {
+        self.register_language_classified(name, lang, HostRequirements::Unknown)
+    }
+
+    /// Register a language with this context, keyed by name, recording the
+    /// host requirements it declares.
+    ///
+    /// Mirrors [`register_language`](Self::register_language) exactly: the
+    /// same error, and the same duplicate contract. The declaration travels
+    /// with the entry, so the named-extension lookup returns it for `name`;
+    /// the name alone never carries a claim. A custom implementation
+    /// registered under a built-in spelling keeps its `Registered` origin.
+    pub fn register_language_classified(
+        &mut self,
+        name: impl Into<String>,
+        lang: Box<dyn Language>,
+        requirements: HostRequirements,
+    ) -> Result<(), LanguageRegistryError> {
         let name = name.into();
         let mut languages = self
             .languages
@@ -628,7 +703,10 @@ impl CamelContext {
         if languages.contains_key(&name) {
             return Err(LanguageRegistryError::AlreadyRegistered { name });
         }
-        languages.insert(name, Arc::from(lang));
+        languages.insert(
+            name,
+            LanguageEntry::new(Arc::from(lang), LanguageOrigin::Registered, requirements),
+        );
         Ok(())
     }
 
@@ -638,7 +716,9 @@ impl CamelContext {
             .languages
             .lock()
             .expect("mutex poisoned: another thread panicked while holding this lock"); // allow-unwrap
-        languages.get(name).cloned()
+        languages
+            .get(name)
+            .map(|entry| Arc::clone(entry.language()))
     }
 
     /// Add a route definition to this context.
@@ -1091,6 +1171,15 @@ impl Drop for CamelContext {
     }
 }
 
+impl NamedExtensions for CamelContext {
+    fn resolve(&self, kind: ExtensionKind, name: &str) -> ResolvedExtension {
+        // One implementation of the rules lives in `host_profile`; both
+        // lookups delegate to it so a bean or language name resolves the same
+        // way wherever admission reads it.
+        resolve_named_extension(&self.languages, &self.beans, kind, name)
+    }
+}
+
 impl ComponentRegistrar for CamelContext {
     fn register_component_dyn(&mut self, component: Arc<dyn Component>) {
         let scheme = component.scheme().to_string();
@@ -1108,7 +1197,11 @@ impl ComponentContext for CamelContext {
     }
 
     fn resolve_language(&self, name: &str) -> Option<Arc<dyn Language>> {
-        self.languages.lock().ok()?.get(name).cloned()
+        self.languages
+            .lock()
+            .ok()?
+            .get(name)
+            .map(|entry| Arc::clone(entry.language()))
     }
 
     fn metrics(&self) -> Arc<dyn MetricsCollector> {

@@ -197,6 +197,19 @@ YAML example (streaming NDJSON split):
 Composes a divert copy stage with a real producer. `fn compose_divert` in `src/intercept_compose.rs` takes a `WireTapService` copy stage and a `BoxProcessor` real stage and returns a `BoxProcessor` that runs the copy first (detached or inline under saturation, failures suppressed) then drives `real.ready()` and `real.call()` and returns the real outcome verbatim. It follows Tower `Service` semantics and the WireTap outcome isolation. Used in production by the camel-core `To` compiler (`compile_divert` in `crates/camel-core/src/lifecycle/adapters/step_compilers/endpoints.rs`) for `DivertCopyTo` interception, and by the unit tests in `src/intercept_compose.rs`. Source: `src/intercept_compose.rs` (`fn compose_divert`, `struct DivertService`). Established by ADR-0064.
 _Avoid_: divert layer, copy-then-send (use compose_divert for the function)
 
+**Language registry entry**:
+One registry entry is one record: `struct LanguageEntry` in `src/aggregator.rs` carries the
+implementation (`Arc<dyn Language>`), its origin (`enum LanguageOrigin`) and its `HostRequirements`
+declaration together under a single name, so the three travel as a unit. `enum EngineLanguageKind`
+names the built-in provenance an `Engine` origin points at (`simple`, `jsonpath`, `xpath`, `rhai`,
+`js`, `minijinja`); `LanguageEntry::registered` records a caller-registered implementation with an
+`Unknown` declaration, and `LanguageEntry::engine` records an engine-installed one, also `Unknown`
+until the engine vouches otherwise. Replacing the entry under a key replaces the origin and the
+declaration with it, so an old claim never outlives its object; there is deliberately no parallel
+metadata map, because a name alone never carries a claim (ADR-0103). `SharedLanguageRegistry` is the
+shared map (`Arc<Mutex<HashMap<String, LanguageEntry>>>`) that named-extension admission reads.
+_Avoid_: language map, language metadata, name-keyed declaration
+
 **WireTap restart-reopen**:
 Route restart reopens WireTap admission. `WireTapLifecycle::start` in `src/wire_tap.rs` resets `open`, replaces `cancel` with a fresh token, replaces `tracker` with a fresh `TaskTracker`, and clears `shutdown_called`. `WireTapLifecycle::shutdown` uses a per-handle `shutdown_called` latch so one handle cannot block a later handle; use one handle per route (single-handle discipline). Without the reset, copies after restart would be born cancelled. Source: `src/wire_tap.rs` (`struct WireTapService`, `struct WireTapLifecycle`, `fn start`, `fn shutdown`). Established by ADR-0064 via the composed divert.
 _Avoid_: global reopen, shared latch (use per-handle latch, single-handle discipline)

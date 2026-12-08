@@ -60,6 +60,7 @@ pub mod context;
 mod context_builder;
 pub mod datasource;
 pub mod health_registry;
+pub mod host_profile;
 pub(crate) mod hot_reload;
 pub mod idempotent;
 pub mod language_registry;
@@ -163,6 +164,10 @@ pub use crate::shared::observability::domain::{
     TracerOutputs,
 };
 pub use context::CamelContext;
+pub use host_profile::{
+    EngineLanguage, ExtensionKind, HostProfile, NamedExtensions, NoExtensions, RegistryExtensions,
+    ResolvedExtension, RestrictedProfile,
+};
 pub use language_registry::from_config as languages_from_config;
 pub use template::TemplateRegistry;
 
@@ -172,12 +177,66 @@ pub use camel_api::{RouteAction, RouteController, RouteStatus};
 
 impl From<lifecycle::domain::DomainError> for CamelError {
     fn from(e: lifecycle::domain::DomainError) -> Self {
-        CamelError::RouteError(e.to_string())
+        match e {
+            lifecycle::domain::DomainError::HostCapability(err) => CamelError::HostCapability(err),
+            other => CamelError::RouteError(other.to_string()),
+        }
     }
 }
 
 impl From<crate::language_registry::LanguageRegistryError> for CamelError {
     fn from(e: crate::language_registry::LanguageRegistryError) -> Self {
         CamelError::Config(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use camel_api::HostCapability;
+    use camel_api::HostCapabilityError;
+    use camel_api::HostCapabilityViolation;
+    use camel_api::HostRequirement;
+    use camel_api::Unavailability;
+
+    use crate::CamelError;
+    use crate::lifecycle::domain::DomainError;
+
+    /// The typed load-time rejection must survive the domain → API crossing
+    /// with every violation intact: callers match on the variant, so a
+    /// stringified `RouteError` is a behaviour loss.
+    #[test]
+    fn domain_error_round_trips_host_capability() {
+        let typed = HostCapabilityError {
+            profile: "worker".to_string(),
+            violations: vec![HostCapabilityViolation {
+                route_id: "r1".to_string(),
+                location: "steps[0].delay".to_string(),
+                requirement: HostRequirement::Capability(HostCapability::AsyncSleep),
+                kind: Unavailability::AbsentFromBackend,
+                reason: "no timers".to_string(),
+                needed_for: "delay",
+            }],
+        };
+
+        let outbound: CamelError = DomainError::HostCapability(typed.clone()).into();
+
+        let carried = match outbound {
+            CamelError::HostCapability(carried) => carried,
+            other => panic!("host capability rejection was flattened: {other:?}"),
+        };
+
+        assert_eq!(carried.profile, "worker");
+        assert_eq!(carried.violations.len(), 1);
+        let violation = &carried.violations[0];
+        assert_eq!(violation.route_id, "r1");
+        assert_eq!(violation.location, "steps[0].delay");
+        assert_eq!(
+            violation.requirement,
+            HostRequirement::Capability(HostCapability::AsyncSleep)
+        );
+        assert_eq!(violation.kind, Unavailability::AbsentFromBackend);
+        assert_eq!(violation.reason, "no timers");
+        assert_eq!(violation.needed_for, "delay");
+        assert_eq!(carried, typed);
     }
 }

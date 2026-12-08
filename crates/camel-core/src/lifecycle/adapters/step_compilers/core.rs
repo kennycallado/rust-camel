@@ -41,14 +41,12 @@ impl StepCompiler for CoreCompiler {
     ) -> Result<CompileOutcome, CamelError> {
         match step {
             // ── Pre-built processor ──
-            BuilderStep::Processor(op) => Ok(CompileOutcome::Matched(CompiledStep::Process {
-                kind_hint: SpanKindHint::Internal,
-                processor: op.0,
-                body_contract: None,
-                lifecycle: None,
-                label: None,
-                to_uri: None,
-            })),
+            BuilderStep::Processor(op) => Ok(compile_wrapped(op.0)),
+
+            // ── Pre-built processor with declared requirements ──
+            // Compiles exactly like `Processor`; the classification is only
+            // read by the capability walk.
+            BuilderStep::Classified(cp) => Ok(compile_wrapped(cp.into_inner())),
 
             // ── Stop ──
             BuilderStep::Stop => Ok(CompileOutcome::Matched(CompiledStep::Stop)),
@@ -731,6 +729,22 @@ impl StepCompiler for CoreCompiler {
     }
 }
 
+/// Wrap an owned pre-built processor as a runtime step.
+///
+/// `BuilderStep::Processor` (requirements unknown) and
+/// `BuilderStep::Classified` (requirements declared) execute identically; the
+/// classification is only read by the capability walk, never here.
+fn compile_wrapped(processor: BoxProcessor) -> CompileOutcome {
+    CompileOutcome::Matched(CompiledStep::Process {
+        kind_hint: SpanKindHint::Internal,
+        processor,
+        body_contract: None,
+        lifecycle: None,
+        label: None,
+        to_uri: None,
+    })
+}
+
 /// Compile a script step through one shared path for both `BuilderStep::Script`
 /// and `BuilderStep::DeclarativeScript`.
 ///
@@ -978,7 +992,7 @@ mod tests {
     };
 
     use camel_language_api::Language;
-    use camel_processor::aggregator::SharedLanguageRegistry;
+    use camel_processor::aggregator::{LanguageEntry, SharedLanguageRegistry};
 
     use crate::idempotent::MemoryIdempotentRepository;
     use crate::lifecycle::adapters::step_compilers::{
@@ -993,10 +1007,10 @@ mod tests {
     async fn compile_idempotent_consumer_produces_segment() {
         // ── languages with simple language ──
         let languages: SharedLanguageRegistry = {
-            let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+            let mut map: HashMap<String, LanguageEntry> = HashMap::new();
             map.insert(
                 "simple".to_string(),
-                Arc::new(camel_language_simple::SimpleLanguage::new()),
+                LanguageEntry::registered(Arc::new(camel_language_simple::SimpleLanguage::new())),
             );
             Arc::new(Mutex::new(map))
         };
@@ -1075,10 +1089,10 @@ mod tests {
     async fn compiled_namespace_reaches_the_segment_keys() {
         // ── languages with simple language ──
         let languages: SharedLanguageRegistry = {
-            let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+            let mut map: HashMap<String, LanguageEntry> = HashMap::new();
             map.insert(
                 "simple".to_string(),
-                Arc::new(camel_language_simple::SimpleLanguage::new()),
+                LanguageEntry::registered(Arc::new(camel_language_simple::SimpleLanguage::new())),
             );
             Arc::new(Mutex::new(map))
         };
@@ -1422,10 +1436,10 @@ mod tests {
     fn compile_cache_step(step: BuilderStep) -> Result<Option<CompiledStep>, CamelError> {
         // ── languages with simple language ──
         let languages: SharedLanguageRegistry = {
-            let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+            let mut map: HashMap<String, LanguageEntry> = HashMap::new();
             map.insert(
                 "simple".to_string(),
-                Arc::new(camel_language_simple::SimpleLanguage::new()),
+                LanguageEntry::registered(Arc::new(camel_language_simple::SimpleLanguage::new())),
             );
             Arc::new(Mutex::new(map))
         };
@@ -1594,9 +1608,9 @@ mod tests {
     fn script_ctx(langs: Vec<(&str, Arc<dyn Language>)>) -> CompilationContext<'static> {
         use crate::lifecycle::adapters::route_controller::SharedLanguageRegistry;
 
-        let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+        let mut map: HashMap<String, LanguageEntry> = HashMap::new();
         for (name, lang) in langs {
-            map.insert(name.to_string(), lang);
+            map.insert(name.to_string(), LanguageEntry::registered(lang));
         }
         let languages: &'static SharedLanguageRegistry =
             Box::leak(Box::new(Arc::new(Mutex::new(map))));
@@ -2042,6 +2056,77 @@ mod tests {
         assert!(
             matches!(compiled, CompiledStep::Process { .. }),
             "expected CompiledStep::Process, got {compiled:?}"
+        );
+    }
+
+    /// `BuilderStep::Classified` is a pre-built processor with a declared
+    /// classification: it must execute exactly like the `Processor` step it
+    /// wraps — one call per exchange, same outcome.
+    #[tokio::test]
+    async fn classified_step_executes_at_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use camel_api::{BoxProcessor, BoxProcessorExt, ClassifiedProcessor, OpaqueProcessor};
+
+        use tower::ServiceExt;
+
+        async fn drive(step: BuilderStep, calls: Arc<AtomicUsize>) -> Exchange {
+            let mut reg = StepCompilerRegistry::new();
+            reg.register(Box::new(super::CoreCompiler));
+            let compiled = reg
+                .compile_step(step, 0, &dummy_context())
+                .expect("compilation should succeed")
+                .expect("the core compiler must match a pre-built processor");
+            let processor = match compiled {
+                CompiledStep::Process { processor, .. } => processor,
+                other => panic!("expected CompiledStep::Process, got {other:?}"),
+            };
+            let mut exchange = Exchange::new(Message::default());
+            exchange.input.set_header("k", "v");
+            let result = processor.oneshot(exchange).await.expect("execution");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "the processor must run exactly once"
+            );
+            result
+        }
+
+        let counting = |calls: Arc<AtomicUsize>| {
+            BoxProcessor::from_fn(move |mut exchange: Exchange| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    exchange.input.set_header("counted", "yes");
+                    Ok(exchange)
+                }
+            })
+        };
+
+        let plain_calls = Arc::new(AtomicUsize::new(0));
+        let plain = drive(
+            BuilderStep::Processor(OpaqueProcessor(counting(Arc::clone(&plain_calls)))),
+            plain_calls,
+        )
+        .await;
+
+        let classified_calls = Arc::new(AtomicUsize::new(0));
+        let classified = drive(
+            BuilderStep::Classified(ClassifiedProcessor::pure(counting(Arc::clone(
+                &classified_calls,
+            )))),
+            classified_calls,
+        )
+        .await;
+
+        assert_eq!(
+            classified
+                .input
+                .headers
+                .get("counted")
+                .map(|v| format!("{v:?}")),
+            plain.input.headers.get("counted").map(|v| format!("{v:?}")),
+            "a classified step must produce the same outcome as its wrapped processor"
         );
     }
 

@@ -109,11 +109,18 @@ fn map_credential_sources(
 /// legacy authenticator, and the kernel plan inputs (declared provider name
 /// and route-level audience override, Task 1.8). The plan inputs are `None`
 /// for the authorization-only forms.
+///
+/// `requirements` is what this policy's extension point declares to the host.
+/// A built-in roles/scopes policy is a pure matcher, but it only runs after
+/// the context's authenticator, so its declaration is the authenticator's
+/// (default unknown). A registry-resolved policy is code the DSL cannot see
+/// into: it stays unknown.
 struct CompiledSecurityPolicy {
     config: camel_api::security_policy::SecurityPolicyConfig,
     authenticator: Option<std::sync::Arc<dyn camel_auth::TokenAuthenticator>>,
     plan_provider: Option<String>,
     plan_audiences: Option<Vec<String>>,
+    requirements: camel_api::HostRequirements,
 }
 
 fn compile_security_policy(
@@ -137,6 +144,7 @@ fn compile_security_policy(
                 authenticator: Some(auth),
                 plan_provider: provider,
                 plan_audiences: audiences,
+                requirements: ctx.authenticator_requirements.clone(),
             })
         }
         crate::model::DeclarativeSecurityPolicy::Scopes {
@@ -155,6 +163,7 @@ fn compile_security_policy(
                 authenticator: Some(auth),
                 plan_provider: provider,
                 plan_audiences: audiences,
+                requirements: ctx.authenticator_requirements.clone(),
             })
         }
         crate::model::DeclarativeSecurityPolicy::Ref { name } => {
@@ -174,6 +183,7 @@ fn compile_security_policy(
                 authenticator: None,
                 plan_provider: None,
                 plan_audiences: None,
+                requirements: camel_api::HostRequirements::unknown(),
             })
         }
         crate::model::DeclarativeSecurityPolicy::Wasm { path, config } => {
@@ -201,6 +211,7 @@ fn compile_security_policy(
                 authenticator: None,
                 plan_provider: None,
                 plan_audiences: None,
+                requirements: camel_api::HostRequirements::unknown(),
             })
         }
         crate::model::DeclarativeSecurityPolicy::Permission {
@@ -245,6 +256,7 @@ fn compile_security_policy(
                 authenticator: None,
                 plan_provider: None,
                 plan_audiences: None,
+                requirements: camel_api::HostRequirements::unknown(),
             })
         }
     }
@@ -348,9 +360,16 @@ fn compile_declarative_route_body(
         };
     }
 
+    // The lowering built every extension point of this route, so it can
+    // declare what they need. The setters below each reset the route's
+    // declaration to unknown (they install code the static walk cannot see),
+    // so the union is accumulated from the lowered artifacts and installed
+    // ONCE after the last resetting setter.
+    let mut extension_requirements = camel_api::HostRequirements::none();
     if let Some(error_handler) = route.error_handler {
-        definition = definition
-            .with_error_handler(compile_error_handler_with(error_handler, resolve_manager)?);
+        let (config, declared) = compile_error_handler_with(error_handler, resolve_manager)?;
+        extension_requirements = declared;
+        definition = definition.with_error_handler(config);
     }
 
     // Business-error-model Task 2.2: the rest-lowering seam carriage rides
@@ -368,6 +387,11 @@ fn compile_declarative_route_body(
             stream_cache_threshold,
             resolve_manager,
         )?;
+        // A fallback makes the breaker an extension point; the sidecar setter
+        // resets the declaration, so fold the fallback's walked needs in
+        // before re-declaring at the end.
+        extension_requirements =
+            extension_requirements.union(&extension_requirements_of_steps(&fallback_steps));
         definition = definition
             .with_circuit_breaker_fallback(fallback_steps)
             .with_circuit_breaker(compile_circuit_breaker(circuit_breaker));
@@ -375,6 +399,7 @@ fn compile_declarative_route_body(
 
     if let Some(sp) = route.security_policy {
         let compiled = compile_security_policy(sp, &security_ctx)?;
+        extension_requirements = extension_requirements.union(&compiled.requirements);
         definition = definition.with_security_policy(compiled.config);
         if let Some(auth) = compiled.authenticator {
             definition = definition.with_security_authenticator(auth);
@@ -409,7 +434,36 @@ fn compile_declarative_route_body(
         definition = definition.with_unit_of_work(uow);
     }
 
-    Ok(definition)
+    // Installed after every resetting setter: this is the ONE declaration for
+    // the route's error-handler, breaker and security extension points.
+    Ok(definition.with_extension_requirements(extension_requirements))
+}
+
+/// The requirements a compiled sub-pipeline states through the route walk.
+///
+/// Used for the circuit-breaker fallback sidecar: installing it resets the
+/// route's extension declaration, so the DSL folds the fallback's walked needs
+/// back in. Only capabilities belong in a `HostRequirements` declaration;
+/// endpoint and named-extension needs are walked at their own locations, and
+/// code the walk cannot classify makes the declaration unknown.
+fn extension_requirements_of_steps(steps: &[BuilderStep]) -> camel_api::HostRequirements {
+    let probe = RouteDefinition::new("direct:__extension_requirements_probe", steps.to_vec());
+    let mut capabilities = std::collections::BTreeSet::new();
+    let mut unclassified = false;
+    for need in camel_core::host_profile::collect_route(&probe) {
+        match need.kind {
+            camel_core::host_profile::NeedKind::Capability(capability) => {
+                capabilities.insert(capability);
+            }
+            camel_core::host_profile::NeedKind::Unclassified(_) => unclassified = true,
+            _ => {}
+        }
+    }
+    if unclassified {
+        camel_api::HostRequirements::unknown()
+    } else {
+        camel_api::HostRequirements::of(capabilities)
+    }
 }
 
 pub fn compile_declarative_route_to_canonical(
@@ -554,16 +608,18 @@ pub fn compile_canonical_route(
     }
 
     if let Some(cb) = spec.circuit_breaker {
+        let fallback = compile_canonical_steps(cb.fallback, stream_cache_threshold)?;
+        let requirements = extension_requirements_of_steps(&fallback);
         definition = definition
-            .with_circuit_breaker_fallback(compile_canonical_steps(
-                cb.fallback,
-                stream_cache_threshold,
-            )?)
+            .with_circuit_breaker_fallback(fallback)
             .with_circuit_breaker(
                 CircuitBreakerConfig::new()
                     .failure_threshold(cb.failure_threshold)
                     .open_duration(Duration::from_millis(cb.open_duration_ms)),
-            );
+            )
+            // The canonical fallback is built by this lowering, so the
+            // sidecar's reset is followed by the declaration it walked to.
+            .with_extension_requirements(requirements);
     }
 
     Ok(definition)
@@ -933,17 +989,26 @@ fn compile_canonical_aggregate(config: CanonicalAggregateSpec) -> Result<Builder
 /// [`compile_error_handler_with`].
 #[cfg(test)]
 fn compile_error_handler(def: DeclarativeErrorHandler) -> Result<ErrorHandlerConfig, CamelError> {
-    compile_error_handler_with(def, None)
+    compile_error_handler_with(def, None).map(|(config, _)| config)
 }
 
 /// [`compile_error_handler`] with the manager-resolution seam: the
 /// on_exceptions clause lowering reaches the same `BuilderStep::Transacted`
 /// arm and walk as the route body, so the route entry threads the resolver
 /// here too.
+///
+/// Also returns what the handler's extension points need from the host. The
+/// policy matchers are closures built here from `code`/`kind`/`message_contains`
+/// strings — pure code that only inspects the error. The `on_steps` pipelines
+/// are composed into one opaque processor, so the walk cannot see them; their
+/// claim is the union of the lowered processors' declarations, computed BEFORE
+/// composition. An opaque processor (`BuilderStep::Processor`) is never marked
+/// pure, so an unresolvable composition stays unknown.
 fn compile_error_handler_with(
     def: DeclarativeErrorHandler,
     resolve_manager: ResolveManager<'_>,
-) -> Result<ErrorHandlerConfig, CamelError> {
+) -> Result<(ErrorHandlerConfig, camel_api::HostRequirements), CamelError> {
+    let mut extension_requirements = camel_api::HostRequirements::none();
     let mut config = if let Some(uri) = def.dead_letter_channel {
         ErrorHandlerConfig::dead_letter_channel(uri)
     } else {
@@ -1012,8 +1077,9 @@ fn compile_error_handler_with(
             if has_steps {
                 let compiled_steps = compile_declarative_steps(clause.steps, 0, resolve_manager)?;
                 // A transacted block cannot run inline: the filter below keeps
-                // only `Processor` steps, so without this scan the block would
-                // be dropped silently at load. The scan runs on the COMPILED
+                // only pre-built processor steps (`Processor` and
+                // `Classified`), so without this scan the block would be
+                // dropped silently at load. The scan runs on the COMPILED
                 // steps, so a per-arm rejection inside the block (e.g.
                 // `TransactionControlSql`) still wins first.
                 // On the resolver test seam (`compile_declarative_route_with`) a
@@ -1028,13 +1094,29 @@ fn compile_error_handler_with(
                     ));
                 }
                 let total = compiled_steps.len();
+                // The composed pipeline is opaque to the route walk, so its
+                // claim is computed here, from the lowered processors, BEFORE
+                // composition. A classified lowering carries its declaration;
+                // an opaque processor cannot be vouched for and stays unknown.
+                let mut step_requirements = camel_api::HostRequirements::none();
                 let processors: Vec<camel_api::BoxProcessor> = compiled_steps
                     .into_iter()
                     .filter_map(|step| match step {
-                        camel_core::route::BuilderStep::Processor(op) => Some(op.0),
+                        camel_core::route::BuilderStep::Processor(op) => {
+                            step_requirements = camel_api::HostRequirements::unknown();
+                            Some(op.0)
+                        }
+                        // A classified lowering is a built-in processor too:
+                        // the inline pipeline keeps it and drops only the
+                        // declaration, exactly like the opaque form.
+                        camel_core::route::BuilderStep::Classified(cp) => {
+                            step_requirements = step_requirements.union(cp.requirements());
+                            Some(cp.into_inner())
+                        }
                         _ => None,
                     })
                     .collect();
+                extension_requirements = extension_requirements.union(&step_requirements);
                 let filtered = total - processors.len();
                 if filtered > 0 {
                     tracing::warn!(
@@ -1098,7 +1180,7 @@ fn compile_error_handler_with(
 
     // Copy the declarative flag once after all policy branches.
     config.use_original_message = def.use_original_message;
-    Ok(config)
+    Ok((config, extension_requirements))
 }
 
 /// Whether any step in `steps` is a transacted block, at any depth.
@@ -1207,10 +1289,12 @@ fn ensure_known_exception_kind(kind: &str) -> Result<(), CamelError> {
 
 /// Kind vocabulary accepted by `error_handler.on_exceptions` clauses.
 ///
-/// Intentionally unmatchable (rejected as unknown kinds, rc-5u8co):
-/// `ConfigValidation` and `EndpointUri` are startup fail-fast variants —
-/// they abort route compilation/creation and never reach the route error
-/// handler, so an `on_exceptions` clause could never fire for them.
+/// Intentionally unmatchable (rejected as unknown kinds, rc-5u8co): the
+/// startup fail-fast variants — they abort route compilation/creation and
+/// never reach the route error handler, so an `on_exceptions` clause could
+/// never fire for them. `STARTUP_UNMATCHABLE_VARIANTS` (in the test module
+/// below) is the full inventory of that set; this function's vocabulary is
+/// its complement, minus the sets described next.
 /// Deferred (pending bd decision, rc-5u8co): `TemplateReload` is raised on
 /// the lifecycle-command path, which bypasses route error handlers; it is
 /// rejected until an in-pipeline raise path (if any) is decided on.
@@ -1382,12 +1466,11 @@ fn compile_declarative_step_with_threshold(
                         serde_json::Value::String(s) => s,
                         other => other.to_string(),
                     };
-                    Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                        camel_api::BoxProcessor::new(camel_processor::LogProcessor::new(
-                            compiled_level,
-                            s,
+                    Ok(BuilderStep::Classified(
+                        camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                            camel_processor::LogProcessor::new(compiled_level, s),
                         )),
-                    )))
+                    ))
                 }
                 ValueSourceDef::Expression(_) => Ok(BuilderStep::DeclarativeLog {
                     level: compiled_level,
@@ -1416,11 +1499,11 @@ fn compile_declarative_step_with_threshold(
             let check = std::sync::Arc::new(move |ct: Option<&str>, acc: Option<&str>| {
                 crate::media::check_request(if ct_enabled { ct } else { None }, acc, &contract)
             });
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(camel_processor::ContentNegotiationProcessor::new(
-                    check,
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                    camel_processor::ContentNegotiationProcessor::new(check),
                 )),
-            )))
+            ))
         }
         DeclarativeStep::RemoveHeader(RemoveHeaderStepDef { key }) => {
             Ok(BuilderStep::DeclarativeRemoveHeader { key })
@@ -1434,12 +1517,11 @@ fn compile_declarative_step_with_threshold(
         }
         DeclarativeStep::StreamCache(def) => {
             let config = stream_cache_config(def.threshold, stream_cache_threshold);
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(StreamCacheService::new(
-                    camel_api::IdentityProcessor,
-                    config,
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                    StreamCacheService::new(camel_api::IdentityProcessor, config),
                 )),
-            )))
+            ))
         }
         DeclarativeStep::Stop => Ok(BuilderStep::Stop),
         DeclarativeStep::Filter(def) => compile_filter_step(
@@ -1630,12 +1712,14 @@ fn compile_declarative_step_with_threshold(
                 BodyTypeDef::Xml => BodyType::Xml,
                 BodyTypeDef::Empty => BodyType::Empty,
             };
-            Ok(BuilderStep::Processor(camel_api::OpaqueProcessor(
-                camel_api::BoxProcessor::new(StreamCacheService::new(
-                    ConvertBodyTo::new(IdentityProcessor, target),
-                    camel_api::stream_cache::StreamCacheConfig::new(stream_cache_threshold),
+            Ok(BuilderStep::Classified(
+                camel_api::ClassifiedProcessor::pure(camel_api::BoxProcessor::new(
+                    StreamCacheService::new(
+                        ConvertBodyTo::new(IdentityProcessor, target),
+                        camel_api::stream_cache::StreamCacheConfig::new(stream_cache_threshold),
+                    ),
                 )),
-            )))
+            ))
         }
         DeclarativeStep::Bean(BeanStepDef { name, method }) => {
             Ok(BuilderStep::Bean { name, method })
@@ -2859,7 +2943,7 @@ mod tests {
             check_content_type: true,
         });
         let result = compile_declarative_step(step);
-        assert!(matches!(result, Ok(BuilderStep::Processor(_))));
+        assert!(matches!(result, Ok(BuilderStep::Classified(_))));
     }
 
     #[tokio::test]
@@ -2872,14 +2956,16 @@ mod tests {
             })
         }
 
-        let BuilderStep::Processor(strict_op) = compile_declarative_step(def(true)).unwrap() else {
+        let BuilderStep::Classified(strict_op) = compile_declarative_step(def(true)).unwrap()
+        else {
             panic!("check_content_type=true must emit a processor");
         };
-        let camel_api::OpaqueProcessor(strict) = strict_op;
-        let BuilderStep::Processor(loose_op) = compile_declarative_step(def(false)).unwrap() else {
+        let strict = strict_op.into_inner();
+        let BuilderStep::Classified(loose_op) = compile_declarative_step(def(false)).unwrap()
+        else {
             panic!("check_content_type=false must emit a processor");
         };
-        let camel_api::OpaqueProcessor(loose) = loose_op;
+        let loose = loose_op.into_inner();
 
         let mut msg = camel_api::Message::default();
         msg.set_header("Content-Type", "text/plain");
@@ -3178,6 +3264,7 @@ mod tests {
         "EndpointCreationFailedWithSource",
         "EndpointUri",
         "ExpressionFailed",
+        "HostCapability",
         "HttpOperationFailed",
         "InvalidUri",
         "Io",
@@ -3205,6 +3292,7 @@ mod tests {
         "ConfigInstrument",
         "ConfigValidation",
         "EndpointUri",
+        "HostCapability",
         "UserMetric",
     ];
 
@@ -3233,7 +3321,7 @@ mod tests {
     fn test_exception_kind_vocabulary_classification_guard() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            32,
+            33,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert_eq!(
@@ -3241,8 +3329,8 @@ mod tests {
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            32
-        ); // dupe+omission swap would keep len==32
+            33
+        ); // dupe+omission swap would keep len==33
 
         let vocab = supported_exception_kinds();
 
@@ -3356,7 +3444,7 @@ mod tests {
     fn all_camel_error_variants_includes_with_cleanup() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            32,
+            33,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert!(
@@ -3948,12 +4036,17 @@ mod tests {
 
     #[test]
     fn test_compile_error_handler_startup_and_deferred_kinds_still_rejected() {
-        // rc-5u8co: ConfigValidation and EndpointUri are startup fail-fast
-        // kinds — they never reach the route error handler, so they stay
-        // rejected as on_exceptions kinds. TemplateReload is deferred:
-        // lifecycle-command paths bypass handlers (pending bd). The
+        // rc-5u8co: the startup fail-fast kinds (ConfigValidation,
+        // EndpointUri, HostCapability) never reach the route error handler,
+        // so they stay rejected as on_exceptions kinds. TemplateReload is
+        // deferred: lifecycle-command paths bypass handlers (pending bd). The
         // unknown-kind error must list the supported vocabulary.
-        for kind in ["ConfigValidation", "EndpointUri", "TemplateReload"] {
+        for kind in [
+            "ConfigValidation",
+            "EndpointUri",
+            "HostCapability",
+            "TemplateReload",
+        ] {
             let result = compile_error_handler(DeclarativeErrorHandler {
                 dead_letter_channel: None,
                 retry: None,
@@ -4438,6 +4531,215 @@ mod tests {
             "NoSuchKind",
             &CamelError::ConsumerStopping
         ));
+    }
+
+    #[test]
+    fn dsl_literal_lowerings_are_classified() {
+        use camel_api::HostRequirements;
+
+        fn assert_classified_pure(step: DeclarativeStep, label: &str) {
+            let compiled = compile_declarative_step(step).expect(label);
+            let BuilderStep::Classified(cp) = &compiled else {
+                panic!("{label} must lower to BuilderStep::Classified, got: {compiled:?}");
+            };
+            assert_eq!(
+                cp.requirements(),
+                &HostRequirements::none(),
+                "{label} is a built-in literal lowering: it must declare needing nothing"
+            );
+        }
+
+        assert_classified_pure(
+            DeclarativeStep::Log(LogStepDef::info("literal log")),
+            "log literal",
+        );
+        assert_classified_pure(
+            DeclarativeStep::ConvertBodyTo(BodyTypeDef::Json),
+            "convert_body_to",
+        );
+        assert_classified_pure(
+            DeclarativeStep::StreamCache(StreamCacheStepDef { threshold: None }),
+            "stream_cache",
+        );
+        assert_classified_pure(
+            DeclarativeStep::ContentNegotiation(ContentNegotiationStepDef {
+                consumes: "application/json".into(),
+                produces: "application/json".into(),
+                check_content_type: true,
+            }),
+            "content negotiation",
+        );
+
+        // set_body/set_header/throw literal forms are declarative carriers in
+        // the DSL, not processor lowerings: their literal value source needs
+        // nothing when the walk visits it (SPEC R3), and the DSL never builds
+        // their processor. They stay declarative here.
+        let set_body = compile_declarative_step(DeclarativeStep::SetBody(SetBodyStepDef {
+            value: ValueSourceDef::Literal(serde_json::json!("literal body")),
+        }))
+        .expect("set_body literal");
+        assert!(
+            matches!(
+                &set_body,
+                BuilderStep::DeclarativeSetBody {
+                    value: ValueSourceDef::Literal(_)
+                }
+            ),
+            "set_body literal must stay a declarative carrier, got: {set_body:?}"
+        );
+
+        let set_header = compile_declarative_step(DeclarativeStep::SetHeader(
+            SetHeaderStepDef::literal("X-Literal", "v"),
+        ))
+        .expect("set_header literal");
+        assert!(
+            matches!(
+                &set_header,
+                BuilderStep::DeclarativeSetHeader {
+                    value: ValueSourceDef::Literal(_),
+                    ..
+                }
+            ),
+            "set_header literal must stay a declarative carrier, got: {set_header:?}"
+        );
+
+        let throw = compile_declarative_step(DeclarativeStep::Throw(ThrowStepDef {
+            code: "E_LITERAL".into(),
+            kind: None,
+            message: Some(ValueSourceDef::Literal(serde_json::json!("literal boom"))),
+            data: Some(serde_json::json!({"detail": "literal"})),
+        }))
+        .expect("throw literal");
+        assert!(
+            matches!(
+                &throw,
+                BuilderStep::DeclarativeThrow {
+                    message: Some(ValueSourceDef::Literal(_)),
+                    ..
+                }
+            ),
+            "throw literal must stay a declarative carrier, got: {throw:?}"
+        );
+    }
+
+    #[test]
+    fn dsl_marshal_stays_unclassified() {
+        // Data formats load descriptors through code the DSL cannot see into,
+        // so marshal/unmarshal are Opaque (Unknown) — never vouched pure.
+        for (label, step) in [
+            (
+                "marshal",
+                DeclarativeStep::Marshal(DataFormatDef {
+                    format: "json".to_string(),
+                    schema: None,
+                    config: None,
+                    request_borne: false,
+                }),
+            ),
+            (
+                "response marshal",
+                DeclarativeStep::ResponseMarshal(DataFormatDef {
+                    format: "json".to_string(),
+                    schema: None,
+                    config: None,
+                    request_borne: false,
+                }),
+            ),
+            (
+                "unmarshal",
+                DeclarativeStep::Unmarshal(DataFormatDef {
+                    format: "xml".to_string(),
+                    schema: None,
+                    config: None,
+                    request_borne: false,
+                }),
+            ),
+        ] {
+            let compiled = compile_declarative_step(step).expect(label);
+            assert!(
+                matches!(
+                    &compiled,
+                    BuilderStep::Processor(camel_api::OpaqueProcessor(_))
+                ),
+                "{label} must stay an unclassified BuilderStep::Processor, got: {compiled:?}"
+            );
+        }
+
+        // The protobuf data format loads compiled descriptors through code the
+        // DSL cannot see into, so it is the explicit exception to the
+        // pure-lowering rule: both directions stay Unknown (design.md:177-178).
+        #[cfg(feature = "protobuf")]
+        for (label, step) in [
+            (
+                "protobuf marshal",
+                DeclarativeStep::Marshal(DataFormatDef {
+                    format: format!("protobuf:{}#helloworld.HelloRequest", proto_fixture_path()),
+                    schema: None,
+                    config: None,
+                    request_borne: false,
+                }),
+            ),
+            (
+                "protobuf unmarshal",
+                DeclarativeStep::Unmarshal(DataFormatDef {
+                    format: format!("protobuf:{}#helloworld.HelloReply", proto_fixture_path()),
+                    schema: None,
+                    config: None,
+                    request_borne: false,
+                }),
+            ),
+        ] {
+            let compiled = compile_declarative_step(step).expect(label);
+            assert!(
+                matches!(
+                    &compiled,
+                    BuilderStep::Processor(camel_api::OpaqueProcessor(_))
+                ),
+                "{label} must stay an unclassified BuilderStep::Processor, got: {compiled:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_handler_runs_the_literal_step() {
+        // The inline-handler composition keeps classified processors too: a
+        // literal step (now Classified) inside `on_exceptions` still runs.
+        let yaml = r#"
+routes:
+  - id: "eh-literal"
+    from: "direct:start"
+    error_handler:
+      on_exceptions:
+        - kind: "Io"
+          handled: true
+          steps:
+            - convert_body_to: "json"
+"#;
+        let routes =
+            crate::yaml::parse_yaml(yaml).expect("error-handler YAML must parse + compile");
+        let config = routes[0]
+            .error_handler_config()
+            .expect("route must carry its error handler");
+        let pipeline = config
+            .policies
+            .first()
+            .and_then(|policy| policy.on_steps.as_ref())
+            .expect("the literal inline step must survive composition")
+            .clone_inner();
+
+        use tower::ServiceExt;
+        let exchange = camel_api::Exchange::new(camel_api::Message::new(camel_api::Body::Text(
+            r#"{"ok":true}"#.to_string(),
+        )));
+        let out = pipeline
+            .oneshot(exchange)
+            .await
+            .expect("the inline literal step must run");
+        assert!(
+            matches!(out.input.body, camel_api::Body::Json(_)),
+            "convert_body_to in the inline handler must convert the body, got: {:?}",
+            out.input.body
+        );
     }
 
     #[test]
@@ -4951,7 +5253,7 @@ rest:
         let step = DeclarativeStep::StreamCache(StreamCacheStepDef { threshold: None });
         let result = compile_declarative_step(step);
         assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), BuilderStep::Processor(_)));
+        assert!(matches!(result.unwrap(), BuilderStep::Classified(_)));
         assert_eq!(
             stream_cache_config(
                 None,
@@ -8720,5 +9022,280 @@ routes:
             panic!("canonical walk must reject the dynamic recipient-list target");
         };
         assert_eq!(step, "recipient-list");
+    }
+
+    // ── host-capability-contracts 3b.4: DSL extension declarations ──
+
+    /// `direct` ingress only, no host capability: the profile every
+    /// declaration fixture is judged against. The consumer scheme is listed
+    /// so a rejection names the extension declaration, never the bare
+    /// restricted profile's empty scheme list.
+    fn restricted_direct_host() -> camel_core::HostProfile {
+        camel_core::HostProfile::restricted("test-host")
+            .with_consumer_schemes(["direct"])
+            .with_component_schemes(["log"])
+            .into()
+    }
+
+    fn admit_on(
+        definition: &camel_core::RouteDefinition,
+        profile: &camel_core::HostProfile,
+    ) -> Result<(), camel_api::HostCapabilityError> {
+        camel_core::host_profile::validate_route_capabilities(
+            definition,
+            profile,
+            &camel_core::NoExtensions,
+        )
+    }
+
+    fn parse_roles_route(yaml: &str, ctx: SecurityCompileContext) -> camel_core::RouteDefinition {
+        let mut definitions = crate::yaml::parse_yaml_with_threshold_and_security(
+            yaml,
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            ctx,
+        )
+        .expect("the roles-policy fixture parses");
+        assert_eq!(definitions.len(), 1, "the fixture declares one route");
+        definitions.remove(0)
+    }
+
+    /// A built-in roles policy is a pure matcher: with the host declaring its
+    /// authenticator to need nothing, the route's extension declaration is
+    /// `none` and host admission passes.
+    #[test]
+    fn dsl_builtin_security_policy_declares_nothing() {
+        use camel_api::HostRequirements;
+
+        const YAML: &str = r#"
+routes:
+  - id: roles-policy
+    from: direct://in
+    security_policy:
+      roles: ["admin"]
+    steps:
+      - to: log:info
+"#;
+        let ctx = SecurityCompileContext::new(Some(test_authenticator("admin")), None)
+            .with_authenticator_requirements(HostRequirements::none());
+        let definition = parse_roles_route(YAML, ctx);
+        assert!(
+            definition.security_policy_config().is_some(),
+            "the roles policy must lower onto the route"
+        );
+        assert!(
+            definition.security_authenticator().is_some(),
+            "the roles policy must attach its authenticator"
+        );
+
+        admit_on(&definition, &restricted_direct_host()).expect(
+            "a built-in roles policy over an authenticator declared to need nothing passes \
+             host admission",
+        );
+    }
+
+    /// A registry-resolved policy is code the DSL cannot see into; its
+    /// declaration stays unknown and the restricted host rejects it as
+    /// unclassified.
+    #[test]
+    fn registry_resolved_security_policy_stays_unknown() {
+        use camel_api::HostRequirement;
+
+        const YAML: &str = r#"
+routes:
+  - id: ref-policy
+    from: direct://in
+    security_policy:
+      ref: "custom"
+    steps:
+      - to: log:info
+"#;
+        let registry = std::sync::Arc::new(camel_auth::SecurityPolicyRegistry::new());
+        registry.register("custom", std::sync::Arc::new(TestPolicy));
+        let ctx = SecurityCompileContext::new(None, Some(registry));
+        let definition = parse_roles_route(YAML, ctx);
+
+        let error = admit_on(&definition, &restricted_direct_host())
+            .expect_err("a ref policy is registry-resolved and never classified by the DSL");
+        assert_eq!(error.violations.len(), 1, "{error}");
+        let violation = &error.violations[0];
+        assert_eq!(violation.location, "extensions.extension_points");
+        assert!(
+            matches!(violation.requirement, HostRequirement::Unclassified(_)),
+            "the registry-resolved policy stays unclassified: {error}"
+        );
+    }
+
+    /// The authenticator's declared needs reach the host check through the
+    /// route's extension declaration.
+    #[test]
+    fn authenticator_requirements_reach_the_check() {
+        use camel_api::{HostCapability, HostRequirement, HostRequirements, Unavailability};
+
+        const YAML: &str = r#"
+routes:
+  - id: blocking-authenticator
+    from: direct://in
+    security_policy:
+      scopes: ["read:api"]
+    steps:
+      - to: log:info
+"#;
+        let ctx = SecurityCompileContext::new(Some(test_authenticator("reader")), None)
+            .with_authenticator_requirements(HostRequirements::of([
+                HostCapability::BlockingExecution,
+            ]));
+        let definition = parse_roles_route(YAML, ctx);
+
+        let error = admit_on(&definition, &restricted_direct_host())
+            .expect_err("the profile does not provide BlockingExecution");
+        assert_eq!(error.violations.len(), 1, "{error}");
+        let violation = &error.violations[0];
+        assert_eq!(violation.location, "extensions.extension_points");
+        assert_eq!(
+            violation.requirement,
+            HostRequirement::Capability(HostCapability::BlockingExecution),
+            "the authenticator declaration must reach the checker: {error}"
+        );
+        assert_eq!(violation.kind, Unavailability::NotConfigured);
+        assert!(
+            violation.needed_for.contains("security"),
+            "the violation is located at the security extension point: {error}"
+        );
+    }
+
+    /// A policy and its authenticator contribute to ONE union: the declared
+    /// requirements are checked as one set, and dropping either side of the
+    /// lowering leaves the declaration following the lowered artifacts.
+    #[test]
+    fn policy_and_authenticator_requirements_union() {
+        use camel_api::{HostCapability, HostRequirement, HostRequirements};
+
+        const YAML: &str = r#"
+routes:
+  - id: union
+    from: direct://in
+    security_policy:
+      roles: ["admin"]
+    steps:
+      - to: log:info
+"#;
+        let ctx = SecurityCompileContext::new(Some(test_authenticator("admin")), None)
+            .with_authenticator_requirements(HostRequirements::of([
+                HostCapability::BlockingExecution,
+                HostCapability::AsyncSleep,
+            ]));
+
+        // One union, two needs: the declared location appears once and names
+        // both capabilities when both are missing.
+        let definition = parse_roles_route(YAML, ctx.clone());
+        let error = admit_on(&definition, &restricted_direct_host())
+            .expect_err("the profile provides neither declared capability");
+        assert_eq!(error.violations.len(), 2, "{error}");
+        assert!(
+            error.violations.iter().all(|violation| {
+                violation.location == "extensions.extension_points"
+                    && matches!(violation.requirement, HostRequirement::Capability(_))
+            }),
+            "both needs come from the one extension declaration: {error}"
+        );
+        let named: Vec<HostCapability> = error
+            .violations
+            .iter()
+            .filter_map(|violation| match violation.requirement {
+                HostRequirement::Capability(capability) => Some(capability),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            named.contains(&HostCapability::BlockingExecution)
+                && named.contains(&HostCapability::AsyncSleep),
+            "the union covers both declared needs: {error}"
+        );
+
+        // Removing the policy setter: the same context over a route without a
+        // security policy contributes nothing; the authenticator declaration
+        // is not applied to a route that never uses it.
+        const NO_POLICY: &str = r#"
+routes:
+  - id: no-policy
+    from: direct://in
+    steps:
+      - to: log:info
+"#;
+        let no_policy = parse_roles_route(NO_POLICY, ctx);
+        admit_on(&no_policy, &restricted_direct_host())
+            .expect("without a policy, the authenticator declaration is not a route need");
+
+        // Removing the authenticator-requirements setter: the default is
+        // unknown, so the union is unclassified rather than silently pure.
+        let default_ctx = SecurityCompileContext::new(Some(test_authenticator("admin")), None);
+        let undeclared = parse_roles_route(YAML, default_ctx);
+        let error = admit_on(&undeclared, &restricted_direct_host())
+            .expect_err("an authenticator nobody classified is rejected");
+        assert_eq!(error.violations.len(), 1, "{error}");
+        assert_eq!(error.violations[0].location, "extensions.extension_points");
+        assert!(
+            matches!(
+                error.violations[0].requirement,
+                HostRequirement::Unclassified(_)
+            ),
+            "the default declaration is unknown, not pure: {error}"
+        );
+    }
+
+    /// An inline `on_steps` pipeline is composed into an opaque processor the
+    /// route walker cannot see. Its claim is computed before composition: a
+    /// classified lowering contributes its declaration, an opaque one stays
+    /// unknown (never silently vouched pure).
+    #[test]
+    fn opaque_on_steps_is_never_vouched_pure() {
+        use camel_api::HostRequirement;
+
+        const OPAQUE: &str = r#"
+routes:
+  - id: opaque-on-steps
+    from: direct://in
+    error_handler:
+      on_exceptions:
+        - kind: "*"
+          steps:
+            - marshal: json
+    steps:
+      - to: log:info
+"#;
+        let definition = crate::yaml::parse_yaml(OPAQUE)
+            .expect("the opaque on_steps fixture parses")
+            .remove(0);
+        let error = admit_on(&definition, &restricted_direct_host())
+            .expect_err("an opaque on_steps composition stays unknown");
+        assert_eq!(error.violations.len(), 1, "{error}");
+        assert_eq!(error.violations[0].location, "extensions.extension_points");
+        assert!(
+            matches!(
+                error.violations[0].requirement,
+                HostRequirement::Unclassified(_)
+            ),
+            "the opaque composition must not be vouched pure: {error}"
+        );
+
+        // The discriminating other half: a classified lowering in `on_steps`
+        // is vacuous, so the declaration is `none` and the route is admitted.
+        const CLASSIFIED: &str = r#"
+routes:
+  - id: classified-on-steps
+    from: direct://in
+    error_handler:
+      on_exceptions:
+        - kind: "*"
+          steps:
+            - log: "handled inline"
+    steps:
+      - to: log:info
+"#;
+        let definition = crate::yaml::parse_yaml(CLASSIFIED)
+            .expect("the classified on_steps fixture parses")
+            .remove(0);
+        admit_on(&definition, &restricted_direct_host())
+            .expect("a pure classified on_steps lowering declares needing nothing");
     }
 }

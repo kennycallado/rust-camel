@@ -25,7 +25,7 @@ use camel_core::route::{CompiledStep, PipelineRuntimeCtx, compose_pipeline};
 use camel_language_api::Language;
 use camel_language_simple::SimpleLanguage;
 use camel_processor::AggregatorService;
-use camel_processor::aggregator::SharedLanguageRegistry;
+use camel_processor::aggregator::{LanguageEntry, SharedLanguageRegistry};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -35,8 +35,11 @@ use tower::ServiceExt;
 /// so both the correlation expression and the completion predicate resolve.
 fn language_registry() -> SharedLanguageRegistry {
     let simple = SimpleLanguage::new();
-    let mut languages: HashMap<String, Arc<dyn Language>> = HashMap::new();
-    languages.insert(simple.name().to_string(), Arc::new(simple));
+    let mut languages: HashMap<String, LanguageEntry> = HashMap::new();
+    languages.insert(
+        simple.name().to_string(),
+        LanguageEntry::registered(Arc::new(simple)),
+    );
     Arc::new(Mutex::new(languages))
 }
 

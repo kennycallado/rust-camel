@@ -15,6 +15,33 @@ use camel_api::{
 };
 use camel_component_api::{Component, ConcurrencyModel, Consumer, ConsumerContext, Endpoint};
 
+/// A language registered by a user (not the engine) for lookup tests.
+struct LateLang;
+
+impl camel_language_api::Language for LateLang {
+    fn name(&self) -> &'static str {
+        "late-lang"
+    }
+
+    fn create_expression(
+        &self,
+        _: &str,
+    ) -> Result<Box<dyn camel_language_api::Expression>, camel_language_api::LanguageError> {
+        Err(camel_language_api::LanguageError::EvalError(
+            "not implemented".into(),
+        ))
+    }
+
+    fn create_predicate(
+        &self,
+        _: &str,
+    ) -> Result<Box<dyn camel_language_api::Predicate>, camel_language_api::LanguageError> {
+        Err(camel_language_api::LanguageError::EvalError(
+            "not implemented".into(),
+        ))
+    }
+}
+
 /// Mock component for testing
 struct MockComponent;
 
@@ -1870,5 +1897,184 @@ async fn context_master_switch_reports_every_component_off() {
     assert!(
         !levers.enabled_for("kafka"),
         "the master switch must disable every component, including unlisted ones"
+    );
+}
+
+#[tokio::test]
+async fn lookup_resolves_engine_builtin_language() {
+    use crate::host_profile::{EngineLanguage, ExtensionKind, NamedExtensions, ResolvedExtension};
+    use camel_api::HostRequirements;
+
+    let mut ctx = CamelContext::builder()
+        .build()
+        .await
+        .expect("build context");
+
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "simple"),
+        ResolvedExtension::EngineBuiltIn(EngineLanguage::Simple),
+        "the always-present simple language is installed by the engine"
+    );
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "no-such-lang"),
+        ResolvedExtension::Unresolved,
+        "an absent name resolves to unresolved"
+    );
+
+    ctx.register_language("late-lang", Box::new(LateLang))
+        .expect("register a custom language");
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "late-lang"),
+        ResolvedExtension::Registered(HostRequirements::Unknown),
+        "a plain user registration records no declaration and is not engine-classified"
+    );
+}
+
+#[tokio::test]
+async fn lookup_reads_the_live_registry() {
+    use crate::host_profile::{ExtensionKind, NamedExtensions, ResolvedExtension};
+    use camel_api::HostRequirements;
+
+    let mut ctx = CamelContext::builder()
+        .build()
+        .await
+        .expect("build context");
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "late-lang"),
+        ResolvedExtension::Unresolved
+    );
+
+    ctx.register_language("late-lang", Box::new(LateLang))
+        .expect("register a custom language after build");
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "late-lang"),
+        ResolvedExtension::Registered(HostRequirements::Unknown),
+        "the lookup must read the live registry, not a build-time snapshot"
+    );
+}
+
+#[cfg(feature = "lang-rhai")]
+#[tokio::test]
+async fn engine_builtin_rhai_yields_blocking_execution_need() {
+    use crate::host_profile::{HostProfile, validate_route_capabilities};
+    use camel_api::{HostCapability, HostRequirement, ValueSourceDef};
+
+    let ctx = CamelContext::builder()
+        .build()
+        .await
+        .expect("build context");
+    let profile: HostProfile = HostProfile::restricted("t")
+        .with_consumer_schemes(["direct"])
+        .into();
+    let route = RouteDefinition::new(
+        "direct:in",
+        vec![BuilderStep::DeclarativeLog {
+            level: camel_processor::LogLevel::Info,
+            message: ValueSourceDef::Expression(LanguageExpressionDef {
+                language: "rhai".to_string(),
+                source: "1".to_string(),
+            }),
+        }],
+    )
+    .with_route_id("rhai-route");
+
+    let error = validate_route_capabilities(&route, &profile, &ctx)
+        .expect_err("engine-provided rhai needs a blocking worker");
+    assert_eq!(error.violations.len(), 1, "{error}");
+    let violation = &error.violations[0];
+    assert_eq!(violation.route_id, "rhai-route");
+    assert_eq!(
+        violation.requirement,
+        HostRequirement::Capability(HostCapability::BlockingExecution)
+    );
+    assert!(violation.location.contains("log"), "{violation:?}");
+}
+
+/// A stub bean so the bean registry can hold a real entry for lookup tests.
+struct LookupBean;
+
+#[async_trait]
+impl camel_bean::BeanProcessor for LookupBean {
+    async fn call(
+        &self,
+        _method: &str,
+        _exchange: &mut camel_api::Exchange,
+    ) -> Result<(), CamelError> {
+        Ok(())
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["handle".to_string()]
+    }
+}
+
+#[tokio::test]
+async fn language_registry_records_declarations() {
+    use crate::host_profile::{ExtensionKind, NamedExtensions, ResolvedExtension};
+    use crate::language_registry::LanguageRegistryError;
+    use camel_api::HostRequirements;
+
+    let mut ctx = CamelContext::builder()
+        .build()
+        .await
+        .expect("build context");
+
+    ctx.register_language_classified("kql", Box::new(LateLang), HostRequirements::none())
+        .expect("classified registration records the declaration");
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "kql"),
+        ResolvedExtension::Registered(HostRequirements::none()),
+        "the lookup must return the declaration recorded with the entry"
+    );
+
+    ctx.register_language("plain-lang", Box::new(LateLang))
+        .expect("plain registration");
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "plain-lang"),
+        ResolvedExtension::Registered(HostRequirements::Unknown),
+        "a plain registration records no declaration"
+    );
+
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Language, "no-such-lang"),
+        ResolvedExtension::Unresolved,
+        "an absent name is unresolved"
+    );
+
+    assert_eq!(
+        ctx.register_language_classified("kql", Box::new(LateLang), HostRequirements::none()),
+        Err(LanguageRegistryError::AlreadyRegistered {
+            name: "kql".to_string()
+        }),
+        "the classified path rejects duplicates with the same error as the plain path"
+    );
+}
+
+#[tokio::test]
+async fn lookup_returns_bean_declaration() {
+    use crate::host_profile::{ExtensionKind, NamedExtensions, ResolvedExtension};
+    use camel_api::HostRequirements;
+
+    let beans = Arc::new(std::sync::Mutex::new(camel_bean::BeanRegistry::new()));
+    beans
+        .lock()
+        .expect("mutex poisoned")
+        .register_classified("order", LookupBean, HostRequirements::none())
+        .expect("classified bean registration");
+    let ctx = CamelContext::builder()
+        .beans(Arc::clone(&beans))
+        .build()
+        .await
+        .expect("build context");
+
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Bean, "order"),
+        ResolvedExtension::Registered(HostRequirements::none()),
+        "the lookup must return the declaration recorded with the bean"
+    );
+    assert_eq!(
+        ctx.resolve(ExtensionKind::Bean, "no-such-bean"),
+        ResolvedExtension::Unresolved,
+        "an absent bean name is unresolved"
     );
 }

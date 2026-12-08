@@ -69,6 +69,17 @@ The crate-wide error enum (`error.rs`). Variants include domain failures plus co
 above Tower (ADR-0024).
 _Avoid_: error type, failure, exception (use CamelError for the enum)
 
+**HostCapability / HostRequirements / ClassifiedProcessor**:
+The host-admission vocabulary (`host_capability.rs`, ADR-0103). `HostCapability` is the
+`#[non_exhaustive]` contract enum of what an execution host provides (wall clock, monotonic clock,
+timers, concurrency, detached tasks, blocking execution, out-of-process functions, instance-local /
+shared / durable state, transactions); `HostRequirements` is `Declared(set) | Unknown`, where
+`Unknown` absorbs every union. `ClassifiedProcessor` pairs a processor with the declaration its
+constructor vouches for, and `OpaqueProcessor` stays `Unknown`, so a restricted host can reject
+unclassified code without inferring anything from an opaque pipeline. A violation reaches the caller
+as `CamelError::HostCapability`, carrying the profile name and located violations.
+_Avoid_: capability (unqualified — security and component capabilities are the other two words)
+
 **Processor**:
 The blanket trait (`trait Processor`) over every Tower
 `Service<Exchange, Response = Exchange, Error = CamelError> + Clone + Send + Sync + 'static`. The

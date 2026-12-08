@@ -46,6 +46,17 @@ residual risk accepted while the design stays default-only.
 _Avoid_: step trait, accumulator, StepAccumulation (not a symbol — the real name is
 `StepAccumulator`)
 
+**classified step / process_classified**:
+The builder's host-requirement surface (ADR-0103). A builder lowering that knows what it needs
+emits `BuilderStep::Classified` (`ClassifiedProcessor` carrying a `HostRequirements` declaration);
+`process_classified` lets an author vouch for a pre-built processor, while the plain `process` step
+stays an `OpaqueProcessor` and is therefore unclassified. The builder's error-handler, circuit-breaker
+and security setters install code the static walk cannot see, so they reset the route's declaration
+to unknown: an author who built those extension points calls `with_extension_requirements` on the
+built `RouteDefinition` with what they need (`HostRequirements::none()` when they vouched for a
+pure handler). Without the call the route stays unknown and a restricted host rejects it.
+_Avoid_: capability flag, permission field
+
 **`.to_layered(uri, layer)`**:
 Producer-granularity middleware on every `StepAccumulator`. Appends `BuilderStep::LayeredTo`; the
 layer wraps the producer resolved for `uri` at route compile time, not the rest of the pipeline.

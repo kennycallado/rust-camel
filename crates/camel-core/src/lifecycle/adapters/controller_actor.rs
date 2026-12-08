@@ -25,6 +25,10 @@ pub fn spawn_controller_actor(
     // into the actor task. Reset/activate bypass the actor entirely (they
     // act on the shared gate), so the handle needs its own Arc.
     let cohort = Arc::clone(&controller.cohort);
+    // The profile is immutable after build; the handle keeps a copy for
+    // diagnostics and test observation. Admission reads the actor's copy.
+    #[cfg(test)]
+    let host_profile = controller.host_profile.clone();
     // Hold a clone of tx so the spawned task can send StartRoute back through
     // the same channel after the 100ms restart sleep, without moving the
     // original tx (which we still need to return as RouteControllerHandle).
@@ -276,6 +280,12 @@ pub fn spawn_controller_actor(
                 RouteControllerCommand::SetErrorHandler { config } => {
                     controller.set_error_handler(config);
                 }
+                RouteControllerCommand::SetErrorHandlerClassified {
+                    config,
+                    requirements,
+                } => {
+                    controller.set_error_handler_classified(config, requirements);
+                }
                 RouteControllerCommand::SetTracerConfig { config } => {
                     controller.set_tracer_config(&config);
                 }
@@ -388,7 +398,15 @@ pub fn spawn_controller_actor(
             }
         }
     });
-    (RouteControllerHandle { tx, cohort }, handle)
+    (
+        RouteControllerHandle {
+            tx,
+            cohort,
+            #[cfg(test)]
+            host_profile,
+        },
+        handle,
+    )
 }
 
 pub fn spawn_supervision_task(
@@ -644,6 +662,7 @@ mod tests {
         let handle = RouteControllerHandle {
             tx,
             cohort: Arc::new(CohortActivationGate::new_closed()),
+            host_profile: crate::host_profile::HostProfile::default(),
         };
 
         let task = tokio::spawn(async move { handle.start_route("route-a").await });
@@ -672,6 +691,7 @@ mod tests {
         let handle = RouteControllerHandle {
             tx,
             cohort: Arc::new(CohortActivationGate::new_closed()),
+            host_profile: crate::host_profile::HostProfile::default(),
         };
         let result = handle.start_route("route-a").await;
 
@@ -981,6 +1001,7 @@ mod tests {
         let handle = RouteControllerHandle {
             tx,
             cohort: Arc::new(CohortActivationGate::new_closed()),
+            host_profile: crate::host_profile::HostProfile::default(),
         };
         let result = handle.shutdown().await;
 
@@ -993,6 +1014,7 @@ mod tests {
         let handle = RouteControllerHandle {
             tx,
             cohort: Arc::new(CohortActivationGate::new_closed()),
+            host_profile: crate::host_profile::HostProfile::default(),
         };
 
         let stop_task = tokio::spawn({
@@ -1055,6 +1077,7 @@ mod tests {
         let handle = RouteControllerHandle {
             tx,
             cohort: Arc::new(CohortActivationGate::new_closed()),
+            host_profile: crate::host_profile::HostProfile::default(),
         };
 
         let count_task = tokio::spawn({
@@ -1114,6 +1137,7 @@ mod tests {
         let handle = RouteControllerHandle {
             tx,
             cohort: Arc::new(CohortActivationGate::new_closed()),
+            host_profile: crate::host_profile::HostProfile::default(),
         };
 
         let result = handle.try_set_function_invoker(Arc::new(NoopInvoker));

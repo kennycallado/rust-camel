@@ -71,13 +71,18 @@ impl camel_language_api::MutatingExpression for TestMutExpr {
 }
 
 fn simple_languages() -> camel_core::route_controller::SharedLanguageRegistry {
-    let mut map: std::collections::HashMap<String, Arc<dyn camel_language_api::Language>> =
+    use camel_processor::aggregator::LanguageEntry;
+
+    let mut map: std::collections::HashMap<String, LanguageEntry> =
         std::collections::HashMap::new();
     map.insert(
         "simple".to_string(),
-        Arc::new(camel_language_simple::SimpleLanguage::new()),
+        LanguageEntry::registered(Arc::new(camel_language_simple::SimpleLanguage::new())),
     );
-    map.insert("testmut".to_string(), Arc::new(TestMutLang));
+    map.insert(
+        "testmut".to_string(),
+        LanguageEntry::registered(Arc::new(TestMutLang)),
+    );
     Arc::new(std::sync::Mutex::new(map))
 }
 

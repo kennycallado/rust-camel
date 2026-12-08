@@ -19,7 +19,10 @@ impl RuntimeExecutionAdapter {
 }
 
 fn to_domain(e: CamelError) -> DomainError {
-    DomainError::InvalidState(e.to_string())
+    match e {
+        CamelError::HostCapability(err) => DomainError::HostCapability(err),
+        other => DomainError::InvalidState(other.to_string()),
+    }
 }
 
 #[async_trait]
@@ -112,5 +115,40 @@ impl RuntimeExecutionPort for RuntimeExecutionAdapter {
             .health_check_endpoint(uri)
             .await
             .map_err(to_domain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use camel_api::HostCapability;
+    use camel_api::HostCapabilityError;
+    use camel_api::HostCapabilityViolation;
+    use camel_api::HostRequirement;
+    use camel_api::Unavailability;
+
+    use crate::CamelError;
+    use crate::lifecycle::domain::DomainError;
+
+    /// The adapter is the registration crossing's first hop: flattening the
+    /// typed rejection to `InvalidState(text)` here loses it before the
+    /// domain even sees it.
+    #[test]
+    fn runtime_execution_keeps_the_variant_typed() {
+        let typed = HostCapabilityError {
+            profile: "worker".to_string(),
+            violations: vec![HostCapabilityViolation {
+                route_id: "r1".to_string(),
+                location: "steps[0].delay".to_string(),
+                requirement: HostRequirement::Capability(HostCapability::AsyncSleep),
+                kind: Unavailability::AbsentFromBackend,
+                reason: "no timers".to_string(),
+                needed_for: "delay",
+            }],
+        };
+
+        match super::to_domain(CamelError::HostCapability(typed.clone())) {
+            DomainError::HostCapability(carried) => assert_eq!(carried, typed),
+            other => panic!("host capability rejection was flattened: {other:?}"),
+        }
     }
 }

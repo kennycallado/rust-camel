@@ -201,6 +201,18 @@ _Avoid_: route spec, route config, route descriptor
 Versioned stable minimal Route contract used by runtime commands, config tooling, and hot-reload paths. v2 adds lifecycle metadata (`auto_startup`, `startup_order`, `concurrency`). Unsupported fields are strictly rejected (no silent loss); lossy escape hatch via `allow_loss` parameter. Not a full RouteDefinition mirror. (ADR-0011, ADR-0016)
 _Avoid_: route definition, full DSL model
 
+**route extension declaration**:
+The host requirements a DSL lowering states for a route's opaque extension points (ADR-0103). A
+declarative route's handler matchers, a circuit-breaker fallback, its security policy and
+authenticator are code the static walk cannot see, so the lowering that built them declares what
+they need through `with_extension_requirements` after the resetting setters. The rule is
+reset-then-union: each setter that installs opaque code resets the declaration to `Unknown`, and the
+lowering folds every lowered artifact's walked needs into one union installed once at the end — so a
+fallback's own claim appears both at its walked step and in the route's extension-point declaration.
+An unclassified custom language behaves the same way at its registry entry: the DSL declares nothing
+on the spelling, and the entry's own declaration carries the claim.
+_Avoid_: capability list, permission declaration
+
 ### Runtime authority: RouteDefinition is the source of truth
 
 `RouteDefinition` is the runtime source of truth. The normal start/hot path compiles declarative DSL

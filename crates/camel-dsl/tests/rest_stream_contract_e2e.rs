@@ -78,8 +78,9 @@ fn default_meta() -> StreamMetadata {
 }
 
 /// Drive every compiled header step of the raw route over the exchange, in
-/// order. The content-negotiation gate (compiled to `BuilderStep::Processor`)
-/// is skipped — this helper drives the header injections only.
+/// order. The content-negotiation gate (compiled to `BuilderStep::Classified`)
+/// is skipped — this helper drives the header injections only. The unmarshal
+/// stays `BuilderStep::Processor`.
 async fn drive_raw_pipeline(mut ex: Exchange) -> Exchange {
     let routes = parse_yaml(RAW_STREAM_YAML).expect("raw stream YAML must parse + compile");
     assert_eq!(routes.len(), 1, "one operation must lower to one route");
@@ -90,8 +91,8 @@ async fn drive_raw_pipeline(mut ex: Exchange) -> Exchange {
         "raw route must compile to exactly 4 steps, got {steps:?}"
     );
     for step in steps.iter() {
-        // The negotiation gate is a Processor, not a header step — skip it.
-        if matches!(step, BuilderStep::Processor(_)) {
+        // Neither the negotiation gate nor the unmarshal is a header step.
+        if matches!(step, BuilderStep::Processor(_) | BuilderStep::Classified(_)) {
             continue;
         }
         let processor = compile_header_step(step);

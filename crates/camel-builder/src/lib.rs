@@ -24,9 +24,9 @@ use camel_api::routing_slip::RoutingSlipConfig;
 use camel_api::splitter::SplitterConfig;
 use camel_api::throttler::{ThrottleStrategy, ThrottlerConfig};
 use camel_api::{
-    BoxProcessor, CamelError, CanonicalRouteSpec, EndpointUri, Exchange, FilterPredicate,
-    IdentityProcessor, LanguageExpressionDef, LayerFactory, OpaqueProcessor, ProcessorFn,
-    ProcessorLayer, Value,
+    BoxProcessor, CamelError, CanonicalRouteSpec, ClassifiedProcessor, EndpointUri, Exchange,
+    FilterPredicate, HostRequirements, IdentityProcessor, LanguageExpressionDef, LayerFactory,
+    OpaqueProcessor, ProcessorFn, ProcessorLayer, Value,
     runtime::{
         CanonicalAggregateSpec, CanonicalAggregateStrategySpec, CanonicalCircuitBreakerSpec,
         CanonicalSplitAggregationSpec, CanonicalSplitExpressionSpec, CanonicalStepSpec,
@@ -78,12 +78,31 @@ pub trait StepAccumulator: Sized {
         self
     }
 
+    /// Add a pre-built processor together with what it needs from the host.
+    ///
+    /// [`process`](Self::process) and [`process_fn`](Self::process_fn) hold
+    /// code the builder cannot see into, so a restricted execution profile
+    /// treats them as unclassified. Use this when you know what the processor
+    /// does and want it accepted: the declaration is your claim.
+    fn process_classified(
+        mut self,
+        processor: BoxProcessor,
+        requirements: HostRequirements,
+    ) -> Self {
+        self.steps_mut()
+            .push(BuilderStep::Classified(ClassifiedProcessor::new(
+                processor,
+                requirements,
+            )));
+        self
+    }
+
     fn set_header(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         let svc = SetHeader::new(IdentityProcessor, key, value);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -115,9 +134,9 @@ pub trait StepAccumulator: Sized {
             }
         });
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -226,9 +245,9 @@ pub trait StepAccumulator: Sized {
     fn convert_body_to(mut self, target: BodyType) -> Self {
         let svc = ConvertBodyTo::new(IdentityProcessor, target);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -236,9 +255,9 @@ pub trait StepAccumulator: Sized {
         let config = camel_api::stream_cache::StreamCacheConfig::new(threshold);
         let svc = StreamCacheService::new(IdentityProcessor, config);
         self.steps_mut()
-            .push(BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(
-                svc,
-            ))));
+            .push(BuilderStep::Classified(ClassifiedProcessor::pure(
+                BoxProcessor::new(svc),
+            )));
         self
     }
 
@@ -1566,7 +1585,7 @@ fn canonicalize_circuit_breaker(
 
 fn canonical_step_name(step: &BuilderStep) -> &'static str {
     match step {
-        BuilderStep::Processor(_) => "processor",
+        BuilderStep::Processor(_) | BuilderStep::Classified(_) => "processor",
         BuilderStep::To(_) => "to",
         BuilderStep::Stop => "stop",
         BuilderStep::Log { .. } => "log",
@@ -2103,10 +2122,14 @@ impl StepAccumulator for LoadBalancerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camel_api::HostRequirement;
+    use camel_api::HostRequirements;
     use camel_api::SpanKindHint;
     use camel_api::error_handler::ErrorHandlerConfig;
     use camel_api::load_balancer::LoadBalanceStrategy;
     use camel_api::{Exchange, Message};
+    use camel_core::host_profile::HostProfile;
+    use camel_core::host_profile::NoExtensions;
     use camel_core::route::BuilderStep;
     use std::sync::Arc;
     use std::time::Duration;
@@ -2211,7 +2234,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -2249,7 +2272,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(definition.steps().len(), 3); // set_header + Filter + To("mock:result")
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_))); // set_header
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_))); // set_header
         assert!(matches!(&definition.steps()[1], BuilderStep::Filter { .. })); // filter
         assert!(matches!(&definition.steps()[2], BuilderStep::To(uri) if uri == "mock:result"));
     }
@@ -2839,7 +2862,7 @@ mod tests {
             .set_body("fixed")
             .build()
             .unwrap();
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -2890,12 +2913,10 @@ mod tests {
         let pipeline = compose_pipeline(
             def.steps()
                 .iter()
-                .filter_map(|s| {
-                    if let BuilderStep::Processor(op) = s {
-                        Some(op.0.clone())
-                    } else {
-                        None
-                    }
+                .filter_map(|s| match s {
+                    BuilderStep::Processor(op) => Some(op.0.clone()),
+                    BuilderStep::Classified(classified) => Some(classified.processor().clone()),
+                    _ => None,
                 })
                 .map(|p| CompiledStep::Process {
                     kind_hint: SpanKindHint::Internal,
@@ -3569,7 +3590,7 @@ mod tests {
             .stream_cache(1024)
             .build()
             .unwrap();
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -3718,7 +3739,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(matches!(&route.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&route.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -3792,6 +3813,30 @@ mod tests {
             .unwrap_err();
 
         assert!(format!("{err}").contains("does not support step `processor`"));
+    }
+
+    /// A classified step is still a pre-built processor: canonical v2 has no
+    /// representation for it, so it must take the same fall-through rejection
+    /// as `Processor` and report the same step name.
+    #[test]
+    fn canonical_rejects_classified_step() {
+        use camel_api::{BoxProcessorExt, ClassifiedProcessor};
+
+        let processor = BoxProcessor::from_fn(|ex: Exchange| async move { Ok(ex) });
+        let definition = RouteDefinition::new(
+            "direct:start",
+            vec![BuilderStep::Classified(ClassifiedProcessor::pure(
+                processor,
+            ))],
+        )
+        .with_route_id("canonical-reject-classified");
+
+        let err = canonicalize_step(definition.steps()[0].clone())
+            .expect_err("canonical v2 must reject a classified step");
+        assert!(
+            format!("{err}").contains("canonical v2 does not support step `processor`"),
+            "unexpected error: {err}"
+        );
     }
 
     // ── LoadBalance strategy-specific tests ─────────────────────────────────────
@@ -4142,7 +4187,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(matches!(&definition.steps()[0], BuilderStep::Processor(_)));
+        assert!(matches!(&definition.steps()[0], BuilderStep::Classified(_)));
     }
 
     #[test]
@@ -5108,5 +5153,96 @@ mod tests {
             }
             other => panic!("expected canonical rejection, got {other:?}"),
         }
+    }
+
+    // ── host-capability classification of builder lowerings ─────────────────────
+
+    #[test]
+    fn builder_literal_lowerings_are_classified() {
+        let definition = RouteBuilder::from("direct:in")
+            .route_id("literal-lowerings")
+            .set_header("k", "v")
+            .set_body("fixed")
+            .convert_body_to(BodyType::Json)
+            .stream_cache(1024)
+            .build()
+            .unwrap();
+
+        assert_eq!(definition.steps().len(), 4);
+        for (index, step) in definition.steps().iter().enumerate() {
+            match step {
+                BuilderStep::Classified(processor) => assert_eq!(
+                    processor.requirements(),
+                    &HostRequirements::none(),
+                    "step {index} is a literal lowering and must be declared to need nothing"
+                ),
+                other => panic!("step {index} must be BuilderStep::Classified, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn builder_closures_stay_unknown() {
+        let definition = RouteBuilder::from("direct:in")
+            .route_id("closures")
+            .process(|ex| async move { Ok(ex) })
+            .map_body(|body| body)
+            .build()
+            .unwrap();
+
+        assert_eq!(definition.steps().len(), 2);
+        assert!(
+            matches!(&definition.steps()[0], BuilderStep::Processor(_)),
+            "process must stay unclassified, got {:?}",
+            definition.steps()[0]
+        );
+        assert!(
+            matches!(&definition.steps()[1], BuilderStep::Processor(_)),
+            "map_body must stay unclassified, got {:?}",
+            definition.steps()[1]
+        );
+    }
+
+    #[test]
+    fn process_classified_vouches() {
+        let profile =
+            HostProfile::from(HostProfile::restricted("t").with_consumer_schemes(["direct"]));
+
+        let vouched = RouteBuilder::from("direct:in")
+            .route_id("vouched")
+            .process_classified(
+                BoxProcessor::new(IdentityProcessor),
+                HostRequirements::none(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            camel_core::host_profile::validate_route_capabilities(
+                &vouched,
+                &profile,
+                &NoExtensions
+            ),
+            Ok(()),
+            "a processor the author declared needs nothing must be admitted"
+        );
+
+        let unclassified = RouteBuilder::from("direct:in")
+            .route_id("unclassified")
+            .process_fn(BoxProcessor::new(IdentityProcessor))
+            .build()
+            .unwrap();
+        let error = camel_core::host_profile::validate_route_capabilities(
+            &unclassified,
+            &profile,
+            &NoExtensions,
+        )
+        .expect_err("an unclassified processor must be rejected");
+        assert!(
+            error.violations.iter().any(|violation| matches!(
+                &violation.requirement,
+                HostRequirement::Unclassified(_)
+            )),
+            "expected an unclassified violation, got: {error}"
+        );
     }
 }

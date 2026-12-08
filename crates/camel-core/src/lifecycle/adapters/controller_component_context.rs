@@ -78,7 +78,11 @@ impl ComponentContext for ControllerComponentContext {
     }
 
     fn resolve_language(&self, name: &str) -> Option<Arc<dyn camel_language_api::Language>> {
-        self.languages.lock().ok()?.get(name).cloned()
+        self.languages
+            .lock()
+            .ok()?
+            .get(name)
+            .map(|entry| Arc::clone(entry.language()))
     }
 
     fn metrics(&self) -> Arc<dyn MetricsCollector> {

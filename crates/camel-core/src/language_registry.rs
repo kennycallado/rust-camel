@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use camel_language_api::Language;
 use camel_language_api::LanguagesConfig;
+use camel_processor::aggregator::{EngineLanguageKind, LanguageEntry};
 use thiserror::Error;
 
 use crate::lifecycle::adapters::route_controller::SharedLanguageRegistry;
@@ -38,24 +38,36 @@ pub enum LanguageRegistryError {
 /// (jsonpath, xpath) are registered with their default constructor so this
 /// helper is the single source of truth consumed by `built_in_languages()`.
 pub fn from_config(_config: &LanguagesConfig) -> SharedLanguageRegistry {
-    let mut languages: HashMap<String, Arc<dyn Language>> = HashMap::new();
+    let mut languages: HashMap<String, LanguageEntry> = HashMap::new();
 
     languages.insert(
         "simple".to_string(),
-        Arc::new(camel_language_simple::SimpleLanguage::new()),
+        LanguageEntry::engine(
+            Arc::new(camel_language_simple::SimpleLanguage::new()),
+            EngineLanguageKind::Simple,
+        ),
     );
 
     #[cfg(feature = "lang-js")]
     {
         let js_lang = camel_language_js::JsLanguage::with_limits(_config.js.limits.clone());
-        languages.insert("js".to_string(), Arc::new(js_lang.clone()));
-        languages.insert("javascript".to_string(), Arc::new(js_lang));
+        languages.insert(
+            "js".to_string(),
+            LanguageEntry::engine(Arc::new(js_lang.clone()), EngineLanguageKind::JavaScript),
+        );
+        languages.insert(
+            "javascript".to_string(),
+            LanguageEntry::engine(Arc::new(js_lang), EngineLanguageKind::JavaScript),
+        );
     }
 
     #[cfg(feature = "lang-rhai")]
     {
         let rhai_lang = camel_language_rhai::RhaiLanguage::with_limits(_config.rhai.limits.clone());
-        languages.insert("rhai".to_string(), Arc::new(rhai_lang));
+        languages.insert(
+            "rhai".to_string(),
+            LanguageEntry::engine(Arc::new(rhai_lang), EngineLanguageKind::Rhai),
+        );
     }
 
     #[cfg(feature = "lang-minijinja")]
@@ -63,7 +75,10 @@ pub fn from_config(_config: &LanguagesConfig) -> SharedLanguageRegistry {
         let minijinja_lang = camel_language_minijinja::MinijinjaLanguage::with_limits(
             _config.minijinja.limits.clone(),
         );
-        languages.insert("minijinja".to_string(), Arc::new(minijinja_lang));
+        languages.insert(
+            "minijinja".to_string(),
+            LanguageEntry::engine(Arc::new(minijinja_lang), EngineLanguageKind::MiniJinja),
+        );
     }
 
     // Languages without configurable limits — registered with ::new().
@@ -73,7 +88,10 @@ pub fn from_config(_config: &LanguagesConfig) -> SharedLanguageRegistry {
     {
         languages.insert(
             "jsonpath".to_string(),
-            Arc::new(camel_language_jsonpath::JsonPathLanguage::new()),
+            LanguageEntry::engine(
+                Arc::new(camel_language_jsonpath::JsonPathLanguage::new()),
+                EngineLanguageKind::JsonPath,
+            ),
         );
     }
 
@@ -81,7 +99,10 @@ pub fn from_config(_config: &LanguagesConfig) -> SharedLanguageRegistry {
     {
         languages.insert(
             "xpath".to_string(),
-            Arc::new(camel_language_xpath::XPathLanguage::new()),
+            LanguageEntry::engine(
+                Arc::new(camel_language_xpath::XPathLanguage::new()),
+                EngineLanguageKind::XPath,
+            ),
         );
     }
 
@@ -118,7 +139,7 @@ mod tests {
             let lang = registry.get("rhai").expect("rhai present");
             // We can't easily introspect limits on the trait object; this test
             // just confirms the construction succeeds with custom limits.
-            assert_eq!(lang.name(), "rhai");
+            assert_eq!(lang.language().name(), "rhai");
         }
         #[cfg(not(feature = "lang-rhai"))]
         {
@@ -142,7 +163,7 @@ mod tests {
         #[cfg(feature = "lang-js")]
         {
             let lang = registry.get("js").expect("js present");
-            assert_eq!(lang.name(), "js");
+            assert_eq!(lang.language().name(), "js");
         }
         #[cfg(not(feature = "lang-js"))]
         {
@@ -166,7 +187,7 @@ mod tests {
         #[cfg(feature = "lang-minijinja")]
         {
             let lang = registry.get("minijinja").expect("minijinja present");
-            assert_eq!(lang.name(), "minijinja");
+            assert_eq!(lang.language().name(), "minijinja");
         }
         #[cfg(not(feature = "lang-minijinja"))]
         {

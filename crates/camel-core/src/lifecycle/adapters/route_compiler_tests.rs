@@ -2003,6 +2003,7 @@ mod expression_error_tests {
     use camel_component_api::test_support::NoopRuntimeObservability;
     use camel_component_api::{ComponentContext, RuntimeObservability};
     use camel_language_api::Language;
+    use camel_processor::aggregator::LanguageEntry;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2041,10 +2042,10 @@ mod expression_error_tests {
     }
 
     fn languages_with_rhai() -> SharedLanguageRegistry {
-        let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+        let mut map: HashMap<String, LanguageEntry> = HashMap::new();
         map.insert(
             "rhai".to_string(),
-            Arc::new(camel_language_rhai::RhaiLanguage::new()),
+            LanguageEntry::registered(Arc::new(camel_language_rhai::RhaiLanguage::new())),
         );
         Arc::new(Mutex::new(map))
     }

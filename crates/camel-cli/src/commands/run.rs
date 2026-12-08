@@ -251,10 +251,12 @@ pub(crate) enum LifecycleFailure {
 /// untouched. Only initial startup is fail-closed.
 ///
 /// The transacted-block load gate rejects a route with a typed
-/// [`camel_api::CamelError::Transaction`]; that variant passes through
-/// unwrapped so callers can tell the load gate from an unrelated
-/// registration failure (transacted-load-gate task 1.6). Every other
-/// failure keeps the legacy wrapped `RouteError` text.
+/// [`camel_api::CamelError::Transaction`] and host admission rejects one with
+/// a typed [`camel_api::CamelError::HostCapability`]; both variants pass
+/// through unwrapped so callers can tell a load gate from an unrelated
+/// registration failure (transacted-load-gate task 1.6; host-capability
+/// admission follows the same precedent). Every other failure keeps the
+/// legacy wrapped `RouteError` text.
 pub(crate) async fn add_routes_fail_closed(
     ctx: &camel_core::CamelContext,
     defs: Vec<camel_core::RouteDefinition>,
@@ -266,7 +268,8 @@ pub(crate) async fn add_routes_fail_closed(
             // log-policy: system-broken
             tracing::error!("Failed to add route '{}': {}", id, e);
             return Err(match e {
-                e @ camel_api::CamelError::Transaction(_) => LifecycleFailure::Boot(e),
+                e @ (camel_api::CamelError::Transaction(_)
+                | camel_api::CamelError::HostCapability(_)) => LifecycleFailure::Boot(e),
                 e => LifecycleFailure::Boot(camel_api::CamelError::RouteError(format!(
                     "Failed to add route '{id}': {e}"
                 ))),

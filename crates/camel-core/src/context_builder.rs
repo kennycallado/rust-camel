@@ -7,11 +7,13 @@ use camel_api::{
     NoopPlatformService, PlatformService, SupervisionConfig,
 };
 use camel_language_api::Language;
+use camel_processor::aggregator::{EngineLanguageKind, LanguageEntry};
 
 use super::context::{CamelContext, FromParts};
 use crate::cache::memory::MemoryCacheRepository;
 use crate::claim_check::memory_repository::MemoryClaimCheckRepository;
 use crate::health_registry::HealthCheckRegistry;
+use crate::host_profile::HostProfile;
 use crate::idempotent::memory_repository::MemoryIdempotentRepository;
 use crate::intercept::InterceptRules;
 use crate::lifecycle::adapters::RuntimeExecutionAdapter;
@@ -48,6 +50,7 @@ pub struct CamelContextBuilder {
     health_registry: Option<Arc<HealthCheckRegistry>>,
     template_registry: Option<Arc<TemplateRegistry>>,
     intercept_rules: Option<InterceptRules>,
+    host_profile: HostProfile,
 }
 
 /// Push `camel_uptime_seconds` onto the collector every 60s.
@@ -96,6 +99,7 @@ impl CamelContextBuilder {
             health_registry: None,
             template_registry: None,
             intercept_rules: None,
+            host_profile: HostProfile::default(),
         }
     }
 
@@ -106,6 +110,17 @@ impl CamelContextBuilder {
 
     pub fn languages(mut self, languages: SharedLanguageRegistry) -> Self {
         self.languages = Some(languages);
+        self
+    }
+
+    /// Install the host profile this context admits routes against.
+    ///
+    /// Defaults to [`HostProfile::native`]: open-world admission that never
+    /// rejects. The profile flows into the route controller and the compiler;
+    /// named extension points resolve through the context's live registries
+    /// at admission time.
+    pub fn host_profile(mut self, profile: HostProfile) -> Self {
+        self.host_profile = profile;
         self
     }
 
@@ -244,17 +259,22 @@ impl CamelContextBuilder {
             camel_language_simple::SimpleLanguage::with_resolver(Arc::new({
                 let languages = Arc::clone(&languages);
                 move |name| {
-                    languages
-                        .lock()
-                        .ok()
-                        .and_then(|registry| registry.get(name).cloned())
+                    languages.lock().ok().and_then(|registry| {
+                        registry.get(name).map(|entry| Arc::clone(entry.language()))
+                    })
                 }
             })),
         );
         languages
             .lock()
             .expect("mutex poisoned: another thread panicked while holding this lock") // allow-unwrap
-            .insert("simple".to_string(), simple_with_resolver);
+            .insert(
+                "simple".to_string(),
+                // The engine's own `simple`, wrapped with the resolver — the
+                // installation keeps the engine claim; replacing the entry
+                // through direct map access would drop it.
+                LanguageEntry::engine(simple_with_resolver, EngineLanguageKind::Simple),
+            );
         // The shared late-bound metrics cell (rc-hrm1.3): created ONCE here,
         // seeded NoOp, and the SAME Arc seeds the route controller's
         // `tracer_metrics`, the RuntimeBus collector, and the CamelContext
@@ -343,29 +363,33 @@ impl CamelContextBuilder {
         let transaction_managers: Arc<crate::TransactionManagerRegistry> =
             Arc::new(crate::TransactionManagerRegistry::new());
 
+        let host_profile = self.host_profile;
+
+        // ONE shared bean registry (3b.2): the SAME handle backs the route
+        // compiler's `bean:` resolution AND the context's named-extension
+        // lookup, so a declaration registered on either side is visible to
+        // both. An unset builder slot is an empty registry, the same state the
+        // controller created for itself before.
+        let beans = self
+            .beans
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(camel_bean::BeanRegistry::new())));
+
         let (controller, actor_join, supervision_join) =
             if let Some(config) = self.supervision_config {
                 let (crash_tx, crash_rx) = tokio::sync::mpsc::channel(64);
-                let mut controller_impl = if let Some(ref beans) = self.beans {
-                    DefaultRouteController::with_languages_and_beans(
-                        Arc::clone(&registry),
-                        Arc::clone(&languages),
-                        Arc::clone(&platform_service),
-                        Arc::clone(beans),
-                    )
-                } else {
-                    DefaultRouteController::with_languages(
-                        Arc::clone(&registry),
-                        Arc::clone(&languages),
-                        Arc::clone(&platform_service),
-                    )
-                };
+                let mut controller_impl = DefaultRouteController::with_languages_and_beans(
+                    Arc::clone(&registry),
+                    Arc::clone(&languages),
+                    Arc::clone(&platform_service),
+                    Arc::clone(&beans),
+                );
                 if let Some(invoker) = self.function_invoker.clone() {
                     controller_impl = controller_impl.with_function_invoker(invoker);
                 }
                 if let Some(rules) = self.intercept_rules.clone() {
                     controller_impl = controller_impl.with_intercept_rules(rules);
                 }
+                controller_impl.set_host_profile(host_profile.clone());
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
@@ -384,26 +408,19 @@ impl CamelContextBuilder {
                 );
                 (controller, actor_join, Some(supervision_join))
             } else {
-                let mut controller_impl = if let Some(ref beans) = self.beans {
-                    DefaultRouteController::with_languages_and_beans(
-                        Arc::clone(&registry),
-                        Arc::clone(&languages),
-                        Arc::clone(&platform_service),
-                        Arc::clone(beans),
-                    )
-                } else {
-                    DefaultRouteController::with_languages(
-                        Arc::clone(&registry),
-                        Arc::clone(&languages),
-                        Arc::clone(&platform_service),
-                    )
-                };
+                let mut controller_impl = DefaultRouteController::with_languages_and_beans(
+                    Arc::clone(&registry),
+                    Arc::clone(&languages),
+                    Arc::clone(&platform_service),
+                    Arc::clone(&beans),
+                );
                 if let Some(invoker) = self.function_invoker.clone() {
                     controller_impl = controller_impl.with_function_invoker(invoker);
                 }
                 if let Some(rules) = self.intercept_rules.clone() {
                     controller_impl = controller_impl.with_intercept_rules(rules);
                 }
+                controller_impl.set_host_profile(host_profile.clone());
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
@@ -445,6 +462,7 @@ impl CamelContextBuilder {
             metrics: metrics_handle,
             platform_service,
             languages,
+            beans,
             shutdown_timeout: self.shutdown_timeout,
             drain_timeout: self.drain_timeout,
             services: self.lifecycle_services,
@@ -460,6 +478,7 @@ impl CamelContextBuilder {
             build_git_sha: option_env!("VERGEN_GIT_SHA").unwrap_or("unknown"),
             build_started_at: started_at,
             in_flight_total,
+            host_profile,
         }))
     }
 }
@@ -574,5 +593,75 @@ mod tests {
             "default 'memory' cache repository should be registered"
         );
         assert_eq!(repo.unwrap().name(), "memory");
+    }
+
+    #[tokio::test]
+    async fn builder_defaults_to_native() {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("build context");
+        assert_eq!(
+            ctx.host_profile().name(),
+            "native",
+            "a builder without an explicit profile must install the open-world default"
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_profile_flows_to_controller_and_compiler() {
+        use crate::lifecycle::application::route_definition::{BuilderStep, RouteDefinition};
+        use camel_api::ThrottleStrategy;
+        use camel_api::ThrottlerConfig;
+
+        let profile: HostProfile = HostProfile::restricted("t")
+            .with_consumer_schemes(["direct"])
+            .into();
+        // The factory captures the handle so this test can drive the compiler
+        // leg through the same public compile seam callers use; it builds the
+        // normal adapter, exactly like the default path.
+        let captured: Arc<std::sync::Mutex<Option<RouteControllerHandle>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let capture = Arc::clone(&captured);
+        let ctx = CamelContext::builder()
+            .host_profile(profile)
+            .with_execution_factory(move |controller| {
+                *capture.lock().expect("capture the controller handle") = Some(controller.clone());
+                Arc::new(RuntimeExecutionAdapter::new(controller))
+            })
+            .build()
+            .await
+            .expect("build context");
+
+        assert_eq!(ctx.host_profile().name(), "t");
+        // The controller-held profile is the SAME value the compiler reads
+        // through `route_compiler_ext`.
+        let controller = ctx.route_controller_handle_for_test();
+        assert_eq!(controller.host_profile().name(), "t");
+
+        // Compiler leg: the compile-only hook rejects a throttle route the
+        // restricted profile does not provide, with the typed variant.
+        let handle = captured
+            .lock()
+            .expect("read the captured controller handle")
+            .take()
+            .expect("the execution factory runs during build");
+        let route = RouteDefinition::new(
+            "direct:in",
+            vec![BuilderStep::Throttle {
+                config: ThrottlerConfig::new(5, std::time::Duration::from_secs(1))
+                    .strategy(ThrottleStrategy::Reject),
+                steps: vec![],
+            }],
+        )
+        .with_route_id("compile-leg");
+        let error = handle
+            .compile_route_definition(route)
+            .await
+            .expect_err("the compiler must apply the installed restricted profile");
+        assert!(
+            matches!(error, CamelError::HostCapability(_)),
+            "the compiler must surface the typed host-capability rejection: {error:?}"
+        );
     }
 }

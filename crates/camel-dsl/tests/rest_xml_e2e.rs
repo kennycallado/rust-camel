@@ -8,8 +8,9 @@
 //!    `RouteDefinition` steps.
 //! 2. Each compiled step is driven in declared order over an in-memory
 //!    exchange with the production processors the runtime uses (the
-//!    negotiation gate and XML unmarshal/marshal are `BuilderStep::Processor`
-//!    services; header steps compile via `common::compile_header_step`).
+//!    negotiation gate is a `BuilderStep::Classified` service, the XML
+//!    unmarshal/marshal stay `BuilderStep::Processor`; header steps compile
+//!    via `common::compile_header_step`).
 //! 3. The `Exchange -> Exchange` mutator runs immediately before the marshal
 //!    step — after the user steps — so bodies YAML cannot express
 //!    (`Body::Empty`, an exact `Body::Json(value)`) and body observations are
@@ -149,7 +150,7 @@ fn compiled_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
         "xml POST must compile to exactly [ContentNegotiation, Unmarshal, user, Marshal, SetHeader, SetHeaderIfAbsent], got: {steps:?}"
     );
     assert!(
-        matches!(&steps[0], BuilderStep::Processor(_)),
+        matches!(&steps[0], BuilderStep::Classified(_)),
         "step 0 must be the content-negotiation gate, got: {:?}",
         steps[0]
     );
@@ -178,6 +179,7 @@ fn compiled_steps(yaml: &str, op_id: &str) -> Vec<BuilderStep> {
 fn compile_step_for_drive(step: &BuilderStep) -> camel_api::BoxProcessor {
     match step {
         BuilderStep::Processor(op) => op.0.clone(),
+        BuilderStep::Classified(cp) => cp.processor().clone(),
         BuilderStep::DeclarativeSetHeader { .. }
         | BuilderStep::DeclarativeSetHeaderIfAbsent { .. } => compile_header_step(step),
         BuilderStep::DeclarativeSetBody { value } => match value {

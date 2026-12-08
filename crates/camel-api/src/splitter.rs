@@ -6,6 +6,7 @@ use futures::Stream;
 use crate::body::{Body, body_type_name};
 use crate::error::CamelError;
 use crate::exchange::Exchange;
+use crate::host_capability::HostRequirements;
 use crate::message::Message;
 use crate::value::Value;
 
@@ -40,6 +41,16 @@ impl From<SplitExpression> for SplitSource {
 }
 
 impl SplitSource {
+    /// Whether both sources are the same expression (pointer identity), not
+    /// merely equivalent ones.
+    fn is_same_expression(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sync(a), Self::Sync(b)) => Arc::ptr_eq(a, b),
+            (Self::Async(a), Self::Async(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Split `exchange` into fragments, propagating evaluation failures.
     pub async fn split(&self, exchange: &Exchange) -> Result<Vec<Exchange>, CamelError> {
         match self {
@@ -364,7 +375,15 @@ pub struct SplitterConfig {
     pub max_fragments: usize,
     /// Threshold above which split fragments start new traces (0 = off).
     pub trace_item_threshold: usize,
+    /// What `expression` needs from the host, as claimed by the code that
+    /// built it; see [`SplitterConfig::expression_requirements`].
+    expression_requirements: HostRequirements,
+    /// The expression the claim was made for. The claim only holds while
+    /// `expression` is still that same expression.
+    vouched_expression: Option<SplitSource>,
 }
+
+static UNKNOWN_REQUIREMENTS: HostRequirements = HostRequirements::Unknown;
 
 impl std::fmt::Debug for SplitterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -376,6 +395,7 @@ impl std::fmt::Debug for SplitterConfig {
             .field("stop_on_exception", &self.stop_on_exception)
             .field("max_fragments", &self.max_fragments)
             .field("trace_item_threshold", &self.trace_item_threshold)
+            .field("expression_requirements", self.expression_requirements())
             .finish()
     }
 }
@@ -391,6 +411,47 @@ impl SplitterConfig {
             stop_on_exception: true,
             max_fragments: DEFAULT_MAX_FRAGMENTS,
             trace_item_threshold: DEFAULT_TRACE_ITEM_THRESHOLD,
+            expression_requirements: HostRequirements::Unknown,
+            vouched_expression: None,
+        }
+    }
+
+    /// Split the body on lines. The expression is built in and needs nothing
+    /// from the host, so it is classified.
+    pub fn body_lines() -> Self {
+        Self::new(split_body_lines()).with_expression_requirements(HostRequirements::none())
+    }
+
+    /// Split a JSON array body into its elements. Built in and classified,
+    /// like [`SplitterConfig::body_lines`].
+    pub fn body_json_array() -> Self {
+        Self::new(split_body_json_array()).with_expression_requirements(HostRequirements::none())
+    }
+
+    /// Declare what the split expression needs from the host. Only the code
+    /// that built the expression can know.
+    ///
+    /// The claim is bound to the expression the config holds now: assigning a
+    /// different `expression` afterwards makes the claim lapse and
+    /// [`SplitterConfig::expression_requirements`] reports unknown again.
+    pub fn with_expression_requirements(mut self, requirements: HostRequirements) -> Self {
+        self.expression_requirements = requirements;
+        self.vouched_expression = Some(self.expression.clone());
+        self
+    }
+
+    /// What the split expression needs from the host.
+    ///
+    /// A closure cannot be inspected, so this is
+    /// [`HostRequirements::Unknown`] unless the code that built the config
+    /// vouched for the expression it holds now: [`SplitterConfig::body_lines`]
+    /// and [`SplitterConfig::body_json_array`] do for the built-in splitters.
+    pub fn expression_requirements(&self) -> &HostRequirements {
+        match &self.vouched_expression {
+            Some(vouched) if vouched.is_same_expression(&self.expression) => {
+                &self.expression_requirements
+            }
+            _ => &UNKNOWN_REQUIREMENTS,
         }
     }
 
@@ -1051,5 +1112,53 @@ mod tests {
         assert_eq!(trace_item_threshold, &None);
 
         assert_ne!(with_threshold, without_threshold);
+    }
+
+    #[test]
+    fn splitter_claim_lapses_on_expression_replacement() {
+        use crate::host_capability::HostRequirements;
+
+        let vouched = split_body_lines();
+        let mut config = SplitterConfig::new(vouched.clone())
+            .with_expression_requirements(HostRequirements::none());
+        assert_eq!(
+            config.expression_requirements(),
+            &HostRequirements::none(),
+            "the vouched expression carries the claim"
+        );
+
+        config.expression = SplitSource::Sync(Arc::new(|_: &Exchange| Ok(Vec::new())));
+        assert!(
+            config.expression_requirements().is_unknown(),
+            "the claim lapsed because the vouched expression was replaced"
+        );
+
+        config.expression = SplitSource::Sync(vouched);
+        assert_eq!(
+            config.expression_requirements(),
+            &HostRequirements::none(),
+            "reassigning the vouched expression keeps the claim"
+        );
+
+        assert!(
+            SplitterConfig::new(split_body_lines())
+                .expression_requirements()
+                .is_unknown(),
+            "an unvouched expression is unknown"
+        );
+    }
+
+    #[test]
+    fn body_lines_declares_nothing() {
+        use crate::host_capability::HostRequirements;
+
+        assert_eq!(
+            SplitterConfig::body_lines().expression_requirements(),
+            &HostRequirements::none()
+        );
+        assert_eq!(
+            SplitterConfig::body_json_array().expression_requirements(),
+            &HostRequirements::none()
+        );
     }
 }

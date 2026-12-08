@@ -56,11 +56,14 @@ pub(crate) fn resolve_language(
     let guard = languages
         .lock()
         .expect("mutex poisoned: another thread panicked while holding this lock"); // allow-unwrap
-    guard.get(language).cloned().ok_or_else(|| {
-        CamelError::RouteError(format!(
-            "language `{language}` is not registered in CamelContext"
-        ))
-    })
+    guard
+        .get(language)
+        .map(|entry| Arc::clone(entry.language()))
+        .ok_or_else(|| {
+            CamelError::RouteError(format!(
+                "language `{language}` is not registered in CamelContext"
+            ))
+        })
 }
 
 /// Test-only language that opts in to mutating expressions. Registered as
@@ -506,13 +509,18 @@ mod tests {
     }
 
     async fn languages_with_simple() -> SharedLanguageRegistry {
-        let mut map: std::collections::HashMap<String, Arc<dyn Language>> =
+        use camel_processor::aggregator::LanguageEntry;
+
+        let mut map: std::collections::HashMap<String, LanguageEntry> =
             std::collections::HashMap::new();
         map.insert(
             "simple".to_string(),
-            Arc::new(camel_language_simple::SimpleLanguage::new()),
+            LanguageEntry::registered(Arc::new(camel_language_simple::SimpleLanguage::new())),
         );
-        map.insert("testmut".to_string(), Arc::new(super::MutatingTestLanguage));
+        map.insert(
+            "testmut".to_string(),
+            LanguageEntry::registered(Arc::new(super::MutatingTestLanguage)),
+        );
         Arc::new(std::sync::Mutex::new(map))
     }
 
@@ -1192,9 +1200,11 @@ mod tests {
     fn language_registry(
         languages: Vec<(&str, Arc<dyn Language>)>,
     ) -> &'static SharedLanguageRegistry {
-        let mut map: HashMap<String, Arc<dyn Language>> = HashMap::new();
+        use camel_processor::aggregator::LanguageEntry;
+
+        let mut map: HashMap<String, LanguageEntry> = HashMap::new();
         for (name, language) in languages {
-            map.insert(name.to_string(), language);
+            map.insert(name.to_string(), LanguageEntry::registered(language));
         }
         Box::leak(Box::new(Arc::new(std::sync::Mutex::new(map))))
     }

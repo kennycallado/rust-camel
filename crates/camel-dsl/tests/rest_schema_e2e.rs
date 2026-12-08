@@ -308,16 +308,17 @@ fn rest_request_schema_e2e_yaml_to_compiled_step_is_wired() {
     let routes = parse_yaml(REST_YAML).expect("REST YAML must parse + compile");
     assert_eq!(routes.len(), 1);
     let steps = routes[0].steps();
-    // The first step is the compiled unmarshal processor (with schema
-    // baked in). The default-status step is now SetHeaderIfAbsent and
-    // appended as the last step (spec §6.2/§7.1/§9).
+    // The first step is the content-negotiation gate (a classified
+    // processor); the compiled unmarshal (with schema baked in) follows it.
+    // The default-status step is now SetHeaderIfAbsent and appended as the
+    // last step (spec §6.2/§7.1/§9).
     assert!(
         !steps.is_empty(),
         "expected at least one step (unmarshal), got 0"
     );
     assert!(
-        matches!(&steps[0], BuilderStep::Processor(_)),
-        "first step should be a compiled Processor, got: {:?}",
+        matches!(&steps[0], BuilderStep::Classified(_)),
+        "first step should be the classified negotiation gate, got: {:?}",
         steps[0]
     );
     // Sanity: the schema variable matches the YAML we wrote, so any future

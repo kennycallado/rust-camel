@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use camel_api::error_handler::ErrorHandlerConfig;
-use camel_api::{BoxProcessor, CamelError, FunctionInvoker, RuntimeHandle, StepLifecycle};
+use camel_api::{
+    BoxProcessor, CamelError, FunctionInvoker, HostRequirements, RuntimeHandle, StepLifecycle,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::intercept::InterceptRules;
@@ -111,6 +113,12 @@ pub(crate) enum RouteControllerCommand {
     SetErrorHandler {
         config: ErrorHandlerConfig,
     },
+    /// Install the global handler together with the host requirements it
+    /// declares (consulted only for routes without a handler of their own).
+    SetErrorHandlerClassified {
+        config: ErrorHandlerConfig,
+        requirements: HostRequirements,
+    },
     SetTracerConfig {
         config: TracerConfig,
     },
@@ -194,9 +202,20 @@ pub struct RouteControllerHandle {
     /// round-trip), so the handle carries the Arc itself. Read by the
     /// `RouteOrderingPort` impl (start_context) and cohort_gate().
     pub(crate) cohort: Arc<CohortActivationGate>,
+    /// The host profile installed on the controller at spawn. Held beside
+    /// the handle for diagnostics/tests; the controller inside the actor is
+    /// the one admission reads.
+    #[cfg(test)]
+    pub(crate) host_profile: crate::host_profile::HostProfile,
 }
 
 impl RouteControllerHandle {
+    /// The host profile the spawned controller holds (test observation).
+    #[cfg(test)]
+    pub(crate) fn host_profile(&self) -> &crate::host_profile::HostProfile {
+        &self.host_profile
+    }
+
     /// The cohort activation gate shared with the controller actor's
     /// controller. Subscribe for level changes; reset/activate go through
     /// the `RouteOrderingPort`.
@@ -704,6 +723,22 @@ impl RouteControllerHandle {
     pub async fn set_error_handler(&self, config: ErrorHandlerConfig) -> Result<(), CamelError> {
         self.tx
             .send(RouteControllerCommand::SetErrorHandler { config })
+            .await
+            .map_err(|_| CamelError::ProcessorError("controller actor stopped".into()))
+    }
+
+    /// Install the global error handler together with the host requirements it
+    /// declares.
+    pub async fn set_error_handler_classified(
+        &self,
+        config: ErrorHandlerConfig,
+        requirements: HostRequirements,
+    ) -> Result<(), CamelError> {
+        self.tx
+            .send(RouteControllerCommand::SetErrorHandlerClassified {
+                config,
+                requirements,
+            })
             .await
             .map_err(|_| CamelError::ProcessorError("controller actor stopped".into()))
     }

@@ -19,9 +19,9 @@ use camel_api::error_handler::ErrorHandlerConfig;
 use camel_api::metrics::MetricsCollector;
 #[allow(unused_imports)]
 use camel_api::{
-    BoxProcessor, CamelError, Exchange, FunctionInvoker, IdentityProcessor, InFlightClaim,
-    InFlightGauge, NoOpMetrics, NoopPlatformService, PlatformService, ProducerContext,
-    RouteController, RuntimeHandle, StepLifecycle,
+    BoxProcessor, CamelError, Exchange, FunctionInvoker, HostRequirements, IdentityProcessor,
+    InFlightClaim, InFlightGauge, NoOpMetrics, NoopPlatformService, PlatformService,
+    ProducerContext, RouteController, RuntimeHandle, StepLifecycle,
 };
 use camel_component_api::{Consumer, ConsumerContext, consumer::ExchangeEnvelope};
 use camel_processor::aggregator::AggregatorService;
@@ -29,6 +29,7 @@ pub use camel_processor::aggregator::SharedLanguageRegistry;
 use camel_processor::aggregator::{AggregateEmission, AggregationReceipt};
 
 use crate::health_registry::HealthCheckRegistry;
+use crate::host_profile::{HostProfile, RegistryExtensions};
 use crate::intercept::InterceptRules;
 use crate::lifecycle::CohortActivationGate;
 use crate::lifecycle::adapters::controller_component_context::ControllerComponentContext;
@@ -67,12 +68,25 @@ pub struct DefaultRouteController {
     pub(super) registry: Arc<std::sync::Mutex<Registry>>,
     /// Shared language registry for resolving declarative language expressions.
     pub(super) languages: SharedLanguageRegistry,
+    /// Live named-extension lookup over `languages` (and, from 3b.1, beans).
+    /// The checker reads the entries at admission time; this holds handles,
+    /// never a snapshot.
+    pub(super) extensions: Arc<RegistryExtensions>,
+    /// The host profile admission validates against (installed by the
+    /// `CamelContextBuilder`; native by default).
+    pub(super) host_profile: HostProfile,
     /// Bean registry for bean method invocation.
     pub(super) beans: Arc<std::sync::Mutex<BeanRegistry>>,
     /// Runtime handle injected into ProducerContext for command/query operations.
     pub(super) runtime: Option<Weak<dyn RuntimeHandle>>,
     /// Optional global error handler applied to all routes without a per-route handler.
     pub(super) global_error_handler: Option<ErrorHandlerConfig>,
+    /// The host-side declaration installed with the global error handler.
+    ///
+    /// Consulted only for routes that rely on the handler (no handler of their
+    /// own). [`HostRequirements::Unknown`] when nobody classified it; replacing
+    /// the handler through the plain setter lapses it to unknown.
+    pub(super) global_error_handler_declaration: HostRequirements,
     /// Optional crash notifier for supervision.
     pub(super) crash_notifier: Option<mpsc::Sender<CrashNotification>>,
     /// Whether tracing is enabled for route pipelines.
@@ -172,13 +186,17 @@ impl DefaultRouteController {
         beans: Arc<std::sync::Mutex<BeanRegistry>>,
         platform_service: Arc<dyn PlatformService>,
     ) -> Self {
+        let languages: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
         Self {
             routes: RouteRegistry::new(),
             registry,
-            languages: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            languages: Arc::clone(&languages),
+            extensions: Arc::new(RegistryExtensions::new(languages, Arc::clone(&beans))),
+            host_profile: HostProfile::default(),
             beans,
             runtime: None,
             global_error_handler: None,
+            global_error_handler_declaration: HostRequirements::Unknown,
             crash_notifier: None,
             tracer_gating: TracerPipelineGating::off(),
             tracer_detail_level: DetailLevel::Minimal,
@@ -206,13 +224,21 @@ impl DefaultRouteController {
         languages: SharedLanguageRegistry,
         platform_service: Arc<dyn PlatformService>,
     ) -> Self {
+        let beans = Arc::new(std::sync::Mutex::new(BeanRegistry::new()));
+        let extensions = Arc::new(RegistryExtensions::new(
+            Arc::clone(&languages),
+            Arc::clone(&beans),
+        ));
         Self {
             routes: RouteRegistry::new(),
             registry,
             languages,
-            beans: Arc::new(std::sync::Mutex::new(BeanRegistry::new())),
+            extensions,
+            host_profile: HostProfile::default(),
+            beans,
             runtime: None,
             global_error_handler: None,
+            global_error_handler_declaration: HostRequirements::Unknown,
             crash_notifier: None,
             tracer_gating: TracerPipelineGating::off(),
             tracer_detail_level: DetailLevel::Minimal,
@@ -240,13 +266,20 @@ impl DefaultRouteController {
         platform_service: Arc<dyn PlatformService>,
         beans: Arc<std::sync::Mutex<BeanRegistry>>,
     ) -> Self {
+        let extensions = Arc::new(RegistryExtensions::new(
+            Arc::clone(&languages),
+            Arc::clone(&beans),
+        ));
         Self {
             routes: RouteRegistry::new(),
             registry,
             languages,
+            extensions,
+            host_profile: HostProfile::default(),
             beans,
             runtime: None,
             global_error_handler: None,
+            global_error_handler_declaration: HostRequirements::Unknown,
             crash_notifier: None,
             tracer_gating: TracerPipelineGating::off(),
             tracer_detail_level: DetailLevel::Minimal,
@@ -271,6 +304,11 @@ impl DefaultRouteController {
     pub fn with_function_invoker(mut self, function_invoker: Arc<dyn FunctionInvoker>) -> Self {
         self.function_invoker = Some(function_invoker);
         self
+    }
+
+    /// Install the host profile admission validates against.
+    pub(crate) fn set_host_profile(&mut self, profile: HostProfile) {
+        self.host_profile = profile;
     }
 
     pub(crate) fn set_idempotent_repositories(
@@ -433,8 +471,29 @@ impl DefaultRouteController {
         })
     }
 
+    /// Set the global error handler applied to routes without a per-route
+    /// handler, resetting its declaration to unknown.
+    ///
+    /// A replacement handler is new code from the walk's point of view, so the
+    /// declaration installed with the previous handler lapses; use
+    /// [`set_error_handler_classified`](Self::set_error_handler_classified) to
+    /// install a replacement together with its declaration.
     pub fn set_error_handler(&mut self, config: ErrorHandlerConfig) {
+        self.set_error_handler_classified(config, HostRequirements::Unknown);
+    }
+
+    /// Set the global error handler and the host requirements it declares.
+    ///
+    /// The declaration is consulted only for routes that rely on the handler
+    /// (no handler of their own); such a route is rejected when a capability
+    /// the declaration needs is unavailable.
+    pub fn set_error_handler_classified(
+        &mut self,
+        config: ErrorHandlerConfig,
+        requirements: HostRequirements,
+    ) {
         self.global_error_handler = Some(config);
+        self.global_error_handler_declaration = requirements;
     }
 
     /// Configure tracing for this route controller.
@@ -482,6 +541,8 @@ impl DefaultRouteController {
         RouteCompilerExt {
             registry: &self.registry,
             languages: &self.languages,
+            extensions: &self.extensions,
+            host_profile: &self.host_profile,
             beans: &self.beans,
             function_invoker: &self.function_invoker,
             tracer_gating: self.tracer_gating.clone(),
@@ -490,6 +551,7 @@ impl DefaultRouteController {
             platform_service: &self.platform_service,
             runtime: &self.runtime,
             global_error_handler: &self.global_error_handler,
+            global_error_handler_declaration: &self.global_error_handler_declaration,
             health_registry: &self.health_registry,
             route_registry: &self.routes,
             idempotent_repositories: Arc::clone(&self.idempotent_repositories),
@@ -613,6 +675,25 @@ impl DefaultRouteController {
         let route_id = definition.route_id().to_string();
 
         let definition_info = definition.to_info();
+
+        // Host admission: the ONE managed-build hook. `add_route`,
+        // hot-reload prepare (`prepare_route_definition_with_generation`) and
+        // every other caller of this function cross it; `add_route` must not
+        // add a second check. A rejection is the typed domain error so the
+        // registration port and the command boundary can keep it matchable.
+        // A route without a handler of its own also inherits the global
+        // handler's declaration; both parts are reported in the same error.
+        let global_handler = self
+            .global_error_handler
+            .as_ref()
+            .map(|handler| (handler, &self.global_error_handler_declaration));
+        crate::host_profile::validate_route_admission(
+            &definition,
+            global_handler,
+            &self.host_profile,
+            self.extensions.as_ref(),
+        )
+        .map_err(CamelError::HostCapability)?;
 
         // Security plan compilation (Task 1.8): consumer-backed routes get a
         // plan BEFORE any consumer starts; a declared route that fails

@@ -1,15 +1,21 @@
 use crate::{BeanError, BeanProcessor};
-use camel_api::{CamelError, Exchange};
+use camel_api::{CamelError, Exchange, HostRequirements};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, warn};
+
+/// A registered bean together with the host requirements declared for it.
+struct BeanEntry {
+    processor: Arc<dyn BeanProcessor>,
+    requirements: HostRequirements,
+}
 
 /// A thread-safe registry for named bean processors.
 ///
 /// Uses `Arc<Mutex<...>>` internally so that `register()` and `lookup()`
 /// can be called from multiple threads without external synchronisation.
 pub struct BeanRegistry {
-    beans: Arc<Mutex<HashMap<String, Arc<dyn BeanProcessor>>>>,
+    beans: Arc<Mutex<HashMap<String, BeanEntry>>>,
 }
 
 impl BeanRegistry {
@@ -23,11 +29,45 @@ impl BeanRegistry {
     ///
     /// Returns `Err(BeanError::DuplicateName)` if a bean with the same name
     /// already exists, or `Err(BeanError::InvalidName)` if the name is blank.
+    ///
+    /// The bean is recorded with [`HostRequirements::Unknown`]; use
+    /// [`register_classified`](Self::register_classified) to record a
+    /// declaration alongside it.
     pub fn register<B>(&self, name: impl Into<String>, bean: B) -> Result<(), BeanError>
     where
         B: BeanProcessor + 'static,
     {
-        let name = name.into();
+        self.insert(name.into(), bean, HostRequirements::Unknown)
+    }
+
+    /// Register a bean under the given name, recording the host requirements
+    /// it declares.
+    ///
+    /// Uses the same interior-mutability and error contract as
+    /// [`register`](Self::register): `Err(BeanError::DuplicateName)` if a bean
+    /// with the same name already exists, or `Err(BeanError::InvalidName)` if
+    /// the name is blank.
+    pub fn register_classified<B>(
+        &self,
+        name: impl Into<String>,
+        bean: B,
+        requirements: HostRequirements,
+    ) -> Result<(), BeanError>
+    where
+        B: BeanProcessor + 'static,
+    {
+        self.insert(name.into(), bean, requirements)
+    }
+
+    fn insert<B>(
+        &self,
+        name: String,
+        bean: B,
+        requirements: HostRequirements,
+    ) -> Result<(), BeanError>
+    where
+        B: BeanProcessor + 'static,
+    {
         if name.trim().is_empty() {
             return Err(BeanError::InvalidName(name));
         }
@@ -36,9 +76,28 @@ impl BeanRegistry {
             warn!(bean_name = %name, "bean already registered");
             return Err(BeanError::DuplicateName(name));
         }
-        beans.insert(name.clone(), Arc::new(bean));
+        beans.insert(
+            name.clone(),
+            BeanEntry {
+                processor: Arc::new(bean),
+                requirements,
+            },
+        );
         debug!(bean_name = %name, "bean registered");
         Ok(())
+    }
+
+    /// The host requirements declared when the named bean was registered.
+    ///
+    /// Beans registered with plain [`register`](Self::register) and names
+    /// that are not registered report [`HostRequirements::Unknown`].
+    pub fn declared_requirements(&self, name: &str) -> HostRequirements {
+        self.beans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .map(|entry| entry.requirements.clone())
+            .unwrap_or(HostRequirements::Unknown)
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn BeanProcessor>> {
@@ -46,7 +105,7 @@ impl BeanRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.processor))
     }
 
     pub async fn invoke(
@@ -206,6 +265,42 @@ mod tests {
         let result = registry.invoke("mock", "unknown", &mut exchange).await;
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn classified_registration_records_the_declaration() {
+        let registry = BeanRegistry::new();
+        registry
+            .register_classified("foo", MockBean, HostRequirements::none())
+            .unwrap();
+
+        assert_eq!(
+            registry.declared_requirements("foo"),
+            HostRequirements::none()
+        );
+
+        registry.register("bar", MockBean).unwrap();
+        assert_eq!(
+            registry.declared_requirements("bar"),
+            HostRequirements::Unknown
+        );
+
+        assert_eq!(
+            registry.declared_requirements("missing"),
+            HostRequirements::Unknown
+        );
+    }
+
+    #[test]
+    fn duplicate_name_still_rejected_for_classified_registration() {
+        let registry = BeanRegistry::new();
+        registry.register("dup", MockBean).unwrap();
+
+        let err = registry
+            .register_classified("dup", MockBean, HostRequirements::none())
+            .unwrap_err();
+
+        assert!(matches!(err, BeanError::DuplicateName(_)));
     }
 
     #[test]

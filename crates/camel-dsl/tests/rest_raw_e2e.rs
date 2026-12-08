@@ -190,10 +190,11 @@ async fn raw_pipeline_preserves_stream_body() {
     let mut ex = Exchange::new(Message::new(one_chunk_stream_body("binary-payload")));
 
     for (idx, step) in steps.iter().enumerate() {
-        // The content-negotiation gate compiles to BuilderStep::Processor —
+        // The content-negotiation gate compiles to BuilderStep::Classified —
         // it is not a header step; skip it (this helper drives the header
-        // injections only, mirroring the compile_header_step contract).
-        if matches!(step, BuilderStep::Processor(_)) {
+        // injections only, mirroring the compile_header_step contract). The
+        // unmarshal stays BuilderStep::Processor.
+        if matches!(step, BuilderStep::Processor(_) | BuilderStep::Classified(_)) {
             continue;
         }
         let processor = compile_header_step(step);

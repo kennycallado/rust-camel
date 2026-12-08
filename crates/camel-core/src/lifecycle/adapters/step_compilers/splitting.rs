@@ -631,15 +631,16 @@ mod tests {
     use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
     use crate::lifecycle::application::route_definition::LanguageExpressionDef;
     use camel_api::{BoxProcessorExt, OpaqueProcessor, PipelineOutcome};
+    use camel_processor::aggregator::LanguageEntry;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Language registry with `SimpleLanguage` under key `"simple"` —
     /// follows the `languages_with_simple` pattern from `step_resolution.rs`.
     fn languages_with_simple() -> SharedLanguageRegistry {
-        let mut map: HashMap<String, Arc<dyn camel_language_api::Language>> = HashMap::new();
+        let mut map: HashMap<String, LanguageEntry> = HashMap::new();
         map.insert(
             "simple".to_string(),
-            Arc::new(camel_language_simple::SimpleLanguage::new()),
+            LanguageEntry::registered(Arc::new(camel_language_simple::SimpleLanguage::new())),
         );
         Arc::new(std::sync::Mutex::new(map))
     }
