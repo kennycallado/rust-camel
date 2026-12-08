@@ -34,6 +34,20 @@ toml = { workspace = true }
 tracing.workspace = true
 ts-rs.workspace = true
 
+# Entropy for OS-less wasm (rc-kbu4x.2). Native and WASI keep the OS source.
+# getrandom 0.4 selects the wasm backend by feature (0.3 needed the
+# --cfg getrandom_backend="wasm_js" rustflag); the feature hard-errors on any
+# non-OS-less-wasm target, so it must stay inside this cfg. uuid's rng-getrandom
+# gives uuid the same getrandom instance rand already uses: one backend.
+# Target matrix: native = OS source.
+# wasm32-wasip1/p2 = getrandom's WASI backend, no JS crates.
+# wasm32-unknown-unknown = wasm_js over crypto.getRandomValues.
+# Runtime requirement: the wasm32-unknown-unknown build needs a JS/Node host,
+# because rand::random and Uuid::new_v4 both draw from it.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+uuid = { workspace = true, features = ["rng-getrandom"] }
+
 [features]
 schema = []
 

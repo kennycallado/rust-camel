@@ -1,0 +1,6 @@
+{
+  "verdict": "TRIVIAL",
+  "hash": "sha256:f73c0b7c9f7707853edc29db7edf8584e6ffdfda515da69c42ac2836986d0c1c",
+  "expert": "conductor",
+  "kind": "trivial"
+}
