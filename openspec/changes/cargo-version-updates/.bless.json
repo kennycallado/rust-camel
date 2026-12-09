@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:498d0c28868feb15a1c09ae9cec9f8043d700a6d819d6fbe5a5b07a8ca3cf5f7",
+  "expert": "@experts/e_gpt",
+  "date": "2026-12-08",
+  "rounds": 3,
+  "spec_bless": "sha256:ce6ff22e9651d0812da52652824388628d1fb61048e42cb1da6c6a7e1e250ede (superseded by plan hash)",
+  "round1": "BLESS-WITH-FIXES: (1) '-p rand' ambiguous — use name@current-version for all pins; (2) cargo +nightly-2026-09-24 fails (no rustup) — use the flake fuzzCargoShim +nightly branch, verify dated pin in flake.nix.",
+  "round2": "BLESS-WITH-FIXES: (1) fuzz lock needs a verified baseline repair on main (add uuid-rng-internal 1.29.3, remove signal-hook-registry 1.4.8, camel-api/tokio/uuid edge updates) — enumerated as allowed scope; (2) -i getrandom ambiguous — use getrandom@0.4.3; (3) gate unit needs --setenv PATH=$PATH (else exit 2, no python); (4) task 1.3 file scope must diff against an entry snapshot, not PLAN_BASE. Round-2 dispatch also corrected the MISSION ORDER itself: the PR's new nodes are windows-link 0.101.0 + windows-sys 0.101.0 (NOT wat 0.101.0/windows-numerics 0.101.0); conductor verified via gh pr diff 88: exactly 40 transitions + 2 additions = 42 moves.",
+  "round3": "BLESSED. All four resolutions verified encoded; no new material defect.",
+  "reviewer_loop": "r_glm round 1: 2 IMPORTANT + 5 MINOR (cargo fetch before offline metadata; openspec-validate gate ownership; 11-not-12 consumers; baseline scratch own target dir; targeted fuzz pins; blessing-evidence recording; systemd reset-failed). r_glm round 2: CLEAN."
+}

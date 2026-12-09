@@ -1,0 +1,11 @@
+schema: expert-gated
+created: 2026-12-08
+# skip_specs: no requirement moves — this is the cargo-version-updates
+# dependency group from PR #88 (11 direct bumps, 42 lock nodes) plus the
+# clippy fallout the new dependency versions trigger. Lock hygiene and
+# lint-attributed source fixes; no public contract, no capability surface,
+# no behaviour change (a behavioural change is a STOP-and-park condition
+# per the mission order). All existing promises stay true; the wasm entropy
+# evidence (getrandom wasm_js feature, no wasm-bindgen family on wasip2) is
+# re-proven, not redefined. openspec validate stays clean.
+skip_specs: true

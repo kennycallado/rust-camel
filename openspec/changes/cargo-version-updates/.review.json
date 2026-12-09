@@ -1,0 +1,37 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "date": "2026-12-08",
+  "impl_head": "1bfd034b4",
+  "plan_base": "dc8adac2c",
+  "findings": [
+    {
+      "severity": "IMPORTANT",
+      "finding": "Park report missing at /home/kenny/dev/rust-camel/.opencode/fleet/inbox/cargo-version-updates-parked.json — resolved: the conductor wrote it immediately after this review (this file and the park are the resolution).",
+      "resolution": "park written 2026-12-08 with the 42-move table, clippy evidence, fuzz/wasm/audit results, gate table, blessing hashes, target size"
+    },
+    {
+      "severity": "MINOR",
+      "finding": "Commit subjects 65a627219 (81 chars) and d1af110f7 (77 chars) exceed the 72-char cap (checkbox-mark commits; types/scope/body/Bd trailers all correct)",
+      "resolution": "left as-is per reviewer (not worth history rewrite); noted in park"
+    },
+    {
+      "severity": "MINOR",
+      "finding": "'57 sites' in the clippy report is a counting-basis claim; grep over crates/ for default_provider in ring context measures 56 (55 crypto::ring-qualified lines); clippy log itself shows 1 (compile aborts at first error, camel-component-api lib)",
+      "resolution": "park states both counting bases explicitly"
+    }
+  ],
+  "reviewer_verified": [
+    "diff scope: exactly Cargo.lock + fuzz/Cargo.lock + tasks.md checkboxes; no source, no Cargo.toml, no .github/.opencode/ADR/flake.nix, no docs",
+    "Cargo.lock = blessed 42 moves; residual vs PR #88 head lock = exactly the 3 protected carryovers (serde_json 1.0.157, uuid-rng-internal node+edge, camel-api getrandom edge)",
+    "protected records byte-identical to 7e04e200b incl. edges",
+    "fuzz drift check re-run exit 0; 8 non-node families structurally absent, not silent misses",
+    "wasm evidence re-proven (wasm_js singleton parented by camel-api; rand 0.10.4 + uuid-rng-internal 1.29.3 node parents; wasip2 forward tree clean)",
+    "cargo audit exit 0 both locks; advisory ID sets identical 9=9, unmaintained 17=17 — zero new advisories",
+    "openspec validate valid:true",
+    "mcp lane exemption re-verified by A/B TMPDIR experiment",
+    "task 1.2 unchecked-by-design is the honest landing: bump is lint-only, both green paths (aws_lc_rs migration / allow(deprecated) ratchet 1->58) need owner authority (bd rc-2bofp, ADR-0090)"
+  ],
+  "landing": "park at merge gate; archive correctly blocked on task 1.2 (clippy green unmet until owner decision)"
+}
