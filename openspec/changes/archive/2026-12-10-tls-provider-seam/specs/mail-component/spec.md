@@ -56,6 +56,15 @@ lettre aws-lc-rs feature, honoring an installed process default).
 - **THEN** the send succeeds; with the `caFile` removed it fails with a
   certificate-verification error
 
+#### Scenario: ring-only TLS stack
+
+- **WHEN** the component's manifest and the workspace entries of its TLS
+  dependencies are inspected
+- **THEN** no feature selected by the component's own dependency
+  declarations enables a ring TLS provider: the stack is aws-lc-rs via
+  the seam (ADR-0106), which replaces the former ring-only posture this
+  scenario used to pin
+
 #### Scenario: seam-resolved TLS stack
 
 - **WHEN** the component's manifest and the resolved feature tree of its

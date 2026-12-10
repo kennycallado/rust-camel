@@ -128,8 +128,12 @@ SHALL use implicit TLS on `smtps` and `imaps`, and SHALL use cleartext
 only when the endpoint sets `allowCleartext=true`. Server certificates
 SHALL verify against the webpki roots plus the account's `caFile`;
 there SHALL be no option that disables verification. TLS SHALL use the
-rustls ring provider; the component's own dependencies SHALL NOT enable
-an aws-lc backend.
+shared crypto provider seam (ADR-0106): the process default when one is
+installed, otherwise the rustls aws-lc-rs default provider; the
+component's own dependencies SHALL NOT enable a ring TLS provider
+feature. The IMAP side builds its rustls configs through the seam; the
+SMTP side resolves its TLS through lettre's provider selection (the
+lettre aws-lc-rs feature, honoring an installed process default).
 
 #### Scenario: smtp server without STARTTLS is refused by default
 
@@ -178,7 +182,18 @@ an aws-lc backend.
 - **WHEN** the component's manifest and the workspace entries of its TLS
   dependencies are inspected
 - **THEN** no feature selected by the component's own dependency
-  declarations enables `aws_lc_rs`, `aws-lc-rs` or rustls `default`
+  declarations enables a ring TLS provider: the stack is aws-lc-rs via
+  the seam (ADR-0106), which replaces the former ring-only posture this
+  scenario used to pin
+
+#### Scenario: seam-resolved TLS stack
+
+- **WHEN** the component's manifest and the resolved feature tree of its
+  TLS dependencies are inspected
+- **THEN** no feature selected by the component's own dependency
+  declarations enables a ring TLS provider, the IMAP rustls configs
+  resolve their crypto provider through the shared seam, and the SMTP
+  transport resolves its provider through lettre's aws-lc-rs feature
 
 ### Requirement: SMTP producer message construction
 
