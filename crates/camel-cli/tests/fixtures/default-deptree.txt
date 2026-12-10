@@ -764,7 +764,7 @@ fs-err feature "tokio"
 fs-err v3.3.1
 fs4 feature "default"
 fs4 feature "sync"
-fs4 v1.1.0
+fs4 v1.1.1
 fs_extra feature "default"
 fs_extra v1.3.0
 futures feature "alloc"
@@ -891,7 +891,7 @@ hostname feature "default"
 hostname v0.4.2
 http feature "default"
 http feature "std"
-http v1.5.0
+http v1.6.0
 http-body feature "default"
 http-body v1.1.0
 http-body-util feature "default"
@@ -1114,7 +1114,7 @@ lettre feature "smtp-transport"
 lettre feature "tokio1"
 lettre feature "tokio1-rustls"
 lettre feature "webpki-roots"
-lettre v0.11.24
+lettre v0.11.25
 libc feature "default"
 libc feature "std"
 libc v0.2.191
@@ -1556,7 +1556,7 @@ rand feature "std"
 rand feature "std_rng"
 rand feature "sys_rng"
 rand feature "thread_rng"
-rand v0.10.3
+rand v0.10.4
 rand v0.8.8
 rand v0.9.5
 rand_chacha feature "std"
@@ -1578,7 +1578,7 @@ rcgen feature "default"
 rcgen feature "pem"
 rcgen feature "ring"
 rcgen feature "x509-parser"
-rcgen v0.14.10
+rcgen v0.14.11
 redb feature "default"
 redb feature "std"
 redb v5.0.1
@@ -1715,9 +1715,9 @@ rmcp feature "transport-streamable-http-server"
 rmcp feature "transport-streamable-http-server-session"
 rmcp feature "transport-worker"
 rmcp feature "uuid"
-rmcp v3.12.0
+rmcp v3.12.1
 rmcp-macros feature "default"
-rmcp-macros v3.12.0 (proc-macro)
+rmcp-macros v3.12.1 (proc-macro)
 ron feature "default"
 ron feature "std"
 ron v0.12.3
@@ -1766,7 +1766,7 @@ rustls feature "prefer-post-quantum"
 rustls feature "ring"
 rustls feature "std"
 rustls feature "tls12"
-rustls v0.23.46
+rustls v0.23.47
 rustls-connector feature "futures"
 rustls-connector feature "native-certs"
 rustls-connector feature "rustls--ring"
@@ -1850,7 +1850,7 @@ serde_json feature "indexmap"
 serde_json feature "preserve_order"
 serde_json feature "raw_value"
 serde_json feature "std"
-serde_json v1.0.154
+serde_json v1.0.157
 serde_path_to_error feature "default"
 serde_path_to_error v0.1.20
 serde_repr feature "default"
@@ -1881,7 +1881,7 @@ sha2 feature "default"
 sha2 feature "oid"
 sha2 feature "std"
 sha2 v0.10.9
-sha2 v0.11.2
+sha2 v0.11.3
 sharded-slab feature "default"
 sharded-slab v0.1.7
 shlex feature "default"
@@ -2453,7 +2453,7 @@ wasm-encoder feature "default"
 wasm-encoder feature "std"
 wasm-encoder feature "wasmparser"
 wasm-encoder v0.261.0
-wasm-encoder v0.263.0
+wasm-encoder v0.264.0
 wasm-metadata v0.261.0
 wasmparser feature "component-model"
 wasmparser feature "features"
@@ -2557,12 +2557,13 @@ wasmtime-wasi v50.0.4
 wasmtime-wasi-io feature "std"
 wasmtime-wasi-io v50.0.4
 wast feature "component-model"
+wast feature "wasm-encoder"
 wast feature "wasm-module"
-wast v263.0.0
+wast v264.0.0
 wast v35.0.2
 wat feature "component-model"
 wat feature "default"
-wat v1.263.0
+wat v1.264.0
 webpki-roots feature "default"
 webpki-roots v1.0.12
 whoami feature "std"
