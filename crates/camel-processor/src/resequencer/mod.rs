@@ -7,11 +7,13 @@
 //!
 //! Architecture: See ADR-0029 (resequencer continuation boundary).
 
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio::task::JoinHandle;
 use tower::Service;
@@ -244,9 +246,17 @@ impl ResequencerService {
                     }
                     // Clone inner processor (cheap: Arc bump + Mutex briefly held)
                     let mut proc = post.clone_inner();
-                    match proc.call(ex).await {
-                        Ok(_) => {}
-                        Err(e) => {
+                    // The invocation sits inside the caught region: a panic
+                    // raised synchronously by user `call()` is caught too
+                    // (same discipline as `split_segment.rs`). `mem::forget`
+                    // in `take_panic_message` keeps the payload's `Drop`
+                    // inside `catch_unwind`.
+                    let outcome = AssertUnwindSafe(async move { proc.call(ex).await })
+                        .catch_unwind()
+                        .await;
+                    match outcome {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
                             // log-policy: post-ack failure (ADR-0012 best-effort, ADR-0029 I7)
                             tracing::warn!(
                                 error = %e,
@@ -256,6 +266,21 @@ impl ResequencerService {
                                 m.increment_errors(
                                     route_id.as_deref().unwrap_or("unknown"),
                                     "resequencer:post_ack_failure",
+                                );
+                            }
+                        }
+                        Err(panic_payload) => {
+                            let detail = crate::panic_detail::take_panic_message(panic_payload);
+                            // log-policy: system-broken
+                            tracing::error!(
+                                route = route_id.as_deref().unwrap_or("unknown"),
+                                payload = %detail,
+                                "resequencer post-driver: user continuation panicked; exchange failed post-ack, flush drain continues"
+                            );
+                            if let Some(ref m) = metrics {
+                                m.increment_errors(
+                                    route_id.as_deref().unwrap_or("unknown"),
+                                    "resequencer:post_continuation_panic",
                                 );
                             }
                         }
@@ -423,7 +448,21 @@ impl StepLifecycle for ResequencerService {
         };
         if let Some(handle) = actor_handle_to_await {
             // 5s deadline for actor to finish processing remaining input
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            match tokio::time::timeout(Duration::from_secs(5), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_err)) if join_err.is_panic() => {
+                    let (_is_panic, detail) = crate::panic_detail::join_error_parts(join_err);
+                    // log-policy: system-broken
+                    tracing::error!(
+                        payload = %detail,
+                        "resequencer actor task panicked during shutdown; already-emitted results are unaffected but buffered input is lost"
+                    );
+                }
+                // Cancelled actor: keeps its current silent treatment.
+                Ok(Err(_cancelled)) => {}
+                // Deadline expiry: keeps its current silent treatment.
+                Err(_elapsed) => {}
+            }
         }
 
         // Step 3: policy.flush() → emit remaining in order via post-driver.
@@ -458,11 +497,25 @@ impl StepLifecycle for ResequencerService {
         };
         if let Some(handle) = driver_handle_to_await {
             let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
-            if result.is_err() {
-                tracing::warn!(
-                    "resequencer post-driver task did not finish within 5s deadline; \
-                     leaking handle (best-effort)"
-                );
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(join_err)) if join_err.is_panic() => {
+                    let (_is_panic, detail) = crate::panic_detail::join_error_parts(join_err);
+                    // log-policy: system-broken
+                    tracing::error!(
+                        route = self.route_id.as_deref().unwrap_or("unknown"),
+                        payload = %detail,
+                        "resequencer post-driver task panicked during shutdown flush"
+                    );
+                }
+                // Cancelled post-driver: keeps its current silent treatment.
+                Ok(Err(_cancelled)) => {}
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        "resequencer post-driver task did not finish within 5s deadline; \
+                         leaking handle (best-effort)"
+                    );
+                }
             }
         }
 
@@ -884,5 +937,156 @@ mod tests {
             .await
             .expect("shutdown flushes the held exchange and releases it");
         await_in_flight(&counter, 0).await;
+    }
+
+    // ── silent-loss-audit-fixes (rc-fl5kn): continuation panic at shutdown ──
+    //
+    // A panic in the user continuation used to kill the post-driver task
+    // silently: the remaining flush drain was dropped with no log and no
+    // metric. The panic must stay observable while the drain survives.
+
+    /// Metrics double recording `(route, error_type)` from `increment_errors`;
+    /// every other hook is a no-op.
+    #[derive(Clone, Default)]
+    struct ErrorRecorder {
+        events: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl ErrorRecorder {
+        fn recorded(&self) -> Vec<(String, String)> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl MetricsCollector for ErrorRecorder {
+        fn record_exchange_duration(&self, _: &str, _: Duration) {}
+        fn increment_errors(&self, route: &str, error_type: &str) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((route.to_string(), error_type.to_string()));
+        }
+        fn increment_exchanges(&self, _: &str) {}
+        fn set_queue_depth(&self, _: &str, _: usize) {}
+        fn record_circuit_breaker_change(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    fn marker(text: &str) -> Exchange {
+        Exchange::new(Message::new(camel_api::body::Body::Text(text.into())))
+    }
+
+    /// Flush emits a panicking exchange followed by a deliverable one.
+    struct FlushTwoPolicy;
+
+    #[async_trait]
+    impl ResequencePolicy for FlushTwoPolicy {
+        async fn accept(&self, _input: Exchange) -> Vec<Exchange> {
+            vec![]
+        }
+
+        async fn flush(&self) -> Vec<Exchange> {
+            vec![marker("panic-marker"), marker("ok-marker")]
+        }
+
+        fn name(&self) -> &'static str {
+            "flush-two"
+        }
+    }
+
+    fn is_panic_marker(exchange: &Exchange) -> bool {
+        exchange.input.body.as_text() == Some("panic-marker")
+    }
+
+    /// Continuation that panics SYNCHRONOUSLY inside `call` for the panic
+    /// marker, before its future is even constructed; every other exchange
+    /// is forwarded to the capture channel. The synchronous panic is the
+    /// point: the caught region must include the `call()` invocation itself.
+    #[derive(Clone)]
+    struct PanicFirstPost {
+        tx: mpsc::UnboundedSender<Exchange>,
+    }
+
+    impl Service<Exchange> for PanicFirstPost {
+        type Response = Exchange;
+        type Error = CamelError;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Exchange, CamelError>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), CamelError>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, exchange: Exchange) -> Self::Future {
+            if is_panic_marker(&exchange) {
+                panic!("continuation exploded");
+            }
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(exchange.clone());
+                Ok(exchange)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_post_continuation_is_observable_at_shutdown() {
+        let recorder = ErrorRecorder::default();
+        let policy: Arc<dyn ResequencePolicy> = Arc::new(FlushTwoPolicy);
+        let (capture_tx, mut capture_rx) = mpsc::unbounded_channel::<Exchange>();
+        let post: BoxProcessor = BoxProcessor::new(PanicFirstPost { tx: capture_tx });
+        let service = ResequencerService::with_config(
+            policy,
+            post,
+            64,
+            vec![],
+            ResequencerConfig {
+                metrics: Some(Arc::new(recorder.clone())),
+                route_id: Some("test-route".into()),
+                ..Default::default()
+            },
+        );
+
+        // Shutdown flushes both markers through the post-driver. The first
+        // panics; the drain must survive and still deliver the second.
+        let shutdown_result = service.shutdown(StepShutdownReason::RouteStop).await;
+        assert!(
+            shutdown_result.is_ok(),
+            "shutdown must survive a panicking post-continuation, got {shutdown_result:?}"
+        );
+
+        let captured = timeout(Duration::from_millis(500), capture_rx.recv())
+            .await
+            .expect("flush drain did not deliver past the panicking exchange within 500ms")
+            .expect("capture channel closed without receiving the surviving exchange");
+        assert_eq!(
+            captured.input.body.as_text(),
+            Some("ok-marker"),
+            "the surviving exchange must be the one after the panic"
+        );
+        let extra = timeout(Duration::from_millis(50), capture_rx.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            extra.is_none(),
+            "only the surviving exchange may be delivered, got {:?}",
+            extra.map(|ex| ex.input.body.as_text().map(str::to_string))
+        );
+
+        assert_eq!(
+            recorder.recorded(),
+            vec![(
+                "test-route".to_string(),
+                "resequencer:post_continuation_panic".to_string()
+            )],
+            "a panicking continuation must emit exactly one panic metric"
+        );
     }
 }

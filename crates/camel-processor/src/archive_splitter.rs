@@ -6,10 +6,13 @@
 //! pass their format name (`kind`) and it is used verbatim in messages.
 
 use std::path::Path;
+use std::pin::Pin;
 
-use camel_api::CamelError;
-
+use camel_api::{CamelError, Exchange};
+use futures::Stream;
 use serde::Deserialize;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 /// Shared default cap on validated entry path length.
 pub(crate) const DEFAULT_MAX_PATH_LENGTH: usize = 4096;
@@ -129,6 +132,52 @@ pub(crate) fn next_free_indexed_name(
         }
         occurrence += 1;
     }
+}
+
+/// Drain a bounded archive-reader channel into a stream of fragment
+/// Exchanges.
+///
+/// This is the seam between the blocking archive reader thread and the
+/// fragment stream. Shared by the ZIP and TAR splitters so the drain
+/// behaviour cannot drift between the formats: every item the reader sends
+/// is either mapped to a fragment exchange (`to_exchange`) or yielded as the
+/// reader's error, in send order.
+///
+/// `archive_kind` is the archive format name used verbatim in error text
+/// (for example `"ZIP"` or `"TAR"`).
+///
+/// After the drain, the reader's `JoinHandle` is awaited. A `JoinError`
+/// (panic or cancellation) means the archive did NOT end: it surfaces as
+/// one `Err` naming the archive, after which the stream ends. An `Ok` join
+/// is the normal reader completion and ends the stream exactly as before,
+/// with no extra item.
+pub(crate) fn archive_reader_stream<T, F>(
+    mut rx: mpsc::Receiver<Result<T, CamelError>>,
+    reader_join: JoinHandle<()>,
+    archive_kind: &'static str,
+    to_exchange: F,
+) -> Pin<Box<dyn Stream<Item = Result<Exchange, CamelError>> + Send>>
+where
+    T: Send + 'static,
+    F: Fn(T) -> Exchange + Send + 'static,
+{
+    Box::pin(async_stream::stream! {
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(item) => yield Ok(to_exchange(item)),
+                Err(e) => yield Err(e),
+            }
+        }
+        if let Err(join_err) = reader_join.await {
+            // Any JoinError (panic or cancellation) means the archive did NOT
+            // end — never launder it into a clean end-of-stream.
+            let (_is_panic, detail) =
+                crate::panic_detail::join_error_parts(join_err);
+            yield Err(CamelError::ProcessorError(format!(
+                "{archive_kind} archive reader failed before end of archive: {detail}"
+            )));
+        }
+    })
 }
 
 #[cfg(test)]

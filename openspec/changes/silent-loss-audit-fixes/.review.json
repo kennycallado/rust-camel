@@ -1,0 +1,24 @@
+{
+  "kind": "holistic-review",
+  "change": "silent-loss-audit-fixes",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d9ea033f1ffemknjOupsOK3TIf",
+  "date": "2026-12-10",
+  "reviewed_through": "1e7e4ccf2 (all 4 tasks + ledger; pre-docs-fix)",
+  "implementation_commits": {
+    "base": "d8dc279d5 (main tip)",
+    "extraction": "7eb16da9e",
+    "archive_fix": "1a069b21b",
+    "resequencer_fix": "96dc81664",
+    "aggregator_fix": "93df8c134"
+  },
+  "findings_resolution": {
+    "F1_important_context_md_stale_log_policy_table": "RESOLVED in-mission: crates/camel-processor/CONTEXT.md table updated with the 5 new mission-700 system-broken rows + recount to 16 (7 handler-owned / 8 system-broken / 1 post-ack); pre-existing crate-wide under-listing filed as bd rc-zmj25 (discovered-from rc-fl5kn). Docs-only commit; no code change.",
+    "F2_minor_caught_region_excludes_bucket_removal": "DESIGN-TEXT ERRATUM recorded in park: committed code keeps the bucket-handle-map removal OUTSIDE the caught region (its pre-change position; no panic source — poison-recovering locks, pure data ops); the unwind boundary starts at bucket_parts consumption. Behavior identical to the blessed intent; code shape retained (minimal lock/ownership scope).",
+    "F3_minor_reader_flavoured_cancelled_detail_in_generic_helper": "PARK NOTE / follow-up candidate: join_error_parts' cancelled detail reads 'reader task was cancelled'; every non-archive caller invokes it only under is_panic() so the string is dead there today. Genericize if a future caller uses .1 on a cancelled join outside the archive drain.",
+    "F4_minor_futureext_import_scoping_inconsistency": "Accepted (both compile, clippy -D warnings green; resequencer file-top import vs aggregator local scope). One-line follow-up chore at most."
+  },
+  "gate_table_summary": "31 registry gates PASS (fmt, clippy, 26 xtask lints, lint-gates-lanes, schema-check, doc-build); 4 default CI-owned skips (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit); lane camel-processor PASS; conductor additions: cargo build --workspace 0, cargo test --workspace --lib 0, hexagonal_architecture_boundaries_test 33/33; openspec validate valid; target 22G/25G.",
+  "notes": "No critical findings; nothing blocking. ruling-700 conditions (1),(3),(4),(5) verified structurally; (2) lands as literal park fields at conductor close-out."
+}

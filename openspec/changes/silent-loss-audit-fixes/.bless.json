@@ -1,0 +1,18 @@
+{
+  "kind": "plan",
+  "change": "silent-loss-audit-fixes",
+  "verdict": "BLESS",
+  "hash": "sha256:9974e58ba2624243b75a57e06a6aa32effd219c2215308995759fe9f2eab707f",
+  "expert": "experts/e_gpt",
+  "session": "ses_d9eff257fffeXMEDoJepxlaszr",
+  "date": "2026-12-10",
+  "spec_bless": {
+    "kind": "spec",
+    "verdict": "BLESS",
+    "hash": "sha256:f43020dbbe674f98fedebaa1e461041682c3d3e6afbe6eec9855d50419863808",
+    "session": "ses_d9f1cd5f8ffeo680mQRTTcIms3",
+    "rounds": ["BLESS-WITH-FIXES", "BLESS-WITH-FIXES", "REJECTED (conditional, resolved by conductor ruling 700)", "BLESS (final)"]
+  },
+  "plan_rounds": ["BLESS-WITH-FIXES (2 critical, 3 important)", "BLESS-WITH-FIXES (2 critical, 3 important)", "BLESS-WITH-FIXES (1 critical: Fn-unsafe oneshot capture)", "BLESS (final)"],
+  "notes": "Plan supersedes spec hash. Reviewer r_glm plan review: APPROVE-WITH-FINDINGS, all findings applied before first plan bless."
+}

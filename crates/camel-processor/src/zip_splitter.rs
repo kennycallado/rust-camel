@@ -105,7 +105,7 @@ pub fn split_zip_bytes(
             return;
         }
 
-        let (tx, mut rx) = mpsc::channel::<Result<ZipEntryData, CamelError>>(config.channel_capacity);
+        let (tx, rx) = mpsc::channel::<Result<ZipEntryData, CamelError>>(config.channel_capacity);
 
         let total_decompressed = Arc::new(AtomicU64::new(0));
         let entry_count = Arc::new(AtomicUsize::new(0));
@@ -127,7 +127,7 @@ pub fn split_zip_bytes(
         let allow_dirs = config.allow_empty_directories;
         let dup_policy = config.duplicate_names_policy;
 
-        tokio::task::spawn_blocking(move || {
+        let reader_join = tokio::task::spawn_blocking(move || {
             let reader = std::io::Cursor::new(bytes);
             let mut archive = match zip::ZipArchive::new(reader) {
                 Ok(a) => a,
@@ -307,84 +307,91 @@ pub fn split_zip_bytes(
             }
         });
 
-        while let Some(result) = rx.recv().await {
-            match result {
-                Ok(entry) => {
-                    let ZipEntryData {
-                        index,
-                        path,
-                        size,
-                        compressed_size,
-                        crc32,
-                        is_dir,
-                        compression,
-                        data,
-                    } = entry;
-                    let body = if is_dir {
-                        Body::Empty
-                    } else {
-                        Body::Bytes(Bytes::from(data))
-                    };
-                    let msg = Message {
-                        headers: parent.input.headers.clone(),
-                        body,
-                    };
-                    let mut ex = Exchange::new(msg);
-                    // Strip parent-level content headers that are stale for individual ZIP entries
-                    ex.input.headers.remove("Content-Length");
-                    ex.input.headers.remove("Content-Type");
-                    ex.properties = parent.properties.clone();
-                    // The entry body is new content, so the parent's
-                    // request-dependent suppression marker must not be inherited.
-                    ex.remove_property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED);
-                    ex.pattern = parent.pattern;
-                    ex.otel_context = parent.otel_context.clone();
-
-                    let entry_name = Path::new(&path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-
-                    ex.input.headers.insert(
-                        CAMEL_ZIP_ENTRY_NAME.to_string(),
-                        Value::String(entry_name),
-                    );
-                    ex.input.headers.insert(
-                        CAMEL_ZIP_ENTRY_PATH.to_string(),
-                        Value::String(path),
-                    );
-                    ex.input.headers.insert(
-                        CAMEL_ZIP_ENTRY_INDEX.to_string(),
-                        Value::from(index as u64),
-                    );
-                    ex.input.headers
-                        .insert(CAMEL_ZIP_ENTRY_SIZE.to_string(), Value::from(size));
-                    ex.input.headers.insert(
-                        CAMEL_ZIP_ENTRY_COMPRESSED_SIZE.to_string(),
-                        Value::from(compressed_size),
-                    );
-                    if let Some(crc) = crc32 {
-                        ex.input
-                            .headers
-                            .insert(CAMEL_ZIP_ENTRY_CRC32.to_string(), Value::from(crc));
-                    }
-                    ex.input.headers.insert(
-                        CAMEL_ZIP_ENTRY_IS_DIRECTORY.to_string(),
-                        Value::Bool(is_dir),
-                    );
-                    ex.input.headers.insert(
-                        CAMEL_ZIP_ENTRY_COMPRESSION.to_string(),
-                        Value::String(compression),
-                    );
-
-                    yield Ok(ex);
-                }
-                Err(e) => {
-                    yield Err(e);
-                }
-            }
+        let entries = crate::archive_splitter::archive_reader_stream(
+            rx,
+            reader_join,
+            "ZIP",
+            move |entry| zip_entry_to_exchange(&parent, entry),
+        );
+        for await result in entries {
+            yield result;
         }
     })
+}
+
+/// Build one fragment exchange from a ZIP entry.
+///
+/// The parent's headers and properties are cloned in, content headers that
+/// are stale for an individual entry are stripped, and the
+/// `CAMEL_ZIP_ENTRY_*` metadata stamps are applied. Directory entries carry
+/// an empty body.
+fn zip_entry_to_exchange(parent: &Exchange, entry: ZipEntryData) -> Exchange {
+    let ZipEntryData {
+        index,
+        path,
+        size,
+        compressed_size,
+        crc32,
+        is_dir,
+        compression,
+        data,
+    } = entry;
+    let body = if is_dir {
+        Body::Empty
+    } else {
+        Body::Bytes(Bytes::from(data))
+    };
+    let msg = Message {
+        headers: parent.input.headers.clone(),
+        body,
+    };
+    let mut ex = Exchange::new(msg);
+    // Strip parent-level content headers that are stale for individual ZIP entries
+    ex.input.headers.remove("Content-Length");
+    ex.input.headers.remove("Content-Type");
+    ex.properties = parent.properties.clone();
+    // The entry body is new content, so the parent's
+    // request-dependent suppression marker must not be inherited.
+    ex.remove_property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED);
+    ex.pattern = parent.pattern;
+    ex.otel_context = parent.otel_context.clone();
+
+    let entry_name = Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    ex.input
+        .headers
+        .insert(CAMEL_ZIP_ENTRY_NAME.to_string(), Value::String(entry_name));
+    ex.input
+        .headers
+        .insert(CAMEL_ZIP_ENTRY_PATH.to_string(), Value::String(path));
+    ex.input
+        .headers
+        .insert(CAMEL_ZIP_ENTRY_INDEX.to_string(), Value::from(index as u64));
+    ex.input
+        .headers
+        .insert(CAMEL_ZIP_ENTRY_SIZE.to_string(), Value::from(size));
+    ex.input.headers.insert(
+        CAMEL_ZIP_ENTRY_COMPRESSED_SIZE.to_string(),
+        Value::from(compressed_size),
+    );
+    if let Some(crc) = crc32 {
+        ex.input
+            .headers
+            .insert(CAMEL_ZIP_ENTRY_CRC32.to_string(), Value::from(crc));
+    }
+    ex.input.headers.insert(
+        CAMEL_ZIP_ENTRY_IS_DIRECTORY.to_string(),
+        Value::Bool(is_dir),
+    );
+    ex.input.headers.insert(
+        CAMEL_ZIP_ENTRY_COMPRESSION.to_string(),
+        Value::String(compression),
+    );
+
+    ex
 }
 
 pub fn zip_splitter(config: ZipSplitConfig) -> StreamingSplitExpression {
@@ -408,6 +415,7 @@ mod tests {
     use crate::archive_splitter::test_util::make_zip_raw;
     use futures::StreamExt;
     use std::io::Write;
+    use std::time::Duration;
 
     fn make_zip_with_files(files: Vec<(&str, &[u8])>) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -759,6 +767,123 @@ mod tests {
             fragment.property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED),
             None,
             "the entry fragment must clear the inherited suppression marker"
+        );
+    }
+
+    /// Ruling-700 positive control: a well-formed archive streams every entry
+    /// and the fragment stream ends cleanly once the drain is exhausted.
+    #[tokio::test]
+    async fn well_formed_zip_streams_every_entry_and_ends_clean() {
+        let archive = make_zip_with_files(vec![("a.txt", b"hello"), ("b.txt", b"world")]);
+        let parent = Exchange::new(Message {
+            headers: Default::default(),
+            body: Body::Bytes(Bytes::from_static(b"parent")),
+        });
+        let mut fragments =
+            split_zip_bytes(parent, Bytes::from(archive), ZipSplitConfig::default());
+        let bound = Duration::from_secs(5);
+
+        for (want_path, want_body) in [
+            ("a.txt", b"hello".as_slice()),
+            ("b.txt", b"world".as_slice()),
+        ] {
+            let item = tokio::time::timeout(bound, fragments.next())
+                .await
+                .expect("fragment must arrive within the bound")
+                .expect("the stream must yield both entries");
+            let fragment = item.expect("a well-formed entry must split cleanly");
+            assert_eq!(
+                fragment.input.headers.get(CAMEL_ZIP_ENTRY_PATH),
+                Some(&Value::String(want_path.to_string())),
+                "entry path must be stamped verbatim"
+            );
+            match &fragment.input.body {
+                Body::Bytes(body) => assert_eq!(body.as_ref(), want_body),
+                other => panic!("expected Body::Bytes, got {other:?}"),
+            }
+        }
+        assert!(
+            tokio::time::timeout(bound, fragments.next())
+                .await
+                .expect("the stream must end within the bound")
+                .is_none(),
+            "the fragment stream must end after the last entry"
+        );
+    }
+
+    /// Ruling-700 regression: a ZIP reader that panics mid-archive must
+    /// surface a `ProcessorError` naming the archive, never a clean
+    /// end-of-stream.
+    #[tokio::test]
+    async fn zip_reader_panic_yields_error_not_clean_end() {
+        let parent = Exchange::new(Message {
+            headers: Default::default(),
+            body: Body::Bytes(Bytes::from_static(b"parent")),
+        });
+        let parent_clone = parent.clone();
+        let (tx, rx) = mpsc::channel::<Result<ZipEntryData, CamelError>>(2);
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader_join = tokio::task::spawn_blocking(move || {
+            tx.blocking_send(Ok(ZipEntryData {
+                index: 0,
+                path: "a.txt".into(),
+                size: 5,
+                compressed_size: 5,
+                crc32: Some(0),
+                is_dir: false,
+                compression: "Stored".into(),
+                data: b"hello".to_vec(),
+            }))
+            .expect("entry send");
+            let gate = tokio::runtime::Handle::current()
+                .block_on(tokio::time::timeout(Duration::from_secs(5), gate_rx))
+                .expect("gate release must arrive within the bound");
+            gate.expect("gate sender must not be dropped");
+            panic!("zip reader exploded mid-archive");
+        });
+
+        let mut fragments =
+            crate::archive_splitter::archive_reader_stream(rx, reader_join, "ZIP", move |entry| {
+                zip_entry_to_exchange(&parent_clone, entry)
+            });
+        let bound = Duration::from_secs(5);
+
+        let first = tokio::time::timeout(bound, fragments.next())
+            .await
+            .expect("first item must arrive within the bound")
+            .expect("the stream must yield the first entry")
+            .expect("a well-formed entry must split cleanly");
+        assert_eq!(
+            first.input.headers.get(CAMEL_ZIP_ENTRY_PATH),
+            Some(&Value::String("a.txt".to_string())),
+            "entry path must be stamped verbatim"
+        );
+
+        gate_tx.send(()).expect("release the reader gate");
+
+        let second = tokio::time::timeout(bound, fragments.next())
+            .await
+            .expect("second item must arrive within the bound")
+            .expect("a dead reader must surface an error, not end the stream cleanly");
+        let detail = match second {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            other => panic!("expected ProcessorError for the dead reader, got {other:?}"),
+        };
+        assert!(
+            detail.contains("ZIP"),
+            "error must name the archive: {detail}"
+        );
+        assert!(
+            detail.contains("zip reader exploded mid-archive"),
+            "error must carry the panic payload: {detail}"
+        );
+
+        assert!(
+            tokio::time::timeout(bound, fragments.next())
+                .await
+                .expect("the stream must end within the bound")
+                .is_none(),
+            "the stream must end after the reader error"
         );
     }
 }

@@ -346,7 +346,7 @@ fn tar_entry_stream(
     config: TarSplitConfig,
 ) -> Pin<Box<dyn Stream<Item = Result<Exchange, CamelError>> + Send>> {
     Box::pin(async_stream::stream! {
-        let (tx, mut rx) = mpsc::channel::<Result<TarEntryData, CamelError>>(
+        let (tx, rx) = mpsc::channel::<Result<TarEntryData, CamelError>>(
             DEFAULT_CHANNEL_CAPACITY,
         );
 
@@ -361,7 +361,7 @@ fn tar_entry_stream(
         // on a blocking thread, keeping blocking reads off the async runtime.
         // The bounded channel backpressures the reader; dropping the stream
         // drops the receiver, so `blocking_send` fails and the task exits.
-        tokio::task::spawn_blocking(move || {
+        let reader_join = tokio::task::spawn_blocking(move || {
             let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
             let entries = match archive.entries() {
                 Ok(entries) => entries,
@@ -514,63 +514,68 @@ fn tar_entry_stream(
             }
         });
 
-        while let Some(result) = rx.recv().await {
-            match result {
-                Ok(entry) => {
-                    let TarEntryData {
-                        index,
-                        path,
-                        size,
-                        data,
-                    } = entry;
-                    let msg = Message {
-                        headers: parent.input.headers.clone(),
-                        body: Body::Bytes(Bytes::from(data)),
-                    };
-                    let mut ex = Exchange::new(msg);
-                    // Strip parent-level content headers that are stale for
-                    // individual TAR entries.
-                    ex.input.headers.remove("Content-Length");
-                    ex.input.headers.remove("Content-Type");
-                    ex.properties = parent.properties.clone();
-                    // The entry body is new content, so the parent's
-                    // request-dependent suppression marker must not be inherited.
-                    ex.remove_property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED);
-                    ex.pattern = parent.pattern;
-                    ex.otel_context = parent.otel_context.clone();
-
-                    let entry_name = Path::new(&path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-
-                    ex.input.headers.insert(
-                        CAMEL_TAR_ENTRY_NAME.to_string(),
-                        Value::String(entry_name),
-                    );
-                    ex.input
-                        .headers
-                        .insert(CAMEL_TAR_ENTRY_PATH.to_string(), Value::String(path));
-                    ex.input.headers.insert(
-                        CAMEL_TAR_ENTRY_INDEX.to_string(),
-                        Value::from(index as u64),
-                    );
-                    ex.input
-                        .headers
-                        .insert(CAMEL_TAR_ENTRY_SIZE.to_string(), Value::from(size));
-                    ex.input.headers.insert(
-                        CAMEL_TAR_ENTRY_IS_DIRECTORY.to_string(),
-                        Value::Bool(false),
-                    );
-
-                    yield Ok(ex);
-                }
-                Err(e) => {
-                    yield Err(e);
-                }
-            }
+        let entries = crate::archive_splitter::archive_reader_stream(
+            rx,
+            reader_join,
+            "TAR",
+            move |entry| tar_entry_to_exchange(&parent, entry),
+        );
+        for await result in entries {
+            yield result;
         }
     })
+}
+
+/// Build one fragment exchange from a regular-file TAR entry.
+///
+/// The parent's headers and properties are cloned in, content headers that
+/// are stale for an individual entry are stripped, and the
+/// `CAMEL_TAR_ENTRY_*` metadata stamps are applied.
+fn tar_entry_to_exchange(parent: &Exchange, entry: TarEntryData) -> Exchange {
+    let TarEntryData {
+        index,
+        path,
+        size,
+        data,
+    } = entry;
+    let msg = Message {
+        headers: parent.input.headers.clone(),
+        body: Body::Bytes(Bytes::from(data)),
+    };
+    let mut ex = Exchange::new(msg);
+    // Strip parent-level content headers that are stale for
+    // individual TAR entries.
+    ex.input.headers.remove("Content-Length");
+    ex.input.headers.remove("Content-Type");
+    ex.properties = parent.properties.clone();
+    // The entry body is new content, so the parent's
+    // request-dependent suppression marker must not be inherited.
+    ex.remove_property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED);
+    ex.pattern = parent.pattern;
+    ex.otel_context = parent.otel_context.clone();
+
+    let entry_name = Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    ex.input
+        .headers
+        .insert(CAMEL_TAR_ENTRY_NAME.to_string(), Value::String(entry_name));
+    ex.input
+        .headers
+        .insert(CAMEL_TAR_ENTRY_PATH.to_string(), Value::String(path));
+    ex.input
+        .headers
+        .insert(CAMEL_TAR_ENTRY_INDEX.to_string(), Value::from(index as u64));
+    ex.input
+        .headers
+        .insert(CAMEL_TAR_ENTRY_SIZE.to_string(), Value::from(size));
+    ex.input
+        .headers
+        .insert(CAMEL_TAR_ENTRY_IS_DIRECTORY.to_string(), Value::Bool(false));
+
+    ex
 }
 
 /// Build a [`StreamingSplitExpression`] that splits TAR archive bodies into
@@ -615,6 +620,7 @@ mod tests {
     use crate::archive_splitter::test_util::make_zip_raw;
     use crate::zip_splitter::{CAMEL_ZIP_ENTRY_PATH, ZipSplitConfig, zip_splitter};
     use futures::StreamExt;
+    use std::time::Duration;
 
     /// Build one 512-byte TAR header block with a valid checksum.
     ///
@@ -1428,6 +1434,122 @@ mod tests {
             fragment.property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED),
             None,
             "the entry fragment must clear the inherited suppression marker"
+        );
+    }
+
+    /// Ruling-700 positive control: a well-formed archive streams every entry
+    /// and the fragment stream ends cleanly once the drain is exhausted.
+    #[tokio::test]
+    async fn well_formed_tar_streams_every_entry_and_ends_clean() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("a.txt", b"hello".as_slice()),
+            ("b.txt", b"world".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, data)
+                .expect("append in-memory TAR entry");
+        }
+        let archive = builder.into_inner().expect("finish in-memory TAR archive");
+
+        let parent = Exchange::new(Message {
+            headers: Default::default(),
+            body: Body::Bytes(Bytes::from_static(b"parent")),
+        });
+        let mut fragments =
+            split_tar_bytes(parent, Bytes::from(archive), TarSplitConfig::default());
+        let bound = Duration::from_secs(5);
+
+        for (want_path, want_body) in [
+            ("a.txt", b"hello".as_slice()),
+            ("b.txt", b"world".as_slice()),
+        ] {
+            let item = tokio::time::timeout(bound, fragments.next())
+                .await
+                .expect("fragment must arrive within the bound")
+                .expect("the stream must yield both entries");
+            let fragment = item.expect("a well-formed entry must split cleanly");
+            assert_eq!(header_string(&fragment, CAMEL_TAR_ENTRY_PATH), want_path);
+            assert_eq!(body_bytes(&fragment), want_body);
+        }
+        assert!(
+            tokio::time::timeout(bound, fragments.next())
+                .await
+                .expect("the stream must end within the bound")
+                .is_none(),
+            "the fragment stream must end after the last entry"
+        );
+    }
+
+    /// Ruling-700 regression: a TAR reader that panics mid-archive must
+    /// surface a `ProcessorError` naming the archive, never a clean
+    /// end-of-stream.
+    #[tokio::test]
+    async fn tar_reader_panic_yields_error_not_clean_end() {
+        let parent = Exchange::new(Message {
+            headers: Default::default(),
+            body: Body::Bytes(Bytes::from_static(b"parent")),
+        });
+        let parent_clone = parent.clone();
+        let (tx, rx) = mpsc::channel::<Result<TarEntryData, CamelError>>(2);
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader_join = tokio::task::spawn_blocking(move || {
+            tx.blocking_send(Ok(TarEntryData {
+                index: 0,
+                path: "a.txt".into(),
+                size: 5,
+                data: b"hello".to_vec(),
+            }))
+            .expect("entry send");
+            let gate = tokio::runtime::Handle::current()
+                .block_on(tokio::time::timeout(Duration::from_secs(5), gate_rx))
+                .expect("gate release must arrive within the bound");
+            gate.expect("gate sender must not be dropped");
+            panic!("tar reader exploded mid-archive");
+        });
+
+        let mut fragments =
+            crate::archive_splitter::archive_reader_stream(rx, reader_join, "TAR", move |entry| {
+                tar_entry_to_exchange(&parent_clone, entry)
+            });
+        let bound = Duration::from_secs(5);
+
+        let first = tokio::time::timeout(bound, fragments.next())
+            .await
+            .expect("first item must arrive within the bound")
+            .expect("the stream must yield the first entry")
+            .expect("a well-formed entry must split cleanly");
+        assert_eq!(header_string(&first, CAMEL_TAR_ENTRY_PATH), "a.txt");
+
+        gate_tx.send(()).expect("release the reader gate");
+
+        let second = tokio::time::timeout(bound, fragments.next())
+            .await
+            .expect("second item must arrive within the bound")
+            .expect("a dead reader must surface an error, not end the stream cleanly");
+        let detail = match second {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            other => panic!("expected ProcessorError for the dead reader, got {other:?}"),
+        };
+        assert!(
+            detail.contains("TAR"),
+            "error must name the archive: {detail}"
+        );
+        assert!(
+            detail.contains("tar reader exploded mid-archive"),
+            "error must carry the panic payload: {detail}"
+        );
+
+        assert!(
+            tokio::time::timeout(bound, fragments.next())
+                .await
+                .expect("the stream must end within the bound")
+                .is_none(),
+            "the stream must end after the reader error"
         );
     }
 }

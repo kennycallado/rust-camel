@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-10
+# skip_specs: no requirement moves. Checked eip-splitter, async-lifecycle-correctness,
+# eip-aggregator, segment-outcome-composition (2026-12-10): none states the current
+# silent behaviour; the delta would add nothing normative. Details in design.md.
+skip_specs: true

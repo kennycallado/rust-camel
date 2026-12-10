@@ -545,13 +545,14 @@ impl AggregatorService {
             guard.clear();
         };
 
-        // Remove and collect all JoinHandles.
-        let handles: Vec<JoinHandle<()>> = {
+        // Remove and collect all JoinHandles, keyed so a panicked task's join
+        // result can name the bucket it was completing.
+        let handles: Vec<(String, JoinHandle<()>)> = {
             let mut guard = self
                 .timeout_handles
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, handle)| handle).collect()
+            guard.drain().collect()
         };
 
         if handles.is_empty() {
@@ -560,8 +561,36 @@ impl AggregatorService {
 
         // Await all handles with a deadline.
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            for handle in handles {
-                let _ = handle.await;
+            for (key, handle) in handles {
+                match handle.await {
+                    Ok(()) => {}
+                    Err(join_err) => {
+                        if join_err.is_panic() {
+                            // Backstop: the in-task `catch_unwind` normally
+                            // reports the panic itself, but a task that dies
+                            // before that containment (or any other panic
+                            // source) must not vanish with the handle.
+                            let detail = crate::panic_detail::join_error_parts(join_err).1;
+                            // log-policy: system-broken
+                            tracing::error!(
+                                key = %key,
+                                payload = %detail,
+                                "aggregator timeout task panicked (handle still registered at shutdown)"
+                            );
+                            if let Some((m, label)) = &self.queue_metrics {
+                                m.increment_errors(label, "aggregator:timeout_task_panic");
+                            }
+                        } else {
+                            // Defensive: the rearm path removes the old handle
+                            // BEFORE aborting it, so this guards other abort
+                            // sources only.
+                            tracing::warn!(
+                                key = %key,
+                                "aggregator timeout task handle was cancelled at shutdown"
+                            );
+                        }
+                    }
+                }
             }
         })
         .await;
@@ -731,6 +760,7 @@ impl AggregatorService {
         let timeout_tasks = Arc::clone(&self.timeout_tasks);
         let timeout_handles = Arc::clone(&self.timeout_handles);
         let late_tx = self.late_tx.clone();
+        let queue_metrics = self.queue_metrics.clone();
         let compiled = self.compiled.clone();
         let cached_key = Arc::clone(&self.cached_key);
         #[cfg(test)]
@@ -888,6 +918,7 @@ impl AggregatorService {
                             late_tx,
                             config.strategy.clone(),
                             config.discard_on_timeout,
+                            queue_metrics,
                         );
                         timeout_handles
                             .lock()
@@ -1150,7 +1181,11 @@ fn spawn_timeout_task(
     late_tx: mpsc::Sender<AggregateEmission>,
     strategy: AggregationStrategy,
     discard: bool,
+    queue_metrics: Option<(Arc<dyn MetricsCollector>, String)>,
 ) -> JoinHandle<()> {
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -1177,36 +1212,59 @@ fn spawn_timeout_task(
                     let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
                     guard.remove(&key).map(Bucket::into_parts)
                 };
-                if let Some((exchanges, claims)) = bucket_parts
-                    && !discard
-                {
-                    match aggregate(exchanges, &strategy) {
-                        Ok(mut result) => {
-                            result.set_property(
-                                CAMEL_AGGREGATED_COMPLETION_REASON,
-                                serde_json::json!(CompletionReason::Timeout.as_str()),
-                            );
-                            if late_tx
-                                .try_send(AggregateEmission {
-                                    exchange: result,
-                                    claims,
-                                })
-                                .is_err()
-                            {
+                // The user aggregation callback runs here: a panic raised by a
+                // `Custom` strategy would otherwise kill this task silently
+                // (the handle was just unregistered above, so no join ever
+                // reports it). Contain it here, report it, and end normally —
+                // the map, the rearm path and the live-cap accounting are
+                // untouched. `take_panic_message` consumes the payload and
+                // forgets it, so its `Drop` never runs outside `catch_unwind`.
+                let outcome = AssertUnwindSafe(async {
+                    if let Some((exchanges, claims)) = bucket_parts
+                        && !discard
+                    {
+                        match aggregate(exchanges, &strategy) {
+                            Ok(mut result) => {
+                                result.set_property(
+                                    CAMEL_AGGREGATED_COMPLETION_REASON,
+                                    serde_json::json!(CompletionReason::Timeout.as_str()),
+                                );
+                                if late_tx
+                                    .try_send(AggregateEmission {
+                                        exchange: result,
+                                        claims,
+                                    })
+                                    .is_err()
+                                {
+                                    tracing::warn!(
+                                        key = %key,
+                                        "aggregator timeout emit dropped: late channel full"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                // log-policy: handler-owned
                                 tracing::warn!(
                                     key = %key,
-                                    "aggregator timeout emit dropped: late channel full"
+                                    error = %e,
+                                    "aggregation failed in timeout task"
                                 );
                             }
                         }
-                        Err(e) => {
-                            // log-policy: handler-owned
-                            tracing::warn!(
-                                key = %key,
-                                error = %e,
-                                "aggregation failed in timeout task"
-                            );
-                        }
+                    }
+                })
+                .catch_unwind()
+                .await;
+                if let Err(panic_payload) = outcome {
+                    let detail = crate::panic_detail::take_panic_message(panic_payload);
+                    // log-policy: system-broken
+                    tracing::error!(
+                        key = %key,
+                        payload = %detail,
+                        "aggregator timeout task panicked while completing bucket; bucket is lost and reported"
+                    );
+                    if let Some((m, label)) = &queue_metrics {
+                        m.increment_errors(label, "aggregator:timeout_task_panic");
                     }
                 }
             }
@@ -2274,6 +2332,151 @@ mod tests {
         assert!(
             svc.timeout_handles.lock().unwrap().is_empty(),
             "all handles should be cleaned up after shutdown"
+        );
+    }
+
+    // ── silent-loss-audit-fixes (rc-fl5kn): timeout-task panic observability ──
+    //
+    // A panic raised by the user aggregation callback inside the timeout task
+    // used to kill the task with no log and no metric. The task must catch the
+    // panic, report it, and end normally; `shutdown_inner` is the backstop.
+
+    /// Metrics double recording `(route, error_type)` from `increment_errors`.
+    /// Every recorded error wakes `wait_for_kind` through `Notify` (stored
+    /// permit: a notify landing between the check and the await is not lost).
+    #[derive(Clone, Default)]
+    struct ErrorRecorder {
+        events: Arc<Mutex<Vec<(String, String)>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl ErrorRecorder {
+        fn recorded(&self) -> Vec<(String, String)> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn has_kind(&self, error_type: &str) -> bool {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(_, kind)| kind == error_type)
+        }
+
+        /// Wait, event-driven on the Tokio clock only, until an entry with
+        /// `error_type` is recorded. No wall-clock deadline and no sleep
+        /// polling: mixing wall-clock time with paused Tokio time would make
+        /// a red run ambiguous between "timer never fired" and "reporting
+        /// missing".
+        async fn wait_for_kind(&self, error_type: &str) {
+            loop {
+                if self.has_kind(error_type) {
+                    return;
+                }
+                self.notify.notified().await;
+            }
+        }
+    }
+
+    impl MetricsCollector for ErrorRecorder {
+        fn record_exchange_duration(&self, _: &str, _: Duration) {}
+        fn increment_errors(&self, route: &str, error_type: &str) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((route.to_string(), error_type.to_string()));
+            self.notify.notify_one();
+        }
+        fn increment_exchanges(&self, _: &str) {}
+        fn set_queue_depth(&self, _: &str, _: usize) {}
+        fn record_circuit_breaker_change(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panicking_timeout_task_is_observable_at_shutdown() {
+        use camel_api::aggregator::AggregationFn;
+
+        // The callback fires this oneshot immediately before panicking: a
+        // received signal proves the timer fired AND the callback was
+        // entered, so a red run means "reporting missing", not "timer never
+        // fired". `Sender::send` consumes the sender, so it is taken out of
+        // the shared slot under the lock first.
+        let fire_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(Mutex::new(None));
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel::<()>();
+        *fire_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fire_tx);
+
+        let slot = Arc::clone(&fire_slot);
+        let f: AggregationFn = Arc::new(move |_acc: Exchange, _next: Exchange| {
+            let tx = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+            panic!("aggregation exploded")
+        });
+
+        let config = AggregatorConfig::correlate_by("key")
+            .complete_on_timeout(Duration::from_millis(50))
+            .strategy(AggregationStrategy::Custom(f))
+            .build()
+            .expect("aggregator config is valid");
+        let (tx, _rx) = mpsc::channel(8);
+        let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let cancel = CancellationToken::new();
+        let recorder = Arc::new(ErrorRecorder::default());
+        let mut svc = AggregatorService::new(config, tx, registry, cancel).with_queue_metrics(
+            Arc::clone(&recorder) as Arc<dyn MetricsCollector>,
+            "aggregator:test",
+        );
+
+        // Two same-key exchanges share one bucket; the fold only invokes the
+        // custom `AggregationFn` from the second exchange on.
+        let _ = svc
+            .ready()
+            .await
+            .expect("service ready")
+            .call(make_exchange("key", "A", "first"))
+            .await
+            .expect("first exchange accepted");
+        let _ = svc
+            .ready()
+            .await
+            .expect("service ready")
+            .call(make_exchange("key", "A", "second"))
+            .await
+            .expect("second exchange accepted");
+
+        // Advance paused time past the 50ms completion timeout.
+        tokio::time::advance(Duration::from_millis(60)).await;
+
+        // SETUP proof: the timer fired and the callback was entered (it panics
+        // right after signalling).
+        let fired = tokio::time::timeout(Duration::from_secs(2), fire_rx).await;
+        assert!(
+            matches!(fired, Ok(Ok(()))),
+            "timeout task must fire and enter the aggregation callback (setup): {fired:?}"
+        );
+
+        // REPORTING proof: the panic must reach the metric hook.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            recorder.wait_for_kind("aggregator:timeout_task_panic"),
+        )
+        .await
+        .expect("timeout-task panic must be reported (red on main: missing reporting)");
+
+        svc.shutdown_inner().await;
+
+        assert_eq!(
+            recorder.recorded(),
+            vec![(
+                "aggregator:test".to_string(),
+                "aggregator:timeout_task_panic".to_string()
+            )],
+            "exactly one timeout-task panic must be reported"
         );
     }
 

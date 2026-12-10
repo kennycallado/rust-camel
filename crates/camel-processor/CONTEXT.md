@@ -262,20 +262,28 @@ If a concrete design question about divergence from Camel emerges for either EIP
 
 ## ADR-0012 log-policy sites
 
-The crate has 11 annotated log-policy sites. Seven **(a) handler-owned** sites use `warn!` because
-the route ErrorHandler owns ERROR responsibility. Three **system-broken** sites use `error!`. One
-post-ack best-effort site uses `warn!` and reports a metric under ADR-0029.
+The table below tracks 16 annotated log-policy sites. Seven **(a) handler-owned** sites use
+`warn!` because the route ErrorHandler owns ERROR responsibility. Eight **system-broken** sites
+use `error!`. One post-ack best-effort site uses `warn!` and reports a metric under ADR-0029.
+The crate carries additional annotated sites beyond this table (pre-existing under-listing
+in `idempotent_consumer.rs`, `error_handler.rs`, and elsewhere); the full census is tracked
+in bd (follow-up of rc-fl5kn).
 
 | File | Symbol / site | Category | Annotation |
 |------|---------------|----------|------------|
 | `aggregator.rs` | `AggregatorService::force_complete_all` | (a) handler-owned | `// log-policy: handler-owned` — force-complete aggregation failed |
 | `aggregator.rs` | `fn spawn_timeout_task` | (a) handler-owned | `// log-policy: handler-owned` — timeout aggregation failed |
+| `aggregator.rs` | `fn spawn_timeout_task`, in-task panic containment | system-broken | `// log-policy: system-broken` — user aggregation strategy panicked (mission 700) |
+| `aggregator.rs` | `AggregatorService::shutdown_inner`, keyed join backstop | system-broken | `// log-policy: system-broken` — timeout-task handle still registered panicked at shutdown (mission 700) |
 | `wire_tap.rs` | `WireTapService::call` | (a) handler-owned | `// log-policy: handler-owned` — processing error |
 | `resequencer/batch.rs` | `BatchPolicy::accept` | (a) handler-owned | `// log-policy: handler-owned` — correlation expression failed |
 | `error_handler.rs` | `fn execute_on_steps` | (a) handler-owned | `// log-policy: handler-owned` — on-steps pipeline failed |
 | `multicast_segment.rs` | `sequential_multicast` partial-success discard | (a) handler-owned | `// log-policy: handler-owned` — partial success discards failed branch outcomes |
 | `multicast_segment.rs` | `parallel_multicast` partial-success discard | (a) handler-owned | `// log-policy: handler-owned` — partial success discards failed branch outcomes |
 | `resequencer/mod.rs` | `ResequencerService::with_config` post-driver task | post-ack best-effort | `// log-policy: post-ack failure (ADR-0012 best-effort, ADR-0029 I7)` — continuation call failed |
+| `resequencer/mod.rs` | post-driver task, continuation panic containment | system-broken | `// log-policy: system-broken` — user continuation panicked; flush drain continues (mission 700) |
+| `resequencer/mod.rs` | `ResequencerService::shutdown`, driver join backstop | system-broken | `// log-policy: system-broken` — post-driver task panicked during shutdown flush (mission 700) |
+| `resequencer/mod.rs` | `ResequencerService::shutdown`, actor join | system-broken | `// log-policy: system-broken` — actor task panicked during shutdown (mission 700) |
 | `error_handler.rs` | `fn send_to_handler`, no producer | system-broken | `// log-policy: system-broken` — no error handler configured |
 | `error_handler.rs` | `fn send_to_handler`, producer not ready | system-broken | `// log-policy: system-broken` — DLC/handler not ready |
 | `error_handler.rs` | `fn send_to_handler`, producer call failed | system-broken | `// log-policy: system-broken` — DLC/handler call failed |
