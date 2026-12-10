@@ -23,17 +23,12 @@ updates:
         patterns: ["*"]
     # syn 3 is a breaking proc-macro migration (bd rc-tl6m); only its major
     # is ignored, 2.x minors and patches keep flowing.
-    # ureq and rustls are held as a pair: ureq 3.6.0 requires rustls ^0.23.48,
-    # and 0.23.48 deprecates the ring provider (ADR-0106). They land together as
-    # ADR-0106 mission 2 (bd rc-nzz4t); until then a PR for either cannot merge
-    # and, being grouped with unrelated bumps, would poison the whole group.
+    # rustls + ureq flow again after the ADR-0106 pair landed (bd rc-nzz4t).
     # The wasmtime crates are pinned as one family (bd rc-62fsh); a single-crate
     # PR cannot compile, so the bump is a mission, not a PR.
     ignore:
       - dependency-name: "syn"
         update-types: ["version-update:semver-major"]
-      - dependency-name: "ureq"
-      - dependency-name: "rustls"
       - dependency-name: "wasmtime*"
 
   - package-ecosystem: github-actions

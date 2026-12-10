@@ -354,8 +354,8 @@ enum Commands {
 }
 
 fn main() {
-    // ADR-0106: xtask's ureq TLS path needs a process default once the ring
-    // feature is gone; the ureq flip lands in task 1.8.
+    // ADR-0106: xtask's ureq TLS path rides the process default installed
+    // here; rustls 0.23.48 + ureq 3.6.0 landed as tls-pq-pair (bd rc-nzz4t).
     let _ = camel_component_api::tls_provider::install_process_default();
     let cli = Cli::parse();
     match cli.command {

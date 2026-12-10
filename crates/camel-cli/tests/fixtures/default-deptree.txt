@@ -1763,7 +1763,7 @@ rustls feature "logging"
 rustls feature "prefer-post-quantum"
 rustls feature "std"
 rustls feature "tls12"
-rustls v0.23.47
+rustls v0.23.48
 rustls-connector feature "futures"
 rustls-connector feature "native-certs"
 rustls-connector feature "rustls--aws_lc_rs"

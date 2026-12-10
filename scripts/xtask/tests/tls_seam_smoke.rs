@@ -1,9 +1,11 @@
 //! Live TLS handshake proof for the xtask provider seam (ADR-0106 §3).
 //!
-//! Ignored by default: it requires network. Task 1.8 runs it once as
-//! evidence that the process-default install in `main` removes the
-//! provider-resolution panic from xtask's ureq TLS path. The test never
-//! installs a provider itself — the child binary under test does.
+//! Ignored by default: it requires network. This test is the production-path
+//! TLS evidence for the `tls-pq-pair` pair: it runs the real `xtask` binary,
+//! whose `main` installs through the seam, and
+//! `lint-bridge-versions --check-releases` sends real HTTPS with no TLS
+//! config. The test never installs a provider itself — the child binary under
+//! test does.
 
 use std::process::Command;
 

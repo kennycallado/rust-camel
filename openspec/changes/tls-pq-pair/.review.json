@@ -1,0 +1,27 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "impl_hash": "358e5bdd7",
+  "base": "d8dc279d5",
+  "date": "2026-12-10",
+  "findings": [
+    {
+      "severity": "important",
+      "finding": "The two network smoke runs were absent from the conductor's pre-park gate table; acceptance criterion requires them recorded in the park.",
+      "resolution": "Both re-run at final state (HEAD 358e5bdd7, lock rustls 0.23.48 + ureq 3.6.0): `cargo test -p xtask --test tls_seam_smoke -- --ignored` -> bridge_release_probe_resolves_a_provider_and_reaches_http ... ok, 1 passed, exit 0 (production path: real xtask binary, main installs through the seam, HTTPS with NO TLS config); `cargo test -p xtask --test ureq_https_smoke -- --ignored --nocapture` -> 'ureq_https_smoke: GET crates.io/api/v1/crates/serde -> 200', 1 passed, exit 0 (explicit-provider path). Outputs recorded verbatim in the park."
+    },
+    {
+      "severity": "minor",
+      "finding": "ADR-0106 lines 5, 25-26 go stale when the pair lands (still says 'held back').",
+      "resolution": "Blessed disposition: ADR edits out of bounds for this mission; follow-up bd rc-96ty7 filed from the park (discovered-from rc-nzz4t)."
+    },
+    {
+      "severity": "absurd",
+      "finding": "ureq_https_smoke.rs doc comment wraps the run command mid-flag (copy-paste needs re-joining). The blessed tasks.md template itself has this wrap.",
+      "resolution": "Discarded per flow (absurd minors only)."
+    }
+  ],
+  "assessment": "Code and repo state match the blessed spec/plan; approaches 1-5 all verifiably implemented, no drift, no missing tests, no boundary violations. Contingencies resolved as above before parking.",
+  "verification_run_by_reviewer": ["full non-lock diff line-by-line", "lock delta shape 6+/6-", "suppression census 60/1/7 reproduced", "negotiated_group helper + extension read", "cfg(test) boundary", "dependabot remaining-ignore check", "ADR-0106 staleness spot-check", "git status clean + 7-commit log"]
+}

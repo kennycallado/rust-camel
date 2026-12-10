@@ -296,6 +296,24 @@ sqSmxKMCi45+b8XI+Tw9tTWDpK3O0uhTw8ALChZvQnWAbudfei96sPYD
             "X25519MLKEM768",
             "server must negotiate the hybrid post-quantum group"
         );
+        // The hardcoded name above documents the expected group; this ties
+        // both peers to the seam provider's own preference list, so a
+        // reordering of the provider defaults shows up as a failure here.
+        let preferred = crypto_provider()
+            .kx_groups
+            .first()
+            .map(|g| format!("{:?}", g.name()))
+            .expect("seam provider preference list is non-empty");
+        assert_eq!(
+            negotiated_group(client.negotiated_key_exchange_group()),
+            preferred,
+            "client must negotiate the seam provider's first preferred group"
+        );
+        assert_eq!(
+            negotiated_group(server.negotiated_key_exchange_group()),
+            preferred,
+            "server must negotiate the seam provider's first preferred group"
+        );
     }
 
     #[test]

@@ -1,0 +1,12 @@
+schema: expert-gated
+created: 2026-12-10
+goal: Take the rustls 0.23.47 -> 0.23.48 + ureq 3.5.2 -> 3.6.0 pair held back
+  after mission 698 removed every ring provider call site; prove zero new
+  allow(deprecated), keep the xtask provider policy deliberate, and extend the
+  seam handshake test for 0.23.48's hybrid preference
+# skip_specs: dependency-pair bump (rustls 0.23.48 + ureq 3.6.0). No spec pins
+# a moved version (grep over openspec/specs: zero hits for 0.23.4x / 3.5.2 /
+# 3.6.0 / 0.45.0); tls-provider-seam requirements (ring-free resolved feature
+# tree, seam-only provider construction, install-once binaries) remain true
+# under the pair and are re-proven by evidence in design.md "Spec impact".
+skip_specs: true
