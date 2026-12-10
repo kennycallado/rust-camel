@@ -3,7 +3,6 @@ mod support;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_rustls::rustls;
 
 use camel_component_api::{
     Component, ConsumerContext, ExchangeEnvelope, NoOpComponentContext, NoopRuntimeObservability,
@@ -36,7 +35,6 @@ async fn start(tls: ImapTls, caps: &str) -> FakeImapServer {
 }
 
 async fn probe(uri: &str, account: MailAccountConfig) -> Result<ProbeResult, MailError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     timeout(BOUND, imap_connect_probe(uri, account))
         .await
         .expect("probe timeout")
@@ -135,7 +133,6 @@ async fn imap_fetch_uses_size_then_peek() {
 }
 
 async fn mutate(server: &FakeImapServer, op: &str, folder: &str) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let uri = format!("imap://127.0.0.1:{}?allowCleartext=true", server.port);
     timeout(BOUND, imap_mutation_probe(&uri, account(None), op, folder))
         .await

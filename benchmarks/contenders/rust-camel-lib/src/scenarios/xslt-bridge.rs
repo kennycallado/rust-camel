@@ -72,11 +72,11 @@ pub fn run() -> i32 {
 
 #[tokio::main]
 async fn main_async() -> Result<(), CamelError> {
-    // Install rustls CryptoProvider explicitly before any TLS code
-    // runs (camel-bridge spawns the xml-bridge subprocess with mTLS;
-    // rustls 0.23 needs a provider installed before the first TLS
-    // operation). Idempotent — the `_` discard handles re-install.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the process TLS provider through the shared seam before any TLS
+    // code runs (ADR-0106 §3): camel-bridge spawns the xml-bridge subprocess
+    // with mTLS, and rustls needs a provider before the first TLS operation.
+    // The `_` discard handles a provider already installed.
+    let _ = camel_component_api::tls_provider::install_process_default();
 
     tracing_subscriber::fmt().with_target(false).init();
 

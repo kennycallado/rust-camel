@@ -18,7 +18,6 @@ use camel_api::ComponentMetrics;
 use camel_api::cache::{CacheEntry, CacheRepository, ContentType};
 use camel_api::metrics::MetricsHandle;
 use camel_redis_repo::{RedisCacheRepository, RedisEndpointConfig};
-use support::install_crypto_provider;
 use support::redis::{shared_redis, shared_redis_tls};
 
 /// Deadline for the positive round-trip: every awaited repository step must
@@ -72,7 +71,6 @@ async fn rejected_command_err(url: String) -> redis::RedisError {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_tls_fixture_boot() {
-    install_crypto_provider();
     let fixture = shared_redis_tls().await;
 
     assert!(fixture.port > 0, "mapped TLS port must be non-zero");
@@ -86,7 +84,6 @@ async fn redis_tls_fixture_boot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rediss_round_trip_through_cache_repository() {
-    install_crypto_provider();
     let fixture = shared_redis_tls().await;
     let endpoint = rediss_endpoint(&fixture.host, fixture.port, Some(fixture.ca_path_string()));
 
@@ -130,7 +127,6 @@ async fn rediss_round_trip_through_cache_repository() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plaintext_client_against_tls_port_fails() {
-    install_crypto_provider();
     let fixture = shared_redis_tls().await;
 
     let err = rejected_command_err(format!("redis://{}:{}", fixture.host, fixture.port)).await;
@@ -145,7 +141,6 @@ async fn plaintext_client_against_tls_port_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rediss_client_against_plaintext_port_fails() {
-    install_crypto_provider();
     let plaintext = shared_redis().await;
 
     let err = rejected_command_err(format!("rediss://{plaintext}")).await;
@@ -160,7 +155,6 @@ async fn rediss_client_against_plaintext_port_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_ca_is_rejected() {
-    install_crypto_provider();
     let fixture = shared_redis_tls().await;
 
     // A second, unrelated CA: the server certificate it did not sign must

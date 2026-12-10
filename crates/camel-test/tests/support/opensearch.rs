@@ -59,7 +59,6 @@ pub async fn shared_opensearch() -> &'static str {
     OPENSEARCH
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
 
             let container = OpenSearchImage
                 .start()

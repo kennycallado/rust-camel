@@ -790,7 +790,6 @@ components = true
 #[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redis_success_and_failure_observed() {
-    support::install_crypto_provider();
     let conn = support::redis::shared_redis().await.to_string();
 
     let recorder = EmissionRecorder::new();
@@ -897,7 +896,6 @@ components = true
 #[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kafka_produce_consume_and_failure_observed() {
-    support::install_crypto_provider();
     let (_, brokers) = support::kafka::shared_kafka().await;
     let topic = format!("emission-topic-{}", std::process::id());
     let group = format!("emission-group-{}", std::process::id());

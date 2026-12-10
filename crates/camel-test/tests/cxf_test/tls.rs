@@ -27,7 +27,7 @@ use crate::support::cxf::{
     TestTlsStores, capture_boundary_crossing_probe, capture_probe_request, raw_tls_client,
     require_cxf_bridge_binary, spawn_soap_tls_server, spawn_soap_tls_server_with_response,
 };
-use crate::support::{bridge_bg_rt, install_crypto_provider, send_to_direct};
+use crate::support::{bridge_bg_rt, send_to_direct};
 use crate::wire::{CapturedSoapStructure, parse_soap_structure};
 use crate::{cxf_wsdl_path, init_tracing};
 
@@ -283,7 +283,6 @@ fn assert_single_soap11_envelope(structure: &CapturedSoapStructure, expected_bod
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_tls_capture_rejects_invalid_content_lengths() {
     init_tracing();
-    install_crypto_provider();
 
     let ca = TestTlsCa::generate("cxf tls capture ca");
     let server = ca.sign_server(loopback_san());
@@ -444,7 +443,6 @@ async fn cxf_tls_capture_rejects_invalid_content_lengths() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_oneway_empty_200_and_202_complete_ok_single_envelope_over_mtls() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
 
     for status in [200u16, 202u16] {
@@ -543,7 +541,6 @@ async fn cxf_oneway_empty_200_and_202_complete_ok_single_envelope_over_mtls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_request_reply_empty_200_and_202_fail_without_resend_over_mtls() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
 
     for status in [200u16, 202u16] {
@@ -626,7 +623,6 @@ async fn cxf_request_reply_empty_200_and_202_fail_without_resend_over_mtls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_tls_presents_client_certificate() {
     init_tracing();
-    install_crypto_provider();
     let _ = require_cxf_bridge_binary();
 
     let ca = TestTlsCa::generate("cxf tls test ca");
@@ -686,7 +682,6 @@ async fn cxf_producer_tls_presents_client_certificate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_tls_no_client_cert_is_rejected() {
     init_tracing();
-    install_crypto_provider();
     let _ = require_cxf_bridge_binary();
 
     let ca = TestTlsCa::generate("cxf tls test ca");
@@ -746,7 +741,6 @@ async fn cxf_producer_tls_no_client_cert_is_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_tls_wrong_ca_is_rejected() {
     init_tracing();
-    install_crypto_provider();
     let _ = require_cxf_bridge_binary();
 
     let trusted_ca = TestTlsCa::generate("cxf trusted ca");
@@ -796,7 +790,6 @@ async fn cxf_producer_tls_wrong_ca_is_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_tls_wrong_san_is_rejected() {
     init_tracing();
-    install_crypto_provider();
     let _ = require_cxf_bridge_binary();
 
     let ca = TestTlsCa::generate("cxf tls test ca");
@@ -847,7 +840,6 @@ async fn cxf_producer_tls_wrong_san_is_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_tls_cross_profile_isolation() {
     init_tracing();
-    install_crypto_provider();
     let _ = require_cxf_bridge_binary();
 
     let ca = TestTlsCa::generate("cxf tls test ca");
@@ -946,7 +938,6 @@ async fn cxf_producer_tls_cross_profile_isolation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_truststore_only_validates_server_without_client_cert() {
     init_tracing();
-    install_crypto_provider();
     let _ = require_cxf_bridge_binary();
 
     let ca = TestTlsCa::generate("cxf tls test ca");

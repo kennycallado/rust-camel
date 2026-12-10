@@ -15,9 +15,6 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::jiff::Span;
 use k8s_openapi::jiff::Timestamp as JiffTimestamp;
 
-pub fn ensure_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
 use kube::api::PostParams;
 use kube::{Api, Client};
 use tokio::sync::{Notify, oneshot, watch};
@@ -568,8 +565,6 @@ impl KubernetesPlatformService {
                 err
             })?
             .into_platform_identity();
-
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         let client = Client::try_default().await.map_err(|err| {
             PlatformError::NotAvailable(format!("kubernetes client not available: {err}"))

@@ -9,15 +9,9 @@ use camel_platform_kubernetes::{
     KubernetesLeadershipService, KubernetesPlatformConfig, KubernetesPlatformService,
 };
 
-fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 /// Verify that the builder accepts a `KubernetesPlatformService` via `.platform_service(...)`.
 #[tokio::test]
 async fn test_wire_platform_service_into_context() {
-    install_rustls_provider();
-
     let client = match kube::Client::try_default().await {
         Ok(client) => client,
         Err(_) => return,
@@ -50,8 +44,6 @@ async fn test_wire_platform_service_into_context() {
 /// Verify multiple handles for the same lock can coexist.
 #[tokio::test]
 async fn test_same_lock_allows_multiple_handles() {
-    install_rustls_provider();
-
     let client = match kube::Client::try_default().await {
         Ok(client) => client,
         Err(_) => return,
@@ -80,8 +72,6 @@ async fn test_same_lock_allows_multiple_handles() {
 /// Verify multiple distinct locks can start concurrently.
 #[tokio::test]
 async fn test_multiple_distinct_locks_can_start() {
-    install_rustls_provider();
-
     let client = match kube::Client::try_default().await {
         Ok(client) => client,
         Err(_) => return,
@@ -116,8 +106,6 @@ async fn test_multiple_distinct_locks_can_start() {
 /// Verify new API can be built through `CamelContextBuilder`.
 #[tokio::test]
 async fn test_platform_service_try_default_compiles_with_builder() {
-    install_rustls_provider();
-
     let platform_service =
         match KubernetesPlatformService::try_default(KubernetesPlatformConfig::default()).await {
             Ok(platform_service) => Arc::new(platform_service),

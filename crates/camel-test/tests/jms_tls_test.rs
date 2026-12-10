@@ -359,7 +359,6 @@ async fn next_message_committed(
 #[ignore = "slow test: CI-owned broker TLS smoke — containerized Classic broker + built jms-bridge (run with --ignored)"]
 async fn tls_roundtrip_positive() {
     support::init_tracing();
-    support::install_crypto_provider();
 
     let fixture = start_tls_broker().await;
     let binary = require_jms_bridge_binary();
@@ -419,7 +418,6 @@ async fn tls_roundtrip_positive() {
 #[ignore = "slow test: CI-owned broker TLS smoke — containerized Classic broker + built jms-bridge (run with --ignored)"]
 async fn tls_wrong_ca_fails_closed() {
     support::init_tracing();
-    support::install_crypto_provider();
 
     let fixture = start_tls_broker().await;
     let binary = require_jms_bridge_binary();

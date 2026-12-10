@@ -15,7 +15,6 @@ pub async fn shared_kafka() -> &'static (ContainerAsync<apache::Kafka>, String) 
     KAFKA
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
 
             let container = apache::Kafka::default()
                 .start()

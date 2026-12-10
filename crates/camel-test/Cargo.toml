@@ -59,9 +59,8 @@ camel-matchers.workspace = true
 camel-redis-repo = { workspace = true, optional = true }
 camel-auth.workspace = true
 serde_json.workspace = true
-# Normal (not dev) dependency: the jms_crash_probe binary is a fresh process
-# that must install the process-level rustls CryptoProvider itself. Tests
-# install it in-process; a spawned probe cannot inherit that.
+# Test-surface dependency: the shared TLS harness (`tests/support/cxf.rs`)
+# builds its rustls configs through the seam provider (ADR-0106 §3).
 rustls.workspace = true
 
 [target.'cfg(unix)'.dependencies]

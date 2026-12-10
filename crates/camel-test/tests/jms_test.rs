@@ -51,7 +51,6 @@ use camel_component_jms::proto::{
 };
 use camel_test::CamelTestContext;
 use support::activemq::ActiveMqBroker;
-use support::install_crypto_provider;
 use support::jms::{
     jms_component_for_broker, shared_jms_activemq, shared_jms_artemis, shared_jms_artemis_auth,
 };
@@ -71,7 +70,6 @@ fn init_tracing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_producer_sends_to_activemq() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -118,7 +116,6 @@ async fn jms_producer_sends_to_activemq() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_consumer_receives_from_activemq() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -171,7 +168,6 @@ async fn jms_consumer_receives_from_activemq() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_consumer_receives_from_artemis() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -224,7 +220,6 @@ async fn jms_consumer_receives_from_artemis() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_producer_sends_to_artemis() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -271,7 +266,6 @@ async fn jms_producer_sends_to_artemis() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_headers_propagated() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -334,7 +328,6 @@ async fn jms_headers_propagated() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_producer_sends_multiple_messages() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -397,7 +390,6 @@ async fn jms_producer_sends_multiple_messages() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_consumer_selector_filters_activemq_queue() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -511,7 +503,6 @@ async fn jms_consumer_selector_filters_activemq_queue() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_consumer_selector_filters_activemq_topic() {
     init_tracing();
-    install_crypto_provider();
 
     // Broker-side readiness needs exact Jolokia counters: a dedicated broker
     // (see the isolation note on `ActiveMqBroker`), not the shared one.
@@ -652,7 +643,6 @@ async fn jms_consumer_selector_filters_activemq_topic() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_artemis_bridge_stable_under_mandatory_auth() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -920,7 +910,6 @@ async fn subscribe_bounded(
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_two_bridge_processes_same_binary_coexist() {
     init_tracing();
-    install_crypto_provider();
 
     let broker = ActiveMqBroker::start().await;
     let binary = require_jms_bridge_binary();
@@ -1022,7 +1011,6 @@ async fn jms_two_bridge_processes_same_binary_coexist() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_message_ids_unique_across_bridge_restart() {
     init_tracing();
-    install_crypto_provider();
 
     let broker = ActiveMqBroker::start().await;
     let binary = require_jms_bridge_binary();
@@ -1146,7 +1134,6 @@ async fn master_keeps_jms_delegate_running() {
     use support::master_probe;
 
     init_tracing();
-    install_crypto_provider();
 
     let mut ctx = CamelContext::builder().build().await.unwrap();
     MasterBundle::from_toml(toml::Value::Table(toml::map::Map::new()))

@@ -3,7 +3,6 @@ mod support;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_rustls::rustls;
 
 use camel_api::{CamelError, Exchange, Message};
 use camel_component_api::{
@@ -47,8 +46,6 @@ async fn send(
     port: u16,
     config: MailComponentConfig,
 ) -> Result<Exchange, CamelError> {
-    // lettre uses the process-default rustls provider; pin ring in tests
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let uri = format!("{scheme}://127.0.0.1:{port}?from=bot@corp.test&to=a@corp.test");
     let mail_scheme = match scheme {
         "smtp" => MailScheme::Smtp,

@@ -37,7 +37,7 @@ use crate::support::cxf::{
     SoapVersion, require_cxf_bridge_binary, start_capturing_mock_soap_service,
 };
 use crate::support::wait::wait_until;
-use crate::support::{bridge_bg_rt, install_crypto_provider, send_to_direct};
+use crate::support::{bridge_bg_rt, send_to_direct};
 use crate::wire::{is_soap_envelope_ns, resolved_name};
 use crate::{
     cxf_wsdl_path, cxf_wss_keystore_fixture, cxf_wss_signed_request_with_header_fixture,
@@ -253,7 +253,6 @@ async fn producer_component(addr: SocketAddr, security: CxfSecurityFields) -> Cx
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_native_wss_signed_call_and_verified_signer() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
 
@@ -565,7 +564,6 @@ async fn capture_legacy_signed_request(wsdl_path: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn wss_e2e_leg_c_opted_in_profile_accepts_legacy_sha1() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
 
@@ -610,7 +608,6 @@ async fn wss_e2e_leg_c_opted_in_profile_accepts_legacy_sha1() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wss_e2e_leg_c_default_profile_rejects_legacy_sha1() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
 
@@ -654,7 +651,6 @@ async fn cxf_native_wss_exports_allow_listed_soap_header() {
     use camel_api::security_policy::principal_from_exchange;
 
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
 

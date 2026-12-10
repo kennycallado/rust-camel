@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:0cbd5a4d26cd4c5a6f77745de93643359f5fbc3a8b0ab6013194aa4820d4d937",
+  "expert": "e_glm",
+  "date": "2026-12-10",
+  "rounds": "e_gpt usage-limit hit at plan-bless dispatch (recorded per mission order switch-once rule); e_glm round 1 REJECTED (ordering invariant false — installs guarding dep-owned stock builders cannot be deleted pre-flip; reproduced exit 101 at rustls crypto/mod.rs:249); plan restructured to 8 tasks per the fix list; r_glm reviewer loop rounds 2-5 verified (final APPROVE-WITH-FINDINGS, two one-line patches applied, reviewer authorized re-bless); e_glm re-bless round 1 BLESSED with 7 advisory notes",
+  "notes": "Supersedes the spec-bless record in this file (spec bless was BLESS at sha256:c5d24df43cd01e18c797109d3fcc5f762b1058a9abd8cf64476826c0be2cda2d, master ruling option-a). Carry-notes for the apply dispatch (folding them into tasks.md would change the blessed hash): NB-1 business_error_http_test.rs has its OWN local fn install_crypto_provider (~51-56) with 14 of the 301 call lines — task 1.8 worker must delete that wrapper and its 14 call sites too; NB-2 jms_crash_probe.rs is gated behind required-features integration-tests — no task 1.5 command compiles it (edit is compile-safe; task 1.8 --no-run covers it). Evidence: /home/kenny/dev/rust-camel/.opencode/fleet/inbox/reference/plan-gate-698-tls-provider-seam-rebless-2026-12-10.md"
+}

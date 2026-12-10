@@ -4,7 +4,7 @@
 
 camel-component-rabbitmq is the native AMQP 0-9-1 adapter for rust-camel. It serves the `rabbitmq:`
 URI scheme with a producer and a consumer role. It uses `lapin` 4.12 with lapin's built-in
-auto-recovery disabled.
+auto-recovery disabled. TLS resolves through lapin's `rustls--aws_lc_rs` feature (ADR-0106).
 
 The component keeps one `RabbitConnectionManager` per named broker, created once and cached for the
 component's lifetime. Producers and consumers share that manager's connection. Each consumer engine

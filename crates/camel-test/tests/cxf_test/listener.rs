@@ -27,9 +27,9 @@ use futures::StreamExt as _;
 
 use crate::cxf_wsdl_path;
 use crate::init_tracing;
+use crate::support::bridge_bg_rt;
 use crate::support::cxf::{SOAP11_ENVELOPE_NS, TestTlsCa, TestTlsLeaf, require_cxf_bridge_binary};
 use crate::support::wait::wait_until;
-use crate::support::{bridge_bg_rt, install_crypto_provider};
 use crate::wire::parse_soap_structure;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
@@ -345,7 +345,6 @@ fn assert_client_auth_alert(label: &str, err: &reqwest::Error, expected_alert: &
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_mutual_tls_with_no_client_cert_is_rejected() {
     init_tracing();
-    install_crypto_provider();
     let binary = require_cxf_bridge_binary();
     let material = listener_tls_material();
 
@@ -734,7 +733,6 @@ async fn wait_mutual_get_ready(client: &reqwest::Client, soap_port: u16) {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_expect_soap_ready_starts_without_consumer_rpc() {
     init_tracing();
-    install_crypto_provider();
     let binary = require_cxf_bridge_binary();
 
     let profiles = vec![crate::matrix_profile("test", &cxf_wsdl_path())];
@@ -800,7 +798,6 @@ async fn cxf_consumer_expect_soap_ready_starts_without_consumer_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_mutual_tls_uses_announced_port() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let material = listener_tls_material();
     let pool = mutual_tls_listener_pool(&material, 2_000);
@@ -907,7 +904,6 @@ async fn cxf_consumer_mutual_tls_uses_announced_port() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_mutual_tls_restart_preserves_ca_and_port() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let material = listener_tls_material();
     let pool = mutual_tls_listener_pool(&material, 500);
@@ -1146,7 +1142,6 @@ const NEGATIVE_ACK_WINDOW: Duration = Duration::from_secs(2);
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_oneway_mtls_ack_waits_for_completion() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let material = listener_tls_material();
     let pool = oneway_listener_pool(&material, 2_000);
@@ -1315,7 +1310,6 @@ async fn cxf_consumer_oneway_mtls_ack_waits_for_completion() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_oneway_stream_output_is_receiver_fault() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let material = listener_tls_material();
     let pool = oneway_listener_pool(&material, 2_000);
@@ -1402,7 +1396,6 @@ async fn cxf_consumer_oneway_stream_output_is_receiver_fault() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_oneway_conflicting_action_never_dispatches() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let material = listener_tls_material();
     let pool = oneway_listener_pool(&material, 2_000);

@@ -9,7 +9,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 use support::postgres::{shared_postgres, shared_postgres_17, shared_postgres_tls};
 
 use camel_api::CamelError;
@@ -82,7 +81,6 @@ async fn setup_test_table(pool: &AnyPool, table_name: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_select() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -153,7 +151,6 @@ async fn producer_select() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_insert() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -216,7 +213,6 @@ async fn producer_insert() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_update() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -283,7 +279,6 @@ async fn producer_update() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_delete() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -349,7 +344,6 @@ async fn producer_delete() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_select_one() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -411,7 +405,6 @@ async fn producer_select_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_batch() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -581,7 +574,6 @@ async fn read_text_cols(pool: &AnyPool, table: &str, c1: &str, c2: &str) -> Vec<
 /// stored values are exact — never reinterpreted bits, never an error.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_mixed_int_float_kinds_never_corrupts() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -667,7 +659,6 @@ async fn batch_mixed_int_float_kinds_never_corrupts() {
 /// types (SMALLINT/INTEGER/REAL/DOUBLE PRECISION).
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_homogeneous_kinds_unchanged() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -751,7 +742,6 @@ async fn batch_homogeneous_kinds_unchanged() {
 /// incompatible cache entries; values stay exact.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_numeric_column_fallback_works_twice() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -815,7 +805,6 @@ async fn batch_numeric_column_fallback_works_twice() {
 /// with a typed error and write no row.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_bad_values_fail_without_rows() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -895,7 +884,6 @@ async fn batch_bad_values_fail_without_rows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_noop() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -968,7 +956,6 @@ async fn producer_noop() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_polling() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -1035,7 +1022,6 @@ async fn consumer_polling() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_on_consume() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -1098,7 +1084,6 @@ async fn consumer_on_consume() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_empty_result() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -1150,7 +1135,6 @@ async fn consumer_empty_result() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_on_consume_failed() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -1209,7 +1193,6 @@ async fn consumer_on_consume_failed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_empty_result_routed() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -1264,7 +1247,6 @@ async fn consumer_empty_result_routed() {
 /// workaround — never a null-substituted body (bd rc-s7lb0).
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_numeric_column_fails_loudly() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1320,7 +1302,6 @@ async fn producer_numeric_column_fails_loudly() {
 /// column, the driver type, and the CAST AS text workaround (bd rc-s7lb0).
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_timestamptz_column_fails_loudly() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1380,7 +1361,6 @@ async fn producer_timestamptz_column_fails_loudly() {
 /// data loss disguised as a value (bd rc-s7lb0).
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_non_utf8_bytea_fails_loudly() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1455,7 +1435,6 @@ async fn producer_non_utf8_bytea_fails_loudly() {
 /// never fire on it (bd rc-s7lb0).
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_sql_null_stays_null() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1510,7 +1489,6 @@ async fn producer_sql_null_stays_null() {
 /// (via bridgeErrorHandler) — never a null-substituted row (bd rc-s7lb0).
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_undecodable_column_fails_loudly() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1589,7 +1567,6 @@ async fn consumer_undecodable_column_fails_loudly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sql_ssl_connection_roundtrip() {
-    install_crypto_provider();
     let conn_str = shared_postgres_tls().await.to_string();
 
     // Verify SSL handshake via direct PgPool (bypasses `any` driver)
@@ -1686,7 +1663,6 @@ async fn sql_ssl_connection_roundtrip() {
 /// JSON numbers instead of dead-lettering with the typed undecodable error.
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_real_column_decodes_as_number() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1755,7 +1731,6 @@ async fn producer_real_column_decodes_as_number() {
 /// value and must fail the route with the typed error, never a substituted null.
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_non_finite_real_fails_typed() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1815,7 +1790,6 @@ async fn producer_non_finite_real_fails_typed() {
 /// yields `{ "n": null }` and never an opaque serialization wrapper.
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_unsupported_typed_null_fails_typed() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1877,7 +1851,6 @@ async fn producer_unsupported_typed_null_fails_typed() {
 /// must fail with the typed error and the CAST AS text workaround.
 #[tokio::test(flavor = "multi_thread")]
 async fn producer_char_column_fails_typed_with_cast_hint() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1934,7 +1907,6 @@ async fn producer_char_column_fails_typed_with_cast_hint() {
 /// may precede it.
 #[tokio::test(flavor = "multi_thread")]
 async fn streamlist_undecodable_column_is_typed() {
-    install_crypto_provider();
     let conn_str = shared_postgres().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -2109,7 +2081,6 @@ fn exchange_body_text(exchange: &camel_component_api::Exchange) -> String {
 /// integer under the first message's float8 OID.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_insert_mixed_kinds_never_corrupts() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -2184,7 +2155,6 @@ async fn single_insert_mixed_kinds_never_corrupts() {
 /// all three outputType paths (SelectList, SelectOne, StreamList).
 #[tokio::test(flavor = "multi_thread")]
 async fn single_select_mixed_kinds_never_corrupts() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
 
     for (leg, output_suffix) in [
@@ -2282,7 +2252,6 @@ async fn single_select_mixed_kinds_never_corrupts() {
 /// parameter position, no batch index) and write no row.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_bind_precision_error_is_typed() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -2368,7 +2337,6 @@ async fn batch_guard_still_holds_after_a_single_mode_entry() {
     use camel_component_sql::pool_factory::SqlPoolFactory;
     use camel_core::datasource::RuntimeDatasourceCatalog;
 
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -2522,7 +2490,6 @@ async fn batch_guard_still_holds_after_a_single_mode_entry() {
 /// exact, then the float flip at the same position too.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_select_bare_param_number_stays_numeric() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
     sqlx::query("SELECT 1").execute(&pool).await.expect("ping");
@@ -2600,7 +2567,6 @@ async fn single_select_bare_param_number_stays_numeric() {
 /// described mode and exact.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_select_bool_then_string_stays_exact() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
     sqlx::query("SELECT 1").execute(&pool).await.expect("ping");
@@ -2672,7 +2638,6 @@ async fn single_select_bool_then_string_stays_exact() {
 /// position instead of a silent ::double precision cast-round.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_select_hybrid_keeps_described_float_guard() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
     sqlx::query("SELECT 1").execute(&pool).await.expect("ping");
@@ -2869,7 +2834,6 @@ async fn read_in_shape_state(pool: &AnyPool) -> Vec<(i64, String, f64)> {
 /// `mock:result` exchange carrying `CamelSql.UpdateCount`.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_bare_select_text_described_own_oid_green() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -2936,7 +2900,6 @@ async fn batch_bare_select_text_described_own_oid_green() {
 /// `"3544952156018063160"` and `"123"` — no wire bytes, no NULs.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_text_column_int_stores_correctly_cast_value() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3007,7 +2970,6 @@ async fn batch_text_column_int_stores_correctly_cast_value() {
 /// post-fix the same failure arrives through the planner's batch probe).
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_text_described_number_cast_or_loud_never_silent() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3081,7 +3043,6 @@ async fn batch_text_described_number_cast_or_loud_never_silent() {
 /// argument and stores the server cast `"true"` — never the 0x01 byte.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_bool_payload_casts_not_reinterprets() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3174,7 +3135,6 @@ async fn batch_bool_payload_casts_not_reinterprets() {
 /// fires the same typed error).
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_hybrid_keeps_described_float_guard_on_alias() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3255,7 +3215,6 @@ async fn batch_hybrid_keeps_described_float_guard_on_alias() {
 /// 2^53` and rolls the whole batch back (no `y`/`z`, `a` unchanged).
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_in_shapes_track_per_shape_targets() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3430,7 +3389,6 @@ async fn consumer_post_query_seeded_entry_batch_2pow53_typed() {
     use camel_component_sql::pool_factory::SqlPoolFactory;
     use camel_core::datasource::RuntimeDatasourceCatalog;
 
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3586,7 +3544,6 @@ async fn consumer_post_query_seeded_entry_batch_2pow53_typed() {
 /// seeded `0.0`.
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_post_query_number_at_float_is_typed() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3709,7 +3666,6 @@ async fn consumer_post_query_number_at_float_is_typed() {
 /// boolean but expression is of type bigint`; still zero rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_bool_column_int_payload_casts_or_fails_loudly() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 
@@ -3774,7 +3730,6 @@ async fn batch_bool_column_int_payload_casts_or_fails_loudly() {
 /// rows; the planner's empty-bindings fast path must keep this).
 #[tokio::test(flavor = "multi_thread")]
 async fn consumer_poll_and_stream_stay_green_through_planner() {
-    install_crypto_provider();
     let conn_str = shared_postgres_17().await.to_string();
     let pool = create_pool(&conn_str).await;
 

@@ -354,6 +354,9 @@ enum Commands {
 }
 
 fn main() {
+    // ADR-0106: xtask's ureq TLS path needs a process default once the ring
+    // feature is gone; the ureq flip lands in task 1.8.
+    let _ = camel_component_api::tls_provider::install_process_default();
     let cli = Cli::parse();
     match cli.command {
         Commands::BuildJmsBridge { version, no_cache } => {

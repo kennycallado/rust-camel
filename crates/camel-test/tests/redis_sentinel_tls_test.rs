@@ -23,7 +23,6 @@ use camel_api::ComponentMetrics;
 use camel_api::cache::{CacheEntry, CacheRepository, ContentType};
 use camel_api::metrics::MetricsHandle;
 use camel_redis_repo::{RedisCacheRepository, RedisEndpointConfig};
-use support::install_crypto_provider;
 use testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -106,7 +105,6 @@ async fn shared_redis_sentinel_tls() -> &'static RedisSentinelTlsFixture {
     SENT_TLS
         .get_or_init(|| async {
             support::init_tracing();
-            install_crypto_provider();
             remove_stale_sentinel_tls_containers().await;
 
             let (ca_pem, server_pem, server_key_pem) =
@@ -271,7 +269,6 @@ async fn plaintext_rejection(url: String) -> redis::RedisError {
 /// link) and every command (master link) both encrypt under the fixture CA.
 #[tokio::test(flavor = "multi_thread")]
 async fn rediss_sentinel_round_trip_through_cache_repository() {
-    install_crypto_provider();
     let fixture = shared_redis_sentinel_tls().await;
 
     // Discovery hop proof (raw client): the TLS sentinel resolves the TLS
@@ -328,7 +325,6 @@ async fn rediss_sentinel_round_trip_through_cache_repository() {
 /// TLS-only sentinel port.
 #[tokio::test(flavor = "multi_thread")]
 async fn plaintext_client_against_tls_sentinel_port_fails() {
-    install_crypto_provider();
     let fixture = shared_redis_sentinel_tls().await;
 
     let err = plaintext_rejection(format!(
@@ -349,7 +345,6 @@ async fn plaintext_client_against_tls_sentinel_port_fails() {
 /// TLS-only master port.
 #[tokio::test(flavor = "multi_thread")]
 async fn plaintext_client_against_tls_master_port_fails() {
-    install_crypto_provider();
     let fixture = shared_redis_sentinel_tls().await;
 
     let err =

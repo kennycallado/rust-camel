@@ -25,7 +25,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 use support::stage_http_listener;
 
 use std::sync::Arc;
@@ -60,7 +59,6 @@ fn public_route(
 /// with HTTP 200 through the already-running shared listener.
 #[tokio::test(flavor = "multi_thread")]
 async fn late_public_route_real_loopback_served_e2e() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
 
     let h = CamelTestContext::builder()
@@ -137,7 +135,6 @@ async fn late_public_route_real_loopback_served_e2e() {
 /// dead listener).
 #[tokio::test(flavor = "multi_thread")]
 async fn late_public_route_real_nonloopback_refused_e2e() {
-    install_crypto_provider();
     let port = stage_http_listener("0.0.0.0").await;
 
     let fixture = SecurityConfigFixture::single_static_provider("idp-e2e");

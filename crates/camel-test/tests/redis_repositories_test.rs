@@ -37,7 +37,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 
 use camel_api::ComponentMetrics;
 use camel_api::cache::{CacheEntry, ContentType};
@@ -108,7 +107,6 @@ fn load_camel_toml(toml_str: &str) -> CamelConfig {
 /// Write the redis `cache_repo` config for `url`, load it, and build the
 /// context (eager redis connect included).
 async fn context_with_redis_cache(url: &str, stale_retention: &str) -> camel_core::CamelContext {
-    install_crypto_provider();
     let cfg = load_camel_toml(&cache_repo_toml(url, stale_retention));
     CamelConfig::configure_context(&cfg)
         .await
@@ -330,7 +328,6 @@ url = "{url}"
 /// Write the redis `idempotent_repo` config for `url`, load it, and build
 /// the context (eager redis connect included).
 async fn context_with_redis_idempotent(url: &str) -> camel_core::CamelContext {
-    install_crypto_provider();
     let cfg = load_camel_toml(&idempotent_repo_toml(url));
     CamelConfig::configure_context(&cfg)
         .await
@@ -392,7 +389,6 @@ backend = "redis"
 url = "{url}"
 "#
     );
-    install_crypto_provider();
     let cfg = load_camel_toml(&toml);
     let ctx = CamelConfig::configure_context(&cfg)
         .await
@@ -469,7 +465,6 @@ fn redis_endpoint(url: &str) -> RedisEndpointConfig {
 /// surface lives on the concrete `RedisCacheRepository`, so these tests
 /// connect it directly instead of resolving it through the context.
 async fn direct_redis_cache_repo(name: &str, url: &str) -> RedisCacheRepository {
-    install_crypto_provider();
     RedisCacheRepository::connect(
         name,
         &redis_endpoint(url),
@@ -717,7 +712,6 @@ master_name = "{SENT_MASTER_NAME}"
 stale_retention = "30s"
 "#
     );
-    install_crypto_provider();
     let cfg = load_camel_toml(&toml);
     let ctx = CamelConfig::configure_context(&cfg)
         .await
@@ -785,7 +779,6 @@ db = 2
 stale_retention = "30s"
 "#
     );
-    install_crypto_provider();
     let cfg = load_camel_toml(&toml);
     let ctx = CamelConfig::configure_context(&cfg)
         .await
@@ -989,7 +982,6 @@ password = "{SENT_AUTH_PASSWORD}"
 stale_retention = "30s"
 "#
     );
-    install_crypto_provider();
     let cfg = load_camel_toml(&toml);
     let ctx = CamelConfig::configure_context(&cfg)
         .await
@@ -1289,7 +1281,6 @@ password = "{SENT_ACL_PASSWORD}"
 stale_retention = "30s"
 "#
     );
-    install_crypto_provider();
     let cfg = load_camel_toml(&toml);
     let ctx = CamelConfig::configure_context(&cfg)
         .await
@@ -1391,7 +1382,6 @@ db = 2
 stale_retention = "30s"
 "#
     );
-    install_crypto_provider();
     let cfg = load_camel_toml(&toml);
     let ctx = CamelConfig::configure_context(&cfg)
         .await
@@ -1677,7 +1667,6 @@ async fn cache_sentinel_control_plane_auth_live() {
     )
     .await;
     let _container = sentinel_ctrl_topology().await;
-    install_crypto_provider();
     support::wait::wait_until(
         "control-plane-auth sentinel tracks the master",
         Duration::from_secs(30),

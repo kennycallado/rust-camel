@@ -4478,9 +4478,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn start_bridge_process_exports_health_probe_mode() {
-        // rustls 0.23 requires a process-level CryptoProvider before the
-        // post-ready mTLS connect runs in `start_bridge_process`.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("stub tempdir");
         let mode_file = dir.path().join("probe-mode.txt");
         let pidfile = dir.path().join("child.pid");
@@ -4566,9 +4563,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pool_knobs_reach_initial_and_replacement_spawn_env() {
-        // rustls 0.23 requires a process-level CryptoProvider before the
-        // post-ready mTLS connect runs in `start_bridge_process`.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("stub tempdir");
         let envfile = dir.path().join("spawn-env.txt");
         let pidfile = dir.path().join("child.pid");
@@ -4650,9 +4644,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pool_knob_defaults_reach_initial_spawn_env() {
-        // rustls 0.23 requires a process-level CryptoProvider before the
-        // post-ready mTLS connect runs in `start_bridge_process`.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("stub tempdir");
         let envfile = dir.path().join("spawn-env.txt");
         let stub = pool_knob_stub(dir.path());
@@ -4722,10 +4713,6 @@ mod tests {
     #[tokio::test]
     async fn bridge_pid_accessor_returns_live_child_pid() {
         use tonic::transport::Endpoint as TonicEndpoint;
-
-        // rustls 0.23 requires a process-level CryptoProvider before the
-        // bridge TLS material is generated.
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         let dir = tempfile::tempdir().expect("stub tempdir");
         let pidfile = dir.path().join("child.pid");
@@ -4975,7 +4962,6 @@ mod tests {
         tag: &str,
         port: u16,
     ) -> BridgeProcess {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let pidfile = dir.join(format!("{tag}.pid"));
         let stub = write_stub(
             dir,

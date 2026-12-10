@@ -51,6 +51,10 @@ certificate rotation is not a supported feature (consumer-side TLS has a
 hot-reload path via `TlsReloadRegistry` in `src/tls_reload.rs`; the producer
 has no equivalent).
 
+Every rustls client and server config resolves its crypto provider through the
+shared seam: `fallback_crypto_provider` delegates to camel-component-api
+`tls_provider` (ADR-0106).
+
 On a platform without a usable system CA store (for example Android/Termux),
 the client build retries on bundled Mozilla webpki roots instead of panicking
 (rc-3j4mq). The fallback carries the configured TLS material: the custom CA

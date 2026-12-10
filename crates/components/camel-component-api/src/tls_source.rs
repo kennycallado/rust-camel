@@ -65,9 +65,10 @@ impl ServerTlsSource {
                 CamelError::EndpointCreationFailed("TLS: no private key found in key PEM".into())
             })?;
 
-        // Explicit ring provider — rustls 0.23 requires this (the default
-        // `ServerConfig::builder()` panics at runtime without a process-default).
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // Shared ADR-0106 provider seam: the installed process default when
+        // the host installed one, else the rustls aws-lc-rs default. Stock
+        // builders cannot resolve a provider from features in this workspace.
+        let provider = crate::tls_provider::crypto_provider();
 
         // Build the protocol-version-safe builder.
         let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))

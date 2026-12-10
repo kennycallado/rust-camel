@@ -398,8 +398,6 @@ fn declared_params(
 async fn dsl_tls_reaches_listener() {
     use camel_component_api::test_support::tls as tls_support;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // DSL tls paths: rcgen-generated CA + server cert in tempdir PEMs (the
     // repo's TLS test fixture channel).
     let (ca_pem, cert_pem, key_pem) = tls_support::gen_server_cert();
@@ -449,9 +447,13 @@ async fn dsl_tls_reaches_listener() {
         .expect("parse generated CA pem");
     roots.add_parsable_certificates(ca_certs);
     let connector = tokio_rustls::TlsConnector::from(Arc::new(
-        tokio_rustls::rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+        tokio_rustls::rustls::ClientConfig::builder_with_provider(
+            camel_component_api::tls_provider::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions must be supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
     ));
     let tcp = timeout_wait(
         "tcp connect to the TLS listener",

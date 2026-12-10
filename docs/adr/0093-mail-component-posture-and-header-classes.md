@@ -44,6 +44,8 @@ Certificate verification has no off switch. Servers verify against the
 webpki roots. An account's `caFile` (PEM) adds roots for a private CA; it
 does not replace the defaults.
 
+> Superseded in part by [ADR-0106](0106-tls-provider-policy.md) (2026-12-09): the TLS provider is the shared seam with aws-lc-rs and post-quantum key exchange; the STARTTLS/implicit-TLS/allowCleartext/caFile posture below is unchanged.
+
 IMAP TLS uses rustls with the ring provider; SMTP (lettre) uses the process-default rustls provider and falls back to ring. The component adds no aws-lc
 dependency edge.
 

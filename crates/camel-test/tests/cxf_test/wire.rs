@@ -16,7 +16,6 @@ use crate::support::cxf::{
     HELLO_NS, SOAP11_ENVELOPE_NS, SOAP12_ENVELOPE_NS, SoapVersion, require_cxf_bridge_binary,
     start_capturing_mock_soap_service,
 };
-use crate::support::install_crypto_provider;
 use crate::support::send_to_direct;
 use crate::{
     cxf_wsdl_path, cxf_wsdl_path_soap12, init_tracing, shared_cxf_component,
@@ -115,7 +114,6 @@ pub(crate) fn is_soap_envelope_ns(ns: &str) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_wire_single_envelope_direct_operation_child() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let (addr, captured) = start_capturing_mock_soap_service(SoapVersion::Soap11).await;
     let wsdl_path = cxf_wsdl_path();
@@ -231,7 +229,6 @@ fn captured_header<'a>(
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_soap12_binding_emits_soap12() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let (addr, captured) = start_capturing_mock_soap_service(SoapVersion::Soap12).await;
     let wsdl_path = cxf_wsdl_path_soap12();
@@ -315,7 +312,6 @@ async fn cxf_producer_soap12_binding_emits_soap12() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_soap11_binding_sets_text_xml() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let (addr, captured) = start_capturing_mock_soap_service(SoapVersion::Soap11).await;
     let wsdl_path = cxf_wsdl_path();
@@ -393,7 +389,6 @@ async fn cxf_producer_soap11_binding_sets_text_xml() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_soap_version_header_ignored_on_wire() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let (addr, captured) = start_capturing_mock_soap_service(SoapVersion::Soap11).await;
     let wsdl_path = cxf_wsdl_path();
@@ -456,7 +451,6 @@ async fn cxf_producer_soap_version_header_ignored_on_wire() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_prewrapped_envelope_sends_no_request() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let (addr, captured) = start_capturing_mock_soap_service(SoapVersion::Soap11).await;
     let wsdl_path = cxf_wsdl_path();

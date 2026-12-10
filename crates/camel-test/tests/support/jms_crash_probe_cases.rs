@@ -27,7 +27,7 @@ use super::support::jms_journal::{
     reservation_count,
 };
 use super::support::wait::wait_until;
-use super::{await_broker_connected, init_tracing, send_one, support::install_crypto_provider};
+use super::{await_broker_connected, init_tracing, send_one};
 
 /// Task 5.1: the probe writes its handoff marker from inside the consumer's
 /// first processor, which runs only once an exchange has been accepted. The
@@ -35,7 +35,6 @@ use super::{await_broker_connected, init_tracing, send_one, support::install_cry
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_crash_probe_writes_marker() {
     init_tracing();
-    install_crypto_provider();
 
     let broker = std::sync::Arc::new(ActiveMqBroker::start().await);
     let binary = require_jms_bridge_binary();
@@ -149,7 +148,6 @@ async fn jms_crash_probe_missing_required_input_exits_nonzero() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_crash_probe_async_subscribe_rejection_exits_nonzero() {
     init_tracing();
-    install_crypto_provider();
 
     let broker = ActiveMqBroker::start().await;
     let binary = require_jms_bridge_binary();
@@ -446,7 +444,6 @@ impl CrashBroker {
 #[cfg(unix)]
 async fn run_crash_before_completion_proof(broker: CrashBroker, queue: &str) {
     init_tracing();
-    install_crypto_provider();
 
     let binary = require_jms_bridge_binary();
     let (username, password) = broker.credentials();
@@ -857,7 +854,6 @@ fn docker(args: &[&str]) {
 /// unfreeze the COMMIT must appear, proving it was pending behind the ack.
 async fn run_commit_implies_broker_ack_proof(broker: CrashBroker, container_id: &str, queue: &str) {
     init_tracing();
-    install_crypto_provider();
 
     let binary = require_jms_bridge_binary();
     let (username, password) = broker.credentials();

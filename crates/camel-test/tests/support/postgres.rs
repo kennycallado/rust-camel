@@ -19,7 +19,6 @@ pub async fn shared_postgres() -> &'static str {
     POSTGRES
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
             sqlx::any::install_default_drivers();
 
             let container = Postgres::default()
@@ -47,7 +46,6 @@ pub async fn shared_postgres_17() -> &'static str {
     POSTGRES_17
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
             sqlx::any::install_default_drivers();
 
             let container = Postgres::default()
@@ -79,7 +77,6 @@ pub async fn shared_postgres_tls() -> &'static str {
     POSTGRES_TLS
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
             sqlx::any::install_default_drivers();
 
             let (_ca_pem, cert_pem, key_pem) =

@@ -22,6 +22,7 @@ camel-core = { path = "../../../crates/camel-core" }
 camel-processor = { path = "../../../crates/camel-processor" }
 camel-component-timer = { path = "../../../crates/components/camel-timer" }
 camel-component-direct = { path = "../../../crates/components/camel-direct" }
+camel-component-api = { path = "../../../crates/components/camel-component-api" } # seam install for the scenario bins (ADR-0106); also serves the split-aggregate test
 camel-component-http = { path = "../../../crates/components/camel-http" }
 camel-component-validator = { path = "../../../crates/components/camel-validator" }
 camel-xslt = { path = "../../../crates/components/camel-xslt" }
@@ -54,10 +55,7 @@ alloc-mimalloc = ["dep:mimalloc"]
 # no trace path (verify with benchmarks/harness/checks/trace-absent.sh).
 bench-trace = []
 
-# Test-only (ported from the split-aggregate fixture): drive 99 fragments
-# through the real `direct:agg-in` route for the incomplete-bucket test.
 [dev-dependencies]
-camel-component-api = { path = "../../../crates/components/camel-component-api" }
 tower.workspace = true
 
 # Workspace member of the parent rust-camel workspace (see root Cargo.toml

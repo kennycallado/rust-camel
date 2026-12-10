@@ -9,7 +9,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 use support::redis::shared_redis;
 
 use camel_api::error_handler::ErrorHandlerConfig;
@@ -40,7 +39,6 @@ use tower::Service;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_string_commands() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -98,7 +96,6 @@ async fn redis_string_commands() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_list_commands() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -156,7 +153,6 @@ async fn redis_list_commands() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_hash_commands() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -215,7 +211,6 @@ async fn redis_hash_commands() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_set_commands() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -333,7 +328,6 @@ fn assert_position(entry: &serde_json::Value, lon: f64, lat: f64, label: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_geo_commands() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -740,7 +734,6 @@ async fn redis_geo_commands() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_pubsub_producer() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -841,7 +834,6 @@ async fn redis_pubsub_producer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_consumer_queue_mode() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -909,7 +901,6 @@ async fn redis_consumer_queue_mode() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_consumer_blpop_reads_left_side_first() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -993,7 +984,6 @@ async fn redis_consumer_blpop_reads_left_side_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_consumer_brpop_reads_right_side_first() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1081,7 +1071,6 @@ async fn redis_consumer_brpop_reads_right_side_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_consumer_pubsub_mode() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
 
     let h = CamelTestContext::builder()
@@ -1178,8 +1167,6 @@ async fn redis_consumer_pubsub_mode() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pubsub_startup_fails_fast_on_unreachable_broker() {
-    install_crypto_provider();
-
     // Bounded retry budget (~200ms total): retry exhaustion, not the outer
     // 30s deadline, must terminate the failed startup.
     let config = RedisConfig::default().with_reconnect(NetworkRetryPolicy {
@@ -1314,7 +1301,6 @@ async fn client_kill_normal(conn: &mut MultiplexedConnection) -> i64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_kill_then_next_command_reconnects() {
-    install_crypto_provider();
     let (_container, conn_str) = dedicated_redis().await;
     let mut producer = kill_test_producer(&conn_str);
 
@@ -1362,7 +1348,6 @@ async fn client_kill_then_next_command_reconnects() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn health_recovers_after_client_kill() {
-    install_crypto_provider();
     let (_container, conn_str) = dedicated_redis().await;
     let producer = kill_test_producer(&conn_str);
 
@@ -1424,7 +1409,6 @@ fn encode_script(source: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_eval_script_roundtrip() {
-    install_crypto_provider();
     let conn_str = shared_redis().await;
 
     let script = "redis.call('set',KEYS[1],ARGV[1]) return 1";
@@ -1458,7 +1442,6 @@ async fn live_eval_script_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_fcall_function_roundtrip() {
-    install_crypto_provider();
     let conn_str = shared_redis().await;
 
     let dir = tempfile::tempdir().expect("create the library temp dir");
@@ -1486,7 +1469,6 @@ async fn live_fcall_function_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_fcall_missing_function_recovery() {
-    install_crypto_provider();
     let conn_str = shared_redis().await;
 
     let dir = tempfile::tempdir().expect("create the library temp dir");
@@ -1540,7 +1522,6 @@ fn batch_exchange(entries: serde_json::Value, body: serde_json::Value) -> Exchan
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_multi_atomic_batch_roundtrip() {
-    install_crypto_provider();
     let conn_str = shared_redis().await;
 
     let mut producer = redis_producer(&format!("redis://{conn_str}?command=multi"));
@@ -1591,7 +1572,6 @@ async fn live_multi_atomic_batch_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_multi_partial_entry_error_is_named() {
-    install_crypto_provider();
     let conn_str = shared_redis().await;
 
     // Arrange: `live:b3` holds a list, so INCR fails with WRONGTYPE inside
@@ -1737,7 +1717,6 @@ async fn unlink_keys(conn: &mut MultiplexedConnection, keys: &[String]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_setbit_getbit_roundtrip() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let h = live_redis_harness(
         &conn_str,
@@ -1784,7 +1763,6 @@ async fn redis_live_setbit_getbit_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_bitcount_bit_range() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let h = live_redis_harness(
         &conn_str,
@@ -1830,7 +1808,6 @@ async fn redis_live_bitcount_bit_range() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_bitop_not_single_key() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let h = live_redis_harness(
         &conn_str,
@@ -1904,7 +1881,6 @@ async fn redis_live_bitop_not_single_key() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_bitfield_overflow_sat_reply_array() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let h = live_redis_harness(&conn_str, &[("live-bitfield", "BITFIELD")]).await;
 
@@ -1934,7 +1910,6 @@ async fn redis_live_bitfield_overflow_sat_reply_array() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_pfcount_multi_key() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let h = live_redis_harness(
         &conn_str,
@@ -1979,7 +1954,6 @@ async fn redis_live_pfcount_multi_key() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_wait_reply_body() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let h = live_redis_harness(&conn_str, &[("live-wait", "WAIT")]).await;
 
@@ -2014,7 +1988,6 @@ const MAX_SCAN_PAGES: usize = 100_000;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_scan_multipage_match_count() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let mut admin = admin_connection(&conn_str).await;
 
@@ -2090,7 +2063,6 @@ async fn redis_live_scan_multipage_match_count() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_hscan_map_shape() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let mut admin = admin_connection(&conn_str).await;
 
@@ -2178,7 +2150,6 @@ async fn redis_live_hscan_map_shape() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_zscan_pair_shape() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let mut admin = admin_connection(&conn_str).await;
 
@@ -2280,7 +2251,6 @@ async fn redis_live_zscan_pair_shape() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_sscan_member_array_body() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let mut admin = admin_connection(&conn_str).await;
 
@@ -2362,7 +2332,6 @@ async fn redis_live_sscan_member_array_body() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_scan_repeats_across_pages_full_coverage() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let mut admin = admin_connection(&conn_str).await;
 
@@ -2454,7 +2423,6 @@ async fn redis_live_scan_repeats_across_pages_full_coverage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn redis_live_keys_unchanged_frame() {
-    install_crypto_provider();
     let conn_str = shared_redis().await.to_string();
     let mut admin = admin_connection(&conn_str).await;
 

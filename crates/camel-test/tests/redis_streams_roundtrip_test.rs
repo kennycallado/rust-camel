@@ -18,7 +18,6 @@ use camel_builder::{RouteBuilder, StepAccumulator};
 use camel_component_redis::{RedisComponent, RedisEndpointConfig, RedisProducer};
 use camel_test::CamelTestContext;
 use redis::aio::MultiplexedConnection;
-use support::install_crypto_provider;
 use support::wait::wait_until;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
@@ -106,7 +105,6 @@ async fn await_pending_empty(conn: &mut MultiplexedConnection) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_streams_roundtrip_xadd_consumer_ack_xlen_pending_empty() {
-    install_crypto_provider();
     let (_container, conn_str) = fresh_redis_70().await;
 
     // (a) Producer XADD writes the text body as the single `body` field.

@@ -1079,8 +1079,8 @@ fn tls_fixture_path(name: &str) -> std::path::PathBuf {
 }
 
 /// Client TLS config whose root store contains ONLY the fixture CA, built
-/// on the ring provider explicitly (immune to provider-feature unification
-/// in the workspace).
+/// on the shared seam's provider (ADR-0106 §6: immune to
+/// provider-feature unification in the workspace).
 fn fixture_client_config() -> rustls::ClientConfig {
     let ca_pem = std::fs::read(tls_fixture_path("ws-test-ca.crt"))
         .expect("fixture CA cert must be readable");
@@ -1090,11 +1090,13 @@ fn fixture_client_config() -> rustls::ClientConfig {
             .add(cert.expect("fixture CA must parse as a certificate"))
             .expect("fixture CA must be accepted as a root");
     }
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("default protocol versions must be supported")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("default protocol versions must be supported")
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 /// Server TLS config loaded from the committed fixture cert/key via
@@ -1110,12 +1112,14 @@ fn fixture_server_config() -> rustls::ServerConfig {
     let key = rustls_pemfile::private_key(&mut &key_pem[..])
         .expect("fixture server key must parse")
         .expect("fixture server key must be present");
-    rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("default protocol versions must be supported")
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("fixture server cert+key must form a valid chain")
+    rustls::ServerConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("default protocol versions must be supported")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("fixture server cert+key must form a valid chain")
 }
 
 /// rustls-terminating push server: TLS-accepts ONE connection, upgrades it

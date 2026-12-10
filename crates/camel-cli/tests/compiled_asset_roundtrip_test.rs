@@ -471,12 +471,6 @@ fn deploy_artifact(artifact: &Path) -> (tempfile::TempDir, PathBuf) {
 /// `is_populated()` after the run and panics otherwise, so a runtime
 /// that skips registry population is observable as a failed child.
 fn run_child() -> i32 {
-    // The real `camel` binary installs the rustls crypto provider in
-    // `main` before any TLS operation (the dep graph enables both ring
-    // and aws-lc-rs, so explicit selection is required). The harness
-    // child bypasses `main`, so it mirrors that install here — a
-    // booting TLS listener in a child otherwise panics inside rustls.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let artifact = std::env::var(CHILD_ENV).expect("child env names the artifact");
     let argv: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
     let bytes = std::fs::read(&artifact).expect("child reads the artifact");

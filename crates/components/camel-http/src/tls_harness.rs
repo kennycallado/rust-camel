@@ -180,15 +180,12 @@ pub(crate) async fn spawn_tls_server(
         .expect("server key pem parses") // allow-unwrap(test)
         .expect("server key pem carries a private key section"); // allow-unwrap(test)
 
-    // Mirror the client side's provider resolution
-    // (webpki_root_client_config): process-default provider when the
-    // host installed one, else the aws-lc-rs default — this crate
-    // enables BOTH rustls crypto features, so the feature-derived
-    // auto-detection in ServerConfig::builder() cannot resolve one.
+    // The shared ADR-0106 provider seam: the installed process default
+    // when the host installed one, else the rustls aws-lc-rs default.
+    // Every builder goes through the seam by policy (ADR-0106 §3), so a
+    // future provider change is one module and one feature set.
     let provider: Arc<rustls::crypto::CryptoProvider> =
-        rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        camel_component_api::tls_provider::crypto_provider();
     let versions_builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         // Stock rustls providers (ring, aws-lc-rs) always support the

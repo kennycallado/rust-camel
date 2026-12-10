@@ -54,7 +54,7 @@ use super::support::jms_journal::{
     journal_broker_dir, read_frames,
 };
 use super::support::wait::wait_until;
-use super::{await_broker_connected, init_tracing, send_one, support::install_crypto_provider};
+use super::{await_broker_connected, init_tracing, send_one};
 
 /// The bridge's default terminal cap (`JMS_MAX_DELIVERY_ATTEMPTS`). The task
 /// pins the default 6; no broker-limit override is assumed.
@@ -482,7 +482,6 @@ struct ThresholdObservation {
 /// terminal `COMMIT` after the cap is reached.
 async fn run_threshold(broker: &DispositionBroker, queue: &str) -> ThresholdObservation {
     init_tracing();
-    install_crypto_provider();
 
     let binary = require_jms_bridge_binary();
     let (username, password) = broker.credentials();

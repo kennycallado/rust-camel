@@ -600,7 +600,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_producer_rejects_oversized_payload() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let channel = tonic::transport::Channel::from_static("http://[::]:0").connect_lazy();
         let (state_tx, state_rx) = watch::channel(BridgeState::Ready { channel });
         let state_rx_arc = Arc::new(state_rx);
@@ -641,7 +640,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_producer_allows_within_limit() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let channel = tonic::transport::Channel::from_static("http://[::]:0").connect_lazy();
         let (state_tx, state_rx) = watch::channel(BridgeState::Ready { channel });
         let state_rx_arc = Arc::new(state_rx);

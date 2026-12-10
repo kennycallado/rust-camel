@@ -383,10 +383,10 @@ pub async fn spawn_soap_tls_server_with_response(
 ) -> (SocketAddr, Arc<TestTlsServerState>, JoinHandle<()>) {
     let chain = vec![CertificateDer::from(server_cert_der.to_vec())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key_der.to_vec()));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = camel_component_api::tls_provider::crypto_provider();
     let versions = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("ring provider supports the default protocol versions");
+        .expect("seam provider supports the default protocol versions");
     let config = match auth {
         TestClientAuth::None => versions.with_no_client_auth().with_single_cert(chain, key),
         TestClientAuth::Optional { roots_der } => versions
@@ -625,10 +625,10 @@ pub async fn raw_tls_client(
     roots
         .add(CertificateDer::from(ca.der()))
         .expect("test CA is a valid trust anchor");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = camel_component_api::tls_provider::crypto_provider();
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("ring provider supports the default protocol versions")
+        .expect("seam provider supports the default protocol versions")
         .with_root_certificates(roots)
         .with_client_auth_cert(
             vec![CertificateDer::from(client.cert_der.clone())],

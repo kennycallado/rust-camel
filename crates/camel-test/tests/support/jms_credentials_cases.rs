@@ -39,7 +39,7 @@ use super::support::activemq::{
     ACTIVEMQ_PASSWORD, ACTIVEMQ_USER, ActiveMqBroker, BrowsedMessage, safe_json_parse_error,
 };
 use super::support::wait::wait_until;
-use super::support::{bridge_bg_rt, init_tracing, install_crypto_provider};
+use super::support::{bridge_bg_rt, init_tracing};
 
 /// Consumer-free queue that holds the message until the browse.
 const CREDENTIAL_QUEUE: &str = "queue.test-credentials-not-on-broker-properties-activemq";
@@ -175,7 +175,6 @@ fn assert_credential_contract(message: &BrowsedMessage, label: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_credentials_never_on_broker_properties_activemq() {
     init_tracing();
-    install_crypto_provider();
 
     let broker = Arc::new(ActiveMqBroker::start().await);
     let component = dedicated_jms_component(&broker).await;

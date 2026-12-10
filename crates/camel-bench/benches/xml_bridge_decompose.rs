@@ -84,8 +84,9 @@ fn bench_xml_bridge(c: &mut Criterion) {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    // Idempotent — discard the Err when a provider is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the process TLS provider through the shared seam (ADR-0106 §3).
+    // Discard the Err when a provider is already installed.
+    let _ = camel_component_api::tls_provider::install_process_default();
     // RUST_LOG is set only in diagnostic runs; without a subscriber it
     // configures nothing, and with one it would pollute timed iterations,
     // so install conditionally BEFORE any channel construction.

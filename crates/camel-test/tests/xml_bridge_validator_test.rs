@@ -41,7 +41,7 @@ use camel_test::CamelTestContext;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use support::wait::wait_until;
 use support::xml_bridge::require_worktree_native_bridge;
-use support::{init_tracing, install_crypto_provider, send_to_direct, test_rt};
+use support::{init_tracing, send_to_direct, test_rt};
 use tower::ServiceExt;
 
 // ── Baseline schema (single file, no references) ────────────────────────────
@@ -319,7 +319,6 @@ async fn validate_until_replayed(
 #[tokio::test(flavor = "multi_thread")]
 async fn xsd_validation_valid_document_passes() {
     init_tracing();
-    install_crypto_provider();
     // Requires CAMEL_XML_BRIDGE_BINARY_PATH (set by the test runner) so
     // ValidatorComponent finds the binary without downloading from GitHub.
     let _binary = require_worktree_native_bridge();
@@ -378,7 +377,6 @@ routes:
 #[tokio::test(flavor = "multi_thread")]
 async fn xsd_validation_invalid_document_returns_error() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_worktree_native_bridge();
 
     let xsd = write_xsd();
@@ -427,7 +425,6 @@ routes:
 #[tokio::test(flavor = "multi_thread")]
 async fn xsd_validation_xml11_invalid_document_diagnosed() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_worktree_native_bridge();
 
     let xsd = write_xsd();
@@ -491,7 +488,6 @@ routes:
 #[tokio::test(flavor = "multi_thread")]
 async fn xsd_validation_doctype_rejected() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_worktree_native_bridge();
 
     let xsd = write_xsd();
@@ -549,7 +545,6 @@ routes:
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_imports_include_chain_resolves() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -601,7 +596,6 @@ async fn xml_bridge_validator_imports_include_chain_resolves() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_diamond_and_cycle_terminate() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     // Diamond: root includes b and c, both include the empty d (once).
     write_file(
@@ -690,7 +684,6 @@ async fn xml_bridge_validator_diamond_and_cycle_terminate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_symlink_and_traversal_rejected() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -762,7 +755,6 @@ async fn xml_bridge_validator_symlink_and_traversal_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_supplied_alias_resolves_and_unsupplied_url_refused() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -844,7 +836,6 @@ async fn xml_bridge_validator_supplied_alias_resolves_and_unsupplied_url_refused
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_changed_child_rotates_and_replays() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root.xsd");
     // root imports the child AND an aliased extra schema, so a replay that
@@ -939,7 +930,6 @@ async fn xml_bridge_validator_changed_child_rotates_and_replays() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_symlink_cycle_compiles_all_keys() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -985,7 +975,6 @@ async fn xml_bridge_validator_symlink_cycle_compiles_all_keys() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_two_bases_expand_distinct_children() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     // One physical shared.xsd with no global declarations, and an empty child.
     write_file(
@@ -1031,7 +1020,6 @@ async fn xml_bridge_validator_two_bases_expand_distinct_children() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_base_relative_beats_exact_root_key() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -1088,7 +1076,6 @@ async fn xml_bridge_validator_base_relative_beats_exact_root_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_alias_uri_end_to_end() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -1166,7 +1153,6 @@ async fn xml_bridge_validator_alias_uri_end_to_end() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_alias_resolves_virtual_base() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -1225,7 +1211,6 @@ async fn xml_bridge_validator_alias_resolves_virtual_base() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_nested_importer_alias_single_base() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),
@@ -1303,7 +1288,6 @@ async fn xml_bridge_validator_nested_importer_alias_single_base() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xml_bridge_validator_in_root_traversal_normalizes() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     write_file(
         dir.path(),

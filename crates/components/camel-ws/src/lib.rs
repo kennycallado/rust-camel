@@ -2339,10 +2339,17 @@ fn load_tls_config(
         .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS key parse error: {e}")))?
         .ok_or_else(|| CamelError::EndpointCreationFailed("TLS: no private key found".into()))?;
 
-    tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS config error: {e}")))
+    // Provider from the shared seam (ADR-0106 §3): every TLS endpoint
+    // builds through it by policy, so a future provider change is one
+    // module and one feature set.
+    tokio_rustls::rustls::ServerConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS protocol versions: {e}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS config error: {e}")))
 }
 
 fn map_connect_error(err: tungstenite::Error, url: &str) -> CamelError {
@@ -4134,7 +4141,6 @@ mod tests {
             TEST_LOCK_DEADLINE,
         )
         .await;
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         let (cert_pem, key_pem) = {
             let (_ca, c, k) = tls::gen_server_cert();
@@ -4301,7 +4307,6 @@ mod tests {
 
         let reg = ServerRegistry::new();
         reg.reset();
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         // Test-infra port pick: bind-0, read, drop the probe listener.
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4366,7 +4371,6 @@ mod tests {
 
         let reg = ServerRegistry::new();
         reg.reset();
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         // One socket, two handles (same trick as the reuse test): the second
         // injected listener reports the same port without a second bind.
@@ -6351,7 +6355,6 @@ mod tests {
         use camel_component_api::tls_source::TlsReloadRegistry;
         use std::sync::Arc;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let reg = Arc::new(ServerRegistry::new());
 
         let (cert_pem, key_pem) = {
@@ -6413,7 +6416,6 @@ mod tests {
         use camel_component_api::tls_source::TlsReloadRegistry;
         use std::sync::Arc;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let reg = Arc::new(ServerRegistry::new());
 
         let (cert_pem, key_pem) = {
@@ -6524,7 +6526,6 @@ mod tests {
         use camel_component_api::test_support::{NoopRuntimeObservability, tls};
 
         let reg = Arc::new(ServerRegistry::new());
-        let _ = rustls::crypto::ring::default_provider().install_default();
         // Clean instance state before the (failing) start.
         reg.reset();
 
@@ -6609,7 +6610,6 @@ mod tests {
 
         let reg = Arc::new(ServerRegistry::new());
         reg.reset();
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         // Phase 1 — spawn a TLS server entry whose serve task is never
         // polled: the block_on future returns without yielding after the

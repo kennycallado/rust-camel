@@ -180,12 +180,6 @@ pub fn init_tracing() {
 }
 
 #[cfg(any(feature = "integration-tests", feature = "integration-tests-cxf"))]
-#[allow(dead_code)]
-pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-#[cfg(any(feature = "integration-tests", feature = "integration-tests-cxf"))]
 fn is_direct_not_registered(err: &CamelError) -> bool {
     matches!(
         err,

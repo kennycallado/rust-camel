@@ -60,7 +60,6 @@ use camel_test::CamelTestContext;
 use reqwest::StatusCode;
 use support::bridge_bg_rt;
 use support::cxf::{SOAP11_ENVELOPE_NS, SOAP12_ENVELOPE_NS, require_cxf_bridge_binary};
-use support::install_crypto_provider;
 use support::send_to_direct;
 use support::wait::wait_until;
 use tokio::sync::OnceCell;
@@ -87,7 +86,6 @@ static SHARED_CXF_POOL: OnceCell<Arc<CxfBridgePool>> = OnceCell::const_new();
 async fn get_shared_cxf_pool() -> Arc<CxfBridgePool> {
     SHARED_CXF_POOL
         .get_or_init(|| async {
-            install_crypto_provider();
             let wsdl_path = cxf_wsdl_path();
             let pool = Arc::new(
                 CxfBridgePool::from_config(CxfPoolConfig {
@@ -211,7 +209,6 @@ static SHARED_CXF_SOAP12_POOL: OnceCell<Arc<CxfBridgePool>> = OnceCell::const_ne
 async fn get_shared_cxf_soap12_pool() -> Arc<CxfBridgePool> {
     SHARED_CXF_SOAP12_POOL
         .get_or_init(|| async {
-            install_crypto_provider();
             let wsdl_path = cxf_wsdl_path_soap12();
             let pool = Arc::new(
                 CxfBridgePool::from_config(CxfPoolConfig {
@@ -451,7 +448,6 @@ fn wss_single_profile_component(
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_wrong_tls_password_never_reaches_ready() {
     init_tracing();
-    install_crypto_provider();
     let binary = require_cxf_bridge_binary();
 
     let profiles = vec![CxfProfileEnvVars {
@@ -508,7 +504,6 @@ async fn cxf_producer_wrong_tls_password_never_reaches_ready() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_invokes_mock_soap_service() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let addr = start_mock_soap_service().await;
     let wsdl_path = cxf_wsdl_path();
@@ -557,7 +552,6 @@ async fn cxf_producer_invokes_mock_soap_service() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_receives_request_and_returns_response() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
@@ -639,7 +633,6 @@ async fn cxf_consumer_receives_request_and_returns_response() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_two_profiles_dispatch_to_own_route() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
     let port = reserve_local_port();
@@ -703,7 +696,6 @@ async fn cxf_consumer_two_profiles_dispatch_to_own_route() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_profile_without_stream_returns_503() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
     let port = reserve_local_port();
@@ -753,7 +745,6 @@ async fn cxf_consumer_profile_without_stream_returns_503() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_native_health_check_responds_within_5s() {
     init_tracing();
-    install_crypto_provider();
     let binary = require_cxf_bridge_binary();
 
     let wsdl_path = cxf_wsdl_path();
@@ -816,7 +807,6 @@ async fn cxf_native_health_check_responds_within_5s() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_handles_soap_fault_response() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let addr = start_mock_soap_fault_service().await;
     let wsdl_path = cxf_wsdl_path();
@@ -885,7 +875,6 @@ async fn cxf_producer_handles_soap_fault_response() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_producer_multiple_sequential_invocations() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let addr = start_mock_soap_service().await;
     let wsdl_path = cxf_wsdl_path();
@@ -942,7 +931,6 @@ async fn cxf_producer_multiple_sequential_invocations() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_returns_health_check_on_get() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
@@ -997,7 +985,6 @@ async fn cxf_consumer_returns_health_check_on_get() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_handles_malformed_soap() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
@@ -1062,7 +1049,6 @@ async fn cxf_consumer_handles_malformed_soap() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_override_applies_on_soap11() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
@@ -1149,7 +1135,6 @@ async fn cxf_consumer_override_applies_on_soap11() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_override_403_applies_to_wss_only() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
 
@@ -1448,7 +1433,6 @@ fn assert_soap12_fault_code(xml: &str, expected_local: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_fault_code_and_timeout_matrix() {
     init_tracing();
-    install_crypto_provider();
     let binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
@@ -1722,7 +1706,6 @@ async fn try_post_soap(
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_concurrent_requests() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)
@@ -1916,7 +1899,6 @@ async fn start_mock_soap_service_with_response(response_body: &'static str) -> S
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_multi_profile_producer_routes_to_correct_backend() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
 
     // Start two separate mock SOAP services with distinct responses
@@ -2028,7 +2010,6 @@ async fn cxf_multi_profile_producer_routes_to_correct_backend() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_multi_profile_rejects_uri_without_profile() {
     init_tracing();
-    install_crypto_provider();
 
     let component = multi_profile_cxf_component(9090, 9091);
     let h = CamelTestContext::builder()
@@ -2062,7 +2043,6 @@ async fn cxf_multi_profile_rejects_uri_without_profile() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_multi_profile_rejects_unknown_profile() {
     init_tracing();
-    install_crypto_provider();
 
     let component = multi_profile_cxf_component(9090, 9091);
     let h = CamelTestContext::builder()

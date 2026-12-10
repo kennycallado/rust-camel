@@ -68,11 +68,11 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Fresh process: the JMS bridge client uses rustls, and rustls 0.23 needs
-    // an explicitly installed process-level CryptoProvider. The test process
-    // installs its own for its bridge helpers; a spawned probe cannot inherit
-    // that, so it installs here before any route starts.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Fresh process: the JMS bridge client uses rustls and needs a
+    // process-level CryptoProvider. A spawned probe cannot inherit one from
+    // the test process, so it installs through the shared seam before any
+    // route starts (ADR-0106 §3).
+    let _ = camel_component_api::tls_provider::install_process_default();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

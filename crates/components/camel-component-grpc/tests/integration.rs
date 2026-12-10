@@ -1233,9 +1233,6 @@ async fn grpc_producer_bidi_streaming() {
 /// by that CA, then performs a successful gRPC roundtrip.
 #[tokio::test]
 async fn outbound_tls_handshake_roundtrip() {
-    // Install rustls crypto provider (ring) for TLS
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // 1. Generate CA + server cert
     let (ca_pem, server_cert_pem, server_key_pem) = tls::gen_server_cert();
 
@@ -1383,8 +1380,6 @@ async fn shutdown_consumer(
 /// client verifies server cert against test CA, RPC succeeds over TLS.
 #[tokio::test]
 async fn inbound_tls_handshake_real() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // 1. Generate CA + server cert
     let (ca_pem, server_cert_pem, server_key_pem) = tls::gen_server_cert();
 
@@ -1435,8 +1430,6 @@ async fn inbound_tls_handshake_real() {
 /// valid cert signed by the same CA. RPC succeeds.
 #[tokio::test]
 async fn inbound_mtls_handshake_real() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // 1. Generate full mTLS PKI: CA + server cert + client cert
     let (ca_pem, server_cert_pem, server_key_pem, client_cert_pem, client_key_pem) =
         support::gen_mtls_certs();
@@ -1493,8 +1486,6 @@ async fn inbound_mtls_handshake_real() {
 /// Proves WebPkiClientVerifier is fail-closed (no allow_unauthenticated).
 #[tokio::test]
 async fn inbound_mtls_rejects_certless_client() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // 1. Same mTLS server setup as Test 2
     let (ca_pem, server_cert_pem, server_key_pem, _client_cert_pem, _client_key_pem) =
         support::gen_mtls_certs();
@@ -1577,8 +1568,6 @@ async fn assert_handler_registered_and_cleanup(scheme: &str, host: &str, port: u
 /// `find()` must return the handler.
 #[tokio::test]
 async fn grpc_tls_server_registers_reload_handler() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let (_ca, server_cert_pem, server_key_pem) = tls::gen_server_cert();
     let cert_path = tls::write_pem_tmp("grpc-reg-cert.pem", &server_cert_pem);
     let key_path = tls::write_pem_tmp("grpc-reg-key.pem", &server_key_pem);
@@ -1605,8 +1594,6 @@ async fn grpc_tls_server_registers_reload_handler() {
 /// option doesn't affect the registration logic.
 #[tokio::test]
 async fn grpc_mtls_server_registers_reload_handler() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let (ca_pem, server_cert_pem, server_key_pem, _client_cert, _client_key) =
         support::gen_mtls_certs();
     let cert_path = tls::write_pem_tmp("grpc-mtls-reg-cert.pem", &server_cert_pem);

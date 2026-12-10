@@ -81,8 +81,6 @@ mod tests {
     /// Verify that `new()` sets the default condition type.
     #[test]
     fn construction_sets_default_condition_type() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // We can't build a real client without a cluster, so we test the
         // constructor's properties indirectly by verifying the builder pattern.
         // The condition_type field is private, so we verify it through the
@@ -95,8 +93,6 @@ mod tests {
     /// without a live cluster, so we just verify the builder chain works.
     #[tokio::test]
     async fn with_condition_type_customizes_gate() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let client = match kube::Client::try_default().await {
             Ok(c) => c,
             Err(_) => return, // No cluster available — skip
@@ -127,8 +123,6 @@ mod tests {
     /// `ReadinessGate` trait methods.
     #[tokio::test]
     async fn notify_ready_returns_error_for_invalid_cluster() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // Build a client that will fail — this requires a Kubernetes cluster to be
         // available for Client::try_default. If no cluster is available, skip.
         let client = match kube::Client::try_default().await {
@@ -149,8 +143,6 @@ mod tests {
     /// Verify that `notify_not_ready` propagates errors from the Kubernetes API.
     #[tokio::test]
     async fn notify_not_ready_returns_error_for_invalid_cluster() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let client = match kube::Client::try_default().await {
             Ok(c) => c,
             Err(_) => return,
@@ -168,8 +160,6 @@ mod tests {
     /// Verify that `notify_starting` propagates errors from the Kubernetes API.
     #[tokio::test]
     async fn notify_starting_returns_error_for_invalid_cluster() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let client = match kube::Client::try_default().await {
             Ok(c) => c,
             Err(_) => return,

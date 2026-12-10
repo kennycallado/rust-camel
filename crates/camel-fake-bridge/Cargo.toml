@@ -9,7 +9,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-tonic = { workspace = true, features = ["tls-ring"] }
+camel-component-api.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc"] }
 tonic-prost.workspace = true
 prost.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "signal"] }

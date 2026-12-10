@@ -187,7 +187,6 @@ async fn pg_url() -> &'static str {
 /// `ensure_global_tracing_default` (fix c3853198; bd rc-img5).
 fn install_drivers() {
     support::init_tracing();
-    support::install_crypto_provider();
     sqlx::any::install_default_drivers();
 }
 

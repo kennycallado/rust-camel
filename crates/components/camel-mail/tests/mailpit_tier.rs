@@ -2,7 +2,6 @@ mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_rustls::rustls;
 
 use camel_api::{Exchange, Message};
 use camel_component_api::{
@@ -38,7 +37,6 @@ async fn mailpit_starttls_round_trip() {
     if !support::docker::gate_active() {
         return;
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let fixture = timeout(Duration::from_secs(120), MailpitFixture::start())
         .await
         .expect("infra-unavailable: mailpit start timeout");

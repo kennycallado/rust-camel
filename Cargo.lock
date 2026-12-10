@@ -2591,6 +2591,7 @@ version = "0.72.0"
 name = "camel-fake-bridge"
 version = "0.72.0"
 dependencies = [
+ "camel-component-api",
  "prost",
  "protox",
  "rustls",
@@ -15394,6 +15395,7 @@ name = "xtask"
 version = "0.72.0"
 dependencies = [
  "camel-api",
+ "camel-component-api",
  "camel-dsl",
  "clap",
  "glob",

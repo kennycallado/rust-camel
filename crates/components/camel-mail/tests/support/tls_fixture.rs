@@ -20,9 +20,9 @@ pub fn tls_fixture() -> TlsFixture {
         .collect::<Result<_, _>>()
         .expect("server cert pem");
     let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).expect("server key pem");
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let server_config = rustls::ServerConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
     .with_safe_default_protocol_versions()
     .expect("protocol versions")
     .with_no_client_auth()

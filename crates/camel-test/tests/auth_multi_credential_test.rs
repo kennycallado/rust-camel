@@ -12,7 +12,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 use support::stage_http_listener;
 
 use std::sync::Arc;
@@ -109,7 +108,6 @@ async fn build_secure_route(
     required_roles: Vec<String>,
     sources: Vec<CredentialSource>,
 ) -> (CamelTestContext, u16) {
-    install_crypto_provider();
     let port = stage_http_listener("0.0.0.0").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())

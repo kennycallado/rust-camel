@@ -197,8 +197,6 @@ async fn conflicting_bind_rejected() {
     // registry's tls conflict check as before.
     use camel_component_api::test_support::tls as tls_support;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let bind = "127.0.0.3:0";
     let (_ca, cert_pem, key_pem) = tls_support::gen_server_cert();
     let cert_path = tls_support::write_pem_tmp("mcp-registry-cert.pem", &cert_pem);

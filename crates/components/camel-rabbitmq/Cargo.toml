@@ -37,15 +37,11 @@ rustls-webpki       = "0.103"
 dashmap             = { workspace = true }
 uuid                = { workspace = true }
 # lapin 4.12.0 feature list verified against its published feature table
-# (crates.io + docs.rs) on 2026-10-08: `tokio` (runtime), `rustls--ring`
-# (ring TLS provider), `rustls-native-certs` (system root store). The bare
-# `rustls` feature maps to `amq-protocol/rustls` and MUST NOT be used: it
-# selects rustls' default crypto provider (aws-lc-rs). Component-owned edge
-# evidence: `cargo tree -p camel-component-rabbitmq -e features -i aws-lc-rs`
-# shows `rustls feature "aws_lc_rs"` entering ONLY via camel-component-api's
-# `rustls feature "default"`, while lapin's `rustls--ring` selects only
-# `rustls feature "ring"`. Pre-existing workspace aws-lc-rs reachability is
-# tracked in bd rc-2bofp (master ruling 1).
+# (crates.io + docs.rs): `tokio` (runtime), `rustls--aws_lc_rs` (aws-lc-rs TLS
+# provider, the workspace's single provider per ADR-0106),
+# `rustls-native-certs` (system root store). The bare `rustls` feature maps to
+# `amq-protocol/rustls` and MUST NOT be used: it selects rustls' default
+# provider independently of this workspace pin.
 lapin.workspace = true
 
 [dev-dependencies]
@@ -64,7 +60,7 @@ camel-language-api.workspace = true
 tracing-subscriber.workspace = true
 # TLS tests use auto-cleaned temp dirs instead of predictable /tmp paths.
 tempfile.workspace = true
-# Local TLS harness: workspace pin (ring provider) for the fixture acceptor.
+# Local TLS harness: workspace pin (aws-lc-rs provider) for the fixture acceptor.
 tokio-rustls.workspace = true
 # Parse the fixture server key into a rustls private key for the acceptor.
 rustls-pemfile = "2"

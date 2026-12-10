@@ -21,8 +21,8 @@
 use camel_component_jms::proto::bridge_service_client::BridgeServiceClient;
 
 use super::support::activemq::ActiveMqBroker;
+use super::support::init_tracing;
 use super::support::jms_bridge_procs::{require_jms_bridge_binary, spawn_jms_bridge};
-use super::support::{init_tracing, install_crypto_provider};
 use super::{await_broker_connected, send_one, wait_for_enqueue_count};
 
 /// The `jms.connectionIDPrefix` sentinel base the two native processes carry in
@@ -150,7 +150,6 @@ fn validate_distinct_process_tokens(connection_ids: &[String]) -> Result<(), Str
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_bridge_native_jms_uri_option_applies_activemq() {
     init_tracing();
-    install_crypto_provider();
 
     let broker = ActiveMqBroker::start().await;
     let binary = require_jms_bridge_binary();

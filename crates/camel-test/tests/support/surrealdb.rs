@@ -53,7 +53,6 @@ pub async fn shared_surrealdb() -> &'static str {
     SURREALDB
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
 
             let container = SurrealDbImage
                 .start()

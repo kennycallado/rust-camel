@@ -34,7 +34,6 @@ use std::time::Duration;
 use camel_component_validator::error::ValidatorError;
 use camel_component_validator::schema_set::SchemaSet;
 use camel_component_validator::xsd_bridge::{XsdBridge, XsdBridgeBackend};
-use support::install_crypto_provider;
 use support::xml_bridge::require_worktree_native_bridge;
 
 /// Bounded timeout for a register call, which may start the native bridge.
@@ -87,7 +86,6 @@ async fn shutdown(backend: &XsdBridgeBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_pattern_surfaces_real_message() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let backend = XsdBridgeBackend::new();
     let msg = register_error(&backend, "[unclosed").await;
     shutdown(&backend).await;
@@ -111,7 +109,6 @@ async fn invalid_pattern_surfaces_real_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn valid_patterns_compile() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let backend = XsdBridgeBackend::new();
     let cases: [(&str, &str, &str); 2] = [
         (
@@ -148,7 +145,6 @@ async fn valid_patterns_compile() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bundle_present() {
     let _binary = require_worktree_native_bridge();
-    install_crypto_provider();
     let backend = XsdBridgeBackend::new();
     let msg = register_error(&backend, "a{2,1}").await;
     shutdown(&backend).await;

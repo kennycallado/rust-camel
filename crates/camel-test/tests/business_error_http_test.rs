@@ -47,14 +47,6 @@ fn install_global_tracing_registry() {
     let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
 }
 
-/// Same process-level rustls CryptoProvider installation as the gated
-/// `support::install_crypto_provider` — that helper is feature-gated and this
-/// test binary is not, so the body is repeated here (rustls is a plain
-/// dev-dependency of camel-test).
-fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A rest BLOCK body (list item under a single `rest:` key) whose single GET
@@ -129,7 +121,6 @@ async fn get_reply_after_gap(url: &str) -> (u16, String) {
 /// default 404, so both statuses prove the explicit table was served). Returns
 /// the harness, the two ports, and the lowered route ids.
 async fn isolation_fixture() -> (CamelTestContext, u16, u16, Vec<String>) {
-    install_crypto_provider();
     let port_a = stage_http_listener("127.0.0.1").await;
     let port_b = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
@@ -214,7 +205,6 @@ async fn cycle_route(h: &CamelTestContext, route_id: &str, suspend: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn seam_route_business_error_skips_dlc_and_synthetic_policy() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -267,7 +257,6 @@ async fn seam_route_business_error_skips_dlc_and_synthetic_policy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn matched_clause_without_handled_by_fallback_bypassed_on_seam() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -459,7 +448,6 @@ fn finalizer_records_with_code<'a>(
 fn seam_route_propagate_logs_debug_at_error_handler() {
     let ((), records) = capture_debug_records(|| {
         block_on(async {
-            install_crypto_provider();
             let port = stage_http_listener("127.0.0.1").await;
             let h = CamelTestContext::builder()
                 .with_component(HttpComponent::new())
@@ -548,7 +536,6 @@ fn seam_route_propagate_logs_debug_at_error_handler() {
 fn plain_http_route_propagate_logs_once_finalizer_owned() {
     let ((), records) = capture_debug_records(|| {
         block_on(async {
-            install_crypto_provider();
             let port = stage_http_listener("127.0.0.1").await;
             let h = CamelTestContext::builder()
                 .with_component(HttpComponent::new())
@@ -653,7 +640,6 @@ fn wrapper_endpoint_classifies_http_reply_seam() {
 
     let ((), records) = capture_debug_records(|| {
         block_on(async {
-            install_crypto_provider();
             let port = stage_http_listener("127.0.0.1").await;
             let h = CamelTestContext::builder()
                 .with_component(HttpComponent::new())
@@ -747,7 +733,6 @@ fn wrapper_endpoint_classifies_http_reply_seam() {
 fn seda_handoff_clears_http_reply_ownership() {
     let ((), records) = capture_debug_records_shared(|buffer| {
         block_on(async {
-            install_crypto_provider();
             let port = stage_http_listener("127.0.0.1").await;
             let h = CamelTestContext::builder()
                 .with_component(HttpComponent::new())
@@ -854,7 +839,6 @@ fn seda_handoff_clears_http_reply_ownership() {
 fn wire_tap_clears_http_reply_ownership() {
     let ((), records) = capture_debug_records_shared(|buffer| {
         block_on(async {
-            install_crypto_provider();
             let port = stage_http_listener("127.0.0.1").await;
             let h = CamelTestContext::builder()
                 .with_component(HttpComponent::new())
@@ -1122,7 +1106,6 @@ async fn stage_rest_routes(h: &CamelTestContext, yaml: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_rest_mapped_status_via_block_table() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1154,7 +1137,6 @@ async fn e2e_rest_mapped_status_via_block_table() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_rest_global_dlc_and_mapping_coexist() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1233,7 +1215,6 @@ async fn e2e_rest_global_dlc_and_mapping_coexist() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_caught_business_error_is_normal_response() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1265,7 +1246,6 @@ async fn e2e_caught_business_error_is_normal_response() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_rest_inheritance_two_operations_one_table() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1309,7 +1289,6 @@ async fn e2e_rest_inheritance_two_operations_one_table() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_unmapped_rest_business_error_is_500() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1353,7 +1332,6 @@ async fn e2e_unmapped_rest_business_error_is_500() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_ok_with_error_boundary_propagate_never_2xx() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())

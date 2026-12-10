@@ -31,7 +31,7 @@ async-imap          = { workspace = true }
 mail-parser         = { workspace = true }
 bytes               = { workspace = true }
 # rustls is reached through `tokio_rustls::rustls`: the workspace entry
-# selects ring and tls12 only, so the crate adds no aws-lc-rs edge.
+# selects the aws-lc-rs provider and tls12 (ADR-0106 single-provider posture).
 tokio-rustls        = { workspace = true }
 webpki-roots        = { workspace = true }
 futures             = { workspace = true }

@@ -34,7 +34,7 @@ use camel_dsl::parse_yaml;
 use camel_test::CamelTestContext;
 use camel_xslt::{XsltComponent, XsltComponentConfig};
 use support::xml_bridge::require_worktree_native_bridge;
-use support::{init_tracing, install_crypto_provider, send_to_direct};
+use support::{init_tracing, send_to_direct};
 
 // ── Canonical fixtures ──────────────────────────────────────────────────────
 
@@ -194,7 +194,6 @@ fn assert_transform_error(err: &CamelError, case: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_8859_15_ascii_declaration_parses() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let document = concat_document(DOC_8859_15_DECL, DOC_BODY_ASCII);
@@ -209,7 +208,6 @@ async fn charset_8859_15_ascii_declaration_parses() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_8859_15_euro_input_decodes_as_latin9() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let document = concat_document(DOC_8859_15_DECL, DOC_BODY_EURO_8859_15);
@@ -227,7 +225,6 @@ async fn charset_8859_15_euro_input_decodes_as_latin9() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_8859_15_output_side_serialized_byte_exact() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let stylesheet = write_stylesheet(Some("ISO-8859-15"));
@@ -246,7 +243,6 @@ async fn charset_8859_15_output_side_serialized_byte_exact() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_8859_15_round_trip_in_and_out() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let document = concat_document(DOC_8859_15_DECL, DOC_BODY_EURO_8859_15);
@@ -268,7 +264,6 @@ async fn charset_8859_15_round_trip_in_and_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_controls_iso8859_1_and_utf8() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     // (a) ISO-8859-1 input: 0xA4 is the currency sign U+00A4.
@@ -314,7 +309,6 @@ async fn charset_controls_iso8859_1_and_utf8() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_alias_latin9_decl_resolves() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let stylesheet = write_stylesheet(None);
@@ -340,7 +334,6 @@ async fn charset_alias_latin9_decl_resolves() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_unknown_input_name_transform_error() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let stylesheet = write_stylesheet(None);
@@ -354,7 +347,6 @@ async fn charset_unknown_input_name_transform_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn charset_unknown_output_name_transform_error() {
     init_tracing();
-    install_crypto_provider();
     let binary_path = require_worktree_native_bridge();
 
     let stylesheet = write_stylesheet(Some("X-BOGUS-CHARSET"));

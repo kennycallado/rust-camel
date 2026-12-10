@@ -1,0 +1,22 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "session": "ses_d9f882cb0ffeUmVewH92Pd9CL5",
+  "reviewed_head": "48dafe5b8",
+  "impl_hash": "sha256:0cbd5a4d26cd4c5a6f77745de93643359f5fbc3a8b0ab6013194aa4820d4d937 (blessed-plan artifact hash; code identity = reviewed_head + the two prescribed comment fixes at 9fd549e5c)",
+  "date": "2026-12-10",
+  "findings": "2 Minor stale comments (camel-ws lib.rs ~2343, camel-http tls_harness.rs ~185 — two-provider rationale contradicted the landed state); FIXED verbatim per reviewer prescription at 9fd549e5c (fmt 0, clippy ws+http all-targets 0). 3 absurd-minor recorded in the review, discarded. Reviewer independently reproduced: source proofs 0/0/0, manifest ring sweep 0, Cargo.lock = exactly the two declared dep edges, deptree feature-lines-only, clippy.toml exact reasons, expects only in the seam file.",
+  "gates": {
+    "gates-local_registry": "exit 0 (TMPDIR=/tmp; mandated TMPDIR=/home/shared/tmp fails ONLY the environmental mcp backslash-filename test — bd rc-jz6a8)",
+    "docker_lanes_GATES_LANES_all": "29 passed / 2 failed — both pre-existing or infra, bd rc-ashz5 (http_bundle vs SseComponent drift, verified against HEAD) + rc-jz6a8 (jms-bridge binary prerequisite)",
+    "skipped_4": "lint-commits, lint-bridge-releases, doc-guide-test (manually run: PASS), cargo-audit — network/CI-owned per AGENTS.md",
+    "tree_proofs": "ring edges 0/0/0 (cli/workspace/all-features)",
+    "handshake": "X25519MLKEM768 both peers + classical X25519 fallback (6/6 seam tests)",
+    "smoke": "xtask tls_seam_smoke passed (no provider panic, HTTP-layer evidence)",
+    "closure_oracle": "feature_profiles 20 passed (default-deptree.txt regenerated, feature-lines only)",
+    "wasm": "wasip2 no-JS = 0, TLS crates 0 on both wasm targets",
+    "lock": "byte-identical except the two declared camel-component-api dep edges; no version bumps, no new -sys"
+  },
+  "integration_verification_deferred_to_CI": "docker lanes greenmail/mailpit, jms broker, kubernetes, sql/redis/cli e2e rows; lint-commits + lint-bridge-releases + cargo-audit (network)"
+}

@@ -869,7 +869,9 @@ impl Drop for ServeAliveGuard {
 
 /// Load PEM cert/key paths into a rustls server config (camel-ws/camel-http
 /// precedent). Fail-fast on unreadable or unparseable material, naming the
-/// offending path and cause.
+/// offending path and cause. The provider comes from the shared seam
+/// (ADR-0106 §6) instead of the stock builder, so the config uses the
+/// workspace's single aws-lc-rs provider.
 fn load_tls_config(
     cert_path: &str,
     key_path: &str,
@@ -892,10 +894,14 @@ fn load_tls_config(
             McpError::Endpoint(format!("TLS key file '{key_path}' carries no private key"))
         })?;
 
-    tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| McpError::Endpoint(format!("TLS config error: {e}")))
+    tokio_rustls::rustls::ServerConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| McpError::Endpoint(format!("TLS protocol versions: {e}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| McpError::Endpoint(format!("TLS config error: {e}")))
 }
 
 /// Shared handle for one MCP server listener.

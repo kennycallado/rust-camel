@@ -124,9 +124,9 @@ async fn shutdown_signal(arm: ShutdownArm) {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // The workspace unifies rustls' `ring` and `aws-lc-rs` providers, so the
-    // process-level default must be selected explicitly.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the process TLS provider through the shared seam before the TLS
+    // endpoint starts (ADR-0106 §3); the seam installs the aws-lc-rs default.
+    let _ = camel_component_api::tls_provider::install_process_default();
 
     let port: u16 = match env::var("QUARKUS_HTTP_SSL_PORT") {
         Ok(value) if !value.is_empty() => value

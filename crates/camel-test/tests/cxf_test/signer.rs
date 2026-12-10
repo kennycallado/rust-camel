@@ -23,7 +23,6 @@ use camel_test::CamelTestContext;
 use reqwest::StatusCode;
 
 use crate::support::cxf::require_cxf_bridge_binary;
-use crate::support::install_crypto_provider;
 use crate::support::wait::wait_until;
 use crate::{
     assert_soap12_fault_code, cxf_wsdl_path, http_client, init_tracing, post_soap,
@@ -131,7 +130,6 @@ fn longdn_component(port: u16, wsdl_path: &str) -> CxfComponent {
 #[tokio::test(flavor = "multi_thread")]
 async fn cxf_consumer_invalid_signer_descriptor_is_receiver_500() {
     init_tracing();
-    install_crypto_provider();
     let _binary = require_cxf_bridge_binary();
     let wsdl_path = cxf_wsdl_path();
     // allow-free-port: external JVM consumer, see reserve_local_port (bd rc-d70up)

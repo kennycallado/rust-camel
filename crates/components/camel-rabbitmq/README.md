@@ -215,16 +215,15 @@ unknown `tls.*` key such as `skip_verify`.
 TLS provides server authentication only. mTLS and client certificates are not supported, and the
 client `identity` stays unset.
 
-The component selects lapin with the `rustls--ring` and `rustls-native-certs` features.
-`rustls--ring` enables only `rustls-connector/rustls--ring`, so the connector's `crypto_provider`
-fallback selects the ring provider. A process-level `CryptoProvider::install_default` call takes
-precedence over that fallback. Any crate in a full CLI build can install the default, so this note
-does not prove the runtime provider beyond that chain and the TLS handshake tests. Process-level
-provider selection is tracked in bd `rc-2bofp`.
+The component selects lapin with the `rustls--aws_lc_rs` and `rustls-native-certs` features.
+`rustls--aws_lc_rs` enables `rustls-connector/rustls--aws_lc_rs`, so the connector's
+`crypto_provider` resolves the aws-lc-rs provider, the workspace's single provider (ADR-0106).
+A process-level `CryptoProvider::install_default` call still takes precedence when an embedding
+process installed one. Ring is not built by this workspace.
 
 This note describes the component's own selection. It does not claim that the raw dependency tree
-has no `aws-lc-rs`. Shared workspace dependencies make `aws-lc-rs` reachable outside this
-component's gate. That reachability is tracked in bd `rc-2bofp`.
+has no `ring`: certificate generators and parsers used by the test harness (`rcgen`,
+`x509-parser`) still depend on it for signing, not for TLS provider selection.
 
 ## Bounds
 

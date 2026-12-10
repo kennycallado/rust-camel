@@ -27,7 +27,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Server TLS config loaded from the committed fixture cert/key via
-/// `rustls-pemfile`, on the ring provider explicitly.
+/// `rustls-pemfile`, on the shared seam's provider (ADR-0106 §6).
 fn fixture_server_config() -> rustls::ServerConfig {
     let cert_pem =
         std::fs::read(fixture("ws-test-server.crt")).expect("fixture server cert must be readable");
@@ -39,12 +39,14 @@ fn fixture_server_config() -> rustls::ServerConfig {
     let key = rustls_pemfile::private_key(&mut &key_pem[..])
         .expect("fixture server key must parse")
         .expect("fixture server key must be present");
-    rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("default protocol versions must be supported")
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("fixture server cert+key must form a valid chain")
+    rustls::ServerConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("default protocol versions must be supported")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("fixture server cert+key must form a valid chain")
 }
 
 /// rustls TLS WebSocket echo server: upgrades ONE connection and echoes
@@ -85,11 +87,6 @@ async fn spawn_tls_echo_server(bind: &str) -> (SocketAddr, JoinHandle<()>) {
 #[tokio::test]
 async fn producer_wss_connect() {
     let _env_guard = EnvGuard::set("SSL_CERT_FILE", fixture("ws-test-ca.crt"));
-    // tokio-tungstenite builds its native-roots config with
-    // `ClientConfig::builder()`, which needs a process-level crypto
-    // provider when more than one provider feature is unified in this
-    // workspace; install the ring default like the crate's other tests.
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let (addr, server) = spawn_tls_echo_server("127.0.0.1:0").await;
     let cfg = WsEndpointConfig {

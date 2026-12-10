@@ -3860,10 +3860,6 @@ async fn distinct_keys_stage_independently() {
 async fn tls_prebound_listener_served() {
     use camel_component_api::test_support::tls;
 
-    // Install rustls crypto provider (aws-lc-rs — matches the existing
-    // TLS registry tests).
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     let _guard = lock_registry_test_mutex();
     ServerRegistry::reset();
     let registry = ServerRegistry::global();
@@ -9620,8 +9616,6 @@ fn https_consumer_with_partial_tls_cert_only_errors() {
 
 #[test]
 fn load_tls_config_parses_valid_pem() {
-    // Install rustls crypto provider (aws-lc-rs — matches reqwest/hyper-rustls tree)
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     use camel_component_api::test_support::tls;
     let (_, cert_pem, key_pem) = tls::gen_server_cert();
     let cert_path = tls::write_pem_tmp("http-load-cert.pem", &cert_pem);
@@ -9636,9 +9630,6 @@ fn load_tls_config_parses_valid_pem() {
 async fn consumer_tls_handshake_roundtrip() {
     use camel_component_api::test_support::tls;
     use camel_component_api::{ConsumerContext, ExchangeEnvelope};
-
-    // Install rustls crypto provider (aws-lc-rs)
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Serialize against global ServerRegistry singleton
     let _guard = lock_registry_test_mutex();
@@ -9719,8 +9710,6 @@ async fn consumer_tls_handshake_roundtrip() {
 async fn consumer_tls_rejects_client_without_ca() {
     use camel_component_api::test_support::tls;
     use camel_component_api::{ConsumerContext, ExchangeEnvelope};
-
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Serialize against global ServerRegistry singleton
     let _guard = lock_registry_test_mutex();
@@ -11203,9 +11192,9 @@ async fn spawn_tls_multi_accept_200() -> (String, tokio::task::JoinHandle<()>) {
     let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
         .expect("parse server key pem")
         .expect("server key present");
-    // Explicit provider: the process default is ambiguous when multiple
-    // crates pull rustls feature sets; the graph enables aws-lc-rs.
-    let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    // Shared ADR-0106 provider seam: the installed process default when
+    // the host installed one, else the rustls aws-lc-rs default.
+    let provider = camel_component_api::tls_provider::crypto_provider();
     let tls_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("safe default protocol versions")

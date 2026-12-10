@@ -1288,9 +1288,7 @@ async fn sse_connect_redirect_strips_authorization_cross_origin() {
 // --- TLS harness (expired-cert allowlist over a real loopback handshake) ---
 
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    camel_component_api::tls_provider::crypto_provider()
 }
 
 /// One-shot loopback TLS server serving an SSE reply over a single

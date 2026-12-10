@@ -61,14 +61,13 @@ fn server_config() -> Arc<ServerConfig> {
     .expect("fixture server key PEM parses")
     .expect("fixture server key contains a private key");
 
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("the ring provider supports the default protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("fixture server certificate and key are a valid pair");
+    let config =
+        ServerConfig::builder_with_provider(camel_component_api::tls_provider::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("the seam provider supports the default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("fixture server certificate and key are a valid pair");
 
     Arc::new(config)
 }

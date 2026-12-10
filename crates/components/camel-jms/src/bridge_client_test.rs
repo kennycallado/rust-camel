@@ -1402,7 +1402,6 @@ pub(crate) async fn ready_stub_process(
 ) -> camel_bridge::process::BridgeProcess {
     use std::os::unix::fs::PermissionsExt;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let pidfile = dir.join(format!("{tag}.pid"));
     let script = format!(
         "#!/bin/sh\necho $$ > '{}'\nprintf '%s\\n' '{{\"status\":\"ready\",\"port\":{port}}}'\nexec sleep 30\n",

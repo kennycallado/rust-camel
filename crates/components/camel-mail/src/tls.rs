@@ -27,9 +27,11 @@ pub(crate) fn load_ca_file(
     Ok(certs)
 }
 
-/// Build a ring-backed TLS client config: bundled webpki roots plus any
-/// extra roots. The provider is explicit because the process-default is
-/// ambiguous when the workspace also links aws-lc-rs.
+/// Build a TLS client config: bundled webpki roots plus any extra roots.
+///
+/// The provider comes from the shared seam (ADR-0106 §6): IMAP builds every
+/// client config through it, so the endpoint resolves the single aws-lc-rs
+/// provider instead of selecting a backend per call site.
 pub(crate) fn client_config(
     extra_roots: &[CertificateDer<'static>],
 ) -> Result<Arc<rustls::ClientConfig>, MailError> {
@@ -40,9 +42,9 @@ pub(crate) fn client_config(
             .add(root.clone())
             .map_err(|e| MailError::Tls(format!("extra root: {e}")))?;
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let config = rustls::ClientConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
     .with_safe_default_protocol_versions()
     .map_err(|e| MailError::Tls(format!("protocol versions: {e}")))?
     .with_root_certificates(store)

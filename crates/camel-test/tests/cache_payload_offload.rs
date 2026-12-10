@@ -49,7 +49,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 
 use camel_api::ComponentMetrics;
 use camel_api::cache::{CacheEntry, CacheRepository, ContentType};
@@ -185,7 +184,6 @@ async fn context_with_disk_offload(
     stale_retention: &str,
     extra: &str,
 ) -> camel_core::CamelContext {
-    install_crypto_provider();
     // Must precede configure_context: see `shared_log_buffer`.
     shared_log_buffer();
     let cfg = load_camel_toml(&disk_offload_toml(
@@ -216,7 +214,6 @@ async fn context_with_redis_offload(
     stale_retention: &str,
     extra: &str,
 ) -> camel_core::CamelContext {
-    install_crypto_provider();
     // Must precede configure_context: see `shared_log_buffer`.
     shared_log_buffer();
     let cfg = load_camel_toml(&redis_offload_toml(url, stale_retention, extra));
@@ -231,7 +228,6 @@ async fn context_with_redis_offload(
 /// retention, and 60s decorator intervals (sweep cadence, fabricated
 /// max TTL).
 async fn direct_redis_offload_repo(url: &str) -> OffloadRepository {
-    install_crypto_provider();
     let (repo, store) = RedisCacheRepository::connect_with_payload_store(
         "redis",
         // Direct `redis://` endpoint config, bypassing Camel.toml.

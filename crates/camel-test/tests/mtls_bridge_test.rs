@@ -11,7 +11,6 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 /// Positive: start_and_connect establishes mTLS and the Health RPC works.
 #[tokio::test]
 async fn start_and_connect_mtls_handshake() {
-    support::install_crypto_provider();
     let Some(binary) = support::xml_bridge::xml_bridge_binary_or_skip() else {
         return;
     };
@@ -36,7 +35,6 @@ async fn start_and_connect_mtls_handshake() {
 /// ephemeral certs) and verifies that the mTLS handshake is rejected.
 #[tokio::test]
 async fn wrong_ca_handshake_rejected() {
-    support::install_crypto_provider();
     let Some(binary) = support::xml_bridge::xml_bridge_binary_or_skip() else {
         return;
     };

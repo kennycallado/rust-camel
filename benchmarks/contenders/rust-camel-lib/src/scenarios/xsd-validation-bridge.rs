@@ -45,9 +45,9 @@ pub fn run() -> i32 {
 
 #[tokio::main]
 async fn main_async() -> Result<(), CamelError> {
-    // Install rustls CryptoProvider explicitly (camel-bridge / rcgen
-    // use rustls for ephemeral mTLS to the bridge subprocess).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the process TLS provider through the shared seam (ADR-0106 §3);
+    // camel-bridge uses rustls for ephemeral mTLS to the bridge subprocess.
+    let _ = camel_component_api::tls_provider::install_process_default();
 
     tracing_subscriber::fmt().with_target(false).init();
 

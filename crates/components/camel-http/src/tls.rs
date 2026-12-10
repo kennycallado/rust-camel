@@ -146,23 +146,17 @@ fn client_builder(
 }
 
 /// The crypto provider for every fallback-path rustls config (rc-jr2g8):
-/// resolve the way reqwest does (async_impl/client.rs) — process-default
-/// provider when the host installed one (camel-cli installs ring), else
-/// the aws-lc-rs default reqwest's `rustls` feature falls back to. Both
-/// rustls crypto features are enabled in this crate, so stock builders
-/// that rely on feature-derived auto-detection cannot resolve one —
-/// every builder goes through this explicit resolution.
+/// the shared ADR-0106 provider seam — the installed process default when
+/// the host installed one, else the rustls aws-lc-rs default. Resolution
+/// never installs; only binary entry points install, through the seam.
 fn fallback_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    camel_component_api::tls_provider::crypto_provider()
 }
 
 /// Shared start for the fallback client configs (rc-jr2g8): resolve the
-/// crypto provider the way reqwest does (async_impl/client.rs) —
-/// process-default provider when the host installed one (camel-cli
-/// installs ring), else the aws-lc-rs default reqwest's `rustls`
-/// feature falls back to — then pin the safe default protocol versions.
+/// crypto provider through the shared ADR-0106 seam (installed process
+/// default when the host installed one, else the rustls aws-lc-rs
+/// default) — then pin the safe default protocol versions.
 /// Stock rustls providers (ring, aws-lc-rs) always support the safe
 /// default TLS versions; this choice is static, not input- or
 /// platform-dependent.

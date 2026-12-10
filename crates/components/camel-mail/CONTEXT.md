@@ -26,9 +26,10 @@ type appears in a public signature (ADR-0020, ADR-0060). Unit tests use a fake t
   errors are reported by a constant.
 - TLS posture. STARTTLS is required by default. `smtps` and `imaps` use implicit TLS. Cleartext needs
   `allowCleartext=true`, which also applies to private targets (stricter than ADR-0081). There is no
-  verify-off flag. An account `caFile` adds trust anchors. IMAP pins the ring provider; SMTP uses the process-default provider (camel-cli installs ring); the crate reaches
-  rustls through the workspace `tokio-rustls` entry. `lettre` 0.11 has no provider injection point
-  and takes the process default provider (bd rc-2bofp).
+  verify-off flag. An account `caFile` adds trust anchors. IMAP builds rustls configs through the
+  shared provider seam (`camel_component_api::tls_provider::crypto_provider()`); SMTP resolves through
+  lettre's aws-lc-rs feature honoring an installed process default (ADR-0106). The crate reaches
+  rustls through the workspace `tokio-rustls` entry.
 - Timeouts. `connectTimeout` and `ioTimeout` are milliseconds on all four schemes. IMAP threads the
   connect and per-operation bounds from the endpoint config (defaults 30000 and 60000, the pre-change
   constants). SMTP sets the connect bound through lettre's builder timeout (per resolved address,

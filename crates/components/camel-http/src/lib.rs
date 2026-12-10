@@ -1695,10 +1695,14 @@ fn load_tls_config(
         .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS key parse error: {e}")))?
         .ok_or_else(|| CamelError::EndpointCreationFailed("TLS: no private key found".into()))?;
 
-    tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS config error: {e}")))
+    tokio_rustls::rustls::ServerConfig::builder_with_provider(
+        camel_component_api::tls_provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS config error: {e}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| CamelError::EndpointCreationFailed(format!("TLS config error: {e}")))
 }
 
 async fn dispatch_handler(State(state): State<AppState>, req: Request) -> impl IntoResponse {

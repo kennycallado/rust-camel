@@ -20,7 +20,7 @@ tracing = { workspace = true }
 serde_json = { workspace = true }
 rand = { workspace = true }
 hostname.workspace = true
-rustls = { version = "0.23", features = ["ring"] }
+rustls.workspace = true
 
 [dev-dependencies]
 camel-component-api = { workspace = true, features = ["test-support", "traced-test-capture"] }

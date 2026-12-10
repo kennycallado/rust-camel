@@ -19,7 +19,7 @@ default = ["postgres", "mysql", "sqlite", "tls"]
 postgres = ["sqlx/postgres"]
 mysql = ["sqlx/mysql"]
 sqlite = ["sqlx/sqlite"]
-tls = ["sqlx/tls-rustls"]
+tls = ["sqlx/tls-rustls-aws-lc-rs"]
 
 [dependencies]
 camel-api = { workspace = true }

@@ -96,6 +96,16 @@ Both enums carry `#[non_exhaustive]` (landed in rc-3pw3). New contract enums in 
 `#[non_exhaustive]` from birth. ADR-0049 Rule 3 governs public structs and external struct
 literals. Compliance is enforced by `cargo xtask lint-non-exhaustive`.
 
+## TLS provider seam
+
+`tls_provider` owns process TLS crypto-provider resolution and installation (ADR-0106).
+`crypto_provider()` is the pure resolver: the installed process default when one
+exists, otherwise the rustls aws-lc-rs default provider. It never installs.
+`install_process_default()` is for binary entry points only: `Ok(())` when it wins
+the first installation, `Err` carrying the installed winner afterwards. It never
+replaces the winner and never panics. Libraries build every rustls config through
+`builder_with_provider` with the seam.
+
 ## TLS reload registry
 
 `TlsReloadRegistry` holds the TLS reload handlers of the process. Two handles wrap
@@ -132,3 +142,4 @@ support.
 - ADR-0013: network retry policy.
 - ADR-0015: PollingConsumer and `pollEnrich`.
 - ADR-0049: mandatory `#[non_exhaustive]` policy for contract enums.
+- ADR-0106: shared TLS crypto-provider seam (resolver + installer).

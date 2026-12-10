@@ -9,3 +9,13 @@
 # diagnostic payload (~176 bytes) stays lint-clean while the lint remains
 # active for anything larger.
 large-error-threshold = 200
+
+# Single crypto-provider posture (ADR-0106 §3): the seam module
+# `camel_component_api::tls_provider` is the only sanctioned provider
+# constructor/installer. Constructing or installing a provider elsewhere
+# splits the workspace's provider and defeats the seam.
+disallowed-methods = [
+    { path = "rustls::crypto::CryptoProvider::install_default", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)" },
+    { path = "rustls::crypto::ring::default_provider", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)" },
+    { path = "rustls::crypto::aws_lc_rs::default_provider", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)" },
+]

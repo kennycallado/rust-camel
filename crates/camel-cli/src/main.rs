@@ -164,10 +164,10 @@ fn main() {
     // documented no-op on hosts without process groups.
     camel_bridge::watchdog::maybe_run();
 
-    // Install rustls crypto provider before any TLS operations.
-    // The dep graph enables both ring and aws-lc-rs, so explicit selection
-    // is required to avoid a runtime panic.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the process TLS provider through the shared seam before any TLS
+    // operation (ADR-0106 §3). Binary entry points are the only callers: the
+    // seam installs the aws-lc-rs default once and never panics.
+    let _ = camel_component_api::tls_provider::install_process_default();
 
     // Runtime parity with the former `#[tokio::main]` default: multi-thread,
     // all drivers enabled, default worker/stack sizing.

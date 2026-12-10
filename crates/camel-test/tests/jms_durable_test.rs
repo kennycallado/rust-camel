@@ -292,7 +292,6 @@ async fn wait_for_durable_client(broker: &ActiveMqBroker, expected_present: bool
 #[ignore = "slow test: CI-owned durable reconnect — containerized Classic broker + built jms-bridge (run with --ignored)"]
 async fn durable_survives_reconnect() {
     support::init_tracing();
-    support::install_crypto_provider();
 
     // Plaintext Classic broker: durability, not TLS, is under test.
     let broker = ActiveMqBroker::start().await;

@@ -17,7 +17,6 @@ pub async fn shared_redis() -> &'static str {
     REDIS
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
 
             // The module's default tag (5.0) predates GEOSEARCH (Redis 6.2),
             // which the geo commands tests exercise; pin a current tag.
@@ -80,7 +79,6 @@ pub(crate) async fn shared_redis_tls() -> &'static RedisTlsFixture {
     REDIS_TLS
         .get_or_init(|| async {
             super::init_tracing();
-            super::install_crypto_provider();
 
             // rcgen CA + server cert for IP SAN 127.0.0.1, signed by the CA.
             let ca_key = rcgen::KeyPair::generate().expect("CA key pair");

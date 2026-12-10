@@ -24,9 +24,9 @@ use camel_api::error_handler::ErrorHandlerConfig;
 use camel_builder::{RouteBuilder, StepAccumulator};
 use camel_test::CamelTestContext;
 
+use super::support::init_tracing;
 use super::support::jms::shared_jms_artemis;
 use super::support::wait::wait_until;
-use super::support::{init_tracing, install_crypto_provider};
 
 /// A hyphenated name: legal JMS-looking but not a valid identifier, so the Artemis
 /// client rejects the property write.
@@ -56,7 +56,6 @@ const POLL: Duration = Duration::from_millis(200);
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_invalid_property_rejected_on_artemis() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()
@@ -151,7 +150,6 @@ async fn jms_invalid_property_rejected_on_artemis() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jms_legal_property_forwards_on_artemis() {
     init_tracing();
-    install_crypto_provider();
 
     let h = CamelTestContext::builder()
         .with_timer()

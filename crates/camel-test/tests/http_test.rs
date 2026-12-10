@@ -8,7 +8,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 use support::stage_http_listener;
 
 use std::sync::Arc;
@@ -35,7 +34,6 @@ use tower::ServiceExt;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_consumer_lifecycle_start_stop_cleanup() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -119,7 +117,6 @@ fn http_config_from_toml_custom_values() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_multiple_mounts_same_port_isolation() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -261,7 +258,6 @@ fn http_bundle_invalid_config_returns_error() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_health_check_with_real_listener() {
-    install_crypto_provider();
     use camel_api::{AsyncHealthCheck, HealthStatus};
     use camel_component_http::HttpHealthCheck;
 
@@ -324,7 +320,6 @@ fn http_bearer_token_extraction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_request_response_flow() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -371,7 +366,6 @@ async fn http_request_response_flow() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_pipeline_error_returns_500() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -416,7 +410,6 @@ async fn http_pipeline_error_returns_500() {
 /// 401, which is what the original Unauthenticated kind alone would map to.
 #[tokio::test(flavor = "multi_thread")]
 async fn do_try_catch_failure_maps_http_status_from_catch_kind() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -469,7 +462,6 @@ async fn do_try_catch_failure_maps_http_status_from_catch_kind() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_concurrent_requests() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -527,7 +519,6 @@ async fn http_concurrent_requests() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_shutdown_deregisters_path() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -573,7 +564,6 @@ async fn http_shutdown_deregisters_path() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_producer_blocks_localhost_by_default() {
-    install_crypto_provider();
     let ctx = camel_component_api::ProducerContext::new();
     let component = HttpComponent::new();
     let endpoint_ctx = NoOpComponentContext;
@@ -597,7 +587,6 @@ async fn http_producer_blocks_localhost_by_default() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_producer_allows_localhost_when_configured() {
-    install_crypto_provider();
     let _server = HttpTestServer::start(Responder::Fixed(Response::raw(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
             .to_vec(),
@@ -635,7 +624,6 @@ async fn http_producer_allows_localhost_when_configured() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_custom_ok_status_code_range() {
-    install_crypto_provider();
     let _server = HttpTestServer::start(Responder::Fixed(Response::with_status(
         204,
         "No Content",
@@ -671,7 +659,6 @@ async fn http_custom_ok_status_code_range() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_headers_forwarded_to_exchange() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -972,7 +959,6 @@ fn http_config_validates_proxy_url() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_route_stop_returns_204() {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1012,7 +998,6 @@ async fn http_route_stop_returns_204() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_producer_bridge_endpoint_skips_auth() {
-    install_crypto_provider();
     let server = HttpTestServer::start(Responder::Fixed(Response::with_status_and_headers(
         200,
         "OK",
@@ -1065,7 +1050,6 @@ async fn http_producer_bridge_endpoint_skips_auth() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_producer_connection_close_header() {
-    install_crypto_provider();
     let server = HttpTestServer::start(Responder::Fixed(Response::raw(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
             .to_vec(),
@@ -1120,7 +1104,6 @@ async fn http_producer_connection_close_header() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_producer_skip_request_headers() {
-    install_crypto_provider();
     let server = HttpTestServer::start(Responder::Fixed(Response::raw(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
             .to_vec(),
@@ -1196,7 +1179,6 @@ async fn build_secure_route(
     path: &str,
     sources: Option<Vec<CredentialSource>>,
 ) -> (CamelTestContext, u16) {
-    install_crypto_provider();
     let port = stage_http_listener("0.0.0.0").await;
     let h = CamelTestContext::builder()
         .with_component(HttpComponent::new())
@@ -1553,7 +1535,6 @@ async fn error_context_redacts_custom_header_sentinel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn yaml_compiled_cookie_route_authenticates() {
-    install_crypto_provider();
     let port = stage_http_listener("0.0.0.0").await;
 
     let principal = Principal {

@@ -27,7 +27,6 @@
 #![cfg(feature = "integration-tests")]
 
 mod support;
-use support::install_crypto_provider;
 use support::{stage_http_listener, stage_ws_listener};
 
 use std::sync::Arc;
@@ -160,7 +159,6 @@ async fn build_http_route(
     provider: &str,
     route_audiences: Option<Vec<String>>,
 ) -> (CamelTestContext, u16) {
-    install_crypto_provider();
     let port = stage_http_listener("127.0.0.1").await;
 
     let h = CamelTestContext::builder()
@@ -204,7 +202,6 @@ async fn build_ws_route(
     registry: &Arc<ProviderRegistry>,
     provider: &str,
 ) -> (CamelTestContext, u16) {
-    install_crypto_provider();
     let port = stage_ws_listener("127.0.0.1").await;
 
     let h = CamelTestContext::builder()

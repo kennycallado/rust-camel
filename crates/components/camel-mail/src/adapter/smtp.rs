@@ -121,8 +121,8 @@ pub(crate) fn render_mime(msg: &OutboundMessage) -> Result<Vec<u8>, MailError> {
     Ok(message.formatted())
 }
 
-/// lettre SMTP transport (rustls with the ring provider). One fresh connection
-/// per send: a send abandoned on timeout can never poison the next one.
+/// lettre SMTP transport (rustls with the aws-lc-rs provider). One fresh
+/// connection per send: a send abandoned on timeout can never poison the next one.
 pub(crate) struct LettreSmtpTransport {
     inner: AsyncSmtpTransport<Tokio1Executor>,
     connect_timeout: Duration,
@@ -151,8 +151,8 @@ impl LettreSmtpTransport {
                     }
                 }
                 let params = params
-                    // lettre 0.11 takes no provider argument: it uses the process default rustls
-                    // provider when one is installed, else ring (the only backend lettre is built with).
+                    // lettre 0.11 takes no provider argument: it resolves through its
+                    // aws-lc-rs feature, the workspace's single provider (ADR-0106).
                     .build_rustls()
                     .map_err(|e| MailError::Tls(e.to_string()))?;
                 if cfg.tls == TlsMode::StartTls {

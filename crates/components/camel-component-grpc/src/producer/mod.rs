@@ -1337,7 +1337,6 @@ mod tests {
     /// channel's underlying endpoint uses `https://...` (not `http://...`).
     #[tokio::test]
     async fn test_grpc_tls_transport_rewrites_to_https_and_wires_tls() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join("camel-grpc-ca-test.pem");
         std::fs::write(
             &tmp,
