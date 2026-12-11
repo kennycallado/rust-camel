@@ -1,0 +1,26 @@
+{
+  "kind": "plan",
+  "change": "kube-redis-bump",
+  "verdict": "BLESS",
+  "hash": "sha256:e8ea2ebb06f3ae5538e14cce11f45188d51794f7d57d458f8c96ffc7c5f3b77d",
+  "expert": "experts/e_glm",
+  "session": "ses_d9a7403d5ffewcGSoylIJQySk3",
+  "date": "2026-12-11",
+  "spec_bless": {
+    "kind": "spec",
+    "verdict": "BLESS",
+    "hash": "sha256:3ee1486def22cd795ca9c5b8fd34575ac2acb04ed9f0a53d59df1628be706d86",
+    "expert": "experts/e_glm",
+    "session": "ses_d9a7403d5ffewcGSoylIJQySk3",
+    "rounds": [
+      "BLESS-WITH-FIXES (4 fixes)",
+      "BLESS (final)"
+    ]
+  },
+  "plan_rounds": [
+    "BLESS-WITH-FIXES (5 fixes)",
+    "BLESS-WITH-FIXES (3 fixes: Doc-tests 0-passed scope, git diff base scoping, Task 1.2 acceptance alignment)",
+    "BLESS (final)"
+  ],
+  "notes": "Both gates: experts/e_gpt dispatched first at each gate and returned a usage-limit error with no verdict (spec ses_d9a741852ffe2iPx88NNSaplx3, plan ses_d9a60bb35ffeUz3BdPt6VUgjcJ); experts/e_glm acted as the order's fallback expert at both gates. Reviewer r_glm plan review: APPROVE-WITH-FINDINGS, all findings applied before first plan bless. tasks.md was authored after the spec bless (normal STAGE 2 order) and is covered by the plan hash above."
+}

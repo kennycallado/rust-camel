@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-11
+# skip_specs: lock-only dependency bump (bd rc-vobgj). No spec under
+# openspec/specs/** pins kube 5.2 or redis 1.8.3 crate versions, and no
+# behavior the bump changes is normative there. The binding invariants
+# (ring-free resolved tree, ADR-0106 / tls-provider-seam; unchanged
+# camel-cli default feature closure, cli-feature-profiles) are already
+# normative and are proved by the plan tasks, not by new delta text.
+skip_specs: true

@@ -1,0 +1,14 @@
+{
+  "change": "kube-redis-bump",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d9a062016ffeGj64Q1AL96prPv",
+  "impl_hash": "sha256:6852a814c792b24a2f23762a317a93c12268bf697d9ae093368d238a198aebe3",
+  "impl_hash_basis": "sha256 of git diff 004df955b...HEAD at review time (before this .review.json existed)",
+  "date": "2026-12-11",
+  "findings": [
+    "minor: design.md/tasks.md probe text understates the lock outcome (serde-saphyr base64 0.22.1->0.23.1 edge re-point accepted in session, needs park line)",
+    "minor (residual risk): ahash 0.8.12->0.8.17 unification cohort (jsonschema, rhai, quick_cache, referencing, surrealdb-*) runtime suites left to CI; name in park"
+  ],
+  "notes": "Diff completeness, ring counts 0/0/0, feature trees, fixture sha, and docs alignment all independently re-verified by the reviewer."
+}
