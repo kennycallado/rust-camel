@@ -33,8 +33,8 @@ multiplexed connections. There is no cross-repository connection registry.
 Construction resolves the topology once and connects eagerly, so an
 unreachable topology fails fast at context build
 (`src/connection.rs`). Sentinel failover surfaces only through an explicit
-`refresh` after a failed command. Retry-safe operations (`GET`, `EXISTS`,
-`UNLINK`, `SCAN`, plain `SET`) may refresh and re-issue at most once.
+`refresh` after a failed command. Retry-safe operations (`GET`, `UNLINK`,
+`SCAN`, plain `SET`) may refresh and re-issue at most once.
 
 Every command carries a 30-second response-timeout backstop; the
 connection's driver-level response deadline is set to 35 seconds
@@ -56,7 +56,11 @@ call and never re-issues it after a transport error. A lost response leaves
 the outcome unknown: the first insert may have succeeded on the server, and a
 retry could reject a first-seen message as a duplicate. On any transport
 error, `add` returns `Err(CamelError::Io)` immediately (Contract C1,
-ADR-0023) and refreshes the connection only for later calls.
+ADR-0023) and refreshes the connection only for later calls. The four fenced
+script operations (`claim`, `take_over`, `commit`, `release`) follow the same
+single-attempt rule: each issues exactly one `EVAL` per trait call and is
+never re-issued after a transport error, while `contains`, `remove`, and
+`clear` stay retry-safe.
 
 All commands travel as `redis::Cmd` values through the narrow
 `trait RepoCommandExecutor` seam (`src/executor.rs`). `MultiplexedRepoExecutor`

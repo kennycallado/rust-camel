@@ -159,6 +159,10 @@ Justified exclusions:
 camel-component-llm | local | cargo test -p camel-component-llm --features decisions
 # --- camel-core: ci.yml:146 boundary suite
 camel-core | local | cargo test -p camel-core --test hexagonal_architecture_boundaries_test
+# --- idempotent-reservation conformance suite (idempotent-repository-contract):
+#     --lib only; `--features test-support` is mandatory or the suite's lane
+#     tests do not compile and the run passes vacuously.
+camel-core | local | cargo test -p camel-core --lib --features test-support
 # --- rc-9awnc deadline-ordering suite (mission 618): rides camel-test (ADR-0055
 #     leaf sink — sql must not dev-depend on core); triggered by every crate
 #     that holds the code under test (duplicate-owner precedent, kernel_fail_closed)

@@ -12,6 +12,11 @@
 //! sharing the same Redis database keeps its keys, and registration through
 //! `[default.idempotent_repo]` coexisting with the default `memory` backend.
 //!
+//! Reserved-claim section: the shared fenced-reservation conformance suite
+//! (`camel_core::idempotent::conformance`) runs end-to-end against a live
+//! Redis repository, and the raw `1` / `claimed:{token}` encodings are read
+//! back from the server directly.
+//!
 //! Sentinel section: a cache repository selected by `sentinel_nodes` +
 //! `master_name` (no `url`) connects to the master the sentinels resolve.
 //! A `db = 2` variant proves the database index reaches the data-node
@@ -38,11 +43,18 @@
 
 mod support;
 
+use camel_api::ClaimOutcome;
+use camel_api::CommitOutcome;
 use camel_api::ComponentMetrics;
+use camel_api::IdempotentRepository;
+use camel_api::ReservationToken;
 use camel_api::cache::{CacheEntry, ContentType};
 use camel_api::metrics::MetricsHandle;
 use camel_component_api::test_support::{TEST_LOCK_DEADLINE, acquire_deadline};
 use camel_config::CamelConfig;
+use camel_core::idempotent::conformance::ExpireClaim;
+use camel_core::idempotent::conformance::run_idempotent_reservation_conformance;
+use camel_redis_repo::RedisIdempotentRepository;
 use camel_redis_repo::{GeoUnit, RedisCacheRepository, RedisEndpointConfig};
 use redis::AsyncCommands;
 use std::sync::Arc;
@@ -449,6 +461,117 @@ async fn idempotent_registration_via_config_live() {
         ctx.idempotent_repository("memory").is_some(),
         "memory backend must remain the default alongside redis"
     );
+}
+
+// ===========================================================================
+// Fenced-reservation conformance suite against live Redis
+// ===========================================================================
+
+/// The shared fenced-reservation suite (`camel_core::idempotent::conformance`)
+/// driven through a live `RedisIdempotentRepository`.
+///
+/// Forced deletion stands in for server-side expiry: Redis expires a claim
+/// with `PX` on its own clock, so `remove` gives the suite the "the claim is
+/// gone" observable without waiting. The raw encoding is then read back over
+/// a separate connection: a committed record is exactly `1` with no TTL, a
+/// live claim is `claimed:{token}`, and committing a claim rewrites it to
+/// `1` while dropping the claim's expiry.
+#[tokio::test(flavor = "multi_thread")]
+async fn idempotent_reservation_conformance_live() {
+    let (_container, url) = own_redis().await;
+    let repo = RedisIdempotentRepository::connect(
+        "default",
+        &redis_endpoint(&url),
+        "camel:idem",
+        // Live suite: lever-off metrics facade, compile-only wiring.
+        ComponentMetrics::new(Arc::new(MetricsHandle::new()), "redis", false),
+    )
+    .await
+    .expect("redis idempotent repository connects directly");
+    let repo: Arc<dyn IdempotentRepository> = Arc::new(repo);
+
+    let expirer = Arc::clone(&repo);
+    let expire_claim: ExpireClaim = Arc::new(move |key: &str| {
+        let expirer = Arc::clone(&expirer);
+        let key = key.to_string();
+        Box::pin(async move {
+            expirer
+                .remove(&key)
+                .await
+                .expect("forced expiry deletes the claim");
+        })
+    });
+
+    run_idempotent_reservation_conformance(Arc::clone(&repo), expire_claim).await;
+
+    // Raw encoding, read from the server rather than the typed outcomes the
+    // suite already checked.
+    let mut conn = raw_connection(&url).await;
+
+    assert!(
+        repo.add("conf/raw-committed")
+            .await
+            .expect("add over an absent key succeeds"),
+        "the committed fixture key must start absent"
+    );
+    let committed: Option<String> = conn
+        .get("camel:idem:default:conf/raw-committed")
+        .await
+        .expect("raw GET of the committed key succeeds");
+    assert_eq!(
+        committed.as_deref(),
+        Some("1"),
+        "a committed record must be stored as exactly \"1\""
+    );
+
+    let raw_token = ReservationToken::new("raw-token").expect("raw-token is a valid token");
+    assert_eq!(
+        repo.claim("conf/raw-claimed", &raw_token, Duration::from_secs(60))
+            .await
+            .expect("claim over an absent key succeeds"),
+        ClaimOutcome::Claimed,
+        "the claim fixture must win on an absent key"
+    );
+    let claimed: Option<String> = conn
+        .get("camel:idem:default:conf/raw-claimed")
+        .await
+        .expect("raw GET of the claimed key succeeds");
+    let claimed = claimed.expect("a live claim must keep its key present");
+    assert!(
+        claimed.starts_with("claimed:"),
+        "a live claim must be stored as claimed:{{token}}, got {claimed:?}"
+    );
+    assert_eq!(
+        claimed, "claimed:raw-token",
+        "the stored claim must carry the claiming token verbatim"
+    );
+
+    // Claim-then-commit: the same key becomes a committed record, stored as
+    // `1` with no expiry (the claim's PX must be dropped by the commit).
+    assert_eq!(
+        repo.commit("conf/raw-claimed", &raw_token)
+            .await
+            .expect("commit by the claim owner succeeds"),
+        CommitOutcome::Committed,
+        "the owner commit must succeed on a live claim"
+    );
+    let committed_after_claim: Option<String> = conn
+        .get("camel:idem:default:conf/raw-claimed")
+        .await
+        .expect("raw GET of the claim-then-commit key succeeds");
+    assert_eq!(
+        committed_after_claim.as_deref(),
+        Some("1"),
+        "a claim committed by its owner must be stored as exactly \"1\""
+    );
+
+    for key in [
+        "camel:idem:default:conf/raw-claimed",
+        "camel:idem:default:conf/raw-committed",
+    ] {
+        let pttl: i64 = conn.pttl(key).await.expect("raw PTTL reads");
+        assert_eq!(pttl, -1, "committed record {key} must carry no expiry");
+    }
 }
 
 // ===========================================================================

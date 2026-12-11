@@ -1,20 +1,27 @@
 use super::*;
 use async_trait::async_trait;
 use camel_api::metrics::MetricsCollector;
-use camel_api::{CamelError, Exchange, Message, Value};
+use camel_api::{
+    CamelError, ClaimOutcome, CommitOutcome, Exchange, Message, ReleaseOutcome, ReservationToken,
+    TakeOverOutcome, Value, validate_reservation_ttl,
+};
 use camel_component_api::health_registry::HealthCheckRegistry;
 use camel_component_api::test_support::NoopRuntimeObservability;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
 // ── Test helpers ──
 
-/// In-memory mock repository backed by a `Mutex<HashSet>`. Allows tests
+/// In-memory mock repository backed by a `Mutex<HashMap>`. Allows tests
 /// to pre-populate keys and inspect state after the segment runs.
+///
+/// The fenced ops implement the token rules but ignore expiry entirely, after
+/// `validate_reservation_ttl` has accepted the TTL: a claim held here never
+/// expires, so the mock is a contract double, not a reference backend.
 #[derive(Debug, Default)]
 struct MockRepo {
-    keys: Mutex<HashSet<String>>,
+    keys: Mutex<HashMap<String, MockState>>,
     fail_contains: bool,
     /// `add` reports the key already exists even for an absent key,
     /// emulating the eager reservation race without pre-adding the key
@@ -37,6 +44,13 @@ struct MockRepo {
     remove_gate: std::sync::Mutex<Option<OpGate>>,
     /// Parks the next `add` mid-operation (raced-delivery tests only).
     add_gate: std::sync::Mutex<Option<OpGate>>,
+}
+
+/// One key's record in [`MockRepo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MockState {
+    Committed,
+    Claimed(String),
 }
 
 /// Test-only rendezvous that parks one repository operation mid-flight.
@@ -160,11 +174,14 @@ impl MockRepo {
     }
 
     async fn pre_add(&self, key: &str) {
-        self.keys.lock().await.insert(key.to_string());
+        self.keys
+            .lock()
+            .await
+            .insert(key.to_string(), MockState::Committed);
     }
 
     async fn contains_key(&self, key: &str) -> bool {
-        self.keys.lock().await.contains(key)
+        matches!(self.keys.lock().await.get(key), Some(MockState::Committed))
     }
 
     async fn ops(&self) -> Vec<&'static str> {
@@ -203,7 +220,10 @@ impl IdempotentRepository for MockRepo {
                 "synthetic contains failure".into(),
             ));
         }
-        Ok(self.keys.lock().await.contains(key))
+        Ok(matches!(
+            self.keys.lock().await.get(key),
+            Some(MockState::Committed)
+        ))
     }
 
     async fn add(&self, key: &str) -> Result<bool, CamelError> {
@@ -217,7 +237,11 @@ impl IdempotentRepository for MockRepo {
             return Ok(false);
         }
         let mut guard = self.keys.lock().await;
-        Ok(guard.insert(key.to_string()))
+        if guard.contains_key(key) {
+            return Ok(false);
+        }
+        guard.insert(key.to_string(), MockState::Committed);
+        Ok(true)
     }
 
     async fn remove(&self, key: &str) -> Result<(), CamelError> {
@@ -244,6 +268,88 @@ impl IdempotentRepository for MockRepo {
     async fn clear(&self) -> Result<(), CamelError> {
         self.keys.lock().await.clear();
         Ok(())
+    }
+
+    async fn claim(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+        ttl: Duration,
+    ) -> Result<ClaimOutcome, CamelError> {
+        validate_reservation_ttl(ttl)?;
+        let mut guard = self.keys.lock().await;
+        match guard.get(key) {
+            None => {
+                guard.insert(
+                    key.to_string(),
+                    MockState::Claimed(token.as_str().to_string()),
+                );
+                Ok(ClaimOutcome::Claimed)
+            }
+            Some(MockState::Committed) => Ok(ClaimOutcome::Committed),
+            Some(MockState::Claimed(holder)) => Ok(ClaimOutcome::HeldBy(
+                ReservationToken::new(holder.clone()).expect("stored holder token is never empty"),
+            )),
+        }
+    }
+
+    async fn take_over(
+        &self,
+        key: &str,
+        old_token: &ReservationToken,
+        new_token: &ReservationToken,
+        ttl: Duration,
+    ) -> Result<TakeOverOutcome, CamelError> {
+        validate_reservation_ttl(ttl)?;
+        let mut guard = self.keys.lock().await;
+        match guard.get(key) {
+            None => Ok(TakeOverOutcome::Absent),
+            Some(MockState::Committed) => Ok(TakeOverOutcome::Committed),
+            Some(MockState::Claimed(holder)) => {
+                if holder == old_token.as_str() {
+                    guard.insert(
+                        key.to_string(),
+                        MockState::Claimed(new_token.as_str().to_string()),
+                    );
+                    Ok(TakeOverOutcome::TakenOver)
+                } else {
+                    Ok(TakeOverOutcome::HeldBy(
+                        ReservationToken::new(holder.clone())
+                            .expect("stored holder token is never empty"),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn commit(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+    ) -> Result<CommitOutcome, CamelError> {
+        let mut guard = self.keys.lock().await;
+        match guard.get(key) {
+            Some(MockState::Claimed(holder)) if holder == token.as_str() => {
+                guard.insert(key.to_string(), MockState::Committed);
+                Ok(CommitOutcome::Committed)
+            }
+            _ => Ok(CommitOutcome::LostLease),
+        }
+    }
+
+    async fn release(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+    ) -> Result<ReleaseOutcome, CamelError> {
+        let mut guard = self.keys.lock().await;
+        match guard.get(key) {
+            Some(MockState::Claimed(holder)) if holder == token.as_str() => {
+                guard.remove(key);
+                Ok(ReleaseOutcome::Released)
+            }
+            _ => Ok(ReleaseOutcome::NotHeld),
+        }
     }
 }
 
@@ -2227,4 +2333,39 @@ fn constructor_backstop_rejects_invalid_namespace() {
             "constructor error must name the field for {invalid:?}: {err}"
         );
     }
+}
+
+#[tokio::test]
+async fn mock_repo_fenced_ops_roundtrip() {
+    let repo = MockRepo::new();
+    let token_a = ReservationToken::new("token-a").expect("non-empty token");
+    let token_b = ReservationToken::new("token-b").expect("non-empty token");
+    let ttl = Duration::from_secs(60);
+
+    assert_eq!(
+        repo.claim("k", &token_a, ttl).await.expect("claim"),
+        ClaimOutcome::Claimed
+    );
+    assert_eq!(
+        repo.commit("k", &token_b).await.expect("commit"),
+        CommitOutcome::LostLease
+    );
+    assert_eq!(
+        repo.take_over("k", &token_a, &token_b, ttl)
+            .await
+            .expect("take_over"),
+        TakeOverOutcome::TakenOver
+    );
+    assert_eq!(
+        repo.release("k", &token_a).await.expect("release"),
+        ReleaseOutcome::NotHeld
+    );
+    assert_eq!(
+        repo.commit("k", &token_b).await.expect("commit"),
+        CommitOutcome::Committed
+    );
+    assert!(
+        repo.contains_key("k").await,
+        "a committed key must read as present"
+    );
 }

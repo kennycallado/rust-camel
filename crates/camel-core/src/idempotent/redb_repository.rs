@@ -2,23 +2,159 @@
 //!
 //! # Schema
 //!
-//! - Table `idempotent_keys`: `&str → ()`  (presence = key was added)
+//! One table: `idempotent_reservations` (`&str → &[u8]`), one row per key.
+//!
+//! # Value encoding
+//!
+//! - `Committed`: the single byte `0`.
+//! - `Claimed`: the byte `1`, followed by the expiry as Unix milliseconds
+//!   (`u64`, big-endian), followed by the owner token UTF-8 bytes.
+//!
+//! An unknown tag, an empty value, or a truncated claimed value is a
+//! decode failure surfaced as [`CamelError::Io`] — never a silent miss.
+//!
+//! Expiry uses an injected wall clock (`new_with_clock`, default
+//! [`SystemTime::now`]). A claim is expired once
+//! `expiry_ms <= now_millis()`, and an expired claim is treated as
+//! absent by every operation.
+//!
+//! # Migration
+//!
+//! Version 1 stored membership in `idempotent_keys` (`&str → ()`). The
+//! first open of a legacy database copies every legacy row into
+//! `idempotent_reservations` as `Committed` (never overwriting an
+//! existing row) and drops the legacy table, all inside the single write
+//! transaction that creates the new table. The migration is one-way:
+//! there is no downgrade path and no compatibility shim. Reopening a
+//! migrated database is a no-op.
+//!
+//! # Atomicity
+//!
+//! Every mutating operation decides and writes inside one write
+//! transaction, so a detached write carries its token check with it.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use camel_api::{CamelError, IdempotentRepository};
-use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use camel_api::{
+    CamelError, ClaimOutcome, CommitOutcome, IdempotentRepository, ReleaseOutcome,
+    ReservationToken, TakeOverOutcome, validate_reservation_ttl,
+};
+use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 
 use crate::JournalDurability;
 
-// ── Table definition ──────────────────────────────────────────────────────────
+// ── Table definitions ─────────────────────────────────────────────────────────
 
-/// Membership table. A stored row means "this key is present in the
-/// idempotent set"; the unit value carries no payload.
-const KEYS_TABLE: TableDefinition<&str, ()> = TableDefinition::new("idempotent_keys");
+/// Reservation table: one encoded state per key.
+const RESERVATIONS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("idempotent_reservations");
+
+/// Legacy v1 membership table. Only the one-way migration reads or drops
+/// it — never opened unconditionally, because `open_table` would create it.
+const LEGACY_KEYS_TABLE: TableDefinition<&str, ()> = TableDefinition::new(LEGACY_TABLE_NAME);
+const LEGACY_TABLE_NAME: &str = "idempotent_keys";
+
+const COMMITTED_TAG: u8 = 0;
+const CLAIMED_TAG: u8 = 1;
+/// `1` tag byte + `8` expiry bytes.
+const CLAIMED_HEADER_LEN: usize = 9;
+
+/// Injectable wall clock for claim expiry and deterministic tests.
+///
+/// Mirrors `OffloadClock` in `crate::cache::offload`.
+pub type RedbClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// The default production clock: [`SystemTime::now`].
+pub fn default_redb_clock() -> RedbClock {
+    Arc::new(SystemTime::now)
+}
+
+/// Decoded row payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredState {
+    Committed,
+    Claimed { expiry_ms: u64, token: String },
+}
+
+impl StoredState {
+    /// A claim is expired once its expiry has been reached; committed
+    /// records never expire.
+    fn is_expired(&self, now_ms: u64) -> bool {
+        match self {
+            Self::Committed => false,
+            Self::Claimed { expiry_ms, .. } => *expiry_ms <= now_ms,
+        }
+    }
+}
+
+/// Encode a state for the reservation table.
+fn encode_value(state: &StoredState) -> Vec<u8> {
+    match state {
+        StoredState::Committed => vec![COMMITTED_TAG],
+        StoredState::Claimed { expiry_ms, token } => {
+            let mut raw = Vec::with_capacity(CLAIMED_HEADER_LEN + token.len());
+            raw.push(CLAIMED_TAG);
+            raw.extend_from_slice(&expiry_ms.to_be_bytes());
+            raw.extend_from_slice(token.as_bytes());
+            raw
+        }
+    }
+}
+
+/// Decode a reservation-table value.
+///
+/// # Errors
+///
+/// Returns [`CamelError::Io`] naming the decode failure for an empty or
+/// truncated value, an unknown tag, an over-long committed value, or a
+/// claimed token that is not UTF-8.
+fn decode_value(raw: &[u8]) -> Result<StoredState, CamelError> {
+    match raw.split_first() {
+        None => Err(CamelError::Io(
+            "redb idempotent decode: empty value".to_string(),
+        )),
+        Some((&COMMITTED_TAG, [])) => Ok(StoredState::Committed),
+        Some((&COMMITTED_TAG, rest)) => Err(CamelError::Io(format!(
+            "redb idempotent decode: committed value has {} trailing bytes",
+            rest.len()
+        ))),
+        Some((&CLAIMED_TAG, rest)) => {
+            if rest.len() < CLAIMED_HEADER_LEN - 1 {
+                return Err(CamelError::Io(format!(
+                    "redb idempotent decode: truncated claimed value ({} bytes, need at least {})",
+                    raw.len(),
+                    CLAIMED_HEADER_LEN
+                )));
+            }
+            let (expiry, token) = rest.split_at(CLAIMED_HEADER_LEN - 1);
+            let mut expiry_bytes = [0u8; 8];
+            expiry_bytes.copy_from_slice(expiry);
+            let token = std::str::from_utf8(token).map_err(|e| {
+                CamelError::Io(format!(
+                    "redb idempotent decode: claimed value is not UTF-8: {e}"
+                ))
+            })?;
+            Ok(StoredState::Claimed {
+                expiry_ms: u64::from_be_bytes(expiry_bytes),
+                token: token.to_string(),
+            })
+        }
+        Some((tag, _)) => Err(CamelError::Io(format!(
+            "redb idempotent decode: unknown state tag {tag}"
+        ))),
+    }
+}
+
+/// Wrap a decoded holder string back into a token.
+fn holder_token(holder: String) -> Result<ReservationToken, CamelError> {
+    ReservationToken::new(holder).map_err(|_| {
+        CamelError::Io("redb idempotent decode: stored claim token is empty".to_string())
+    })
+}
 
 // ── Repository ────────────────────────────────────────────────────────────────
 
@@ -33,11 +169,13 @@ pub struct RedbIdempotentRepository {
     /// cheaply so each `spawn_blocking` closure can take its own reference.
     db: Arc<redb::Database>,
     durability: JournalDurability,
+    /// Wall clock used for claim expiry.
+    clock: RedbClock,
 }
 
 impl RedbIdempotentRepository {
-    /// Open (or create) the redb database at `path` and initialise the
-    /// `idempotent_keys` table on first open.
+    /// Open (or create) the redb database at `path`, migrate any legacy
+    /// `idempotent_keys` rows, and create the reservations table.
     ///
     /// Parent directories are created if they do not exist. The whole
     /// open sequence is offloaded to `tokio::task::spawn_blocking` because
@@ -46,6 +184,17 @@ impl RedbIdempotentRepository {
         name: impl Into<String>,
         path: impl Into<PathBuf>,
         durability: JournalDurability,
+    ) -> Result<Self, CamelError> {
+        Self::new_with_clock(name, path, durability, default_redb_clock()).await
+    }
+
+    /// [`Self::new`] with an injected wall clock. The clock drives claim
+    /// expiry only; tests advance it instead of sleeping.
+    pub async fn new_with_clock(
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        durability: JournalDurability,
+        clock: RedbClock,
     ) -> Result<Self, CamelError> {
         let name = name.into();
         let path: PathBuf = path.into();
@@ -60,8 +209,51 @@ impl RedbIdempotentRepository {
             let wtx = db
                 .begin_write()
                 .map_err(|e| CamelError::Io(format!("redb begin_write: {e}")))?;
-            wtx.open_table(KEYS_TABLE)
-                .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+            // Detect the legacy table BEFORE opening any table: `open_table`
+            // CREATES a missing table, and a fresh database must not gain an
+            // empty legacy table.
+            let legacy_exists = {
+                let mut tables = wtx
+                    .list_tables()
+                    .map_err(|e| CamelError::Io(format!("redb list_tables: {e}")))?;
+                tables.any(|handle| handle.name() == LEGACY_TABLE_NAME)
+            };
+            let legacy_keys: Vec<String> = if legacy_exists {
+                let table = wtx
+                    .open_table(LEGACY_KEYS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb open_table (legacy): {e}")))?;
+                table
+                    .iter()
+                    .map_err(|e| CamelError::Io(format!("redb iter (legacy): {e}")))?
+                    .map(|row| row.map(|(key, _)| key.value().to_string()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| CamelError::Io(format!("redb iter item (legacy): {e}")))?
+            } else {
+                Vec::new()
+            };
+            // Create the new table and copy legacy rows as committed. Rows
+            // already present in the new table win (never overwritten).
+            {
+                let mut table = wtx
+                    .open_table(RESERVATIONS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+                let committed = encode_value(&StoredState::Committed);
+                for key in &legacy_keys {
+                    let present = table
+                        .get(key.as_str())
+                        .map_err(|e| CamelError::Io(format!("redb get (migration): {e}")))?
+                        .is_some();
+                    if !present {
+                        table
+                            .insert(key.as_str(), committed.as_slice())
+                            .map_err(|e| CamelError::Io(format!("redb insert (migration): {e}")))?;
+                    }
+                }
+            }
+            if legacy_exists {
+                wtx.delete_table(LEGACY_KEYS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb delete_table (legacy): {e}")))?;
+            }
             wtx.commit()
                 .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
             Ok::<_, CamelError>(db)
@@ -74,6 +266,7 @@ impl RedbIdempotentRepository {
             path,
             db: Arc::new(db),
             durability,
+            clock,
         })
     }
 
@@ -85,6 +278,20 @@ impl RedbIdempotentRepository {
             JournalDurability::Immediate => Durability::Immediate,
             JournalDurability::Eventual => Durability::None,
         }
+    }
+
+    /// Current wall-clock time in Unix milliseconds. Pre-epoch reads
+    /// saturate to 0.
+    fn now_millis(&self) -> u64 {
+        (self.clock)()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// `now_ms + ttl` as Unix milliseconds.
+    fn expiry_millis(now_ms: u64, ttl: Duration) -> u64 {
+        now_ms.saturating_add(ttl.as_millis() as u64)
     }
 
     /// Test-only range probe: collects the keys in `[start, end)` in table
@@ -100,7 +307,7 @@ impl RedbIdempotentRepository {
             .begin_read()
             .map_err(|e| CamelError::Io(format!("redb begin_read: {e}")))?;
         let table = rtx
-            .open_table(KEYS_TABLE)
+            .open_table(RESERVATIONS_TABLE)
             .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
         let mut keys = Vec::new();
         for row in table
@@ -130,12 +337,15 @@ impl IdempotentRepository for RedbIdempotentRepository {
                 .begin_read()
                 .map_err(|e| CamelError::Io(format!("redb begin_read: {e}")))?;
             let table = rtx
-                .open_table(KEYS_TABLE)
+                .open_table(RESERVATIONS_TABLE)
                 .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
-            table
+            let raw = table
                 .get(key.as_str())
-                .map_err(|e| CamelError::Io(format!("redb get: {e}")))
-                .map(|opt| opt.is_some())
+                .map_err(|e| CamelError::Io(format!("redb get: {e}")))?;
+            match raw {
+                None => Ok(false),
+                Some(raw) => Ok(matches!(decode_value(raw.value())?, StoredState::Committed)),
+            }
         })
         .await
         .map_err(|e| CamelError::Io(format!("spawn_blocking join: {e}")))?
@@ -145,6 +355,7 @@ impl IdempotentRepository for RedbIdempotentRepository {
         let db = Arc::clone(&self.db);
         let key = key.to_string();
         let durability = self.redb_durability();
+        let now_ms = self.now_millis();
         tokio::task::spawn_blocking(move || {
             let mut wtx = db
                 .begin_write()
@@ -155,12 +366,30 @@ impl IdempotentRepository for RedbIdempotentRepository {
             // `wtx.commit()` is called.
             let was_new = {
                 let mut table = wtx
-                    .open_table(KEYS_TABLE)
+                    .open_table(RESERVATIONS_TABLE)
                     .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
-                let prior = table
-                    .insert(key.as_str(), ())
-                    .map_err(|e| CamelError::Io(format!("redb insert: {e}")))?;
-                prior.is_none()
+                let current = {
+                    let raw = table
+                        .get(key.as_str())
+                        .map_err(|e| CamelError::Io(format!("redb get: {e}")))?;
+                    match raw {
+                        None => None,
+                        Some(raw) => Some(decode_value(raw.value())?),
+                    }
+                };
+                // A live claim or a committed record keeps the slot.
+                if current
+                    .as_ref()
+                    .is_some_and(|state| !state.is_expired(now_ms))
+                {
+                    false
+                } else {
+                    let value = encode_value(&StoredState::Committed);
+                    table
+                        .insert(key.as_str(), value.as_slice())
+                        .map_err(|e| CamelError::Io(format!("redb insert: {e}")))?;
+                    true
+                }
             };
             wtx.commit()
                 .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
@@ -182,10 +411,10 @@ impl IdempotentRepository for RedbIdempotentRepository {
                 .map_err(|e| CamelError::Io(format!("redb set_durability: {e}")))?;
             {
                 let mut table = wtx
-                    .open_table(KEYS_TABLE)
+                    .open_table(RESERVATIONS_TABLE)
                     .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
                 // The returned `Option` is intentionally ignored — `remove` is
-                // idempotent per the trait contract.
+                // idempotent per the trait contract and deletes any state.
                 let _ = table
                     .remove(key.as_str())
                     .map_err(|e| CamelError::Io(format!("redb remove: {e}")))?;
@@ -209,7 +438,7 @@ impl IdempotentRepository for RedbIdempotentRepository {
                 .map_err(|e| CamelError::Io(format!("redb set_durability: {e}")))?;
             {
                 let mut table = wtx
-                    .open_table(KEYS_TABLE)
+                    .open_table(RESERVATIONS_TABLE)
                     .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
                 // Collect keys into a Vec first, then drop the iterator before
                 // calling `remove` — `table.iter()` borrows the table mutably
@@ -229,6 +458,224 @@ impl IdempotentRepository for RedbIdempotentRepository {
             wtx.commit()
                 .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
             Ok(())
+        })
+        .await
+        .map_err(|e| CamelError::Io(format!("spawn_blocking join: {e}")))?
+    }
+
+    async fn claim(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+        ttl: Duration,
+    ) -> Result<ClaimOutcome, CamelError> {
+        validate_reservation_ttl(ttl)?;
+        let db = Arc::clone(&self.db);
+        let key = key.to_string();
+        let durability = self.redb_durability();
+        let now_ms = self.now_millis();
+        let expiry_ms = Self::expiry_millis(now_ms, ttl);
+        let token = token.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut wtx = db
+                .begin_write()
+                .map_err(|e| CamelError::Io(format!("redb begin_write: {e}")))?;
+            wtx.set_durability(durability)
+                .map_err(|e| CamelError::Io(format!("redb set_durability: {e}")))?;
+            let outcome = {
+                let mut table = wtx
+                    .open_table(RESERVATIONS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+                let current = {
+                    let raw = table
+                        .get(key.as_str())
+                        .map_err(|e| CamelError::Io(format!("redb get: {e}")))?;
+                    match raw {
+                        None => None,
+                        Some(raw) => Some(decode_value(raw.value())?),
+                    }
+                };
+                match current {
+                    Some(state) if !state.is_expired(now_ms) => match state {
+                        StoredState::Committed => ClaimOutcome::Committed,
+                        StoredState::Claimed { token, .. } => {
+                            ClaimOutcome::HeldBy(holder_token(token)?)
+                        }
+                    },
+                    _ => {
+                        let value = encode_value(&StoredState::Claimed { expiry_ms, token });
+                        table
+                            .insert(key.as_str(), value.as_slice())
+                            .map_err(|e| CamelError::Io(format!("redb insert: {e}")))?;
+                        ClaimOutcome::Claimed
+                    }
+                }
+            };
+            wtx.commit()
+                .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| CamelError::Io(format!("spawn_blocking join: {e}")))?
+    }
+
+    async fn take_over(
+        &self,
+        key: &str,
+        old_token: &ReservationToken,
+        new_token: &ReservationToken,
+        ttl: Duration,
+    ) -> Result<TakeOverOutcome, CamelError> {
+        validate_reservation_ttl(ttl)?;
+        let db = Arc::clone(&self.db);
+        let key = key.to_string();
+        let durability = self.redb_durability();
+        let now_ms = self.now_millis();
+        let expiry_ms = Self::expiry_millis(now_ms, ttl);
+        let old_token = old_token.as_str().to_string();
+        let new_token = new_token.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut wtx = db
+                .begin_write()
+                .map_err(|e| CamelError::Io(format!("redb begin_write: {e}")))?;
+            wtx.set_durability(durability)
+                .map_err(|e| CamelError::Io(format!("redb set_durability: {e}")))?;
+            let outcome = {
+                let mut table = wtx
+                    .open_table(RESERVATIONS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+                let current = {
+                    let raw = table
+                        .get(key.as_str())
+                        .map_err(|e| CamelError::Io(format!("redb get: {e}")))?;
+                    match raw {
+                        None => None,
+                        Some(raw) => Some(decode_value(raw.value())?),
+                    }
+                };
+                match current {
+                    None => TakeOverOutcome::Absent,
+                    Some(state) if state.is_expired(now_ms) => TakeOverOutcome::Absent,
+                    Some(StoredState::Committed) => TakeOverOutcome::Committed,
+                    Some(StoredState::Claimed { token, .. }) if token == old_token => {
+                        let value = encode_value(&StoredState::Claimed {
+                            expiry_ms,
+                            token: new_token,
+                        });
+                        table
+                            .insert(key.as_str(), value.as_slice())
+                            .map_err(|e| CamelError::Io(format!("redb insert: {e}")))?;
+                        TakeOverOutcome::TakenOver
+                    }
+                    Some(StoredState::Claimed { token, .. }) => {
+                        TakeOverOutcome::HeldBy(holder_token(token)?)
+                    }
+                }
+            };
+            wtx.commit()
+                .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| CamelError::Io(format!("spawn_blocking join: {e}")))?
+    }
+
+    async fn commit(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+    ) -> Result<CommitOutcome, CamelError> {
+        let db = Arc::clone(&self.db);
+        let key = key.to_string();
+        let durability = self.redb_durability();
+        let now_ms = self.now_millis();
+        let token = token.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut wtx = db
+                .begin_write()
+                .map_err(|e| CamelError::Io(format!("redb begin_write: {e}")))?;
+            wtx.set_durability(durability)
+                .map_err(|e| CamelError::Io(format!("redb set_durability: {e}")))?;
+            let outcome = {
+                let mut table = wtx
+                    .open_table(RESERVATIONS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+                let current = {
+                    let raw = table
+                        .get(key.as_str())
+                        .map_err(|e| CamelError::Io(format!("redb get: {e}")))?;
+                    match raw {
+                        None => None,
+                        Some(raw) => Some(decode_value(raw.value())?),
+                    }
+                };
+                match current {
+                    Some(StoredState::Claimed {
+                        expiry_ms,
+                        token: holder,
+                    }) if holder == token && expiry_ms > now_ms => {
+                        let value = encode_value(&StoredState::Committed);
+                        table
+                            .insert(key.as_str(), value.as_slice())
+                            .map_err(|e| CamelError::Io(format!("redb insert: {e}")))?;
+                        CommitOutcome::Committed
+                    }
+                    _ => CommitOutcome::LostLease,
+                }
+            };
+            wtx.commit()
+                .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| CamelError::Io(format!("spawn_blocking join: {e}")))?
+    }
+
+    async fn release(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+    ) -> Result<ReleaseOutcome, CamelError> {
+        let db = Arc::clone(&self.db);
+        let key = key.to_string();
+        let durability = self.redb_durability();
+        let now_ms = self.now_millis();
+        let token = token.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut wtx = db
+                .begin_write()
+                .map_err(|e| CamelError::Io(format!("redb begin_write: {e}")))?;
+            wtx.set_durability(durability)
+                .map_err(|e| CamelError::Io(format!("redb set_durability: {e}")))?;
+            let outcome = {
+                let mut table = wtx
+                    .open_table(RESERVATIONS_TABLE)
+                    .map_err(|e| CamelError::Io(format!("redb open_table: {e}")))?;
+                let current = {
+                    let raw = table
+                        .get(key.as_str())
+                        .map_err(|e| CamelError::Io(format!("redb get: {e}")))?;
+                    match raw {
+                        None => None,
+                        Some(raw) => Some(decode_value(raw.value())?),
+                    }
+                };
+                match current {
+                    Some(StoredState::Claimed {
+                        expiry_ms,
+                        token: holder,
+                    }) if holder == token && expiry_ms > now_ms => {
+                        let _ = table
+                            .remove(key.as_str())
+                            .map_err(|e| CamelError::Io(format!("redb remove: {e}")))?;
+                        ReleaseOutcome::Released
+                    }
+                    _ => ReleaseOutcome::NotHeld,
+                }
+            };
+            wtx.commit()
+                .map_err(|e| CamelError::Io(format!("redb commit: {e}")))?;
+            Ok(outcome)
         })
         .await
         .map_err(|e| CamelError::Io(format!("spawn_blocking join: {e}")))?
@@ -630,6 +1077,193 @@ mod tests {
         assert!(
             repo.contains("X").await.expect("contains X after run 3"),
             "X must still be present after duplicate was filtered"
+        );
+    }
+
+    // ── Fenced reservations and one-way migration ────────────────────
+
+    use camel_api::{ClaimOutcome, CommitOutcome, ReleaseOutcome, ReservationToken};
+    use redb::{ReadableDatabase, TableHandle};
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
+
+    const LEGACY_TABLE_NAME: &str = "idempotent_keys";
+
+    fn token(value: &str) -> ReservationToken {
+        ReservationToken::new(value).expect("test token is non-empty")
+    }
+
+    /// Write a pre-change database: legacy `idempotent_keys` rows with no
+    /// reservations table.
+    fn seed_legacy_database(path: &std::path::Path, keys: &[&str]) {
+        let db = redb::Database::create(path).expect("create legacy db");
+        let wtx = db.begin_write().expect("legacy begin_write");
+        {
+            let mut table = wtx
+                .open_table(redb::TableDefinition::<&str, ()>::new(LEGACY_TABLE_NAME))
+                .expect("open legacy table");
+            for key in keys {
+                table.insert(*key, ()).expect("insert legacy row");
+            }
+        }
+        wtx.commit().expect("legacy commit");
+        drop(db);
+    }
+
+    /// Raw table names in a database file, read outside the repository.
+    fn table_names(path: &std::path::Path) -> Vec<String> {
+        let db = redb::Database::create(path).expect("reopen raw db");
+        let rtx = db.begin_read().expect("raw begin_read");
+        rtx.list_tables()
+            .expect("list_tables")
+            .map(|handle| handle.name().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn redb_reservation_fencing_roundtrip() {
+        let dir = tempdir().expect("tempdir");
+        let repo = new_repo(&dir).await;
+        let a = token("token-a");
+        let b = token("token-b");
+        let ttl = Duration::from_secs(60);
+
+        assert_eq!(
+            repo.claim("k", &a, ttl).await.expect("claim a"),
+            ClaimOutcome::Claimed
+        );
+        assert!(
+            !repo.contains("k").await.expect("contains claimed key"),
+            "a live claim must not read as committed"
+        );
+        assert_eq!(
+            repo.claim("k", &b, ttl).await.expect("claim b"),
+            ClaimOutcome::HeldBy(a.clone())
+        );
+        assert_eq!(
+            repo.commit("k", &b).await.expect("commit b"),
+            CommitOutcome::LostLease
+        );
+        assert_eq!(
+            repo.commit("k", &a).await.expect("commit a"),
+            CommitOutcome::Committed
+        );
+        assert!(
+            repo.contains("k").await.expect("contains committed key"),
+            "owner commit must mark the key committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn redb_legacy_rows_migrate_as_committed_in_one_open() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("idempotent.redb");
+        seed_legacy_database(&path, &["legacy-1", "legacy-2"]);
+
+        let repo =
+            RedbIdempotentRepository::new("redb", path.clone(), JournalDurability::Immediate)
+                .await
+                .expect("open migrated repo");
+
+        for key in ["legacy-1", "legacy-2"] {
+            assert!(
+                repo.contains(key).await.expect("contains migrated key"),
+                "legacy row {key} must read as committed after migration"
+            );
+        }
+        assert_eq!(
+            repo.claim("legacy-1", &token("token-a"), Duration::from_secs(60))
+                .await
+                .expect("claim migrated key"),
+            ClaimOutcome::Committed
+        );
+        assert_eq!(
+            repo.release("legacy-1", &token("token-a"))
+                .await
+                .expect("release migrated key"),
+            ReleaseOutcome::NotHeld
+        );
+        assert!(
+            repo.contains("legacy-1")
+                .await
+                .expect("contains after release"),
+            "release must never delete a committed record"
+        );
+        drop(repo);
+
+        let names = table_names(&path);
+        assert!(
+            !names.iter().any(|name| name == LEGACY_TABLE_NAME),
+            "legacy table must be deleted by the migration, tables: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "idempotent_reservations"),
+            "reservations table must exist after migration, tables: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redb_migration_is_idempotent_on_reopen() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("idempotent.redb");
+        seed_legacy_database(&path, &["legacy-1"]);
+
+        {
+            let repo =
+                RedbIdempotentRepository::new("redb", path.clone(), JournalDurability::Immediate)
+                    .await
+                    .expect("first open migrates");
+            assert!(repo.contains("legacy-1").await.expect("contains once"));
+        }
+        let repo = RedbIdempotentRepository::new("redb", path, JournalDurability::Immediate)
+            .await
+            .expect("second open is a no-op migration");
+        assert!(
+            repo.contains("legacy-1").await.expect("contains twice"),
+            "a second open must preserve migrated records"
+        );
+        assert_eq!(
+            repo.claim("legacy-1", &token("token-a"), Duration::from_secs(60))
+                .await
+                .expect("claim after reopen"),
+            ClaimOutcome::Committed
+        );
+    }
+
+    #[tokio::test]
+    async fn redb_expiry_through_injected_clock() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("idempotent.redb");
+        let start = SystemTime::now();
+        let clock = Arc::new(Mutex::new(start));
+        let reader = Arc::clone(&clock);
+        let repo = RedbIdempotentRepository::new_with_clock(
+            "redb",
+            path,
+            JournalDurability::Immediate,
+            Arc::new(move || *reader.lock().expect("clock mutex poisoned")),
+        )
+        .await
+        .expect("open repo with injected clock");
+
+        let a = token("token-a");
+        let b = token("token-b");
+        assert_eq!(
+            repo.claim("k", &a, Duration::from_secs(60))
+                .await
+                .expect("claim a"),
+            ClaimOutcome::Claimed
+        );
+        *clock.lock().expect("clock mutex poisoned") = start + Duration::from_secs(3600);
+        assert_eq!(
+            repo.commit("k", &a).await.expect("expired commit"),
+            CommitOutcome::LostLease
+        );
+        assert_eq!(
+            repo.claim("k", &b, Duration::from_secs(60))
+                .await
+                .expect("claim b"),
+            ClaimOutcome::Claimed
         );
     }
 }

@@ -130,7 +130,10 @@ pub use http_error_mapping::{
     MIN_MAPPED_STATUS, MappingTable, business_status, default_kind_status, is_mapped_status,
     validate_key, validate_status,
 };
-pub use idempotent::IdempotentRepository;
+pub use idempotent::{
+    ClaimOutcome, CommitOutcome, IdempotentRepository, ReleaseOutcome, ReservationToken,
+    TakeOverOutcome, validate_reservation_ttl,
+};
 pub use in_flight::{InFlightClaim, InFlightGauge};
 pub use layer::{CamelErrorAdapter, LayerFactory, ProcessorLayer, SegmentProcessor};
 pub use lifecycle::{HealthStatus, Lifecycle, ServiceStatus};

@@ -209,7 +209,10 @@ _Avoid_: with_pattern, set_pattern
 **IdempotentRepository**:
 Key-only pluggable store for the Idempotent Consumer EIP (`trait IdempotentRepository`). `contains()` returns
 `Result<bool, CamelError>` (NOT `bool`) — backends (Redis, SQL) propagate transient failures as
-`Err`, never as "not a duplicate" (Contract C1). Stores keys, not messages: it tracks *which*
+`Err`, never as "not a duplicate" (Contract C1). Contract C2 (ADR-0105) fixes the state model: a key is
+`Absent | Claimed(token, expiry) | Committed`, `contains` reports `Committed` only, and
+`claim`/`take_over`/`commit`/`release` are required token-fenced operations with no default
+implementations. Stores keys, not messages: it tracks *which*
 messages were seen, not *what* they contained. Payload-bearing storage is `ClaimCheckRepository`, a
 distinct trait. Canonical impl: `MemoryIdempotentRepository` in camel-core. Redis backend:
 `RedisIdempotentRepository` in the `camel-redis-repo` repository service crate (ADR-0063). Established by ADR-0023.

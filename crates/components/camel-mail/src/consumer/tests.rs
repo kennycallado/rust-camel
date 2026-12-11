@@ -1,9 +1,12 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use camel_api::{CamelError, Exchange, IdempotentRepository};
+use camel_api::{
+    CamelError, ClaimOutcome, CommitOutcome, Exchange, IdempotentRepository, ReleaseOutcome,
+    ReservationToken, TakeOverOutcome, validate_reservation_ttl,
+};
 use camel_component_api::test_support::RecordingRuntimeObservability;
 use camel_component_api::{ConsumerContext, ExchangeEnvelope};
 use tokio::sync::mpsc;
@@ -136,12 +139,23 @@ fn log_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
 }
 
 /// In-memory repository double shared with the PollingConsumer tests.
+///
+/// The fenced ops implement the token rules but ignore expiry entirely, after
+/// `validate_reservation_ttl` has accepted the TTL: a claim held here never
+/// expires, so the double is a contract stub, not a reference backend.
 #[derive(Debug, Default)]
 pub(crate) struct TestRepo {
-    pub(crate) seen: Mutex<HashSet<String>>,
+    pub(crate) seen: Mutex<HashMap<String, TestState>>,
     pub(crate) fail_contains: bool,
     pub(crate) fail_add: bool,
     pub(crate) adds: Mutex<Vec<String>>,
+}
+
+/// One key's record in [`TestRepo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TestState {
+    Committed,
+    Claimed(String),
 }
 
 impl TestRepo {
@@ -163,11 +177,13 @@ impl IdempotentRepository for TestRepo {
         if self.fail_contains {
             return Err(CamelError::ProcessorError("repo read failed".into()));
         }
-        Ok(self
-            .seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(key))
+        Ok(matches!(
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key),
+            Some(TestState::Committed)
+        ))
     }
 
     async fn add(&self, key: &str) -> Result<bool, CamelError> {
@@ -178,11 +194,12 @@ impl IdempotentRepository for TestRepo {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(key.to_string());
-        Ok(self
-            .seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_string()))
+        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(key) {
+            return Ok(false);
+        }
+        guard.insert(key.to_string(), TestState::Committed);
+        Ok(true)
     }
 
     async fn remove(&self, key: &str) -> Result<(), CamelError> {
@@ -199,6 +216,88 @@ impl IdempotentRepository for TestRepo {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         Ok(())
+    }
+
+    async fn claim(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+        ttl: Duration,
+    ) -> Result<ClaimOutcome, CamelError> {
+        validate_reservation_ttl(ttl)?;
+        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.get(key) {
+            None => {
+                guard.insert(
+                    key.to_string(),
+                    TestState::Claimed(token.as_str().to_string()),
+                );
+                Ok(ClaimOutcome::Claimed)
+            }
+            Some(TestState::Committed) => Ok(ClaimOutcome::Committed),
+            Some(TestState::Claimed(holder)) => Ok(ClaimOutcome::HeldBy(
+                ReservationToken::new(holder.clone()).expect("stored holder token is never empty"),
+            )),
+        }
+    }
+
+    async fn take_over(
+        &self,
+        key: &str,
+        old_token: &ReservationToken,
+        new_token: &ReservationToken,
+        ttl: Duration,
+    ) -> Result<TakeOverOutcome, CamelError> {
+        validate_reservation_ttl(ttl)?;
+        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.get(key) {
+            None => Ok(TakeOverOutcome::Absent),
+            Some(TestState::Committed) => Ok(TakeOverOutcome::Committed),
+            Some(TestState::Claimed(holder)) => {
+                if holder == old_token.as_str() {
+                    guard.insert(
+                        key.to_string(),
+                        TestState::Claimed(new_token.as_str().to_string()),
+                    );
+                    Ok(TakeOverOutcome::TakenOver)
+                } else {
+                    Ok(TakeOverOutcome::HeldBy(
+                        ReservationToken::new(holder.clone())
+                            .expect("stored holder token is never empty"),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn commit(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+    ) -> Result<CommitOutcome, CamelError> {
+        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.get(key) {
+            Some(TestState::Claimed(holder)) if holder == token.as_str() => {
+                guard.insert(key.to_string(), TestState::Committed);
+                Ok(CommitOutcome::Committed)
+            }
+            _ => Ok(CommitOutcome::LostLease),
+        }
+    }
+
+    async fn release(
+        &self,
+        key: &str,
+        token: &ReservationToken,
+    ) -> Result<ReleaseOutcome, CamelError> {
+        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.get(key) {
+            Some(TestState::Claimed(holder)) if holder == token.as_str() => {
+                guard.remove(key);
+                Ok(ReleaseOutcome::Released)
+            }
+            _ => Ok(ReleaseOutcome::NotHeld),
+        }
     }
 }
 
@@ -981,5 +1080,40 @@ fn channel_closed_under_a_carry_still_closes_the_mail_route() {
     assert!(
         !super::is_channel_closed(&carry(CamelError::Io("disk".into()))),
         "a wrapped Io must not close the route"
+    );
+}
+
+#[tokio::test]
+async fn test_repo_fenced_ops_roundtrip() {
+    let repo = TestRepo::default();
+    let token_a = ReservationToken::new("token-a").expect("non-empty token");
+    let token_b = ReservationToken::new("token-b").expect("non-empty token");
+    let ttl = Duration::from_secs(60);
+
+    assert_eq!(
+        repo.claim("k", &token_a, ttl).await.expect("claim"),
+        ClaimOutcome::Claimed
+    );
+    assert_eq!(
+        repo.commit("k", &token_b).await.expect("commit"),
+        CommitOutcome::LostLease
+    );
+    assert_eq!(
+        repo.take_over("k", &token_a, &token_b, ttl)
+            .await
+            .expect("take_over"),
+        TakeOverOutcome::TakenOver
+    );
+    assert_eq!(
+        repo.release("k", &token_a).await.expect("release"),
+        ReleaseOutcome::NotHeld
+    );
+    assert_eq!(
+        repo.commit("k", &token_b).await.expect("commit"),
+        CommitOutcome::Committed
+    );
+    assert!(
+        repo.contains("k").await.expect("contains"),
+        "a committed key must read as present"
     );
 }
