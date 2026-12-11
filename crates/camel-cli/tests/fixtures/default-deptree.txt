@@ -668,7 +668,7 @@ either feature "use_std"
 either v1.18.0
 email-encoding feature "default"
 email-encoding feature "std"
-email-encoding v0.4.3
+email-encoding v0.4.4
 email_address feature "default"
 email_address feature "serde"
 email_address feature "serde_support"
@@ -1112,7 +1112,7 @@ lettre feature "smtp-transport"
 lettre feature "tokio1"
 lettre feature "tokio1-rustls"
 lettre feature "webpki-roots"
-lettre v0.11.25
+lettre v0.11.26
 libc feature "default"
 libc feature "std"
 libc v0.2.191

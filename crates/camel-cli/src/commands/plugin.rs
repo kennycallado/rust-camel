@@ -278,85 +278,6 @@ pub fn build_output_path(dir: &Path, plugin_name: &str, debug: bool) -> PathBuf 
         .join(format!("{wasm_name}.wasm"))
 }
 
-/// Validates a `plugins_dir` config value relative to `camel_root`.
-///
-/// Rejects empty strings, absolute paths, and any path containing `ParentDir` (`..`) components.
-/// Also verifies that the resolved path stays within `camel_root` (catches symlink escapes).
-pub fn validate_plugins_dir(camel_root: &Path, dir: &str) -> Result<(), String> {
-    let trimmed = dir.trim();
-    if trimmed.is_empty() {
-        return Err("plugins_dir must not be empty".to_string());
-    }
-
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        return Err(format!(
-            "plugins_dir must be a relative path, got '{}'",
-            dir
-        ));
-    }
-
-    // Reject any ParentDir (..) component using Path::components()
-    for component in path.components() {
-        if matches!(component, std::path::Component::ParentDir) {
-            return Err(format!("plugins_dir must not contain '..', got '{}'", dir));
-        }
-    }
-
-    // Containment check via canonicalization
-    let canonical_root = camel_root
-        .canonicalize()
-        .map_err(|e| format!("failed to canonicalize project root: {e}"))?;
-
-    let candidate = camel_root.join(trimmed);
-
-    // Try to canonicalize the candidate directly
-    if let Ok(canonical_candidate) = candidate.canonicalize() {
-        if !canonical_candidate.starts_with(&canonical_root) {
-            return Err("plugins_dir resolves outside project root".to_string());
-        }
-        return Ok(());
-    }
-
-    // Candidate doesn't exist yet — walk up ancestors until we find one that does
-    let mut ancestor = candidate.as_path();
-    let mut suffix = PathBuf::new();
-    loop {
-        if ancestor.exists() {
-            match ancestor.canonicalize() {
-                Ok(canonical_ancestor) => {
-                    let resolved = canonical_ancestor.join(&suffix);
-                    if !resolved.starts_with(&canonical_root) {
-                        return Err("plugins_dir resolves outside project root".to_string());
-                    }
-                    return Ok(());
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "failed to canonicalize ancestor '{}': {e}",
-                        ancestor.display()
-                    ));
-                }
-            }
-        }
-        if let Some(parent) = ancestor.parent() {
-            if let Some(file_name) = ancestor.file_name() {
-                // Prepend this component to the suffix
-                let mut new_suffix = PathBuf::from(file_name);
-                if !suffix.as_os_str().is_empty() {
-                    new_suffix.push(&suffix);
-                }
-                suffix = new_suffix;
-                ancestor = parent;
-            } else {
-                return Err("no existing ancestor found for plugins_dir".to_string());
-            }
-        } else {
-            return Err("no existing ancestor found for plugins_dir".to_string());
-        }
-    }
-}
-
 /// Resolves the plugins directory from Camel.toml `[default.components.wasm].plugins_dir`.
 ///
 /// Falls back to `"plugins"` when no Camel.toml or no `plugins_dir` key is present.
@@ -375,13 +296,13 @@ pub fn resolve_plugins_dir(camel_root: &Path) -> Result<PathBuf, String> {
             .and_then(|w| w.get("plugins_dir"))
             .and_then(toml::Value::as_str)
         {
-            validate_plugins_dir(camel_root, plugins_dir)?;
+            camel_bundles::bean_boot::validate_plugins_dir(camel_root, plugins_dir)?;
             return Ok(PathBuf::from(plugins_dir));
         }
     }
 
     // Default: "plugins"
-    validate_plugins_dir(camel_root, "plugins")?;
+    camel_bundles::bean_boot::validate_plugins_dir(camel_root, "plugins")?;
     Ok(PathBuf::from("plugins"))
 }
 
@@ -630,69 +551,6 @@ mod tests {
             "got: {}",
             path.display()
         );
-    }
-
-    // validate_plugins_dir tests
-    #[test]
-    fn validate_plugins_dir_rejects_absolute_path() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let err = super::validate_plugins_dir(root.path(), "/tmp/plugins").unwrap_err();
-        assert!(err.contains("relative path"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_plugins_dir_rejects_parentdir_component() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let err = super::validate_plugins_dir(root.path(), "../other").unwrap_err();
-        assert!(err.contains("'..'"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_plugins_dir_rejects_parentdir_mid_path() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let err = super::validate_plugins_dir(root.path(), "foo/../bar").unwrap_err();
-        assert!(err.contains("'..'"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_plugins_dir_rejects_empty_string() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let err = super::validate_plugins_dir(root.path(), "").unwrap_err();
-        assert!(err.contains("empty"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_plugins_dir_accepts_simple_relative() {
-        let root = tempfile::tempdir().expect("tempdir");
-        super::validate_plugins_dir(root.path(), "plugins").expect("should accept");
-    }
-
-    #[test]
-    fn validate_plugins_dir_accepts_nested_relative() {
-        let root = tempfile::tempdir().expect("tempdir");
-        super::validate_plugins_dir(root.path(), ".camel/plugins").expect("should accept");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn validate_plugins_dir_rejects_symlink_escape() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let outside = tempfile::tempdir().expect("tempdir outside");
-        let link = root.path().join("link");
-        std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
-        let err = super::validate_plugins_dir(root.path(), "link/escape").unwrap_err();
-        assert!(err.contains("outside project root"), "got: {err}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn validate_plugins_dir_rejects_symlink_escape_missing_target() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let outside = tempfile::tempdir().expect("tempdir outside");
-        let link = root.path().join("link");
-        std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
-        let err = super::validate_plugins_dir(root.path(), "link/sub/deep").unwrap_err();
-        assert!(err.contains("outside project root"), "got: {err}");
     }
 
     // resolve_plugins_dir tests

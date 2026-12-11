@@ -639,6 +639,23 @@ fn evaluate_reply_expectation(
 /// Build the stub-bean registry for a document, or `Ok(None)` when the
 /// document declares no `beans` block (current behavior: no registry wiring).
 ///
+/// The LEAN-tier pointed error runs FIRST, before the early `Ok(None)`:
+/// when the routes invoke a bean that neither the document's `beans:` block
+/// covers nor the stub registry supplies, while a `Camel.toml` ancestor
+/// declares it under the selected profile section, the LEAN tier refuses
+/// with the policy message naming the bean, the config file, the tier rule,
+/// and both escapes (declare a stub, run as a scenario document). LEAN SHALL
+/// NOT load user beans (mock-testkit).
+///
+/// The read is LAZY and fail-open: the sealed config load runs only when an
+/// uncovered bean call and a `Camel.toml` root coexist, so documents that
+/// invoke no uncovered bean, or have no `Camel.toml` ancestor, never touch
+/// the file. Every read failure — a non-UTF-8 path, an unreadable file, an
+/// unresolved `${env:}` placeholder — silently falls back to today's
+/// behavior (the bare route-add `Bean not found`), never a new failure
+/// class. Profile is pinned `"default"` and the lookup is the document env
+/// closure, so the read is hermetic: ambient `CAMEL_*` never applies.
+///
 /// Cross-validation runs BEFORE any registry is built: when a declaration
 /// carries an explicit `methods` allowlist, every `(name, method)` the routes
 /// invoke on that bean must be declared, else
@@ -648,11 +665,38 @@ fn evaluate_reply_expectation(
 fn stub_registry(
     doc: &TestDocument,
     defs: &[camel_core::RouteDefinition],
+    doc_dir: &Path,
 ) -> Result<Option<Arc<std::sync::Mutex<camel_bean::BeanRegistry>>>, String> {
-    let Some(decls) = doc.bean_decls() else {
+    let decls = doc.bean_decls();
+    let calls = collect_bean_calls(defs);
+    // An uncovered call is one no `beans:` declaration covers (every call is
+    // uncovered when the document declares no block at all).
+    let uncovered = calls
+        .iter()
+        .map(|(name, _)| name)
+        .find(|name| !decls.is_some_and(|decls| decls.contains_key(*name)));
+    if let Some(name) = uncovered
+        && let Some(root) = find_camel_toml_root(doc_dir)
+    {
+        let toml_path = root.join("Camel.toml");
+        // Sealed, profile-pinned, document-env lookup: the same loader the
+        // FULL boot uses. No `?`: any failure skips the pointed error.
+        if let Some(toml_path_str) = toml_path.to_str()
+            && let Ok(cfg) =
+                camel_config::CamelConfig::from_file_sealed(toml_path_str, "default", &|env_name| {
+                    doc.env.get(env_name).cloned()
+                })
+            && cfg.beans.contains_key(name)
+        {
+            return Err(format!(
+                "bean '{name}' is declared in {}, but the LEAN tier never loads user beans (mock-testkit: LEAN SHALL NOT load user beans); declare a stub bean in the document's beans: block or run it as a scenario document",
+                toml_path.display()
+            ));
+        }
+    }
+    let Some(decls) = decls else {
         return Ok(None);
     };
-    let calls = collect_bean_calls(defs);
     let registry = camel_bean::BeanRegistry::new();
     for (name, decl) in decls {
         if let Some(declared) = decl.methods.as_ref() {
@@ -861,7 +905,7 @@ pub async fn run_test_doc(doc: &TestDocument, doc_dir: &Path) -> (TestDocResult,
             );
         }
     };
-    run_test_doc_with_defs(doc, defs).await
+    run_test_doc_with_defs(doc, doc_dir, defs).await
 }
 
 /// Run one already-loaded unit-tier document: builds the stub-bean
@@ -873,12 +917,13 @@ pub async fn run_test_doc(doc: &TestDocument, doc_dir: &Path) -> (TestDocResult,
 /// for tier derivation, so routes parse exactly once per document.
 pub(super) async fn run_test_doc_with_defs(
     doc: &TestDocument,
+    doc_dir: &Path,
     defs: Vec<camel_core::RouteDefinition>,
 ) -> (TestDocResult, MockComponent) {
     // Stub beans: cross-validate and register BEFORE boot so `bean:`
     // steps resolve at route-add time; undeclared methods exit 2 here,
     // not at runtime.
-    let beans = match stub_registry(doc, &defs) {
+    let beans = match stub_registry(doc, &defs, doc_dir) {
         Ok(beans) => beans,
         Err(e) => {
             return (

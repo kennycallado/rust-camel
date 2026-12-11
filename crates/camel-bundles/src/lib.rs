@@ -27,6 +27,7 @@ use camel_core::CamelContext;
 use camel_core::datasource::RuntimeDatasourceCatalog;
 
 pub mod asset_registry;
+pub mod bean_boot;
 pub mod security_boot;
 pub mod stream_collision;
 

@@ -214,7 +214,11 @@ grpc = [
   "camel-dsl/protobuf",
   "camel-bundles/grpc",
 ]
-wasm = ["dep:camel-component-wasm", "camel-bundles/wasm"]
+wasm = [
+  "dep:camel-component-wasm",
+  "camel-bundles/wasm",
+  "camel-integration-test/wasm",
+]
 # LLM component. Default enables mock plus all real providers (openai,
 # ollama) so the release binary works with real models out of the box.
 llm = ["dep:camel-component-llm", "camel-component-llm/all-providers", "camel-bundles/llm"]

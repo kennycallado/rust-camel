@@ -149,7 +149,10 @@ root, delegating to the shared `camel run` wiring in the same order
 profile, no ambient `CAMEL_*` overrides), `configure_context_with_beans`,
 the offline security gate, the security compile-context build (the shared
 builder behind the `security` feature; the fail-closed guard without it),
-`install_bind_exposure_acks`, `camel_bundles::boot`, route discovery
+`install_bind_exposure_acks`, the `Camel.toml` WASM bean plugin
+registration through `camel_bundles::bean_boot::load_config_wasm_beans`
+(the `wasm` feature; absent it, a bean-declaring config fails closed
+naming the feature and the beans), `camel_bundles::boot`, route discovery
 through `discover_routes_with_threshold_security_and_env` with `${env:}`
 resolution through the `LayeredEnv`, `install_sql_startup_checks`, route
 registration, `ctx.start()`. Returns `ScenarioRun { ctx, boot }`;

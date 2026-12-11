@@ -75,6 +75,7 @@ pub struct ScenarioRun {
 /// prepare the context from that config, gate `[security.*]` for the
 /// offline tier, build the security compile context through the
 /// shared builder, install the `[binds]` exposure acknowledgements,
+/// register the `Camel.toml` WASM bean plugins (the `wasm` feature),
 /// register the component cascade through `camel_bundles::boot`,
 /// discover the document's route source with the config's
 /// `stream_caching.threshold`, register the ADR-0033 SQL startup
@@ -132,7 +133,35 @@ pub async fn boot_scenario(
     // pool is created.
     crate::sql_action::ensure_sqlite_memory_shared(&config)?;
 
-    let mut ctx = CamelConfig::configure_context_with_beans(&config, None).await?;
+    // Bean config without the bootstrap that loads it (openspec change
+    // `test-camel-toml-beans`): the WASM bean plugins behind
+    // `[<profile>.beans.*]` are registered only under the `wasm` feature,
+    // so a bean-declaring config fails closed here naming the feature and
+    // the beans instead of surfacing a bare `Bean not found` at route
+    // compilation.
+    #[cfg(not(feature = "wasm"))]
+    if !config.beans.is_empty() {
+        let mut names: Vec<String> = config.beans.keys().cloned().collect();
+        names.sort();
+        return Err(CamelError::Config(format!(
+            "Camel.toml declares bean(s) [{}] but this build lacks the `wasm` feature; rebuild with the `wasm` feature (or a flavor that includes it) to load Camel.toml beans",
+            names.join(", ")
+        )));
+    }
+
+    // The registry is built ungated, mirroring `camel run`: with no beans
+    // declared the boot keeps today's `None`; with beans (the `wasm`
+    // feature is present past the gate above) the loader registers them
+    // after the bind acknowledgements below.
+    let beans_registry = if config.beans.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(std::sync::Mutex::new(
+            camel_bean::BeanRegistry::new(),
+        )))
+    };
+    let mut ctx =
+        CamelConfig::configure_context_with_beans(&config, beans_registry.clone()).await?;
 
     // Tier security gate — a config-shape check, so it runs ungated
     // by cargo features and before any builder call: the scenario
@@ -175,6 +204,16 @@ pub async fn boot_scenario(
     // `[binds]`, installed before any route starts staging — the
     // shared installer, same as `camel run`.
     camel_bundles::security_boot::install_bind_exposure_acks(&mut ctx, &config).await;
+
+    // `camel run`'s placement: the component registry exists (bundle boot
+    // below) and no route is added yet, so a route step naming a
+    // `Camel.toml` bean resolves the registered plugin.
+    #[cfg(feature = "wasm")]
+    if let Some(reg) = &beans_registry {
+        camel_bundles::bean_boot::load_config_wasm_beans(&mut ctx, reg, &config, root)
+            .await
+            .map_err(|e| CamelError::Config(e.to_string()))?;
+    }
 
     // Inbound provisioning (feature `http`, rc-5yon): stage the
     // document's listener BEFORE any component bundle can spawn a

@@ -126,7 +126,9 @@ prepared.
 **WASM bundle base dir.** Under the `wasm` feature, `boot` constructs the
 `WasmBundle` from `ctx.registry_arc()` and `project_root`. The CLI resolves
 `project_root` as the canonicalized parent of the config file. WASM bean
-loading stays with the caller; only the component bundle registers here.
+loading is offered as the shared `bean_boot::load_config_wasm_beans` seam;
+`boot` itself still registers components only — callers invoke the helper
+before route compilation (`camel run` and the scenario-tier boot).
 
 **No process exit.** This crate never terminates the process. Cascade
 failures return `CamelError::Config` with the message the inline cascade

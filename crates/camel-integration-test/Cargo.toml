@@ -36,6 +36,12 @@ tracing.workspace = true
 # real composition root (ADR-0069 sections 4-5, 10).
 camel-bundles.workspace = true
 camel-config.workspace = true
+# Beans registry (openspec change `test-camel-toml-beans`): the scenario
+# boot builds the same ungated `Option<Arc<Mutex<BeanRegistry>>>` `camel
+# run` builds, so a `Camel.toml` bean section reaches
+# `configure_context_with_beans`. camel-bean is a leaf crate (camel-api /
+# camel-bean-macros only), so no cycle.
+camel-bean.workspace = true
 # DirectStimulus delivers route stimulus through the booted context's
 # producer path — the same mechanism camel-test / camel run use.
 camel-component-api.workspace = true

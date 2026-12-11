@@ -329,27 +329,19 @@ async fn bind_partners(
 /// Path selection: when this build provides every wire scheme the
 /// document uses beyond `fake` — `integration-http` built in, endpoints
 /// only `direct`/`http`/`fake` — the document runs through the embedded
-/// full boot ([`run_scenario_full_boot`]). Otherwise the no-boot fake
-/// smoke path applies, which reports the first scheme without an
-/// adapter as `infra-unavailable` (apparatus class, exit 2) — never a
-/// silent `ReceiveTimeout` verdict failure.
+/// full boot ([`run_scenario_full_boot`]). An all-`fake:` document whose
+/// routes invoke a bean also full-boots ([`doc_invokes_beans`]): smoke
+/// cannot resolve beans. Otherwise the no-boot fake smoke path applies,
+/// which reports the first scheme without an adapter as
+/// `infra-unavailable` (apparatus class, exit 2) — never a silent
+/// `ReceiveTimeout` verdict failure. A build with no full boot reports
+/// the same `infra-unavailable` class for a bean-invoking document.
 ///
 /// `root` is the project root holding `Camel.toml`; v1 keeps the
 /// document in the project root, so the caller passes the document's
 /// directory.
 pub(super) async fn run_scenario_doc(
     doc: &camel_integration_test::ScenarioDocument,
-    // Only the full-boot path reads the root; the featureless smoke
-    // path takes it for signature stability.
-    #[cfg_attr(
-        not(any(
-            feature = "integration-http",
-            feature = "integration-sql",
-            feature = "integration-surreal",
-            feature = "integration-redis"
-        )),
-        allow(unused_variables)
-    )]
     root: &Path,
 ) -> ScenarioDocResult {
     // Log-capture seat (rc-tdgh5), scenario documents ONLY: claim the
@@ -377,6 +369,42 @@ pub(super) async fn run_scenario_doc(
                     .all(|r| BOOT_SCHEMES.contains(&scheme_of(&r.endpoint))))
         {
             return run_scenario_full_boot(doc, root).await;
+        }
+        // Bean carve-out: an all-`fake:` document whose routes invoke a
+        // bean runs through the full boot BY DEFINITION ([`doc_invokes_beans`]).
+        // The predicate keeps the smoke outcome for every document the
+        // scheme predicate above did not select on a boot scheme: a wired
+        // scheme outside `BOOT_SCHEMES` still reaches the smoke path's
+        // `infra-unavailable` adapter error.
+        if wired.iter().all(|r| scheme_of(&r.endpoint) == FAKE_SCHEME)
+            && doc_invokes_beans(doc, root)
+        {
+            return run_scenario_full_boot(doc, root).await;
+        }
+    }
+    #[cfg(not(any(
+        feature = "integration-http",
+        feature = "integration-sql",
+        feature = "integration-surreal",
+        feature = "integration-redis"
+    )))]
+    {
+        // No full boot in this build: a bean-invoking document must not
+        // smoke silently, so it reports the existing apparatus class with
+        // the same shape the smoke path uses for a missing adapter. The
+        // all-`fake:` predicate keeps every other document's outcome.
+        if wired.iter().all(|r| scheme_of(&r.endpoint) == FAKE_SCHEME)
+            && doc_invokes_beans(doc, root)
+        {
+            return ScenarioDocResult {
+                action_results: Vec::new(),
+                doc_error: Some(
+                    "infra-unavailable: document invokes bean steps that need the full boot; \
+                     this build provides no full boot (integration features off)"
+                        .to_string(),
+                ),
+                apparatus: true,
+            };
         }
     }
     run_scenario_fake_smoke(doc, &wired).await
@@ -467,6 +495,62 @@ pub(super) fn needs_catalog_boot(doc: &camel_integration_test::ScenarioDocument)
     let has_redis = false;
 
     has_sql || has_surreal || has_redis
+}
+
+/// Whether the document's route source invokes at least one bean step.
+///
+/// Only the full boot can resolve a bean: the no-boot smoke path binds
+/// fake adapters and registers no registry, so an all-`fake:` document
+/// whose routes invoke a bean would pass without ever exercising the
+/// bean. The blessed ruling therefore routes such a document through the
+/// full boot BY DEFINITION (carve-out) — smoke cannot resolve beans, so
+/// the bean steps are the document's demand for the boot. A build with
+/// no full boot reports the existing `infra-unavailable` apparatus class
+/// instead of silently smoking it.
+///
+/// Parse/load errors return `false` (fall-through): boot selection may
+/// only GROW, so a document the loader cannot read keeps exactly today's
+/// outcome, and whichever path runs reports the load error itself.
+///
+/// Both file forms anchor like [`super::runner::load_routes`]:
+/// `routeFilesFromRoot` joins against `root` (the project root holding
+/// `Camel.toml`), `routeFiles` against the document's own directory.
+/// Interpolation reads the document `env:` map — the base layer of the
+/// boot's `LayeredEnv`; ambient is never consulted. Inline routes are
+/// already parsed `Vec<RouteDefinition>` (the load rejects inline
+/// scenario routes, rc-9dpx); the arm is defense-in-depth.
+fn doc_invokes_beans(doc: &camel_integration_test::ScenarioDocument, root: &Path) -> bool {
+    use camel_integration_test::RouteSource;
+
+    let lookup = |name: &str| doc.env.as_ref().and_then(|env| env.get(name).cloned());
+    let mut files = Vec::new();
+    match &doc.route_source {
+        RouteSource::Inline(defs) => {
+            return !super::beans::collect_bean_calls(defs).is_empty();
+        }
+        RouteSource::RouteFiles(paths) => {
+            let Some(doc_dir) = doc.source_path.parent() else {
+                return false;
+            };
+            files.extend(paths.iter().map(|path| doc_dir.join(path)));
+        }
+        RouteSource::RouteFilesFromRoot(paths) => {
+            files.extend(paths.iter().map(|path| root.join(path)));
+        }
+        // `RouteSource` is `#[non_exhaustive]` in a foreign crate: a
+        // future form must default to "not a bean document", never to a
+        // closed match.
+        _ => return false,
+    }
+    for path in files {
+        let Ok(defs) = camel_dsl::load_from_file_with_env(&path, &lookup) else {
+            return false;
+        };
+        if !super::beans::collect_bean_calls(&defs).is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The no-boot fake smoke path (ADR-0069 section 5, pre-boot harness):

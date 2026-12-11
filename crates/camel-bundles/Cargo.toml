@@ -18,6 +18,8 @@ async-trait.workspace = true
 # workspace crate camel-api/camel-cli already use.
 blake3.workspace = true
 camel-api.workspace = true
+# WASM bean registry of the shared `bean_boot` seam (wasm feature).
+camel-bean = { workspace = true, optional = true }
 camel-config.workspace = true
 camel-component-api.workspace = true
 camel-core.workspace = true
@@ -104,7 +106,7 @@ surrealdb = ["dep:camel-component-surrealdb"]
 grpc = ["dep:camel-component-grpc"]
 llm = ["dep:camel-component-llm"]
 mcp = ["dep:camel-component-mcp"]
-wasm = ["dep:camel-component-wasm"]
+wasm = ["dep:camel-component-wasm", "dep:camel-bean"]
 security = ["dep:camel-auth", "dep:camel-component-keycloak", "dep:camel-dsl", "dep:serde_json"]
 
 [lints]

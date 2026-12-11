@@ -1,0 +1,26 @@
+{
+  "kind": "holistic-review",
+  "change": "test-camel-toml-beans",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "reviewer_session": "ses_d99d1b8deffer2Oy1aVohl5ScF",
+  "impl_hash": "sha256:1bf1ac73278a4943f5a3d65ea0fbcf36179af7746fdc60a0521d5b2a024abcb3",
+  "head": "80d9fa8c212ceb2701505c7454ab78211a62fe15",
+  "findings": [
+    {
+      "severity": "minor",
+      "disposition": "discarded-as-plan-blessed",
+      "text": "smoke-eligibility predicate duplicated across the two cfg polarity arms of run_scenario_doc (scenario.rs:373-397); shape explicitly specified by the blessed plan (task 1.5 step 2 'guard BOTH arms'), both polarities pinned by tests (module 1 + module 3), reviewer: no action required for park; fold into a helper if a follow-up touches the fn"
+    }
+  ],
+  "deliverables_verified": [
+    "tier: repro hits FULL, red text recorded; all-fake bean docs carved out to the full boot",
+    "extraction: single source in camel_bundles::bean_boot; camel run byte-identical (LockPoisoned exit-101->1 documented exception)",
+    "FULL-only: boot_scenario wires the loader after bind-acks before bundles::boot; LEAN pointed error lazy/hermetic/fail-open",
+    "feature gate loud: not(wasm) fail-closed rejection naming feature + sorted beans, before ctx creation",
+    "collision: LEAN stub wins by tier isolation, pinned by test with absent plugin",
+    "tests: 11 across the three blessed cfg modules; checked-in text_utils.wasm fixture; routeFiles-form scenario docs",
+    "lane discipline: module cfgs match all four lanes; explicit wasm run 9/9 recorded",
+    "spec delta: ADDED-only; canonical LEAN sentence verbatim; Notwithstanding precedence clause (park_bound: human may direct follow-up MODIFIED for the stale 'in every build' wording)"
+  ]
+}

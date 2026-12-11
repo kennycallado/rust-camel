@@ -1,0 +1,21 @@
+{
+  "kind": "plan",
+  "change": "test-camel-toml-beans",
+  "verdict": "BLESS",
+  "hash": "sha256:1bf1ac73278a4943f5a3d65ea0fbcf36179af7746fdc60a0521d5b2a024abcb3",
+  "expert": "experts/e_glm",
+  "expert_fallback_note": "primary e_gpt usage-limited on both bless attempts; order-authorized single e_glm fallback owned spec rounds 0-3 and plan rounds 1-3",
+  "rounds": 3,
+  "round_cap": 3,
+  "spec_bless": {
+    "verdict": "BLESS",
+    "hash": "sha256:52908eb4366d0e9f0a304c1555f7af413b23ced5eb4f74c16b983e0f6b48a9c4"
+  },
+  "plan_bless": {
+    "verdict": "BLESS",
+    "hash": "sha256:1bf1ac73278a4943f5a3d65ea0fbcf36179af7746fdc60a0521d5b2a024abcb3"
+  },
+  "park_bound": [
+    "F: delta is ADDED-only (order forbids MODIFYing the requirement owning the LEAN SHALL-NOT sentence); smoke-path override carried as explicit 'Notwithstanding' precedence clause; human may direct a follow-up MODIFIED block for the stale 'in every build' wording"
+  ]
+}

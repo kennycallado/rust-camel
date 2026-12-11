@@ -697,7 +697,7 @@ pub async fn run_tests_full(
                 });
             }
             LoadedDoc::Unit(unit_doc, defs) => {
-                let result = run_test_doc_with_defs(&unit_doc, defs).await.0;
+                let result = run_test_doc_with_defs(&unit_doc, &parent_dir, defs).await.0;
                 if let Some(doc_error) = result.doc_error {
                     parse_error_names.push(path.display().to_string());
                     // Actionable lean miss (ADR-0064): a FULL-derived unit
