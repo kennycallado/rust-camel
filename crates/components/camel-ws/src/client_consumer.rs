@@ -11,6 +11,7 @@ use camel_component_api::{
     ConsumerStartupMode, Exchange, ExchangeEnvelope, InFlightClaim, Message as CamelMessage,
     NetworkRetryPolicy, RuntimeObservability, retry_async_cancelable,
 };
+use futures::SinkExt;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -52,6 +53,32 @@ struct ReconnectPlan {
     connector: Option<Connector>,
 }
 
+/// How a connected receive session ended. The caller decides between
+/// shutdown (`Cancelled`) and the reconnect path; only `IdleTimeout` is
+/// logged at WARN, the ordinary disconnect causes stay at INFO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionEnd {
+    /// The peer closed the stream (EOF).
+    Eof,
+    /// A stream-level error surfaced from the read.
+    StreamError,
+    /// The peer sent a Close frame.
+    CloseFrame,
+    /// No frame of any kind arrived within the configured idle window.
+    IdleTimeout,
+    /// The consumer's cancellation token fired.
+    Cancelled,
+}
+
+/// Liveness knobs threaded from [`WsClientConfig`] into the frame loop.
+/// A zero value disables the corresponding mechanism.
+struct LivenessConfig {
+    /// Outgoing Ping cadence; zero constructs no ticker at all.
+    heartbeat: Duration,
+    /// Inbound silence window; zero arms no idle deadline.
+    idle: Duration,
+}
+
 /// Deps the detached frame loop owns for its entire lifetime, captured at
 /// spawn time — once `background_task_handle` transfers the task, the loop
 /// runs unowned by `start()`.
@@ -66,6 +93,9 @@ struct FrameLoopDeps {
     /// every frame envelope mints its claim at acceptance in
     /// [`receive_until_disconnect`].
     in_flight: Option<Arc<InFlightGauge>>,
+    /// Heartbeat and idle liveness knobs; a fresh value per connected
+    /// session.
+    liveness: LivenessConfig,
 }
 
 /// Private lifecycle gate: rejects double `start` and makes `stop` idempotent.
@@ -219,6 +249,10 @@ impl Consumer for WsClientConsumer {
                         },
                         conn_state_tx: self.conn_state_tx.clone(),
                         in_flight,
+                        liveness: LivenessConfig {
+                            heartbeat: inner.heartbeat_interval,
+                            idle: inner.idle_timeout,
+                        },
                     },
                     cancel.clone(),
                 ));
@@ -320,12 +354,12 @@ where
 }
 
 /// Frame receive loop with reconnect: reads WebSocket frames until
-/// cancellation, EOF, a stream error, or a Close frame, mapping each data
-/// frame to an `ExchangeEnvelope` dispatched through `sender`.
+/// cancellation, EOF, a stream error, a Close frame, or idle expiry, mapping
+/// each data frame to an `ExchangeEnvelope` dispatched through `sender`.
 ///
-/// Every disconnect path (`None` / `Err` / `Close`) publishes `Reconnecting`
-/// and runs ONE fresh bounded reconnect sequence through
-/// [`connect_ws_client_cancelable`] with the SAME request (URL +
+/// Every disconnect path (`None` / `Err` / `Close` / `IdleTimeout`)
+/// publishes `Reconnecting` and runs ONE fresh bounded reconnect sequence
+/// through [`connect_ws_client_cancelable`] with the SAME request (URL +
 /// `Sec-WebSocket-Protocol`) every time. On success the loop publishes
 /// `Connected` and re-enters the receive session with the new stream; on
 /// exhaustion it publishes `Exhausted` and returns `Err` so route supervision
@@ -337,26 +371,31 @@ async fn run_frame_loop(
     cancel: CancellationToken,
 ) -> Result<(), CamelError> {
     loop {
-        let outcome = receive_until_disconnect(
-            &mut stream,
-            &deps.sender,
-            &deps.route_id,
-            deps.runtime.as_ref(),
-            deps.max_message_size,
-            deps.in_flight.as_ref(),
-            &cancel,
-        )
-        .await;
+        let outcome = receive_until_disconnect(&mut stream, &deps, &cancel).await;
         // Category (b′) per ADR-0012: locally terminal dispatch failure —
         // surface it to route supervision instead of reconnecting.
-        outcome?;
+        let end = outcome?;
         if cancel.is_cancelled() {
             return Ok(());
         }
-        tracing::info!(
-            url = %redact_ws_url_for_log(&deps.plan.url),
-            "WebSocket client consumer disconnected; reconnecting"
-        );
+        match end {
+            // The one WARN: an idle-driven loss is the operator-actionable
+            // half-open-connection signature (naming interval + URL).
+            SessionEnd::IdleTimeout => tracing::warn!(
+                idle = ?deps.liveness.idle,
+                url = %redact_ws_url_for_log(&deps.plan.url),
+                "WebSocket client consumer idle timeout: no frame of any kind within the idle window; reconnecting"
+            ),
+            // Eof / stream error / polite Close: routine disconnect causes,
+            // INFO as before (WARN here would flood).
+            SessionEnd::Eof | SessionEnd::StreamError | SessionEnd::CloseFrame => tracing::info!(
+                url = %redact_ws_url_for_log(&deps.plan.url),
+                "WebSocket client consumer disconnected; reconnecting"
+            ),
+            // Cancellation is shutdown, not a reconnect (also short-circuits
+            // via the `cancel.is_cancelled()` check above).
+            SessionEnd::Cancelled => return Ok(()),
+        }
         deps.conn_state_tx
             .send_replace(ClientConnState::Reconnecting);
         let metrics = deps.runtime.metrics();
@@ -395,8 +434,9 @@ async fn run_frame_loop(
 }
 
 /// One connected receive session: reads frames from `stream` until
-/// cancellation, EOF, a stream error, or a Close frame. Returns `Ok` on all
-/// disconnect paths (the caller decides between shutdown and reconnect);
+/// cancellation, EOF, a stream error, a Close frame, or idle expiry.
+/// Returns `Ok(SessionEnd)` on all disconnect paths (the caller decides
+/// between shutdown and reconnect, and which log level each cause gets);
 /// `Err` only on locally terminal dispatch failure (ADR-0012 category b′).
 ///
 /// Send shape (at-most-one in-flight send, no busy loop): each read frame is
@@ -405,55 +445,88 @@ async fn run_frame_loop(
 /// full (backpressure) and the next frame is never touched mid-delivery.
 /// Cancellation wins over a pending send because the cancel arm is first
 /// under `biased;`.
+///
+/// Idle deadline (anchored, not per-pass): the window is measured from the
+/// last INBOUND frame (or session establishment), so the consumer's own
+/// outgoing Pings cannot extend it. While a delivery is pending the read and
+/// idle arms are disabled (the window pauses) and the anchor is reset when
+/// the delivery completes — local backpressure is not peer death.
+///
+/// Heartbeat: a ticker created ONCE per connected session (lazily, only
+/// when `heartbeat > 0`) sends a Ping each interval. Its first tick
+/// completes immediately, mirroring the server-side heartbeat. The tick arm
+/// is gated on `to_send.is_none()`: a pending application-frame delivery
+/// wins and the tick is skipped, never interleaved mid-delivery. A failed
+/// Ping write IS a connection loss and ends the session as
+/// [`SessionEnd::StreamError`].
 async fn receive_until_disconnect(
     stream: &mut ClientWsStream,
-    sender: &mpsc::Sender<ExchangeEnvelope>,
-    route_id: &str,
-    runtime: &dyn RuntimeObservability,
-    max_message_size: u32,
-    in_flight: Option<&Arc<InFlightGauge>>,
+    deps: &FrameLoopDeps,
     cancel: &CancellationToken,
-) -> Result<(), CamelError> {
+) -> Result<SessionEnd, CamelError> {
     let mut pending: Option<ExchangeEnvelope> = None;
+    let mut last_inbound = tokio::time::Instant::now();
+    // Zero heartbeat = no interval at all. `Delay` (not tokio's default
+    // `Burst`): after a backpressure park, emit one immediate catch-up tick
+    // and then resume at the interval.
+    let mut ticker = (deps.liveness.heartbeat > Duration::ZERO).then(|| {
+        let mut ticker = tokio::time::interval(deps.liveness.heartbeat);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker
+    });
     loop {
         // Park at most one envelope; the select drains exactly this send.
         let to_send = pending.take();
+        // Overflow (an absurd idleTimeoutMs) arms nothing: `Instant + Duration`
+        // panics on overflow; rejecting the value is a bd follow-up.
+        let idle_deadline = if deps.liveness.idle > Duration::ZERO {
+            last_inbound.checked_add(deps.liveness.idle)
+        } else {
+            None
+        };
+        let idle_armed = to_send.is_none() && idle_deadline.is_some();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 let _ = stream.close(None).await;
-                return Ok(());
+                return Ok(SessionEnd::Cancelled);
             }
             send = async {
                 match to_send {
-                    Some(env) => sender.send(env).await,
+                    Some(env) => deps.sender.send(env).await,
                     None => std::future::pending().await,
                 }
             } => match send {
                 Ok(()) => {
-                    runtime.component_metrics("ws").observe("frame", false);
+                    deps.runtime.component_metrics("ws").observe("frame", false);
+                    // Delivery completed: the idle window restarts.
+                    last_inbound = tokio::time::Instant::now();
                 }
                 Err(_) => {
                     // Category (b′) per ADR-0012: locally terminal dispatch
                     // failure — the pipeline receiver is gone and this return
                     // is the only signal.
-                    runtime.component_metrics("ws").observe("frame", true);
-                    runtime
+                    deps.runtime.component_metrics("ws").observe("frame", true);
+                    deps.runtime
                         .metrics()
-                        .increment_errors(route_id, "b-prime:ws:client-dispatch");
+                        .increment_errors(&deps.route_id, "b-prime:ws:client-dispatch");
                     return Err(CamelError::ChannelClosed);
                 }
             },
             frame = stream.next(), if to_send.is_none() => match frame {
-                None => return Ok(()),
+                None => return Ok(SessionEnd::Eof),
                 Some(Err(e)) => {
                     tracing::warn!(
                         error = %e,
                         "WebSocket client consumer stream error"
                     );
-                    return Ok(());
+                    return Ok(SessionEnd::StreamError);
                 }
                 Some(Ok(msg)) => {
+                    // ANY inbound frame — data, Ping, Pong, Frame, Close —
+                    // is proof of life: reset the idle clock before the kind
+                    // dispatch (the `continue` arms included).
+                    last_inbound = tokio::time::Instant::now();
                     let (body, message_type, len) = match msg {
                         Message::Text(t) => {
                             let len = t.len();
@@ -466,17 +539,17 @@ async fn receive_until_disconnect(
                         // Transparent: tungstenite answers pings while the stream
                         // is read, and control frames never become exchanges.
                         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
-                        Message::Close(_) => return Ok(()),
+                        Message::Close(_) => return Ok(SessionEnd::CloseFrame),
                     };
-                    if len > max_message_size as usize {
+                    if len > deps.max_message_size as usize {
                         tracing::warn!(
                             size = len,
-                            max = max_message_size,
+                            max = deps.max_message_size,
                             "WebSocket client frame exceeds maxMessageSize; dropping frame"
                         );
-                        runtime
+                        deps.runtime
                             .metrics()
-                            .increment_errors(route_id, "e:ws:client-frame-drop");
+                            .increment_errors(&deps.route_id, "e:ws:client-frame-drop");
                         continue;
                     }
                     let mut message = CamelMessage::new(body);
@@ -489,9 +562,41 @@ async fn receive_until_disconnect(
                         // message. The claim covers the pending-send park, the
                         // route channel, and the pipeline; a failed push or a
                         // cancelled pending send drops it (RAII rollback).
-                        in_flight_claim: in_flight.map(InFlightClaim::attach),
+                        in_flight_claim: deps.in_flight.as_ref().map(InFlightClaim::attach),
                     });
                 },
+            },
+            // Frame before idle under `biased;`: a buffered inbound frame is
+            // proof of life and wins the tie against a just-expired deadline.
+            _ = async {
+                match idle_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if idle_armed => {
+                return Ok(SessionEnd::IdleTimeout);
+            },
+            // LAST: a pending delivery (send arm) and a buffered frame win
+            // over the tick; with nothing else ready this sends one Ping per
+            // interval. `last_inbound` is deliberately untouched — the
+            // consumer's own Ping is not proof of the peer's life.
+            _ = async {
+                match ticker.as_mut() {
+                    Some(t) => {
+                        t.tick().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if to_send.is_none() => {
+                // A failed Ping write is a connection loss; the caller's
+                // existing reconnect block takes over.
+                if stream
+                    .send(Message::Ping(bytes::Bytes::new()))
+                    .await
+                    .is_err()
+                {
+                    return Ok(SessionEnd::StreamError);
+                }
             },
         }
     }

@@ -1,0 +1,12 @@
+{
+  "kind": "holistic-review",
+  "change": "ws-client-liveness",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:41e92b5c6 (git HEAD, commit 'docs(component-ws): holistic review comment fixes'; full diff = merge-base(main a98cd2c4f)...HEAD, 11 files, +2139/-52)",
+  "notes": "Fresh-eyes holistic review over the complete diff vs the blessed spec (13/13 delta scenarios walked to code+test; mission constraints verified on the whole diff: server handler untouched, control frames transparent, exactly one new WARN site, one fresh bounded reconnect per disconnect, one client-only rejection, defaults off, no crate outside camel-component-ws). Round 1 APPROVE-WITH-FINDINGS with 3 comment-accuracy minors (false mechanism in validate_liveness doc, stale task-boundary comment, incomplete disconnect-cause lists); fixes applied comment-only and re-reviewed: APPROVE, no findings. Gate evidence: cargo build --workspace 0, cargo test --workspace --lib 0 (3 consecutive green after one non-reproducing flake pair in untouched camel-component-file), cargo test -p camel-component-ws 0, clippy -p camel-component-ws --all-targets -D warnings 0, fmt 0, gates-local.sh exit 0 (88 PASS / 0 FAIL / 0 SKIP; default-skipped network gates lint-commits/cargo-audit/doc-guide-test are CI-owned), openspec validate valid.",
+  "bless_refs": {
+    "spec": "sha256:540c52812f99ad4413530c8514710a060449f97208a035f85ae0f14653a2ab30 (BLESSED)",
+    "plan": "sha256:88fbc0c6791a60a6ab4327cd3f67c2eabaed4ad1a902c0755be660d38dbe89dc (BLESSED)"
+  }
+}

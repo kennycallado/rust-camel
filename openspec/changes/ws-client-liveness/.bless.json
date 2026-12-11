@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "change": "ws-client-liveness",
+  "verdict": "BLESSED",
+  "hash": "sha256:88fbc0c6791a60a6ab4327cd3f67c2eabaed4ad1a902c0755be660d38dbe89dc",
+  "expert": "experts/e_gpt",
+  "rounds": 4,
+  "notes": "Plan gate: round 1 e_glm BLESS-WITH-FIXES (7 test-spec fixes, applied via expert's own patch); round 2-dispatch aborted by owner EOD stop (no verdict); round 2 fresh e_gpt BLESS-WITH-FIXES (4 executable-test fixes: handshake-gated reconnect observation, polite-close WARN contrast, 2s alternating control-frame cadence, LivenessConfig task-boundary split + lazy ticker + final-acceptance gates); round 3 e_gpt BLESS-WITH-FIXES (1 textual: WARN-test gate-release ordering); confirm round e_gpt BLESSED. No behavioural findings at any plan round. Supersedes the spec-bless record (same file, kind field distinguishes). Round accounting: re-bless ROUNDS with verdicts = 3 of 3 (rounds 2, 3, confirm; aborted dispatch rendered none)."
+}

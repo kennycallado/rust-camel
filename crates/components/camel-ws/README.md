@@ -165,7 +165,9 @@ response_timeout_ms = 10000
 ```
 
 Explicitly configured component-level options override URI parameters; URI parameters override the
-built-in defaults.
+built-in defaults. `heartbeat_interval_ms` and `idle_timeout_ms` also act on client-consumer
+(`consumeAsClient=true`) endpoints: component-level values override URI values, and the
+client-consumer parse rejection of `idleTimeoutMs <= heartbeatIntervalMs` applies there too.
 
 ### Reconnection config
 

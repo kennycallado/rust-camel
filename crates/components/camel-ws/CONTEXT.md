@@ -51,10 +51,16 @@ endpoint's host/port/path as a WebSocket client and turns each pushed frame into
 (`Text` → String body, `Binary` → bytes body, header `CamelWsMessageType` = `text`/`binary`;
 `Ping`/`Pong` are transparent). `consumeAsClient` is a strict boolean URI parameter, default
 `false`; absent or `false` keeps the existing server mode (`WsConsumer`), so the option is an
-applicability switch, not a third role. `heartbeatIntervalMs`/`idleTimeoutMs` do not apply in
-client mode: protocol-level pings are answered by the continuous read loop, and client-side
-heartbeat emission was deliberately excluded. Frames larger than `maxMessageSize` are dropped with a
-`warn!` and an error metric; the connection and subsequent frames keep flowing. Concurrency is
+applicability switch, not a third role. In client mode both liveness knobs are consumed:
+`heartbeatIntervalMs > 0` sends a WebSocket `Ping` from the frame loop's own `select` arm (no
+second writer task; a pending application-frame delivery skips the tick), and `idleTimeoutMs > 0`
+arms an idle deadline anchored to the last inbound frame — the consumer's own Pings do not extend
+it, any inbound frame resets it, and while a frame delivery is pending the window pauses and
+restarts once the delivery completes. On expiry the consumer logs `warn!` (idle interval +
+redacted URL) and takes the existing reconnect path; `0` keeps each knob off. Client-consumer
+parsing rejects `idleTimeoutMs <= heartbeatIntervalMs` when both are set. Frames larger than
+`maxMessageSize` are dropped with a `warn!` and an error metric; the connection and subsequent
+frames keep flowing. Concurrency is
 `Sequential`; delivery goes through the bounded consumer-to-pipeline channel, so reads pause while
 the route is backpressured. Connect observability is owned solely by the retry helper
 (ADR-0066 D6/D13); frame outcomes flow through the lever-gated component-metrics facade
@@ -167,6 +173,11 @@ Kernel authentication rejections in `dispatch_handler` log at `warn!` and increm
 
 Client-consumer oversized-frame drops log at `warn!` and increment
 `increment_errors(route_id, "e:ws:client-frame-drop")` first; the metric is the operator signal.
+The client-consumer idle timeout in `run_frame_loop` logs at `warn!` with the idle window and the
+redacted URL, because an idle-driven loss is the operator-actionable half-open-connection
+signature. The split with the routine disconnect sites is deliberate — ordinary EOF, stream
+error, and polite `Close` disconnects stay `info!`; only the idle expiry is WARN (a polite close
+is routine, so a `warn!` there would flood).
 Client dispatch failure (route channel closed) increments
 `b-prime:ws:client-dispatch` and the task returns `Err` — no log, the error return
 is the signal.

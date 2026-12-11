@@ -1249,3 +1249,888 @@ async fn frame_dispatch_carries_in_flight_claim() {
     consumer.stop().await.expect("stop must succeed");
     server.abort();
 }
+
+// --- ws-client-liveness Task 1.2: idle deadline, SessionEnd, log split ---
+
+/// Paused-clock step helper (task-header protocol): a mock-timer sleep
+/// that moves the clock and lets both peers settle. It is NOT an
+/// I/O-completion guarantee — transient watch publications are observed
+/// through the gated handshakes below, never by hoping a snapshot lands
+/// in a window. Kept out of test bodies so `cargo xtask lint-test-sleep`
+/// sees no test-body sleep.
+async fn step(d: Duration) {
+    tokio::time::sleep(d).await;
+}
+
+/// Gated silent peer: connection 1 handshakes immediately; every later
+/// (reconnect) handshake blocks until the test grants one permit. While
+/// connected the server never reads and never sends, so the half-open
+/// silence is exact and tungstenite cannot auto-Pong anything back
+/// (design.md §Plan-authoring constraints 1).
+struct SilentServer {
+    addr: SocketAddr,
+    handle: JoinHandle<()>,
+    /// One `send(())` releases exactly one reconnect handshake.
+    permits: mpsc::UnboundedSender<()>,
+    /// One `send(())` closes the CURRENT connection politely with
+    /// `Message::Close` — never a bare drop, which tungstenite maps to
+    /// `ResetWithoutClosingHandshake` (a stream error, not an ordinary
+    /// close).
+    close: mpsc::UnboundedSender<()>,
+}
+
+impl SilentServer {
+    fn release_handshake(&self) {
+        self.permits
+            .send(())
+            .expect("silent server task must stay alive");
+    }
+
+    fn send_close_on_command(&self) {
+        self.close
+            .send(())
+            .expect("silent server task must stay alive");
+    }
+}
+
+/// Accept any number of connections, handshake, then park without
+/// reading or sending. Reconnect handshakes are gated one permit each.
+/// The CURRENT connection stays parked while the next one is accepted —
+/// the client abandons the old socket itself on idle expiry, so the
+/// server must not wait for it to go away before accepting a reconnect.
+async fn spawn_silent_server(bind: &str) -> SilentServer {
+    spawn_silent_server_with(bind, None).await
+}
+
+async fn spawn_silent_server_with(bind: &str, frame: Option<Message>) -> SilentServer {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (permits_tx, mut permits_rx) = mpsc::unbounded_channel::<()>();
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<()>();
+    let handle = tokio::spawn(async move {
+        let mut first = true;
+        let mut current: Option<tokio_tungstenite::WebSocketStream<_>> = None;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = match accepted {
+                        Ok(conn) => conn,
+                        Err(_) => return,
+                    };
+                    if first {
+                        first = false;
+                    } else if permits_rx.recv().await.is_none() {
+                        return;
+                    }
+                    let mut ws = match tokio_tungstenite::accept_async(stream).await {
+                        Ok(ws) => ws,
+                        Err(_) => continue,
+                    };
+                    if let Some(frame) = &frame {
+                        match ws.send(frame.clone()).await {
+                            Ok(()) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    // Replacing the previous connection drops it; the
+                    // client already abandoned that socket.
+                    current = Some(ws);
+                }
+                cmd = close_rx.recv() => match cmd {
+                    Some(()) => {
+                        // Polite close of the CURRENT connection: tungstenite
+                        // maps a bare drop to a stream error, not an ordinary
+                        // close, so the frame must be sent.
+                        if let Some(mut ws) = current.take() {
+                            let _ = ws.send(Message::Close(None)).await;
+                        }
+                    }
+                    None => return,
+                },
+            }
+        }
+    });
+    SilentServer {
+        addr,
+        handle,
+        permits: permits_tx,
+        close: close_tx,
+    }
+}
+
+/// Variant that pushes `frame` on every connection after the handshake,
+/// then parks without reading. Reconnect handshakes stay gated.
+async fn spawn_silent_after_frame_server(bind: &str, frame: Message) -> SilentServer {
+    spawn_silent_server_with(bind, Some(frame)).await
+}
+
+/// Recording peer: accepts any number of connections, records every
+/// message RECEIVED from the client (kind, in order) and keeps reading;
+/// frames queued in `outbox` are pushed on demand.
+struct RecordingServer {
+    addr: SocketAddr,
+    handle: JoinHandle<()>,
+    /// Every message RECEIVED from the client (kind, in order); the
+    /// heartbeat tests read the Ping count from it.
+    records: Arc<Mutex<Vec<&'static str>>>,
+    outbox: mpsc::UnboundedSender<Message>,
+}
+
+async fn spawn_recording_server(bind: &str) -> RecordingServer {
+    spawn_recording_server_with(bind, false).await
+}
+
+/// Opt-in variant for tests whose assertions depend on the peer reading a
+/// just-sent frame without delay: disables Nagle (and with it the delayed-ACK
+/// stall) on the accepted socket BEFORE the handshake, so the gated sequence
+/// observes acceptance, not socket buffering.
+async fn spawn_recording_server_nodelay(bind: &str) -> RecordingServer {
+    spawn_recording_server_with(bind, true).await
+}
+
+async fn spawn_recording_server_with(bind: &str, nodelay: bool) -> RecordingServer {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let records_task = Arc::clone(&records);
+    let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<Message>();
+    let handle = tokio::spawn(async move {
+        let mut current: Option<tokio_tungstenite::WebSocketStream<_>> = None;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = match accepted {
+                        Ok(conn) => conn,
+                        Err(_) => return,
+                    };
+                    // Opt-in: disable Nagle before the handshake so a gated
+                    // frame write is readable by the peer without a delayed
+                    // ACK stall. Default behaviour (false) is untouched.
+                    if nodelay && stream.set_nodelay(true).is_err() {
+                        continue;
+                    }
+                    // Handshake the new connection; replacing `current`
+                    // releases the client's abandoned socket.
+                    let ws = match tokio_tungstenite::accept_async(stream).await {
+                        Ok(ws) => ws,
+                        Err(_) => continue,
+                    };
+                    current = Some(ws);
+                }
+                incoming = async {
+                    match current.as_mut() {
+                        Some(ws) => ws.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => match incoming {
+                    Some(Ok(msg)) => {
+                        let kind = match &msg {
+                            Message::Text(_) => "text",
+                            Message::Binary(_) => "binary",
+                            Message::Ping(_) => "ping",
+                            Message::Pong(_) => "pong",
+                            Message::Close(_) => "close",
+                            Message::Frame(_) => "frame",
+                        };
+                        records_task.lock().unwrap().push(kind);
+                        if msg.is_close() {
+                            current = None;
+                        }
+                    }
+                    _ => current = None,
+                },
+                outgoing = outbox_rx.recv() => match outgoing {
+                    Some(frame) => {
+                        if let Some(ws) = current.as_mut() {
+                            match ws.send(frame).await {
+                                Ok(()) => {}
+                                Err(_) => current = None,
+                            }
+                        }
+                    }
+                    None => return,
+                },
+            }
+        }
+    });
+    RecordingServer {
+        addr,
+        handle,
+        records,
+        outbox: outbox_tx,
+    }
+}
+
+/// The `client_cfg` shape (client_consumer_tests.rs:205) plus the two
+/// liveness knobs set directly (parse-time validation is bypassed by
+/// construction, which is the point: the frame loop is under test).
+fn client_cfg_liveness(port: u16, heartbeat: Duration, idle: Duration) -> WsClientConfig {
+    let mut cfg = client_cfg(port, Vec::new());
+    cfg.inner.heartbeat_interval = heartbeat;
+    cfg.inner.idle_timeout = idle;
+    cfg
+}
+
+/// Canonical guard from `docs/testing/tracing-capture-guards.md`: a bare
+/// registry as process-global default heals/prevents callsite-interest
+/// poisoning; never `unwrap` the first-wins result.
+fn ensure_global_tracing_default() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if INIT.set(()).is_ok() {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    }
+}
+
+/// One captured event: level plus every recorded field (the `message`
+/// field included, since `Event::record` visits it too).
+struct CapturedEvent {
+    level: tracing::Level,
+    fields: String,
+}
+
+struct CollectingLayer {
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CollectingLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = String::new();
+        event.record(&mut CollectingVisitor {
+            fields: &mut fields,
+        });
+        if let Ok(mut events) = self.events.lock() {
+            events.push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields,
+            });
+        }
+    }
+}
+
+struct CollectingVisitor<'a> {
+    fields: &'a mut String,
+}
+
+impl CollectingVisitor<'_> {
+    fn record_field(&mut self, name: &str, value: &str) {
+        use std::fmt::Write as _;
+        write!(self.fields, " {name}={value}").ok();
+    }
+}
+
+impl tracing::field::Visit for CollectingVisitor<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.record_field(field.name(), value);
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.record_field(field.name(), &format!("{value:?}"));
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.record_field(field.name(), &value.to_string());
+    }
+}
+
+/// Install the thread-local capture. The guard must stay alive across
+/// every `step`: the events come from the spawned frame-loop task, which
+/// runs on this same (current-thread) runtime — never use a
+/// `multi_thread` flavor here.
+fn install_capture() -> (
+    Arc<Mutex<Vec<CapturedEvent>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    ensure_global_tracing_default();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(CollectingLayer {
+        events: Arc::clone(&events),
+    });
+    let guard = tracing::subscriber::set_default(subscriber);
+    (events, guard)
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_expiry_reconnects_from_connect_silence() {
+    let server = spawn_silent_server("127.0.0.1:0").await;
+    let metrics = Arc::new(RecordingMetrics::new());
+    let runtime: Arc<dyn RuntimeObservability> = Arc::new(CountingRuntime {
+        metrics: Arc::clone(&metrics),
+    });
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(server.addr.port(), Duration::ZERO, Duration::from_secs(3)),
+        runtime,
+        state_tx,
+    );
+    let token = CancellationToken::new();
+    let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    // 3s mark = step 30; timers round up, so accept 30..=32 (3.0–3.2s).
+    let mut first_reconnecting_step = None;
+    for i in 1..=40u32 {
+        step(Duration::from_millis(100)).await;
+        if *state_rx.borrow_and_update() == ClientConnState::Reconnecting {
+            first_reconnecting_step = Some(i);
+            break;
+        }
+    }
+    let seen = first_reconnecting_step.expect("idle expiry must publish Reconnecting within 4s");
+    assert!(
+        (30..=32).contains(&seen),
+        "Reconnecting first seen at step {seen}, expected 30..=32 (3.0–3.2s)"
+    );
+
+    // Release the withheld reconnect handshake well inside the 500ms
+    // connect timeout, then wait (no further steps) for Connected.
+    server.release_handshake();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *state_rx.borrow_and_update() != ClientConnState::Connected {
+            state_rx.changed().await.expect("conn_state_tx alive");
+        }
+    })
+    .await
+    .expect("Connected must return after the gated reconnect handshake");
+
+    assert_eq!(
+        metrics.attempts.lock().unwrap().len(),
+        2,
+        "initial connect + exactly ONE reconnect attempt (no stacked sequences)"
+    );
+
+    token.cancel();
+    server.handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_fires_at_mark_despite_own_pings() {
+    let server = spawn_silent_after_frame_server("127.0.0.1:0", Message::text("hello")).await;
+    let metrics = Arc::new(RecordingMetrics::new());
+    let runtime: Arc<dyn RuntimeObservability> = Arc::new(CountingRuntime {
+        metrics: Arc::clone(&metrics),
+    });
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    // heartbeat 1s / idle 3s: the 1.3 tick arm sends Pings at 1s here, and
+    // the 3.0–3.2s expiry window proves they do not extend the idle anchor.
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(
+            server.addr.port(),
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        ),
+        runtime,
+        state_tx,
+    );
+    let token = CancellationToken::new();
+    let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+    consumer.start(ctx).await.expect("start must succeed");
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    for _ in 0..29 {
+        step(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        *state_rx.borrow_and_update(),
+        ClientConnState::Connected,
+        "2.9s of silence is still inside the 3s idle window"
+    );
+
+    let mut first_seen = None;
+    for _ in 0..4 {
+        step(Duration::from_millis(100)).await;
+        let elapsed = tokio::time::Instant::now() - t0;
+        if *state_rx.borrow_and_update() == ClientConnState::Reconnecting {
+            first_seen = Some(elapsed);
+            break;
+        }
+        assert!(
+            elapsed <= Duration::from_millis(3200),
+            "idle must fire by 3.2s of silence; elapsed {elapsed:?}"
+        );
+    }
+    let elapsed = first_seen.expect("idle must fire by 3.2s of silence");
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "idle must not fire before the 3s mark; got {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(3200),
+        "idle must fire by 3.2s; got {elapsed:?}"
+    );
+
+    server.release_handshake();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *state_rx.borrow_and_update() != ClientConnState::Connected {
+            state_rx.changed().await.expect("conn_state_tx alive");
+        }
+    })
+    .await
+    .expect("Connected must return after the gated reconnect handshake");
+
+    assert_eq!(
+        metrics.attempts.lock().unwrap().len(),
+        2,
+        "initial connect + exactly ONE reconnect attempt"
+    );
+
+    token.cancel();
+    server.handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
+    // One kind per phase (rather than the plan's alternating cadence):
+    // under a paused clock a pending tungstenite read is not reliably
+    // woken by a Ping that follows a server Pong (a lost readiness edge,
+    // reproduced in a plain loopback client without this consumer), so a
+    // mixed sequence stalls the read. Separate per-kind phases still pin
+    // the requirement: if a control kind does not reset the activity
+    // clock, the 3s window at a 2s cadence fires from the session seed and
+    // the watch changes. The recording peer's reads are harmless here:
+    // the client sends no Pings (heartbeat 0) and no data, so no
+    // tungstenite auto-Pong can reset the anchor.
+    for kind in ["ping", "pong"] {
+        let server = spawn_recording_server("127.0.0.1:0").await;
+        let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+        let mut consumer = WsClientConsumer::new(
+            client_cfg_liveness(server.addr.port(), Duration::ZERO, Duration::from_secs(3)),
+            Arc::new(NoopRuntimeObservability),
+            state_tx,
+        );
+        let token = CancellationToken::new();
+        let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+        consumer.start(ctx).await.expect("start must succeed");
+        assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+        for i in 0..10u32 {
+            step(Duration::from_secs(2)).await;
+            assert!(
+                !state_rx.has_changed().unwrap(),
+                "{kind} frames must reset the idle clock (step {i})"
+            );
+            assert_eq!(
+                *state_rx.borrow_and_update(),
+                ClientConnState::Connected,
+                "{kind} frames must reset the idle clock (step {i})"
+            );
+            assert!(
+                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                "control frames must never become exchanges ({kind}, step {i})"
+            );
+            let frame = if kind == "ping" {
+                Message::Ping(Vec::new().into())
+            } else {
+                Message::Pong(Vec::new().into())
+            };
+            server.outbox.send(frame).expect("recording server alive");
+        }
+
+        token.cancel();
+        server.handle.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_window_pauses_during_pending_delivery() {
+    let server = spawn_recording_server("127.0.0.1:0").await;
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(server.addr.port(), Duration::ZERO, Duration::from_secs(3)),
+        Arc::new(NoopRuntimeObservability),
+        state_tx,
+    );
+    let token = CancellationToken::new();
+    let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 1);
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    // f1 fills the cap-1 channel; f2 is read and parked as the pending
+    // delivery (do NOT drain yet).
+    server.outbox.send(Message::text("f1")).unwrap();
+    server.outbox.send(Message::text("f2")).unwrap();
+    step(Duration::from_millis(500)).await;
+    assert_eq!(
+        rx.len(),
+        1,
+        "f1 fills the channel; f2 is parked as the pending delivery"
+    );
+
+    // Longer than the 3s idle window with the channel still full: the
+    // idle timer must not be armed while a delivery is pending.
+    for _ in 0..4 {
+        step(Duration::from_secs(1)).await;
+        assert_eq!(
+            *state_rx.borrow_and_update(),
+            ClientConnState::Connected,
+            "the idle window is paused while a delivery is pending"
+        );
+        assert_eq!(rx.len(), 1, "the pending delivery stays parked");
+    }
+
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("f1 within 5s")
+        .expect("route channel open");
+    match &first.exchange.input.body {
+        CamelBody::Text(s) => assert_eq!(s, "f1"),
+        other => panic!("expected Text body, got {other:?}"),
+    }
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("f2 within 5s")
+        .expect("route channel open");
+    match &second.exchange.input.body {
+        CamelBody::Text(s) => assert_eq!(s, "f2", "the parked delivery completes in order"),
+        other => panic!("expected Text body, got {other:?}"),
+    }
+
+    // The idle window restarted at the completed delivery: the 4s accrued
+    // while parked must not fire it.
+    step(Duration::from_millis(100)).await;
+    assert_eq!(
+        *state_rx.borrow_and_update(),
+        ClientConnState::Connected,
+        "the idle window restarts when the delivery completes"
+    );
+
+    server.outbox.send(Message::text("f3")).unwrap();
+    let third = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("f3 within 5s")
+        .expect("route channel open");
+    match &third.exchange.input.body {
+        CamelBody::Text(s) => assert_eq!(s, "f3", "the connection is intact after the drain"),
+        other => panic!("expected Text body, got {other:?}"),
+    }
+
+    token.cancel();
+    server.handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
+    // Capturing guard: the events come from the spawned frame-loop task
+    // on this current-thread runtime; the guard stays alive across steps.
+    let (events, _capture_guard) = install_capture();
+
+    let server = spawn_silent_server("127.0.0.1:0").await;
+    let port = server.addr.port();
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(port, Duration::ZERO, Duration::from_secs(3)),
+        Arc::new(NoopRuntimeObservability),
+        state_tx,
+    );
+    let (ctx, _rx) = make_ctx_with_rx(CancellationToken::new(), "r1", 16);
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    // Idle expiry: observe Reconnecting while the handshake is gated.
+    let mut idle_expiry_step = None;
+    for i in 1..=40u32 {
+        step(Duration::from_millis(100)).await;
+        if *state_rx.borrow_and_update() == ClientConnState::Reconnecting {
+            idle_expiry_step = Some(i);
+            break;
+        }
+    }
+    assert!(
+        idle_expiry_step.is_some(),
+        "idle expiry must publish Reconnecting within 4s"
+    );
+    server.release_handshake();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *state_rx.borrow_and_update() != ClientConnState::Connected {
+            state_rx.changed().await.expect("conn_state_tx alive");
+        }
+    })
+    .await
+    .expect("Connected must return after the idle-driven reconnect");
+
+    // Ordinary-disconnect contrast: a POLITE server-initiated Close.
+    server.send_close_on_command();
+    let mut close_reconnecting = false;
+    for _ in 0..40u32 {
+        step(Duration::from_millis(100)).await;
+        if *state_rx.borrow_and_update() == ClientConnState::Reconnecting {
+            close_reconnecting = true;
+            break;
+        }
+    }
+    assert!(
+        close_reconnecting,
+        "the polite Close must publish Reconnecting (ordinary disconnect path)"
+    );
+    server.release_handshake();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *state_rx.borrow_and_update() != ClientConnState::Connected {
+            state_rx.changed().await.expect("conn_state_tx alive");
+        }
+    })
+    .await
+    .expect("Connected must return after the close-driven reconnect");
+
+    consumer.stop().await.expect("stop must succeed");
+
+    let captured = events.lock().unwrap();
+    let url = format!("url=ws://127.0.0.1:{port}/");
+    // The ws URL carries no credentials by construction (`WsEndpointConfig`
+    // has no userinfo field), so this pins the redaction pass-through, not
+    // the redaction itself.
+    let idle_warns: Vec<_> = captured
+        .iter()
+        .filter(|e| {
+            e.level == tracing::Level::WARN
+                && e.fields.contains("WebSocket client consumer idle timeout")
+        })
+        .collect();
+    assert_eq!(
+        idle_warns.len(),
+        1,
+        "exactly one idle-timeout WARN, got {captured:?}",
+        captured = captured
+            .iter()
+            .map(|e| format!("{:?}:{}", e.level, e.fields))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        idle_warns[0].fields.contains("idle=3s"),
+        "the idle WARN must name the interval: {}",
+        idle_warns[0].fields
+    );
+    assert!(
+        idle_warns[0].fields.contains(&url),
+        "the idle WARN must carry the redacted URL '{url}': {}",
+        idle_warns[0].fields
+    );
+    assert!(
+        !captured.iter().any(|e| e.level == tracing::Level::WARN
+            && e.fields
+                .contains("WebSocket client consumer disconnected; reconnecting")),
+        "ordinary disconnects must stay INFO, never WARN"
+    );
+    let disconnect_infos: Vec<_> = captured
+        .iter()
+        .filter(|e| {
+            e.level == tracing::Level::INFO
+                && e.fields
+                    .contains("WebSocket client consumer disconnected; reconnecting")
+        })
+        .collect();
+    assert_eq!(
+        disconnect_infos.len(),
+        1,
+        "exactly one ordinary-disconnect INFO for the polite Close"
+    );
+    assert!(
+        disconnect_infos[0].fields.contains(&url),
+        "the INFO disconnect must carry its url field: {}",
+        disconnect_infos[0].fields
+    );
+
+    server.handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn defaults_zero_idle_arms_no_timeout() {
+    let server = spawn_silent_server("127.0.0.1:0").await;
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg(server.addr.port(), Vec::new()),
+        Arc::new(NoopRuntimeObservability),
+        state_tx,
+    );
+    let token = CancellationToken::new();
+    let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    for i in 0..10u32 {
+        step(Duration::from_secs(1)).await;
+        assert_eq!(
+            *state_rx.borrow_and_update(),
+            ClientConnState::Connected,
+            "zero idle must arm no timeout (step {i})"
+        );
+    }
+
+    token.cancel();
+    server.handle.abort();
+}
+
+// --- ws-client-liveness Task 1.3: heartbeat Ping tick ---
+
+/// Ping count the recording peer has received from the client so far —
+/// the observable effect of the heartbeat tick arm.
+fn ping_count(server: &RecordingServer) -> usize {
+    server
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|kind| **kind == "ping")
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_sends_ping_at_interval_and_keeps_reading() {
+    let server = spawn_recording_server("127.0.0.1:0").await;
+    let token = CancellationToken::new();
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(server.addr.port(), Duration::from_secs(1), Duration::ZERO),
+        Arc::new(NoopRuntimeObservability),
+        state_tx,
+    );
+    let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    // Settle below the first interval mark: the ticker's immediate first
+    // tick is the only Ping so far.
+    step(Duration::from_millis(900)).await;
+    assert_eq!(
+        ping_count(&server),
+        1,
+        "the immediate first tick must send exactly one Ping"
+    );
+
+    // Cross the 1s interval mark: the interval re-fires.
+    step(Duration::from_secs(1)).await;
+    step(Duration::from_millis(100)).await;
+    assert!(
+        ping_count(&server) >= 2,
+        "the interval must re-fire after the first tick; got {} Ping(s)",
+        ping_count(&server)
+    );
+
+    // The loop keeps reading while it sends Pings.
+    server.outbox.send(Message::text("after-ping")).unwrap();
+    let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("frame within 5s")
+        .expect("route channel open");
+    match &env.exchange.input.body {
+        CamelBody::Text(s) => assert_eq!(s, "after-ping"),
+        other => panic!("expected Text body, got {other:?}"),
+    }
+
+    token.cancel();
+    server.handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_delivery_skips_heartbeat_tick() {
+    // Nagle is disabled server-side BEFORE the handshake: the assertions
+    // below observe client ACCEPTANCE, never a delayed-ACK socket stall.
+    let server = spawn_recording_server_nodelay("127.0.0.1:0").await;
+    let token = CancellationToken::new();
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(server.addr.port(), Duration::from_secs(1), Duration::ZERO),
+        Arc::new(NoopRuntimeObservability),
+        state_tx,
+    );
+    let gauge = Arc::new(camel_api::InFlightGauge::new());
+    let (tx, mut rx) = mpsc::channel::<ExchangeEnvelope>(1);
+    let (signal, _startup_rx) = StartupSignal::pair();
+    let ctx = ConsumerContext::new(tx, token.clone(), "r1".into())
+        .with_startup(signal)
+        .with_in_flight_counter(Arc::clone(&gauge));
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    // The first-tick Ping is sent and recorded.
+    step(Duration::from_millis(500)).await;
+
+    // t1 fills the cap-1 channel and t2 becomes the parked pending delivery.
+    // No yield between the two: the server writes them back to back.
+    server.outbox.send(Message::text("t1")).unwrap();
+    server.outbox.send(Message::text("t2")).unwrap();
+    // 0.9s total: still before the first interval mark.
+    step(Duration::from_millis(400)).await;
+    assert_eq!(
+        rx.len(),
+        1,
+        "t1 fills the channel; t2 is the parked pending delivery"
+    );
+    // Two live claims prove BOTH frames were accepted off the socket: t1 is
+    // still queued on the route channel, t2 is parked in the frame loop.
+    assert_eq!(
+        gauge.total(),
+        2,
+        "the second claim proves t2 was accepted, not merely socket-buffered"
+    );
+    let pings_before_park = ping_count(&server);
+
+    // Cross two interval marks with the channel still full: the gated tick
+    // arm must not fire while a delivery is pending. Assert BEFORE draining.
+    for _ in 0..2 {
+        step(Duration::from_secs(1)).await;
+    }
+    assert_eq!(rx.len(), 1, "the channel is still full while parked");
+    assert_eq!(
+        ping_count(&server),
+        pings_before_park,
+        "a pending delivery must skip the heartbeat tick"
+    );
+    assert_eq!(
+        gauge.total(),
+        2,
+        "both claims stay live: no Ping interrupted the pending delivery"
+    );
+
+    // Drain: the parked delivery is not lost and completes in order.
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("t1 within 5s")
+        .expect("route channel open");
+    match &first.exchange.input.body {
+        CamelBody::Text(s) => assert_eq!(s, "t1"),
+        other => panic!("expected Text body, got {other:?}"),
+    }
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("t2 within 5s")
+        .expect("route channel open");
+    match &second.exchange.input.body {
+        CamelBody::Text(s) => assert_eq!(s, "t2", "the parked delivery completes in order"),
+        other => panic!("expected Text body, got {other:?}"),
+    }
+
+    token.cancel();
+    server.handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn defaults_zero_heartbeat_sends_no_ping() {
+    let server = spawn_recording_server("127.0.0.1:0").await;
+    let token = CancellationToken::new();
+    let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
+    let mut consumer = WsClientConsumer::new(
+        client_cfg_liveness(server.addr.port(), Duration::ZERO, Duration::ZERO),
+        Arc::new(NoopRuntimeObservability),
+        state_tx,
+    );
+    let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+    consumer.start(ctx).await.expect("start must succeed");
+    assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+
+    for _ in 0..5 {
+        step(Duration::from_secs(1)).await;
+    }
+
+    // Snapshot BEFORE stopping the consumer: cancel sends a Close frame.
+    assert!(
+        server.records.lock().unwrap().is_empty(),
+        "zero heartbeat must send nothing from the client"
+    );
+
+    token.cancel();
+    server.handle.abort();
+}

@@ -295,6 +295,9 @@ impl WsConfig {
             cfg.subprotocols = v.clone();
         }
         cfg.reconnect_policy = self.reconnect.clone();
+        if cfg.consume_as_client {
+            validate_liveness(cfg.heartbeat_interval, cfg.idle_timeout)?;
+        }
         Ok(cfg)
     }
 
@@ -327,6 +330,27 @@ fn reconnect_tombstone(param: &str, toml_field: &str, code_field: &str) -> Camel
          responseTimeoutMs, allowOrigin, tlsCert, tlsKey, sendTimeoutMs, binaryPayload, \
          subprotocols"
     ))
+}
+
+/// Reject a client-consumer liveness combination whose idle window does not
+/// exceed the heartbeat cadence: such a window makes the liveness signal
+/// meaningless under pong jitter, and at `heartbeat == idle` jitter can hit
+/// the deadline and reconnect a live peer. The blessed spec mandates
+/// `idle > heartbeat` for client-consumer configuration.
+///
+/// Client-only: both call sites gate on `consume_as_client`, so a server
+/// configuration with `0 < idle <= heartbeat` keeps loading and server-mode
+/// semantics of the same two knobs are unchanged.
+fn validate_liveness(heartbeat: Duration, idle: Duration) -> Result<(), CamelError> {
+    if idle > Duration::ZERO && heartbeat >= idle {
+        return Err(CamelError::InvalidUri(format!(
+            "idleTimeoutMs (idle_timeout_ms) {} must be greater than \
+             heartbeatIntervalMs (heartbeat_interval_ms) {} when both are set",
+            idle.as_millis(),
+            heartbeat.as_millis(),
+        )));
+    }
+    Ok(())
 }
 
 impl WsEndpointConfig {
@@ -505,6 +529,10 @@ impl WsEndpointConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        }
+
+        if cfg.consume_as_client {
+            validate_liveness(cfg.heartbeat_interval, cfg.idle_timeout)?;
         }
 
         Ok(cfg)
@@ -1022,6 +1050,125 @@ mod config_validation_tests {
             cfg.reconnect_policy,
             WsEndpointConfig::default().reconnect_policy
         );
+    }
+
+    // ── Client-consumer liveness validation ──────────────────────────────
+
+    #[test]
+    fn from_uri_rejects_idle_not_greater_than_heartbeat() {
+        let err = WsEndpointConfig::from_uri(
+            "ws://127.0.0.1:9001/c?consumeAsClient=true&heartbeatIntervalMs=90000&idleTimeoutMs=30000",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("idleTimeoutMs"),
+            "must name idleTimeoutMs: {msg}"
+        );
+        assert!(
+            msg.contains("heartbeatIntervalMs"),
+            "must name heartbeatIntervalMs: {msg}"
+        );
+    }
+
+    #[test]
+    fn from_uri_rejects_idle_equal_heartbeat() {
+        let err = WsEndpointConfig::from_uri(
+            "ws://127.0.0.1:9001/c?consumeAsClient=true&heartbeatIntervalMs=30000&idleTimeoutMs=30000",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("idleTimeoutMs"),
+            "must name idleTimeoutMs: {msg}"
+        );
+        assert!(
+            msg.contains("heartbeatIntervalMs"),
+            "must name heartbeatIntervalMs: {msg}"
+        );
+    }
+
+    #[test]
+    fn from_uri_accepts_idle_greater_than_heartbeat() {
+        let cfg = WsEndpointConfig::from_uri(
+            "ws://127.0.0.1:9001/c?consumeAsClient=true&heartbeatIntervalMs=30000&idleTimeoutMs=90000",
+        )
+        .unwrap();
+        assert_eq!(cfg.heartbeat_interval, Duration::from_millis(30000));
+        assert_eq!(cfg.idle_timeout, Duration::from_millis(90000));
+    }
+
+    #[test]
+    fn from_uri_accepts_heartbeat_alone() {
+        let cfg = WsEndpointConfig::from_uri(
+            "ws://127.0.0.1:9001/c?consumeAsClient=true&heartbeatIntervalMs=30000",
+        )
+        .unwrap();
+        assert_eq!(cfg.heartbeat_interval, Duration::from_millis(30000));
+        assert_eq!(cfg.idle_timeout, Duration::ZERO);
+    }
+
+    #[test]
+    fn from_uri_accepts_idle_alone() {
+        let cfg = WsEndpointConfig::from_uri(
+            "ws://127.0.0.1:9001/c?consumeAsClient=true&idleTimeoutMs=90000",
+        )
+        .unwrap();
+        assert_eq!(cfg.idle_timeout, Duration::from_millis(90000));
+        assert_eq!(cfg.heartbeat_interval, Duration::ZERO);
+    }
+
+    #[test]
+    fn from_uri_server_mode_combo_is_not_rejected() {
+        let cfg = WsEndpointConfig::from_uri(
+            "ws://127.0.0.1:9001/c?heartbeatIntervalMs=90000&idleTimeoutMs=30000",
+        )
+        .unwrap();
+        assert!(!cfg.consume_as_client);
+        assert_eq!(cfg.heartbeat_interval, Duration::from_millis(90000));
+        assert_eq!(cfg.idle_timeout, Duration::from_millis(30000));
+    }
+
+    #[test]
+    fn build_endpoint_config_rejects_component_override_combo() {
+        let config = WsConfig {
+            heartbeat_interval_ms: Some(120000),
+            ..Default::default()
+        };
+        let err = config
+            .build_endpoint_config("ws://127.0.0.1:9001/c?consumeAsClient=true&idleTimeoutMs=90000")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("heartbeatIntervalMs"),
+            "must name heartbeatIntervalMs: {msg}"
+        );
+        assert!(
+            msg.contains("idleTimeoutMs"),
+            "must name idleTimeoutMs: {msg}"
+        );
+        assert!(
+            msg.contains("heartbeat_interval_ms"),
+            "must name heartbeat_interval_ms: {msg}"
+        );
+        assert!(
+            msg.contains("idle_timeout_ms"),
+            "must name idle_timeout_ms: {msg}"
+        );
+    }
+
+    #[test]
+    fn build_endpoint_config_accepts_component_override_valid_combo() {
+        let config = WsConfig {
+            heartbeat_interval_ms: Some(30000),
+            idle_timeout_ms: Some(90000),
+            ..Default::default()
+        };
+        let cfg = config
+            .build_endpoint_config("ws://127.0.0.1:9001/c?consumeAsClient=true")
+            .unwrap();
+        assert_eq!(cfg.heartbeat_interval, Duration::from_millis(30000));
+        assert_eq!(cfg.idle_timeout, Duration::from_millis(90000));
     }
 }
 
