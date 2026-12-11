@@ -40,7 +40,7 @@ use crate::model::{
     AggregateStepDef, AggregateStrategyDef, BeanStepDef, BodyTypeDef, CacheInvalidateStepDef,
     ChoiceStepDef, ClaimCheckStepDef, DataFormatDef, DeclarativeCircuitBreaker,
     DeclarativeConcurrency, DeclarativeErrorHandler, DeclarativeRedeliveryPolicy, DeclarativeRoute,
-    DeclarativeStep, DelayStepDef, DynamicRouterStepDef, FunctionStepDef,
+    DeclarativeStep, DelayStepDef, DynamicRouterStepDef, EnrichStepDef, FunctionStepDef,
     IdempotentConsumerStepDef, LanguageExpressionDef, LoadBalanceStepDef, LoadBalanceStrategyDef,
     LogLevelDef, LogStepDef, LoopStepDef, MulticastAggregationDef, MulticastStepDef,
     RecipientListStepDef, RemoveHeaderStepDef, RoutingSlipStepDef, SamplingStepDef, ScriptStepDef,
@@ -643,12 +643,18 @@ fn compile_canonical_step_at(
     block_depth: usize,
 ) -> Result<BuilderStep, CamelError> {
     match step {
-        CanonicalStepSpec::To { uri } => Ok(BuilderStep::To(uri)),
+        CanonicalStepSpec::To { uri } => {
+            guard_static_destination("to", &uri)?;
+            Ok(BuilderStep::To(uri))
+        }
         CanonicalStepSpec::Log { message } => Ok(BuilderStep::Log {
             level: LogLevel::Info,
             message,
         }),
-        CanonicalStepSpec::WireTap { uri } => Ok(BuilderStep::WireTap { uri }),
+        CanonicalStepSpec::WireTap { uri } => {
+            guard_static_destination("wire_tap", &uri)?;
+            Ok(BuilderStep::WireTap { uri })
+        }
         CanonicalStepSpec::Stop => Ok(BuilderStep::Stop),
         CanonicalStepSpec::Script { expression } => {
             Ok(BuilderStep::DeclarativeScript { expression })
@@ -2629,11 +2635,27 @@ fn validate_route(route: &DeclarativeRoute) -> Result<(), CamelError> {
                 "circuit_breaker open_duration_ms must be > 0".to_string(),
             ));
         }
+        for s in &cb.fallback {
+            validate_step(s)?;
+        }
     }
     if let Some(ref eh) = route.error_handler {
         validate_error_handler(eh)?;
     }
     Ok(())
+}
+
+/// Load-time guard for a static destination URI: a `${…}` token from a
+/// runtime namespace (or a `{{…}}` placeholder) in the URI location would be
+/// sent literally instead of per exchange, so loading rejects it and names the
+/// dynamic-destination alternatives. See [`crate::destination_template`].
+fn guard_static_destination(step: &str, uri: &str) -> Result<(), CamelError> {
+    match crate::destination_template::runtime_template_token(uri) {
+        Some(token) => Err(crate::destination_template::destination_rejection_error(
+            step, uri, &token,
+        )),
+        None => Ok(()),
+    }
 }
 
 fn validate_step(step: &DeclarativeStep) -> Result<(), CamelError> {
@@ -2644,12 +2666,25 @@ fn validate_step(step: &DeclarativeStep) -> Result<(), CamelError> {
                     "step 'to' URI must not be empty".to_string(),
                 ));
             }
+            guard_static_destination("to", uri)?;
         }
         DeclarativeStep::WireTap(WireTapStepDef { uri }) => {
             if uri.trim().is_empty() {
                 return Err(CamelError::Config(
                     "step 'wire_tap' URI must not be empty".to_string(),
                 ));
+            }
+            guard_static_destination("wire_tap", uri)?;
+        }
+        DeclarativeStep::Enrich(EnrichStepDef { uri, .. }) => {
+            guard_static_destination("enrich", uri)?;
+        }
+        DeclarativeStep::PollEnrich(EnrichStepDef { uri, .. }) => {
+            guard_static_destination("poll_enrich", uri)?;
+        }
+        DeclarativeStep::Cache(def) => {
+            for s in &def.on_miss {
+                validate_step(s)?;
             }
         }
         DeclarativeStep::SetHeader(SetHeaderStepDef { key, .. }) => {
@@ -2844,10 +2879,7 @@ fn validate_step(step: &DeclarativeStep) -> Result<(), CamelError> {
         | DeclarativeStep::DynamicRouter(_)
         | DeclarativeStep::RoutingSlip(_)
         | DeclarativeStep::RecipientList(_)
-        | DeclarativeStep::Enrich(_)
-        | DeclarativeStep::PollEnrich(_)
         | DeclarativeStep::ClaimCheck(_)
-        | DeclarativeStep::Cache(_)
         | DeclarativeStep::CacheInvalidate(_)
         | DeclarativeStep::CachePeekStale(_)
         | DeclarativeStep::CacheClear(_)
@@ -9434,5 +9466,315 @@ routes:
             .remove(0);
         admit_on(&definition, &restricted_direct_host())
             .expect("a pure classified on_steps lowering declares needing nothing");
+    }
+
+    // --- destination-template guard (document level) ---
+
+    /// Minimal route document whose `steps:` body is the supplied
+    /// pre-indented YAML lines.
+    fn destination_doc(steps: &str) -> String {
+        format!("routes:\n  - id: destination-guard\n    from: \"direct:in\"\n    steps:\n{steps}")
+    }
+
+    /// Route document with a single `to:` step.
+    fn destination_to_doc(uri: &str) -> String {
+        destination_doc(&format!("      - to: \"{uri}\"\n"))
+    }
+
+    /// Loads `doc` and returns the rendered rejection.
+    fn load_rejection(doc: &str) -> String {
+        match crate::yaml::parse_yaml(doc) {
+            Ok(_) => panic!("the document must be rejected, but it loaded: {doc}"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    fn assert_message_contains(message: &str, expected: &[&str]) {
+        for expected in expected {
+            assert!(
+                message.contains(expected),
+                "message {message:?} must contain {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_rejects_header_token_in_to_location() {
+        for (uri, token) in [
+            ("http://pbx/x/${header.id}", "${header.id}"),
+            ("http://pbx/x/${ header.id }", "${ header.id }"),
+            ("http://pbx/x/${header.id", "${header.id"),
+        ] {
+            let message = load_rejection(&destination_to_doc(uri));
+            assert_message_contains(
+                &message,
+                &[
+                    uri,
+                    token,
+                    "namespace 'header'",
+                    "routing_slip",
+                    "recipient_list",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn load_rejects_body_and_exchange_property_and_exception_in_to() {
+        for (uri, class) in [
+            ("seda:x/${body}", "namespace 'body'"),
+            (
+                "kafka:orders/${exchangeProperty.key}",
+                "namespace 'exchangeProperty'",
+            ),
+            ("kafka:dlq/${exception.message}", "namespace 'exception'"),
+        ] {
+            let message = load_rejection(&destination_to_doc(uri));
+            assert_message_contains(&message, &[uri, class, "routing_slip", "recipient_list"]);
+        }
+    }
+
+    #[test]
+    fn load_rejects_property_alias_with_exchange_property_class() {
+        let uri = "kafka:orders/${property.key}";
+        let message = load_rejection(&destination_to_doc(uri));
+        assert_message_contains(
+            &message,
+            &[uri, "${property.key}", "namespace 'exchangeProperty'"],
+        );
+    }
+
+    #[test]
+    fn load_rejects_mustache_token_in_to() {
+        let uri = "http://pbx/x/{{id}}";
+        let message = load_rejection(&destination_to_doc(uri));
+        assert_message_contains(
+            &message,
+            &[
+                uri,
+                "{{id}}",
+                "mustache placeholder",
+                "routing_slip",
+                "recipient_list",
+            ],
+        );
+    }
+
+    #[test]
+    fn load_accepts_env_namespace_via_injected_lookup() {
+        let doc = destination_to_doc("http://host:${env:PORT}/x");
+        let routes = crate::yaml::parse_routes_with_env(&doc, &|name| {
+            (name == "PORT").then(|| "8080".to_string())
+        })
+        .expect("a resolved load-time token leaves no runtime token in the location");
+        assert_eq!(routes.len(), 1);
+    }
+
+    #[test]
+    fn load_accepts_arg_namespace_via_job_path_seam() {
+        let doc = destination_to_doc("seda:x/${arg:NAME}");
+        let interpolated =
+            crate::env_interpolation::interpolate_with_args(&doc, &|_| None, &|name| {
+                (name == "NAME").then(|| "42".to_string())
+            })
+            .expect("the job-path seam resolves the argument token");
+        crate::yaml::parse_yaml(&interpolated)
+            .expect("a resolved argument token leaves no runtime token in the location");
+    }
+
+    #[test]
+    fn load_accepts_escaped_load_time_namespaces() {
+        let doc = destination_to_doc("seda:x/$${env:VAR}/$${arg:NAME}");
+        let routes = crate::yaml::parse_routes_with_env(&doc, &|_| None)
+            .expect("escaped load-time namespaces become literal text");
+        let uri = routes[0]
+            .steps()
+            .iter()
+            .find_map(|step| match step {
+                BuilderStep::To(uri) => Some(uri.as_str()),
+                _ => None,
+            })
+            .expect("the compiled route carries the `to` step");
+        assert_eq!(
+            uri, "seda:x/${env:VAR}/${arg:NAME}",
+            "the escapes must stay literal load-time-namespace text"
+        );
+    }
+
+    #[test]
+    fn load_accepts_plain_uri_with_dollar_and_brace() {
+        for uri in ["direct:a$b{c}", "seda:{single}"] {
+            crate::yaml::parse_yaml(&destination_to_doc(uri))
+                .unwrap_or_else(|err| panic!("plain URI {uri} must load, got: {err}"));
+        }
+    }
+
+    #[test]
+    fn load_accepts_query_value_token() {
+        crate::yaml::parse_yaml(&destination_to_doc(
+            "file:/tmp/out?fileName=${header.id}.txt",
+        ))
+        .expect("a query-parameter token belongs to the component, not the location guard");
+    }
+
+    #[test]
+    fn load_accepts_routing_slip_and_recipient_list_templates() {
+        let slip = destination_doc(
+            "      - routing_slip:\n          simple: \"http://pbx/api/calls/${header.callId}\"\n",
+        );
+        crate::yaml::parse_yaml(&slip).expect("routing_slip computes its destination per exchange");
+
+        let recipient_list = destination_doc(
+            "      - recipient_list:\n          simple: \"seda:${header.queue}\"\n",
+        );
+        crate::yaml::parse_yaml(&recipient_list)
+            .expect("recipient_list computes its destinations per exchange");
+    }
+
+    #[test]
+    fn load_rejects_templated_wire_tap_enrich_poll_enrich() {
+        let uri = "seda:x/${header.id}";
+        let shared = [uri, "namespace 'header'", "routing_slip", "recipient_list"];
+
+        let wire_tap = load_rejection(&destination_doc(&format!("      - wire_tap: \"{uri}\"\n")));
+        assert_message_contains(
+            &wire_tap,
+            &[
+                &shared[..],
+                &["step 'wire_tap'", "a wire tap is a side send"],
+            ]
+            .concat(),
+        );
+
+        let enrich = load_rejection(&destination_doc(&format!(
+            "      - enrich:\n          uri: \"{uri}\"\n"
+        )));
+        assert_message_contains(
+            &enrich,
+            &[
+                &shared[..],
+                &["step 'enrich'", "enrichment merges the reply"],
+            ]
+            .concat(),
+        );
+
+        let poll_enrich = load_rejection(&destination_doc(&format!(
+            "      - poll_enrich:\n          uri: \"{uri}\"\n"
+        )));
+        assert_message_contains(
+            &poll_enrich,
+            &[
+                &shared[..],
+                &["step 'poll_enrich'", "enrichment merges the reply"],
+            ]
+            .concat(),
+        );
+    }
+
+    #[test]
+    fn load_rejects_nested_on_miss_and_breaker_fallback() {
+        let on_miss = destination_doc(
+            "      - cache:\n          key: \"${header.cacheKey}\"\n          on_miss:\n            - to: \"seda:x/${header.id}\"\n",
+        );
+        assert_message_contains(
+            &load_rejection(&on_miss),
+            &[
+                "seda:x/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+            ],
+        );
+
+        let breaker_fallback = "\
+routes:
+  - id: destination-guard-cb
+    from: \"direct:in\"
+    circuit_breaker:
+      failure_threshold: 1
+      open_duration_ms: 1000
+      fallback:
+        - to: \"seda:x/${header.id}\"
+    steps:
+      - to: \"log:info\"
+";
+        assert_message_contains(
+            &load_rejection(breaker_fallback),
+            &[
+                "seda:x/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+            ],
+        );
+    }
+
+    /// Loads a canonical JSON document and returns the rendered rejection.
+    fn canonical_rejection(json: &str) -> String {
+        match crate::canonical::parse_canonical_json(json) {
+            Ok(_) => panic!("the canonical document must be rejected, but it loaded: {json}"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn canonical_rejects_templated_to_and_wire_tap() {
+        let to_json = r#"{"routes":[{"route_id":"r","from":"timer:tick?period=1000","steps":[{"step":"to","config":{"uri":"seda:x/${header.id}"}}],"version":1}]}"#;
+        assert_message_contains(
+            &canonical_rejection(to_json),
+            &[
+                "seda:x/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+            ],
+        );
+
+        let wire_tap_json = r#"{"routes":[{"route_id":"r","from":"timer:tick?period=1000","steps":[{"step":"wire_tap","config":{"uri":"seda:x/${body}"}}],"version":1}]}"#;
+        assert_message_contains(
+            &canonical_rejection(wire_tap_json),
+            &[
+                "seda:x/${body}",
+                "namespace 'body'",
+                "routing_slip",
+                "recipient_list",
+                "a wire tap is a side send",
+            ],
+        );
+    }
+
+    #[test]
+    fn materialized_template_params_stay_legal() {
+        let template = camel_api::template::RouteTemplateSpec {
+            id: "destination-guard-template".into(),
+            parameters: vec![camel_api::template::TemplateParameterSpec {
+                name: "topic".into(),
+                default_value: None,
+                description: None,
+                parameter_type: camel_api::template::TemplateParamType::String,
+            }],
+            routes: vec![serde_json::json!({
+                "id": "destination-guard-materialized",
+                "from": "direct:in",
+                "steps": [{ "to": "kafka:{{topic}}" }]
+            })],
+        };
+        let templated = camel_api::template::TemplatedRouteSpec {
+            route_template_ref: "destination-guard-template".into(),
+            route_id: None,
+            parameters: [("topic".to_string(), "orders".to_string())]
+                .into_iter()
+                .collect(),
+        };
+
+        let compiled = crate::template::materializer::materialize_and_compile(
+            &template,
+            &templated,
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            SecurityCompileContext::default(),
+        )
+        .expect("template substitution runs before the destination guard");
+
+        assert_eq!(compiled.len(), 1);
     }
 }

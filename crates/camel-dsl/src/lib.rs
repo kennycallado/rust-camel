@@ -7,6 +7,7 @@ pub mod canonical;
 pub mod compile;
 pub mod config_semantics;
 pub mod contract;
+mod destination_template;
 pub mod discovery;
 pub mod embedded_store;
 mod env_int_probe;

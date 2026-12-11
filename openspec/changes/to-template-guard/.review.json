@@ -1,0 +1,9 @@
+{
+  "kind": "holistic-review",
+  "change": "to-template-guard",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "findings": "2 minors fixed before archive: (1) wave-test run recorded in gate evidence (exit 0, 1 passed); (2) test comment in destination_template.rs reworded to describe the (Some,None) branch accurately — comment-only, verified by compact re-review APPROVE",
+  "impl_hash_note": "impl_hash recorded after the final commit (git rev-parse HEAD^{tree}) — see park report",
+  "date": "2026-12-11"
+}

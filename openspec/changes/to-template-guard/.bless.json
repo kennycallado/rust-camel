@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "to-template-guard",
+  "verdict": "BLESS",
+  "hash": "sha256:67308efb2c58f01bed0d461f5affbc15da4b986a0cae7f62cb3fbbbb92232bc8",
+  "expert": "experts/e_glm",
+  "dispatch_note": "Plan gate: e_gpt usage-limited on first pass (mission-order fallback to e_glm). Round 1 BLESS-WITH-FIXES (F1-F4 + N1-N4: parse_routes_with_env for the escaped-forms test, dead_code cfg_attr shim, first-segment namespace matching, crate:: test paths, assertion/env/line-ref nits, multi_token_continuation test) — all applied; round 2 BLESS. Supersedes the spec bless at 573c6486. Records: /tmp/nix-shell.wy9w54/opencode/to-template-guard-plan-bless-grill.md, -r2.md",
+  "spec_bless": {
+    "verdict": "BLESS",
+    "hash": "sha256:573c6486bb6fa5a381b78d800b798f25aedb96d07f138e600ca31434546b412f",
+    "expert": "experts/e_glm"
+  },
+  "date": "2026-12-11"
+}

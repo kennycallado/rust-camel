@@ -44,6 +44,26 @@ Send the exchange to an endpoint URI.
 - to: "log:info"
 ```
 
+### Dynamic destination
+
+`to:` is static. The route resolves the URI when it starts and sends it literally. A runtime template in the URI location is rejected when the route loads: `${header.…}`, `${body}`, `${exchangeProperty.…}`, `${exception.…}`, the `property.` alias, or a `{{…}}` placeholder. The error names `routing_slip` and `recipient_list` as the alternatives. A token in a query-parameter value is not rejected, because components evaluate their own parameters (for example, the `fileName` option of the file component).
+
+Use `routing_slip` for one computed destination:
+
+```yaml
+- routing_slip:
+    simple: "http://pbx/api/calls/${header.callId}"
+```
+
+Two caveats:
+
+- The expression is evaluated once per exchange. The resulting destination list drives the whole send.
+- The default `uri_delimiter` is `,`, so a comma inside the URI splits the slip. Set `uri_delimiter` when the computed URI can contain a comma.
+
+Resolved endpoints are cached (`cache_size`, default 1000).
+
+A literal `{{` cannot appear in a destination URI. The route-template `\{{` escape does not help; use percent-encoding (`%7B%7B`) for a literal brace.
+
 ## `log`
 Log the exchange state.
 
