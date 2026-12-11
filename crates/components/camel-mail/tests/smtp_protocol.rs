@@ -212,6 +212,77 @@ async fn crlf_injection_opens_no_connection() {
 }
 
 #[tokio::test]
+async fn lf_injection_in_header_value_opens_no_connection() {
+    let mut e = ex("hello");
+    e.input
+        .set_header("CamelMailSubject", "hi\nBcc: evil@x.test");
+    let (server, r) = run("", e).await;
+    let err = r.expect_err("must fail");
+    assert!(err.to_string().contains("CamelMailSubject"), "{err}");
+    assert_eq!(server.recording().connections, 0);
+}
+
+#[tokio::test]
+async fn crlf_injection_in_envelope_recipient_opens_no_connection() {
+    let mut e = ex("hello");
+    e.input
+        .set_header("CamelMailTo", "a@corp.test\r\nRCPT TO:<evil@x.test>");
+    let (server, r) = run("&allowedRecipients=@corp.test", e).await;
+    let err = r.expect_err("must fail");
+    assert!(
+        err.to_string().contains("not a valid address list"),
+        "{err}"
+    );
+    assert_eq!(server.recording().connections, 0);
+}
+
+#[tokio::test]
+async fn lf_injection_in_envelope_recipient_opens_no_connection() {
+    let mut e = ex("hello");
+    e.input
+        .set_header("CamelMailTo", "a@corp.test\nRCPT TO:<evil@x.test>");
+    let (server, r) = run("&allowedRecipients=@corp.test", e).await;
+    let err = r.expect_err("must fail");
+    assert!(
+        err.to_string().contains("not a valid address list"),
+        "{err}"
+    );
+    assert_eq!(server.recording().connections, 0);
+}
+
+#[tokio::test]
+async fn crlf_in_x_header_name_opens_no_connection() {
+    let mut e = ex("hello");
+    e.input.set_header("X-Trace\r\nBcc: evil@x.test", "plain");
+    let (server, r) = run("", e).await;
+    let err = r.expect_err("must fail");
+    assert!(err.to_string().contains("invalid header name"), "{err}");
+    assert_eq!(server.recording().connections, 0);
+}
+
+#[tokio::test]
+async fn control_char_in_header_value_is_not_raw_on_wire() {
+    let mut e = ex("hello");
+    e.input
+        .set_header("CamelMailSubject", "a\u{0B}Bcc: evil@x.test");
+    let (server, r) = run("", e).await;
+    r.expect("sent");
+    let rec = server.recording();
+    assert_eq!(rec.connections, 1);
+    assert_eq!(rec.data_commands, 1);
+    assert_eq!(rec.messages.len(), 1);
+    let data = &rec.messages[0].data;
+    assert!(
+        !data.as_bytes().contains(&0x0Bu8),
+        "raw VT control byte reached the wire: {data}"
+    );
+    assert!(
+        !data.contains("Bcc:"),
+        "injected Bcc header reached the wire: {data}"
+    );
+}
+
+#[tokio::test]
 async fn json_body_opens_no_connection() {
     let e = Exchange::new(Message::new(Body::Json(serde_json::json!({"a": 1}))));
     let (server, r) = run("", e).await;

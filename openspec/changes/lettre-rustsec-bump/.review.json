@@ -1,0 +1,24 @@
+{
+  "kind": "holistic-review",
+  "change": "lettre-rustsec-bump",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "reviewer_session": "ses_d9bf7369dffebYSzjXJZjR6Skm",
+  "impl_hash": "5bc34db63f1495e010c39f9bd049e9550ee26334",
+  "base": "9dfc77c12 (main)",
+  "diff_stat": "8 files, +386/-5",
+  "findings": [
+    {
+      "severity": "minor",
+      "disposition": "bd follow-up rc-cvivs (out-of-scope pre-existing doc debt)",
+      "detail": "Cargo.toml:221 comment says features verified vs lettre 0.11.24; camel-mail CONTEXT.md:37 says pinned 0.11.23 — both stale, both pre-existing on base, reviewer ruled 'not worth reopening implementation' (comment-only Cargo.toml edit would invalidate the workspace build fingerprint for zero behavior change)"
+    },
+    {
+      "severity": "minor",
+      "disposition": "no action — self-resolves at squash-merge (the norm)",
+      "detail": "branch planning commits use spec(/plan(/wip( types; excluded or uncategorized in changelog xtask; origin/main has zero such commits because changes squash-merge"
+    }
+  ],
+  "verification": "reviewer independently re-ran smtp_protocol 28/28 (all six named tests), cargo audit exit 0 (zero RUSTSEC-2026-066x), lock greps 0.11.26/0.4.4, full-diff inspection, docs/examples alignment sweep (CONTEXT-MAP, mail docs, ADR-0093/0106, both specs, GLOSSARY, examples/mail-example — all version-free or still true)",
+  "gate_table_note": "all gates exit 0; reviewer relied on conductor table for build --workspace, test --lib, hexagonal 33/33, gates-local fleet unit, feature_profiles 20/20"
+}

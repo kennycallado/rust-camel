@@ -16,6 +16,6 @@ large-error-threshold = 200
 # splits the workspace's provider and defeats the seam.
 disallowed-methods = [
     { path = "rustls::crypto::CryptoProvider::install_default", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)" },
-    { path = "rustls::crypto::ring::default_provider", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)" },
+    { path = "rustls::crypto::ring::default_provider", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)", allow-invalid = true },
     { path = "rustls::crypto::aws_lc_rs::default_provider", reason = "the seam is the only sanctioned provider constructor/installer (ADR-0106 section 3)" },
 ]

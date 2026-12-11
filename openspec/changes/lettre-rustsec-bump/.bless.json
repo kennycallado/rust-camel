@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "lettre-rustsec-bump",
+  "verdict": "BLESSED",
+  "hash": "sha256:261eb1d0c5a6e0bd02021a668dee837d70cf5e8fe164f331c5d6bc3992960938",
+  "expert": "experts/e_gpt",
+  "expert_session": "ses_d9c2b99f3ffeAUrqjzWbo9gCPu",
+  "rounds": 2,
+  "note": "Plan bless supersedes spec hash 0fcbcbe1. Round 0 BLESS-WITH-FIXES (lock evidence both-streams+exit-code+lock-diff scope; explicit 1.1-1.4 dispatch chain with constant-file constraints; oracle drift stop semantics; bare-LF assertion substring) — all four applied. Reviewer chain: r_glm 'proceed after fixes' (2026-12-10) then e_gpt round-1 BLESSED (2026-12-11)."
+}
