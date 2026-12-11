@@ -992,6 +992,24 @@ fn compile_error_handler(def: DeclarativeErrorHandler) -> Result<ErrorHandlerCon
     compile_error_handler_with(def, None).map(|(config, _)| config)
 }
 
+/// Apply a declarative redelivery policy to a policy builder.
+fn apply_redelivery(
+    builder: camel_api::error_handler::ExceptionPolicyBuilder,
+    retry: &DeclarativeRedeliveryPolicy,
+) -> camel_api::error_handler::ExceptionPolicyBuilder {
+    let builder = builder.retry(retry.max_attempts);
+    let builder = builder.with_backoff(
+        Duration::from_millis(retry.initial_delay_ms),
+        retry.multiplier,
+        Duration::from_millis(retry.max_delay_ms),
+    );
+    if retry.jitter_factor > 0.0 {
+        builder.with_jitter(retry.jitter_factor)
+    } else {
+        builder
+    }
+}
+
 /// [`compile_error_handler`] with the manager-resolution seam: the
 /// on_exceptions clause lowering reaches the same `BuilderStep::Transacted`
 /// arm and walk as the route body, so the route entry threads the resolver
@@ -1058,15 +1076,11 @@ fn compile_error_handler_with(
                 code_ok && kind_ok && message_ok
             });
 
-            if let Some(retry) = clause.retry {
-                builder = builder.retry(retry.max_attempts).with_backoff(
-                    Duration::from_millis(retry.initial_delay_ms),
-                    retry.multiplier,
-                    Duration::from_millis(retry.max_delay_ms),
-                );
-                if retry.jitter_factor > 0.0 {
-                    builder = builder.with_jitter(retry.jitter_factor);
-                }
+            // Clause retry overrides the route default entirely; an omitting
+            // clause inherits it. No field-wise merge.
+            let effective_retry = clause.retry.as_ref().or(def.retry.as_ref());
+            if let Some(retry) = effective_retry {
+                builder = apply_redelivery(builder, retry);
             }
 
             if let Some(uri) = clause.handled_by {
@@ -1165,17 +1179,13 @@ fn compile_error_handler_with(
 
             config = builder.build();
         }
-    } else if let Some(retry) = def.retry {
-        let mut builder = config.on_exception(|_e| true).retry(retry.max_attempts);
-        builder = builder.with_backoff(
-            Duration::from_millis(retry.initial_delay_ms),
-            retry.multiplier,
-            Duration::from_millis(retry.max_delay_ms),
-        );
-        if retry.jitter_factor > 0.0 {
-            builder = builder.with_jitter(retry.jitter_factor);
-        }
-        config = builder.build();
+    }
+
+    // Catch-all fallback appended LAST so authored clauses keep
+    // first-match-wins; unmatched errors get the route policy.
+    if let Some(retry) = def.retry {
+        let builder = config.on_exception(|_e| true);
+        config = apply_redelivery(builder, &retry).build();
     }
 
     // Copy the declarative flag once after all policy branches.
@@ -3038,6 +3048,133 @@ mod tests {
         assert_eq!(
             config.policies[1].retry.as_ref().map(|p| p.max_attempts),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn clause_retry_override_is_total_and_route_retry_is_default() {
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: Some(DeclarativeRedeliveryPolicy {
+                max_attempts: 4,
+                initial_delay_ms: 100,
+                multiplier: 2.0,
+                max_delay_ms: 1000,
+                jitter_factor: 0.0,
+            }),
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: Some("Io".into()),
+                message_contains: None,
+                code: None,
+                retry: Some(DeclarativeRedeliveryPolicy {
+                    max_attempts: 2,
+                    initial_delay_ms: 5,
+                    multiplier: 3.0,
+                    max_delay_ms: 50,
+                    jitter_factor: 0.0,
+                }),
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(config.policies.len(), 2);
+        // The clause override is total: every clause field wins over the
+        // route default, with no field-wise merge.
+        let clause_retry = config.policies[0]
+            .retry
+            .as_ref()
+            .expect("the clause policy must carry retry");
+        assert_eq!(clause_retry.max_attempts, 2);
+        assert_eq!(clause_retry.initial_delay, Duration::from_millis(5));
+        assert_eq!(clause_retry.multiplier, 3.0);
+        assert_eq!(clause_retry.max_delay, Duration::from_millis(50));
+        // The catch-all carrying the route default is appended last.
+        let route_retry = config.policies[1]
+            .retry
+            .as_ref()
+            .expect("the catch-all must carry the route retry");
+        assert_eq!(route_retry.max_attempts, 4);
+        assert_eq!(route_retry.initial_delay, Duration::from_millis(100));
+        assert_eq!(route_retry.multiplier, 2.0);
+        assert_eq!(route_retry.max_delay, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn clause_without_retry_inherits_route_policy() {
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: Some(DeclarativeRedeliveryPolicy {
+                max_attempts: 4,
+                initial_delay_ms: 100,
+                multiplier: 2.0,
+                max_delay_ms: 1000,
+                jitter_factor: 0.0,
+            }),
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: Some("Io".into()),
+                message_contains: None,
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(
+            config.policies[0].retry.as_ref().map(|p| p.max_attempts),
+            Some(4),
+            "an omitting clause must inherit the route-level retry"
+        );
+        let inherited = config.policies[0]
+            .retry
+            .as_ref()
+            .expect("the clause policy must carry the inherited retry");
+        assert_eq!(inherited.initial_delay, Duration::from_millis(100));
+        assert_eq!(inherited.multiplier, 2.0);
+        assert_eq!(inherited.max_delay, Duration::from_millis(1000));
+        // The catch-all still carries the route default too.
+        assert_eq!(config.policies.len(), 2);
+        assert_eq!(
+            config.policies[1].retry.as_ref().map(|p| p.max_attempts),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn no_retry_blocks_produce_no_redelivery_policy() {
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: Some("Io".into()),
+                message_contains: None,
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert!(
+            !config.policies.is_empty(),
+            "the clause still compiles a policy"
+        );
+        assert!(
+            config.policies.iter().all(|policy| policy.retry.is_none()),
+            "no retry block anywhere must leave every policy redelivery-free"
         );
     }
 

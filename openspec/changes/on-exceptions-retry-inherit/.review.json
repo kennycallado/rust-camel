@@ -1,0 +1,18 @@
+{
+  "kind": "holistic-review",
+  "change": "on-exceptions-retry-inherit",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d9b9a5da9ffeMW2e4qzYgfRT7c",
+  "impl_hash": "sha256:eac26939de004502f5a55f167950759f81c04f05844e2623cb95e7a1c469cacb",
+  "head_at_review": "b3b3cd9e1",
+  "findings": [
+    {
+      "severity": "minor",
+      "finding": "Commit aa6d9b611 subject 'chore(on-exceptions-retry-inherit): wip plan draft, plan-bless r1 fixes pending' is 77 chars, over the 72 cap.",
+      "resolution": "FIXED after review: rebase-reword to 'chore(on-exceptions-retry-inherit): wip plan draft' (48 chars); reviewer-prescribed fix applied verbatim; tree content verified byte-identical post-rebase (git diff b3b3cd9e1 5a6b73774 empty); longest remaining subject 65 chars."
+    }
+  ],
+  "note": "No critical or important findings. One coherent story verified across lowering/tests/docs/spec; scenario (a) byte-identical (openspec/specs diff empty); business-error exemption runtime-owned and untouched; blast radius zero existing routes. Gate table accepted as recorded.",
+  "date": "2026-12-11"
+}

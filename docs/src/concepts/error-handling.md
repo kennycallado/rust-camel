@@ -189,8 +189,10 @@ A broad clause first shadows the rest.
 `handled`, `continued`, `retry`, and `steps`. It delegates the failed
 exchange to another endpoint. Retry and delegation compose: the failing
 step is retried first, and the delegate runs once retries are exhausted.
-With no `retry` block, the step runs once and then delegates; no
-`CamelRedelivered` header is set.
+With no `retry` block in the clause and no route-level `retry` block, the
+step runs once and then delegates; no `CamelRedelivered` header is set.
+When the route declares a `retry` block, a clause without its own inherits
+it, and an error that matches no clause is retried by the route policy.
 
 `handled_by` without `handled` or `continued` is a tap. The delegate
 receives the failed exchange as a side effect, and the original error

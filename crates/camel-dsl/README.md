@@ -586,6 +586,10 @@ routes:
       retry:
         max_attempts: 3
         initial_delay_ms: 100
+      # Route-level retry is the default redelivery policy for the whole
+      # handler: a clause that omits `retry` inherits it, a clause that
+      # declares `retry` overrides it entirely, and an error that matches no
+      # clause still gets it.
 
       # Ordered exception clauses (first-match-wins)
       on_exceptions:
