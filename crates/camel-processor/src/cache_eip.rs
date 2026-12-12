@@ -255,18 +255,19 @@ async fn write_back(
             Ok(()) => {}
             Err(e) => {
                 if matches!(&e, CamelError::Config(msg) if msg.starts_with("cache: max_entries")) {
+                    // log-policy: handler-owned
                     tracing::debug!(
                         repository = %repository_name,
                         key = %key,
                         "cache at capacity, skipping write-back"
-                    ); // log-policy: g:cache:capacity-full-skip
+                    );
                 } else {
                     return PipelineOutcome::Failed(e);
                 }
             }
         }
     } else {
-        // log-policy: g:cache:oversized-skip
+        // log-policy: handler-owned
         tracing::debug!(
             repository = %repository_name,
             key = %key,
@@ -456,11 +457,12 @@ impl CacheService {
                     // Degrade capacity-exceeded to uncached — same policy as write_back.
                     if matches!(&e, CamelError::Config(msg) if msg.starts_with("cache: max_entries"))
                     {
+                        // log-policy: handler-owned
                         tracing::debug!(
                             repository = %self.repository_name,
                             key = %key,
                             "cache at capacity, skipping write-back for stream"
-                        ); // log-policy: g:cache:capacity-full-skip
+                        );
                         exchange.input.body = Body::Bytes(materialized);
                         return PipelineOutcome::Completed(exchange);
                     }

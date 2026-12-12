@@ -264,13 +264,12 @@ If a concrete design question about divergence from Camel emerges for either EIP
 
 The table is the full census of `// log-policy:` markers in `crates/camel-processor/src/`
 (`grep -rn "log-policy:" crates/camel-processor/src/`, 28 hits, bd `rc-zmj25`). Twenty-eight
-sites: eleven **(a) handler-owned** sites use `warn!` because the route ErrorHandler owns ERROR
-responsibility; thirteen **system-broken** sites use `error!`; one post-ack best-effort site
-uses `warn!` and reports a metric under ADR-0029; three `g:cache` debug-level skip sites carry an
-unclassified marker family (follow-up bd).
-The three `g:cache:*` markers sit on `tracing::debug!` skip sites and reuse the ADR-0012
-metric-site naming without matching a category; their taxonomy meaning is unresolved (follow-up
-bd).
+sites: fourteen **(a) handler-owned** — eleven `warn!` sites because the route ErrorHandler owns
+ERROR responsibility, plus three `debug!` skip sites classified by bd `rc-f62hz`; thirteen
+**system-broken** sites use `error!`; one post-ack best-effort site uses `warn!` and reports a
+metric under ADR-0029. The three `cache_eip.rs` skip sites are category (a) handler-owned
+(`debug!` — a skip is not a failure, the handler owns the `Completed` outcome; ADR-0012 Taxonomy
+row (a), bd `rc-f62hz`), with markers renamed from the retired unclassified cache-skip family.
 
 | File | Symbol / site | Category | Annotation |
 |------|---------------|----------|------------|
@@ -290,9 +289,9 @@ bd).
 | `error_handler.rs` | `fn send_to_handler`, no producer | system-broken | `// log-policy: system-broken` — Exchange failed; the configured error handler has no delegate for this error |
 | `error_handler.rs` | `fn send_to_handler`, producer not ready | system-broken | `// log-policy: system-broken` — DLC/handler not ready |
 | `error_handler.rs` | `fn send_to_handler`, producer call failed | system-broken | `// log-policy: system-broken` — DLC/handler call failed |
-| `cache_eip.rs` | `fn write_back`, capacity-full skip | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:capacity-full-skip` — cache at capacity, skipping write-back |
-| `cache_eip.rs` | `fn write_back`, oversized skip | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:oversized-skip` — body exceeds `max_entry_bytes`, write-back skipped |
-| `cache_eip.rs` | `CacheService::run_miss`, capacity-full skip (stream write-back) | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:capacity-full-skip` — cache at capacity, skipping write-back for stream |
+| `cache_eip.rs` | `fn write_back`, capacity-full skip | (a) handler-owned | `// log-policy: handler-owned` — cache at capacity, skipping write-back |
+| `cache_eip.rs` | `fn write_back`, oversized skip | (a) handler-owned | `// log-policy: handler-owned` — body exceeds `max_entry_bytes`, write-back skipped |
+| `cache_eip.rs` | `CacheService::run_miss`, capacity-full skip (stream write-back) | (a) handler-owned | `// log-policy: handler-owned` — cache at capacity, skipping write-back for stream |
 | `idempotent_consumer.rs` | `IdempotentConsumerSegment::commit_claim`, commit reports `LostLease` | system-broken | `// log-policy: system-broken` — repository commit lost the lease; the child outcome is kept |
 | `idempotent_consumer.rs` | `IdempotentConsumerSegment::commit_claim`, unsupported commit outcome | system-broken | `// log-policy: system-broken` — repository commit returned an unsupported outcome |
 | `idempotent_consumer.rs` | `IdempotentConsumerSegment::commit_claim`, commit call failed | system-broken | `// log-policy: system-broken` — repository commit failed; the claim heals at expiry |

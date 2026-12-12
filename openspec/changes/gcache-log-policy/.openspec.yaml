@@ -1,0 +1,4 @@
+schema: expert-gated
+created: 2026-12-12
+# skip_specs: comment-and-docs reclassification; no requirement, scenario, or capability surface changes — taxonomy lives in ADR-0012 (see proposal.md "Spec impact").
+skip_specs: true
