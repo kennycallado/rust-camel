@@ -1,0 +1,18 @@
+{
+  "kind": "plan",
+  "change": "docs-policy-refresh",
+  "verdict": "APPROVE-WITH-FIXES",
+  "verdict_applied": true,
+  "expert": "experts/e_glm",
+  "expert_note": "Plan gate: e_gpt dispatched first per mission order; failed with provider usage-limit error again. Single authorized e_glm fallback used (mission 711 order). Supersedes the spec bless in this file; spec bless record preserved in git history (commit 303eae194).",
+  "hash_blessed": "sha256:a6724d4ebf48b6a7cade78c2cf29ab3935301c97749d49fd820b4daaefce13c1",
+  "hash_after_fixes": "sha256:64f0d2f26757bc3e1789ea499be8a3d1999ad24f91b2e4210a807d78e5216a44",
+  "fixes": [
+    "tasks.md census-count-matches-table: grep -c '^| `' (was '^\\| `' — GNU BRE alternation gave 34 on the 16-row table, false failure)",
+    "tasks.md: commit_claim rows qualified as IdempotentConsumerSegment::commit_claim (table method convention + lint-context-citations Rule B)",
+    "tasks.md: git diff main...HEAD replaced with git diff main in three test/step commands so a worker with uncommitted edits can run them verbatim"
+  ],
+  "plan_review": "r_glm APPROVE-WITH-FINDINGS (2 minors, both fixed pre-bless)",
+  "sessionID": "ses_d95f554cdffeKQeavtrHaowUlb",
+  "date": "2026-12-12"
+}

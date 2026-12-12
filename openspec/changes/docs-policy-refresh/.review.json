@@ -1,0 +1,21 @@
+{
+  "kind": "holistic-review",
+  "change": "docs-policy-refresh",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash_at_review": "sha256:64f0d2f26757bc3e1789ea499be8a3d1999ad24f91b2e4210a807d78e5216a44",
+  "impl_commit_at_review": "fdb9cd490 (.review.json uncommitted at review time; this commit adds it)",
+  "findings": [
+    "minor: park file not yet written — resolved by this mission's park step",
+    "minor: other-crates log-policy census promised as follow-up bd — filed rc-n5d4l (camel-cli 22 markers vs 11 claimed, camel-dsl 5 vs 3)",
+    "minor: ADR-0093 provider prose residue (lines ~55-56, ~289) stale after rc-2bofp — out of mission scope, filed rc-v7idy"
+  ],
+  "findings_resolved": true,
+  "absurd_minors_discarded": [
+    "Migration tense mix (landed/Stayed beside Owns/Takes) — mandated verbatim by blessed tasks.md steps 3-4",
+    "new table rows appended after error_handler block rather than interleaved — 'keeping existing rows untouched' is the blessed rule"
+  ],
+  "evidence": "Census re-run 28 markers = 28 table rows 1:1; ADR hold-language greps 0 hits; lockfile 0.23.48/3.6.0; diff scope exactly 7 allowed files, zero src/manifest/lock changes; lint-context-citations + lint-doc-links re-run exit 0.",
+  "sessionID": "ses_d95e91556ffedL9uVra7qormuo",
+  "date": "2026-12-12"
+}

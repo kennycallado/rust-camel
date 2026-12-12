@@ -262,12 +262,15 @@ If a concrete design question about divergence from Camel emerges for either EIP
 
 ## ADR-0012 log-policy sites
 
-The table below tracks 16 annotated log-policy sites. Seven **(a) handler-owned** sites use
-`warn!` because the route ErrorHandler owns ERROR responsibility. Eight **system-broken** sites
-use `error!`. One post-ack best-effort site uses `warn!` and reports a metric under ADR-0029.
-The crate carries additional annotated sites beyond this table (pre-existing under-listing
-in `idempotent_consumer.rs`, `error_handler.rs`, and elsewhere); the full census is tracked
-in bd (follow-up of rc-fl5kn).
+The table is the full census of `// log-policy:` markers in `crates/camel-processor/src/`
+(`grep -rn "log-policy:" crates/camel-processor/src/`, 28 hits, bd `rc-zmj25`). Twenty-eight
+sites: eleven **(a) handler-owned** sites use `warn!` because the route ErrorHandler owns ERROR
+responsibility; thirteen **system-broken** sites use `error!`; one post-ack best-effort site
+uses `warn!` and reports a metric under ADR-0029; three `g:cache` debug-level skip sites carry an
+unclassified marker family (follow-up bd).
+The three `g:cache:*` markers sit on `tracing::debug!` skip sites and reuse the ADR-0012
+metric-site naming without matching a category; their taxonomy meaning is unresolved (follow-up
+bd).
 
 | File | Symbol / site | Category | Annotation |
 |------|---------------|----------|------------|
@@ -287,6 +290,18 @@ in bd (follow-up of rc-fl5kn).
 | `error_handler.rs` | `fn send_to_handler`, no producer | system-broken | `// log-policy: system-broken` — no error handler configured |
 | `error_handler.rs` | `fn send_to_handler`, producer not ready | system-broken | `// log-policy: system-broken` — DLC/handler not ready |
 | `error_handler.rs` | `fn send_to_handler`, producer call failed | system-broken | `// log-policy: system-broken` — DLC/handler call failed |
+| `cache_eip.rs` | `fn write_back`, capacity-full skip | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:capacity-full-skip` — cache at capacity, skipping write-back |
+| `cache_eip.rs` | `fn write_back`, oversized skip | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:oversized-skip` — body exceeds `max_entry_bytes`, write-back skipped |
+| `cache_eip.rs` | `CacheService::run_miss`, capacity-full skip (stream write-back) | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:capacity-full-skip` — cache at capacity, skipping write-back for stream |
+| `idempotent_consumer.rs` | `IdempotentConsumerSegment::commit_claim`, commit reports `LostLease` | system-broken | `// log-policy: system-broken` — repository commit lost the lease; the child outcome is kept |
+| `idempotent_consumer.rs` | `IdempotentConsumerSegment::commit_claim`, unsupported commit outcome | system-broken | `// log-policy: system-broken` — repository commit returned an unsupported outcome |
+| `idempotent_consumer.rs` | `IdempotentConsumerSegment::commit_claim`, commit call failed | system-broken | `// log-policy: system-broken` — repository commit failed; the claim heals at expiry |
+| `idempotent_consumer.rs` | `IdempotentConsumerSegment::run`, add failed post-success | system-broken | `// log-policy: system-broken` — repository add failed post-success; next delivery may re-process |
+| `idempotent_consumer.rs` | `IdempotentConsumerSegment::run`, release failed on failure rollback | system-broken | `// log-policy: system-broken` — repository release failed on failure rollback; the claim is marked abandoned |
+| `resequencer/batch.rs` | `BatchPolicy::accept`, bucket cap reached | (a) handler-owned | `// log-policy: handler-owned` — bucket cap reached, dropping exchange |
+| `resequencer/batch.rs` | `BatchPolicy::accept`, per-bucket cap reached | (a) handler-owned | `// log-policy: handler-owned` — per-bucket cap reached, dropping exchange |
+| `resequencer/batch.rs` | `BatchPolicy::accept`, timeout-task cap reached | (a) handler-owned | `// log-policy: handler-owned` — timeout-task cap reached; bucket relies on size/flush completion |
+| `wire_tap.rs` | `fn run_tap`, endpoint poll_ready failed | (a) handler-owned | `// log-policy: handler-owned` — WireTap endpoint poll_ready failed |
 
 The `log` step (`LogProcessor`, `DynamicLog` in `log.rs`) is **not** an annotated site. It is a
 user-output mechanism: the route author selects the level, so `level: error` emits `error!`

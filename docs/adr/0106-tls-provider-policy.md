@@ -1,9 +1,10 @@
 # ADR-0106: TLS crypto provider policy (aws-lc-rs on native targets, one provider seam)
 
 - Date: 2026-12-09
-- Status: Accepted by the owner, 2026-12-09. Blocks Dependabot PR #88 (`rustls`
-  0.23.48) and the held-back `ureq` 3.6.0 bump until the missions under
-  `## Migration` land; mission 1 is tracked as bd `rc-2bofp`.
+- Status: Accepted by the owner, 2026-12-09. Migration complete: mission 1
+  (bd `rc-2bofp`) landed the provider seam and the feature flip; mission 2
+  (bd `rc-nzz4t`) landed the `rustls` 0.23.48 and `ureq` 3.6.0 bump that
+  Dependabot PR #88 carried. The hold on the pair is released.
 - Source: expert ruling `@experts/e_opus`, 2026-12-09, requested by the owner
   after PR #88 failed the clippy gate.
 - Amends: [ADR-0093](0093-mail-component-posture-and-header-classes.md) (the
@@ -22,8 +23,9 @@ Most of them call `.install_default()`. Some pass the provider to
 `builder_with_provider`. `rustls` 0.23.48 marks `default_provider` in the
 ring module `#[deprecated(since = "0.23.48", note = "no support for
 post-quantum algorithms")]`. The clippy gate runs with `-D warnings`, so
-Dependabot PR #88 is red. The conductor held `rustls` at 0.23.47 and `ureq` at
-3.5.2 so that a dependency bump does not decide the provider question.
+Dependabot PR #88 went red at the time. The conductor held `rustls` at
+0.23.47 and `ureq` at 3.5.2 until this ADR decided the provider question.
+The hold ended when Mission 2 landed the pair (bd `rc-nzz4t`).
 
 ### The current state is already mixed
 
@@ -227,8 +229,8 @@ Harder:
 
 ADR-0090 applies. There is no compatibility shim and no opt-out flag.
 
-1. **Mission 1: provider seam and feature flip** (bd `rc-2bofp`, re-scoped).
-   Stays on `rustls` 0.23.47. Owns: the workspace and per-crate manifest
+1. **Mission 1: provider seam and feature flip** (bd `rc-2bofp`, re-scoped —
+   landed 2026-12-10). Stayed on `rustls` 0.23.47. Owns: the workspace and per-crate manifest
    entries of Decision 2, the seam of Decision 3, every one of the 57 sites,
    the `clippy.toml` guard, the ADR-0093 amendment, and the CONTEXT deltas.
    The flip and the call-site move are one change: removing the ring
@@ -245,7 +247,8 @@ ADR-0090 applies. There is no compatibility shim and no opt-out flag.
    - The integration lane of every touched crate (AGENTS.md
      `## COMPONENT LANES`), the full clippy gate, and the `camel-api`
      wasm check stay green.
-2. **Mission 2: dependency bump**. Takes `rustls` 0.23.48 (rebase of
+2. **Mission 2: dependency bump** (bd `rc-nzz4t` — landed 2026-12-10). Takes
+   `rustls` 0.23.48 (rebase of
    Dependabot PR #88) and `ureq` 3.6.0 (xtask only). It must prove the clippy
    gate is green with zero new `allow(deprecated)` and that the `Cargo.lock`
    diff adds no new `-sys` crate. It must not start before Mission 1 lands.
