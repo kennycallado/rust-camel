@@ -20,15 +20,17 @@
 //! propagates `Err` as `PipelineOutcome::Failed` — it NEVER treats a failed
 //! read as "not a duplicate."
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
 use camel_api::{
-    BoxValueFuture, CamelError, Exchange, IdempotentRepository, OutcomePipeline, OutcomeSegment,
-    PipelineOutcome, Value,
+    BoxValueFuture, CamelError, ClaimOutcome, CommitOutcome, Exchange, IdempotentRepository,
+    OutcomePipeline, OutcomeSegment, PipelineOutcome, ReservationToken, TakeOverOutcome, Value,
 };
 use camel_component_api::RuntimeObservability;
 
@@ -120,10 +122,51 @@ impl OnMissingKey {
     }
 }
 
+/// Default reservation TTL for the idempotent consumer: five minutes.
+///
+/// Applied by [`parse_reservation_ttl`] when the `reservation_ttl` knob is
+/// absent. The default must exceed the worst-case child run time (ADR-0105
+/// Decision 4): five minutes covers slow children without stretching crash
+/// recovery past five minutes.
+pub const DEFAULT_RESERVATION_TTL: Duration = Duration::from_secs(300);
+
+/// Lower bound accepted by [`parse_reservation_ttl`].
+const MIN_RESERVATION_TTL: Duration = Duration::from_secs(1);
+
+/// Upper bound accepted by [`parse_reservation_ttl`]: 24 hours.
+const MAX_RESERVATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Parse the canonical/DSL `idempotent_consumer.reservation_ttl` knob.
+///
+/// Absent → [`DEFAULT_RESERVATION_TTL`] (300 s). Otherwise a humantime
+/// duration string (`"30s"`, `"5m"`) within 1 s..=24 h. This function is the
+/// single source of the rule: camel-core and camel-dsl both call it instead of
+/// re-implementing the bounds (ADR-0105).
+///
+/// # Errors
+///
+/// Returns [`CamelError::Config`] naming the field when `raw` is not a
+/// humantime duration or falls outside the accepted bounds.
+pub fn parse_reservation_ttl(raw: Option<&str>) -> Result<Duration, CamelError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_RESERVATION_TTL);
+    };
+    let invalid = || {
+        CamelError::Config(format!(
+            "idempotent_consumer: invalid reservation_ttl '{raw}'; must be a duration like \"30s\" or \"5m\" within 1s..=24h"
+        ))
+    };
+    let ttl = humantime::parse_duration(raw).map_err(|_| invalid())?;
+    if !(MIN_RESERVATION_TTL..=MAX_RESERVATION_TTL).contains(&ttl) {
+        return Err(invalid());
+    }
+    Ok(ttl)
+}
+
 /// Validate an idempotent-consumer namespace.
 ///
 /// A namespace is composed as `{namespace}:{key}` before every repository
-/// operation and pending-rollback use. It must match `^[A-Za-z0-9._-]{1,64}$`:
+/// operation. It must match `^[A-Za-z0-9._-]{1,64}$`:
 /// one to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, and `-`. Values are
 /// never trimmed or rewritten. This function is the single source of the rule:
 /// the DSL validates at route compile, and
@@ -143,37 +186,142 @@ pub fn validate_idempotent_namespace(namespace: &str) -> Result<(), CamelError> 
     Ok(())
 }
 
-/// Keys whose eager rollback could not be completed, shared by every clone of
-/// the segment that owns them.
+/// Maximum number of abandoned-token marks kept in one registry.
+const ABANDONED_TOKEN_CAPACITY: usize = 1024;
+
+/// Process-local marks of reservation tokens whose owner is gone (ADR-0105).
 ///
-/// `pending` holds keys whose reservation could not be removed after a failed
-/// child run; `in_flight` holds the pending key whose removal recovery is
-/// currently owned by exactly one clone, and spans the recovery from the
-/// ownership take until the key's reservation step resolves (ADR-0099,
-/// `openspec/changes/idemon/specs/eip-idempotency/spec.md`).
+/// A token is marked when a delivery's drop guard fires or a `release` fails;
+/// the mark records `mark time + ttl`. After the deadline the claim is provably
+/// dead (claims are never renewed), so the entry can no longer influence a
+/// decision and is purged.
 ///
-/// Every access is a single critical section: the lock is taken, mutated, and
-/// dropped — it is never held across an `.await` (the segment runs as a `Send`
-/// future).
+/// The map is bounded to [`ABANDONED_TOKEN_CAPACITY`] entries. Losing a mark
+/// on overflow can only turn a would-be takeover into a loud failure until
+/// expiry — availability only, never a silent skip (ADR-0105 Decision 6).
 ///
-/// # Cancellation contract
+/// The registry is shared by every clone of a segment behind
+/// `Arc<std::sync::Mutex<..>>`. Every operation is one critical section, and
+/// the lock is never held across an `.await`.
+struct AbandonedTokenRegistry {
+    /// Abandoned token → deadline after which the claim is provably dead.
+    entries: HashMap<ReservationToken, Instant>,
+    /// Clock source; production passes [`Instant::now`], tests inject a
+    /// settable clock so expiry is driven without sleeping.
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl AbandonedTokenRegistry {
+    /// Build a registry that reads the current time from `now`.
+    fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self {
+            entries: HashMap::new(),
+            now: Box::new(now),
+        }
+    }
+
+    /// Number of live marks, after purging expired entries.
+    #[cfg(test)]
+    fn len(&mut self) -> usize {
+        self.purge_expired();
+        self.entries.len()
+    }
+
+    /// Mark `token` abandoned until `mark time + ttl`.
+    ///
+    /// Expired marks are purged first; if the registry is still over
+    /// [`ABANDONED_TOKEN_CAPACITY`], the earliest-deadline entries are evicted
+    /// until it fits.
+    fn mark_abandoned(&mut self, token: ReservationToken, ttl: Duration) {
+        self.purge_expired();
+        let now = (self.now)();
+        let deadline = now.checked_add(ttl).unwrap_or(now);
+        self.entries.insert(token, deadline);
+        while self.entries.len() > ABANDONED_TOKEN_CAPACITY {
+            let earliest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, deadline)| **deadline)
+                .map(|(token, _)| token.clone());
+            match earliest {
+                Some(token) => {
+                    self.entries.remove(&token);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Whether `token` is marked and its deadline has not elapsed.
+    fn is_abandoned(&mut self, token: &ReservationToken) -> bool {
+        self.purge_expired();
+        self.entries.contains_key(token)
+    }
+
+    /// Drop every mark whose deadline has elapsed.
+    fn purge_expired(&mut self) {
+        let now = (self.now)();
+        self.entries.retain(|_, deadline| *deadline > now);
+    }
+}
+
+/// RAII guard marking a reservation token abandoned when the delivery future
+/// is dropped (ADR-0105).
 ///
-/// The marker is process-local. A delivery future dropped between the ownership
-/// take (`pending` → `in_flight`) and the resolution of the key's reservation
-/// step leaves the key in `in_flight`: while the marker remains, later
-/// deliveries of that key through this segment or its clones fail loudly with
-/// the pending-rollback-recovery error, and retrying does not clear it. A
-/// process restart discards the marker without changing repository state. The
-/// loud failure is deliberate (ADR-0090): requeueing the key to `pending` on
-/// drop could let a recovery retry race a repository write that outlived the
-/// dropped future (redb `spawn_blocking`, a Redis `SET NX` with a lost
-/// response) and acknowledge a false duplicate. Only `eager: true` is affected
-/// — `pending` is seeded only on the eager failed-rollback path; the default is
-/// lazy.
-#[derive(Default)]
-struct PendingRollbacks {
-    pending: HashSet<String>,
-    in_flight: HashSet<String>,
+/// The guard is a local of the delivery's async block, so dropping the future
+/// runs its destructor and marks the guard's CURRENT token. Every terminal
+/// path disarms it explicitly via [`Self::disarm`]. The guard NEVER issues a
+/// repository operation: healing happens only through the successor's fenced
+/// `take_over`, so a detached write from a dead owner loses the token check.
+struct AbandonGuard {
+    registry: Arc<Mutex<AbandonedTokenRegistry>>,
+    /// The token whose write may still land detached.
+    token: ReservationToken,
+    /// TTL of the claim the current token names.
+    ttl: Duration,
+    /// `false` once disarmed: dropping then marks nothing.
+    armed: bool,
+}
+
+impl AbandonGuard {
+    /// Arm a guard for `token`, marking it abandoned on drop unless disarmed.
+    fn arm(
+        registry: Arc<Mutex<AbandonedTokenRegistry>>,
+        token: ReservationToken,
+        ttl: Duration,
+    ) -> Self {
+        Self {
+            registry,
+            token,
+            ttl,
+            armed: true,
+        }
+    }
+
+    /// Replace the guard's token and TTL without marking anything.
+    ///
+    /// Called BEFORE awaiting `take_over` (and the post-`Absent` fresh claim),
+    /// so a future dropped mid-call marks the token whose write may land
+    /// detached, never a token whose fate is already settled.
+    fn retarget(&mut self, token: ReservationToken, ttl: Duration) {
+        self.token = token;
+        self.ttl = ttl;
+    }
+
+    /// Consume the guard without marking the current token abandoned.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.mark_abandoned(self.token.clone(), self.ttl);
+    }
 }
 
 /// Outcome-aware Idempotent Consumer segment.
@@ -185,36 +333,43 @@ struct PendingRollbacks {
 ///    exchange through `on_missing_key` ([`OnMissingKey::Fail`] fails the step,
 ///    [`OnMissingKey::Process`] warns and forwards to the child).
 /// 2. Compose `{namespace}:{key}` after the missing-key decision: every
-///    repository operation and pending/in-flight entry below uses this
-///    composed key.
-/// 3. Pending-rollback recovery, before any repository read: a key already
-///    in flight fails loudly; a pending key is taken atomically and its
-///    removal retried. On removal failure the key returns to pending and the
-///    step fails with the removal error.
-/// 4. Check `repo.contains(&key)`:
-///    - `Ok(true)` → duplicate, return `Completed(exchange)` (skip child).
-///    - `Ok(false)` → proceed.
-///    - `Err(e)` → `Failed(e)` (contract C1).
-/// 5. If `eager`: `repo.add(&key)` before child. `Ok(false)` = race duplicate
-///    → `Completed`. `Err` → `Failed`.
-/// 6. Run child pipeline.
-/// 7. Post-child:
-///    - `Completed` + non-eager → `repo.add(&key)` (best-effort).
-///    - `Stopped` → no add (pipeline terminating).
-///    - `Failed` + `eager` + `remove_on_failure` → `repo.remove(&key)`; a
-///      failed removal queues the key for pending-rollback recovery.
+///    repository operation below uses this composed key.
+/// 3. Lazy mode (`eager: false`): check `repo.contains(&key)` — `Ok(true)` is a
+///    duplicate (`Completed`, child skipped), `Ok(false)` runs the child,
+///    `Err` fails the step (contract C1). A `Completed` child is followed by a
+///    best-effort `add`.
+/// 4. Eager mode (`eager: true`): mint a [`ReservationToken`], arm an
+///    `AbandonGuard` for it, and `claim` the key for `reservation_ttl`:
+///    - `Claimed` → run the child under the claim;
+///    - `Committed` → duplicate skip (property + counter, child skipped);
+///    - `HeldBy(t)` → takeover matrix: a `t` marked abandoned in this process
+///      is fenced over with `take_over`; anything else (own live or foreign
+///      live) is a loud failure naming the reservation-held reason;
+///    - `Err` → `Failed` without marking the token abandoned: the retry fails
+///      loudly until the claim heals (ADR-0105 Decision 3).
+/// 5. Terminal child outcome under a claim: `Completed`/`Stopped` → `commit`
+///    (a lost lease keeps the child outcome and increments
+///    `camel.idempotent.commit_lost_leases`); `Failed` + `remove_on_failure` →
+///    `release` (a failed release marks the token abandoned and keeps the
+///    child error as the primary failure); `Failed` without
+///    `remove_on_failure` → `commit`.
 ///
-/// The in-flight marker is cleared as soon as the reservation step resolves
-/// (the pre-child `add` in eager mode, the post-child `add`/no-add in lazy
-/// mode), so a settled key never remains in flight.
+/// The `AbandonGuard` is a local of the delivery's async block: dropping the
+/// delivery future marks its CURRENT token abandoned in the process-local
+/// registry, so a successor can fence over the dead claim with `take_over`.
+/// Retargeting happens BEFORE awaiting `take_over` (and the post-`Absent`
+/// fresh claim), so a future dropped mid-call marks the token whose write may
+/// land detached. The guard never issues a repository operation — healing goes
+/// through the successor's fenced takeover (ADR-0105). Every terminal path
+/// disarms the guard before returning.
 ///
 /// # Eager mode + Stopped
 ///
-/// In eager mode, the key is added BEFORE the child pipeline runs. If the child
-/// returns `Stopped`, the key remains registered — subsequent deliveries of the
-/// same message ID are treated as duplicates and return `Completed` immediately.
-/// This is intentional: a Stop indicates the route chose to terminate, and
-/// re-processing the same message would be incorrect.
+/// In eager mode the key is claimed BEFORE the child pipeline runs. If the
+/// child returns `Stopped`, the claim is committed — subsequent deliveries of
+/// the same message ID are treated as duplicates and return `Completed`
+/// immediately. This is intentional: a Stop indicates the route chose to
+/// terminate, and re-processing the same message would be incorrect.
 pub struct IdempotentConsumerSegment {
     repository: Arc<dyn IdempotentRepository>,
     message_id: MessageIdSource,
@@ -223,20 +378,25 @@ pub struct IdempotentConsumerSegment {
     remove_on_failure: bool,
     on_missing_key: OnMissingKey,
     /// Optional namespace prefix composed as `{namespace}:{key}` before every
-    /// repository operation and pending-rollback use. Validated at
-    /// construction. A fixed string from configuration, never an expression.
+    /// repository operation. Validated at construction. A fixed string from
+    /// configuration, never an expression.
     namespace: Option<String>,
     rt: Arc<dyn RuntimeObservability>,
-    rollback_state: Arc<Mutex<PendingRollbacks>>,
+    /// Reservations claimed on the eager path expire after this TTL, and an
+    /// abandoned-token mark lives for the same span (ADR-0105).
+    reservation_ttl: Duration,
+    /// Process-local marks of reservation tokens whose owner is gone, shared
+    /// by every clone of the segment (ADR-0105).
+    abandoned_tokens: Arc<Mutex<AbandonedTokenRegistry>>,
 }
 
 impl IdempotentConsumerSegment {
     /// Build a new segment from a resolved repository, message-id extractor,
     /// child sub-pipeline, and behaviour flags.
     ///
-    /// DSL route compile validates `namespace` first; this constructor
-    /// re-checks it as a fail-closed backstop, so an invalid namespace can
-    /// never reach the repository.
+    /// DSL route compile validates `namespace` and `reservation_ttl` first;
+    /// this constructor re-checks both as fail-closed backstops, so an invalid
+    /// value can never reach the repository.
     // The constructor signature is fixed by the step compiler's call site;
     // grouping the flags would change the public contract.
     #[allow(clippy::too_many_arguments)]
@@ -249,10 +409,12 @@ impl IdempotentConsumerSegment {
         on_missing_key: OnMissingKey,
         namespace: Option<String>,
         rt: Arc<dyn RuntimeObservability>,
+        reservation_ttl: Duration,
     ) -> Result<Self, CamelError> {
         if let Some(namespace) = namespace.as_deref() {
             validate_idempotent_namespace(namespace)?;
         }
+        camel_api::validate_reservation_ttl(reservation_ttl)?;
         Ok(Self {
             repository,
             message_id,
@@ -262,25 +424,77 @@ impl IdempotentConsumerSegment {
             on_missing_key,
             namespace,
             rt,
-            rollback_state: Arc::new(Mutex::new(PendingRollbacks::default())),
+            reservation_ttl,
+            abandoned_tokens: Arc::new(Mutex::new(AbandonedTokenRegistry::new(Instant::now))),
         })
     }
 
-    /// Drop the in-flight marker for `key`, if set.
+    /// Return the duplicate-skip outcome for `exchange`.
     ///
-    /// Called at every resolution point of the reservation step (fail paths
-    /// and success paths alike): a marker left behind would wedge every later
-    /// delivery of that key into the recovery-in-progress error.
-    fn clear_in_flight(&self, key: &str) {
-        self.lock_rollback_state().in_flight.remove(key);
+    /// Sets the observable duplicate property and increments the duplicate
+    /// counter. Shared by the lazy `contains` hit, the eager claim reporting
+    /// `Committed`, and the eager `take_over` reporting `Committed`.
+    fn duplicate_skip(&self, mut exchange: Exchange) -> PipelineOutcome {
+        exchange.set_property(CAMEL_IDEMPOTENT_DUPLICATE, Value::Bool(true));
+        // allow-open-label rc-36ujy (repository: user-declared idempotent repository name)
+        self.rt.metrics().record_counter(
+            "camel.idempotent.duplicates",
+            1.0_f64,
+            &[("repository", self.repository.name())],
+        );
+        PipelineOutcome::Completed(exchange)
     }
 
-    /// Lock the shared rollback state, recovering it if a previous holder
-    /// panicked (a poisoned `HashSet` is still a consistent set).
-    fn lock_rollback_state(&self) -> std::sync::MutexGuard<'_, PendingRollbacks> {
-        self.rollback_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    /// The loud failure for a key held by a live reservation claim.
+    fn reservation_held_error(&self) -> CamelError {
+        CamelError::ProcessorError(format!(
+            "idempotent_consumer: key is held by a live reservation claim (repository '{}')",
+            self.repository.name()
+        ))
+    }
+
+    /// Commit the claim held by `token`, keeping the caller's outcome.
+    ///
+    /// A lost lease means a successor fenced over this claim before the
+    /// commit; the child already ran, so the outcome is kept and the event is
+    /// observable through an error-level log and the
+    /// `camel.idempotent.commit_lost_leases` counter (label `repository`).
+    async fn commit_claim(&self, key: &str, token: &ReservationToken) {
+        match self.repository.commit(key, token).await {
+            Ok(CommitOutcome::Committed) => {}
+            Ok(CommitOutcome::LostLease) => {
+                // log-policy: system-broken
+                tracing::error!(
+                    repository = %self.repository.name(),
+                    key = %key,
+                    "idempotent repository commit lost the lease; the claim was taken over and the child outcome is kept"
+                );
+                // allow-open-label rc-36ujy (repository: user-declared idempotent repository name)
+                self.rt.metrics().record_counter(
+                    "camel.idempotent.commit_lost_leases",
+                    1.0_f64,
+                    &[("repository", self.repository.name())],
+                );
+            }
+            Ok(other) => {
+                // log-policy: system-broken
+                tracing::error!(
+                    repository = %self.repository.name(),
+                    key = %key,
+                    ?other,
+                    "idempotent repository commit returned an unsupported outcome; the child outcome is kept"
+                );
+            }
+            Err(error) => {
+                // log-policy: system-broken
+                tracing::error!(
+                    error = %error,
+                    repository = %self.repository.name(),
+                    key = %key,
+                    "idempotent repository commit failed; the child outcome is kept and the claim heals at expiry"
+                );
+            }
+        }
     }
 }
 
@@ -295,7 +509,8 @@ impl Clone for IdempotentConsumerSegment {
             on_missing_key: self.on_missing_key,
             namespace: self.namespace.clone(),
             rt: Arc::clone(&self.rt),
-            rollback_state: Arc::clone(&self.rollback_state),
+            reservation_ttl: self.reservation_ttl,
+            abandoned_tokens: Arc::clone(&self.abandoned_tokens),
         }
     }
 }
@@ -335,148 +550,181 @@ impl OutcomePipeline for IdempotentConsumerSegment {
 
             // Namespace composition (blessed spec: eip-idempotency, "Namespace
             // partitions a shared idempotent repository"): every repository
-            // operation and the pending/in_flight sets below use this composed key.
+            // operation below uses this composed key.
             let key = match &self.namespace {
                 Some(ns) => format!("{ns}:{key}"),
                 None => key,
             };
 
-            // 2. Pending-rollback recovery (spec Requirement "Failed rollback
-            //    fails the exchange and recovery is single-owner"): before any
-            //    repository read, a key already under recovery fails loudly and
-            //    a pending key is taken by exactly one clone. One critical
-            //    section decides ownership; the guard is dropped before the
-            //    removal `.await`.
-            let recovery_owner = {
-                let mut state = self.lock_rollback_state();
-                if state.in_flight.contains(&key) {
-                    return PipelineOutcome::Failed(CamelError::ProcessorError(format!(
-                        "idempotent_consumer: key is under pending-rollback recovery (repository '{}')",
-                        self.repository.name()
-                    )));
+            // 2. Lazy mode: contains -> child -> best-effort add. Byte-for-byte
+            //    the pre-claim/commit behaviour; only the eager path changed.
+            if !self.eager {
+                match self.repository.contains(&key).await {
+                    Ok(true) => return self.duplicate_skip(exchange),
+                    Ok(false) => {}
+                    Err(e) => return PipelineOutcome::Failed(e),
                 }
-                if state.pending.remove(&key) {
-                    state.in_flight.insert(key.clone());
-                    true
-                } else {
-                    false
-                }
-            };
 
-            if recovery_owner {
-                match self.repository.remove(&key).await {
-                    Ok(()) => {
-                        // The in-flight marker stays held: this clone owns the
-                        // recovery until its reservation step resolves (step 4
-                        // below).
-                    }
-                    Err(remove_err) => {
-                        {
-                            let mut state = self.lock_rollback_state();
-                            state.in_flight.remove(&key);
-                            state.pending.insert(key.clone());
-                        }
-                        return PipelineOutcome::Failed(remove_err);
-                    }
-                }
-            }
+                let outcome = self.child_pipeline.run(exchange).await;
 
-            // 3. Check repository (contract C1: propagate Err, never treat as non-duplicate).
-            match self.repository.contains(&key).await {
-                Ok(true) => {
-                    self.clear_in_flight(&key);
-                    let mut exchange = exchange;
-                    exchange.set_property(CAMEL_IDEMPOTENT_DUPLICATE, Value::Bool(true));
+                if matches!(&outcome, PipelineOutcome::Completed(_))
+                    && let Err(e) = self.repository.add(&key).await
+                {
+                    // log-policy: system-broken
+                    tracing::error!(
+                        error = %e,
+                        repository = %self.repository.name(),
+                        key = %key,
+                        "idempotent repository add failed post-success; next delivery may re-process"
+                    );
                     // allow-open-label rc-36ujy (repository: user-declared idempotent repository name)
                     self.rt.metrics().record_counter(
-                        "camel.idempotent.duplicates",
+                        "camel.idempotent.add_failures",
                         1.0_f64,
                         &[("repository", self.repository.name())],
                     );
-                    return PipelineOutcome::Completed(exchange);
                 }
-                Ok(false) => {}
+
+                return outcome;
+            }
+
+            // 3. Eager mode: fenced claim -> child -> commit/release (ADR-0105).
+            //
+            // No `contains` on this path: `claim` is the atomic
+            // check-and-reserve, and `Committed` answers the duplicate
+            // question for this delivery.
+            let ttl = self.reservation_ttl;
+            let mut guard = AbandonGuard::arm(
+                Arc::clone(&self.abandoned_tokens),
+                ReservationToken::generate(),
+                ttl,
+            );
+
+            match self.repository.claim(&key, &guard.token, ttl).await {
+                Ok(ClaimOutcome::Claimed) => {}
+                Ok(ClaimOutcome::Committed) => {
+                    guard.disarm();
+                    return self.duplicate_skip(exchange);
+                }
+                Ok(ClaimOutcome::HeldBy(held)) => {
+                    let abandoned = self
+                        .abandoned_tokens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_abandoned(&held);
+                    if !abandoned {
+                        // Own live or foreign live: fail loudly, never skip.
+                        guard.disarm();
+                        return PipelineOutcome::Failed(self.reservation_held_error());
+                    }
+
+                    // The holder is a dead owner in this process: fence over
+                    // it. Retarget BEFORE awaiting the call, so a future
+                    // dropped mid-call marks the token whose write may land
+                    // detached.
+                    let token2 = ReservationToken::generate();
+                    guard.retarget(token2.clone(), ttl);
+                    match self.repository.take_over(&key, &held, &token2, ttl).await {
+                        Ok(TakeOverOutcome::TakenOver) => {}
+                        Ok(TakeOverOutcome::Committed) => {
+                            guard.disarm();
+                            return self.duplicate_skip(exchange);
+                        }
+                        Ok(TakeOverOutcome::Absent) => {
+                            // token2 never entered the repository: mint a
+                            // fresh token3 and retarget BEFORE the retry claim
+                            // (a token is never reused across attempts).
+                            let token3 = ReservationToken::generate();
+                            guard.retarget(token3.clone(), ttl);
+                            match self.repository.claim(&key, &token3, ttl).await {
+                                Ok(ClaimOutcome::Claimed) => {}
+                                Ok(ClaimOutcome::Committed) => {
+                                    guard.disarm();
+                                    return self.duplicate_skip(exchange);
+                                }
+                                Ok(ClaimOutcome::HeldBy(_)) => {
+                                    guard.disarm();
+                                    return PipelineOutcome::Failed(self.reservation_held_error());
+                                }
+                                Ok(other) => {
+                                    guard.disarm();
+                                    return PipelineOutcome::Failed(CamelError::ProcessorError(
+                                        format!(
+                                            "idempotent_consumer: repository '{}' returned an unsupported claim outcome {other:?}",
+                                            self.repository.name()
+                                        ),
+                                    ));
+                                }
+                                Err(e) => {
+                                    // ADR-0105 Decision 3: a failed claim is
+                                    // never an abandoned mark.
+                                    guard.disarm();
+                                    return PipelineOutcome::Failed(e);
+                                }
+                            }
+                        }
+                        Ok(TakeOverOutcome::HeldBy(_)) => {
+                            guard.disarm();
+                            return PipelineOutcome::Failed(self.reservation_held_error());
+                        }
+                        Ok(other) => {
+                            guard.disarm();
+                            return PipelineOutcome::Failed(CamelError::ProcessorError(format!(
+                                "idempotent_consumer: repository '{}' returned an unsupported take_over outcome {other:?}",
+                                self.repository.name()
+                            )));
+                        }
+                        Err(e) => {
+                            guard.disarm();
+                            return PipelineOutcome::Failed(e);
+                        }
+                    }
+                }
+                Ok(other) => {
+                    guard.disarm();
+                    return PipelineOutcome::Failed(CamelError::ProcessorError(format!(
+                        "idempotent_consumer: repository '{}' returned an unsupported claim outcome {other:?}",
+                        self.repository.name()
+                    )));
+                }
                 Err(e) => {
-                    self.clear_in_flight(&key);
+                    // ADR-0105 Decision 3: the landed claim stays live
+                    // (unmarked) and the retry fails loudly until expiry.
+                    guard.disarm();
                     return PipelineOutcome::Failed(e);
                 }
             }
 
-            // 4. Eager mode: reserve the key before running the child.
-            if self.eager {
-                match self.repository.add(&key).await {
-                    Ok(true) => {
-                        // Reservation resolved: the marker's span ends here.
-                        self.clear_in_flight(&key);
-                    }
-                    Ok(false) => {
-                        // Race duplicate: a concurrent delivery reserved first.
-                        self.clear_in_flight(&key);
-                        let mut exchange = exchange;
-                        exchange.set_property(CAMEL_IDEMPOTENT_DUPLICATE, Value::Bool(true));
-                        // allow-open-label rc-36ujy (repository: user-declared idempotent repository name)
-                        self.rt.metrics().record_counter(
-                            "camel.idempotent.duplicates",
-                            1.0_f64,
-                            &[("repository", self.repository.name())],
-                        );
-                        return PipelineOutcome::Completed(exchange);
-                    }
-                    Err(e) => {
-                        self.clear_in_flight(&key);
-                        return PipelineOutcome::Failed(e);
-                    }
-                }
-            }
-
-            // 5. Run child sub-pipeline.
+            // 4. We hold the claim named by `guard.token`. Run the child.
             let outcome = self.child_pipeline.run(exchange).await;
 
-            // 6. Post-child bookkeeping (best-effort; log transient errors).
+            // 5. Resolve the claim, keeping the child's outcome.
             match &outcome {
-                PipelineOutcome::Completed(_) if !self.eager => {
-                    if let Err(e) = self.repository.add(&key).await {
-                        // log-policy: system-broken
-                        tracing::error!(
-                            error = %e,
-                            repository = %self.repository.name(),
-                            key = %key,
-                            "idempotent repository add failed post-success; next delivery may re-process"
-                        );
-                        // allow-open-label rc-36ujy (repository: user-declared idempotent repository name)
-                        self.rt.metrics().record_counter(
-                            "camel.idempotent.add_failures",
-                            1.0_f64,
-                            &[("repository", self.repository.name())],
-                        );
-                    }
+                PipelineOutcome::Completed(_) | PipelineOutcome::Stopped(_) => {
+                    self.commit_claim(&key, &guard.token).await;
+                    guard.disarm();
                 }
-                PipelineOutcome::Failed(child_err) if self.eager && self.remove_on_failure => {
-                    if let Err(remove_err) = self.repository.remove(&key).await {
-                        {
-                            let mut state = self.lock_rollback_state();
-                            // defensive: in eager mode the marker was already cleared at add resolution
-                            state.in_flight.remove(&key);
-                            state.pending.insert(key.clone());
+                PipelineOutcome::Failed(child_err) if self.remove_on_failure => {
+                    match self.repository.release(&key, &guard.token).await {
+                        Ok(_) => guard.disarm(),
+                        Err(release_err) => {
+                            // The child error stays primary; the guard is left
+                            // armed so dropping it marks the token abandoned.
+                            // log-policy: system-broken
+                            tracing::error!(
+                                child_error = %child_err,
+                                release_error = %release_err,
+                                repository = %self.repository.name(),
+                                key = %key,
+                                "idempotent repository release failed on failure rollback; the claim is marked abandoned and heals via takeover"
+                            );
                         }
-                        // log-policy: system-broken
-                        tracing::error!(
-                            child_error = %child_err,
-                            rollback_error = %remove_err,
-                            repository = %self.repository.name(),
-                            key = %key,
-                            "idempotent repository remove failed on failure rollback; key is queued for pending-rollback recovery"
-                        );
                     }
                 }
-                _ => {}
-            }
-
-            // Lazy mode: the in-flight marker spans the post-child bookkeeping
-            // (add success, add failure with the success kept, or a non-success
-            // outcome where no add happens) and ends here.
-            if !self.eager {
-                self.clear_in_flight(&key);
+                PipelineOutcome::Failed(_) => {
+                    self.commit_claim(&key, &guard.token).await;
+                    guard.disarm();
+                }
             }
 
             outcome

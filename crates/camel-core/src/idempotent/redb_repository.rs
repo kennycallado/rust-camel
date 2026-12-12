@@ -997,6 +997,7 @@ mod tests {
             camel_processor::OnMissingKey::Fail,
             None, // namespace
             Arc::new(camel_component_api::test_support::NoopRuntimeObservability),
+            camel_processor::DEFAULT_RESERVATION_TTL,
         )
         .expect("valid namespace");
         (segment, invoked)

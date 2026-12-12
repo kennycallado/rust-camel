@@ -101,6 +101,7 @@ Deduplicate exchanges by message ID.
 | `eager` | bool | no | — | Reserve the key before processing |
 | `remove_on_failure` | bool | no | `true` under `eager`, else `false` | Remove the key if the child fails; an explicit `false` under `eager` warns at load |
 | `on_missing_key` | string | no | `fail` | `fail` or `process`; resolves an absent or empty key |
+| `reservation_ttl` | duration string | no | `300s` | Eager claim lease; humantime duration accepted from `1s` to `24h`, rejected outside |
 | `namespace` | string | no | — | Optional prefix composed as `{namespace}:{key}` for every repository operation; must match `^[A-Za-z0-9._-]{1,64}$` at route compile |
 
 ```yaml

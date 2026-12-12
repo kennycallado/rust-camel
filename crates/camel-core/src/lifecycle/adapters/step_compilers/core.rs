@@ -124,6 +124,7 @@ impl StepCompiler for CoreCompiler {
                 remove_on_failure,
                 on_missing_key,
                 namespace,
+                reservation_ttl,
             } => {
                 use crate::lifecycle::adapters::route_compiler::compose_outcome_segment;
 
@@ -146,6 +147,8 @@ impl StepCompiler for CoreCompiler {
                         None,
                     ),
                 )?;
+                let reservation_ttl =
+                    camel_processor::parse_reservation_ttl(reservation_ttl.as_deref())?;
                 let (child_segments, child_lifecycles) =
                     ctx.compile_children_segments(steps, registry)?;
                 let child_pipeline = compose_outcome_segment(child_segments);
@@ -158,6 +161,7 @@ impl StepCompiler for CoreCompiler {
                     on_missing_key,
                     namespace,
                     ctx.rt.clone(),
+                    reservation_ttl,
                 )?;
                 Ok(CompileOutcome::Matched(CompiledStep::Segment {
                     segment: camel_api::OutcomeSegment::new(Box::new(svc)),
@@ -1068,6 +1072,7 @@ mod tests {
             remove_on_failure: true,
             on_missing_key: camel_processor::OnMissingKey::Fail,
             namespace: None,
+            reservation_ttl: None,
         };
 
         let result = reg.compile_step(step, 0, &ctx);
@@ -1160,6 +1165,7 @@ mod tests {
                 remove_on_failure: false,
                 on_missing_key: camel_processor::OnMissingKey::Fail,
                 namespace,
+                reservation_ttl: None,
             };
 
             let compiled = reg

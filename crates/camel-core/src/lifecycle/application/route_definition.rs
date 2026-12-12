@@ -381,9 +381,14 @@ pub enum BuilderStep {
         /// Missing-key policy (`fail` default, or `process`); see ADR-0099.
         on_missing_key: camel_processor::OnMissingKey,
         /// Optional namespace prefix composed as `{namespace}:{key}` before
-        /// every repository operation and pending-rollback use; validated at
-        /// DSL compile and re-checked by the segment constructor (bd rc-xmqo2).
+        /// every repository operation; validated at DSL compile and re-checked
+        /// by the segment constructor (bd rc-xmqo2).
         namespace: Option<String>,
+        /// Reservation TTL for the eager claim/commit lifecycle (ADR-0105), as
+        /// a humantime duration string (`"30s"`, `"5m"`). Absent → 300 s. The
+        /// step compiler validates it via `camel_processor::parse_reservation_ttl`;
+        /// compile-time rejection is the load-time validation.
+        reservation_ttl: Option<String>,
     },
     /// Cache step (EIP). Wraps a child sub-pipeline that runs only on cache
     /// miss; on hit the stored body is reconstructed and the child is skipped.
@@ -1914,9 +1919,10 @@ mod tests {
                     remove_on_failure: false,
                     on_missing_key: camel_processor::OnMissingKey::Fail,
                     namespace: None,
+                    reservation_ttl: None,
                 }
             ),
-            "IdempotentConsumer { repository: \"myRepo\", expression: LanguageExpressionDef { language: \"simple\", source: \"${body}\" }, steps: [], eager: true, remove_on_failure: false, on_missing_key: Fail, namespace: None }"
+            "IdempotentConsumer { repository: \"myRepo\", expression: LanguageExpressionDef { language: \"simple\", source: \"${body}\" }, steps: [], eager: true, remove_on_failure: false, on_missing_key: Fail, namespace: None, reservation_ttl: None }"
         );
 
         // -- group L: DeclarativeDoTry -----------------------------------------

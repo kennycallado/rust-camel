@@ -58,6 +58,38 @@ fn schema_and_ts_carry_the_namespace_field() {
 }
 
 #[test]
+fn schema_and_ts_carry_the_reservation_ttl_field() {
+    let ws_root = workspace_root();
+
+    let ts = read_from_workspace(ws_root, "schemas/ts/IdempotentConsumerBody.ts");
+    assert!(
+        ts.contains("reservation_ttl: string | null"),
+        "schemas/ts/IdempotentConsumerBody.ts is missing the `reservation_ttl: string | null` \
+         field; regenerate with `cargo xtask schema`"
+    );
+
+    for relative in [
+        "schemas/dsl/route-schema.json",
+        "crates/camel-lint/schema/route-schema.json",
+    ] {
+        let raw = read_from_workspace(ws_root, relative);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {relative} as JSON: {e}"));
+        let reservation_ttl = parsed
+            .pointer("/$defs/IdempotentConsumerBody/properties/reservation_ttl")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{relative}: $defs.IdempotentConsumerBody.properties.reservation_ttl is absent"
+                )
+            });
+        assert!(
+            reservation_ttl.is_object(),
+            "{relative}: reservation_ttl schema must be an object, got {reservation_ttl}"
+        );
+    }
+}
+
+#[test]
 fn generated_copies_stay_in_sync() {
     let ws_root = workspace_root();
 

@@ -2100,6 +2100,7 @@ fn compile_idempotent_consumer_step(
         remove_on_failure,
         on_missing_key,
         namespace: def.namespace,
+        reservation_ttl: def.reservation_ttl,
     })
 }
 
@@ -8743,6 +8744,102 @@ routes:
             assert!(
                 err.contains("^[A-Za-z0-9._-]{1,64}$"),
                 "error must name the accepted shape for {raw:?}, got: {err}"
+            );
+        }
+    }
+
+    // ── idempotent_consumer: reservation_ttl knob (ADR-0105) ──
+
+    fn idempotent_reservation_ttl(steps: &[BuilderStep], index: usize) -> &Option<String> {
+        match &steps[index] {
+            BuilderStep::IdempotentConsumer {
+                reservation_ttl, ..
+            } => reservation_ttl,
+            other => panic!("expected IdempotentConsumer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reservation_ttl_field_parses_into_compiled_step() {
+        let yaml = r#"
+routes:
+  - id: idem-reservation-ttl
+    from: "direct:in"
+    steps:
+      - idempotent_consumer:
+          repository: memory
+          expression: "${header.messageId}"
+          reservation_ttl: "30s"
+          steps:
+            - to: "log:info"
+"#;
+        let routes = crate::yaml::parse_yaml(yaml).expect("valid reservation_ttl must compile");
+        assert_eq!(
+            idempotent_reservation_ttl(routes[0].steps(), 0).as_deref(),
+            Some("30s"),
+            "the DSL field must reach the compiled BuilderStep verbatim"
+        );
+    }
+
+    #[test]
+    fn reservation_ttl_absent_defaults_in_compiler() {
+        let yaml = r#"
+routes:
+  - id: idem-reservation-ttl-absent
+    from: "direct:in"
+    steps:
+      - idempotent_consumer:
+          repository: memory
+          expression: "${header.messageId}"
+          steps:
+            - to: "log:info"
+"#;
+        let routes = crate::yaml::parse_yaml(yaml).expect("absent reservation_ttl must compile");
+        assert_eq!(
+            *idempotent_reservation_ttl(routes[0].steps(), 0),
+            None,
+            "absent reservation_ttl stays None; the camel-core step compiler resolves it to \
+             DEFAULT_RESERVATION_TTL (pinned by the processor-level ttl_reaches_claim_default)"
+        );
+    }
+
+    /// Validation lives in the camel-core step compiler (`parse_reservation_ttl`,
+    /// one single source per Task 1.3); the DSL load path is the public seam
+    /// that surfaces it, so this test drives a real context registration.
+    #[tokio::test]
+    async fn reservation_ttl_invalid_rejected_at_compile_naming_field() {
+        let mut ctx = camel_core::CamelContext::builder()
+            .build()
+            .await
+            .expect("build context");
+        ctx.register_component(camel_component_direct::DirectComponent::new());
+
+        for raw in ["abc", "0s", "25h"] {
+            let yaml = format!(
+                r#"
+routes:
+  - id: idem-reservation-ttl-bad
+    from: "direct:in"
+    steps:
+      - idempotent_consumer:
+          repository: memory
+          expression: "${{header.messageId}}"
+          reservation_ttl: "{raw}"
+          steps:
+            - to: "log:info"
+"#
+            );
+            let routes = crate::yaml::parse_yaml(&yaml)
+                .expect("TTL validation belongs to the camel-core step compiler, not author parse");
+            let route = routes.into_iter().next().expect("one route");
+            let err = ctx
+                .add_route_definition(route)
+                .await
+                .expect_err("invalid reservation_ttl must fail at route compile")
+                .to_string();
+            assert!(
+                err.contains("reservation_ttl"),
+                "error must name the field for {raw:?}, got: {err}"
             );
         }
     }

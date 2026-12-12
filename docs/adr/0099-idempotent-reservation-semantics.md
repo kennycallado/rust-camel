@@ -3,7 +3,8 @@
 - Date: 2026-11-14
 - Status: Accepted (2026-11-14)
 - Context: change `idemon`; bd `rc-36ujy`, bd `rc-v67ye`
-- Amends: none
+- Amends: none. Decisions 3 to 5 below are amended by
+  [ADR-0105](0105-idempotent-reservation-ownership.md) decision 7.
 - Cross-refs: [ADR-0023](0023-idempotent-repository-trait.md) (idempotent
   repository contract C1), [ADR-0032](0032-exchange-data-trust-boundary.md)
   (exchange-data trust boundary), [ADR-0090](0090-pre-1.0-compatibility-policy.md)
@@ -80,24 +81,14 @@ The step returns the child's error unchanged as the primary error. Route-level
 `on_exceptions` predicates match on the error structure, so a wrapper would
 silently break retries. The rollback failure is attached as structured
 context: an error-level log carries the child error and the rollback error as
-separate fields. The key enters the pending-rollback state of decision 4.
+separate fields. The claim stays and is marked abandoned in this process
+(ADR-0105).
 
-### 4. Pending rollback has a single recovery owner
+### 4. One delivery owns reservation recovery
 
-The segment holds one shared, lock-protected rollback state across all clones.
-The state carries `pending` and `in_flight` sets. No await holds the lock.
-
-- A failed eager rollback inserts the key into `pending`.
-- At run start, before the contains check, one critical section decides the
-  path. A key in `in_flight` fails the delivery loudly with an error that names
-  the step, the repository, and the recovery-in-progress reason. A key in
-  `pending` moves to `in_flight`, and that clone becomes the recovery owner.
-- The owner retries the repository removal. A failed removal returns the key
-  to `pending` and fails the exchange with the removal error. A successful
-  removal proceeds to reserve and run the child exactly once.
-- The in-flight marker spans ownership take to reservation resolution. Eager mode
-  clears it when the pre-child reservation resolves. Lazy mode clears it when
-  the post-child bookkeeping resolves. A settled key never stays in flight.
+Replaced by decisions 3 to 5 of
+[ADR-0105](0105-idempotent-reservation-ownership.md). The single recovery
+owner is the holder of the repository claim.
 
 A raced delivery fails loudly instead of reserving, because recovery may still
 end in a failed rollback. If the step told the raced delivery "duplicate,
@@ -107,12 +98,14 @@ this rule: a header is untrusted exchange data
 
 ### 5. A retry must never pass as a duplicate
 
-A retry re-runs the child. The rule is bounded to pending-rollback recovery:
-the recovery owner always re-runs the child after a successful removal.
+A retry re-runs the child. The rule is bounded to reservation recovery: the
+recovery owner always re-runs the child after a successful release.
 
 The explicit at-most-once opt-in from decision 2 is the one exception. That
 mode intentionally permits observable duplicate skips. The load-time warning
 states the contract.
+
+A Claimed record is never read as a duplicate.
 
 ### 6. Duplicate skips and bookkeeping failures are observable
 

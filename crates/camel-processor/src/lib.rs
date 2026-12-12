@@ -90,7 +90,8 @@ pub use error_handler::{
 };
 pub use filter::FilterSegment;
 pub use idempotent_consumer::{
-    IdempotentConsumerSegment, MessageIdSource, OnMissingKey, validate_idempotent_namespace,
+    DEFAULT_RESERVATION_TTL, IdempotentConsumerSegment, MessageIdSource, OnMissingKey,
+    parse_reservation_ttl, validate_idempotent_namespace,
 };
 pub use intercept_compose::compose_divert;
 pub use json_schema_validate::JsonSchemaValidateService;

@@ -8,7 +8,9 @@ use camel_api::{
 use camel_component_api::health_registry::HealthCheckRegistry;
 use camel_component_api::test_support::NoopRuntimeObservability;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::Mutex;
 
 // ── Test helpers ──
@@ -16,12 +18,15 @@ use tokio::sync::Mutex;
 /// In-memory mock repository backed by a `Mutex<HashMap>`. Allows tests
 /// to pre-populate keys and inspect state after the segment runs.
 ///
-/// The fenced ops implement the token rules but ignore expiry entirely, after
-/// `validate_reservation_ttl` has accepted the TTL: a claim held here never
-/// expires, so the mock is a contract double, not a reference backend.
+/// The fenced ops implement the token rules and the contract's expiry rules
+/// after `validate_reservation_ttl` has accepted the TTL: an expired claim
+/// reads exactly like an absent key. Claims get a real `now + ttl` deadline;
+/// [`MockRepo::expire_claim`] forces one into the past (the forced-expiry
+/// pattern of the M1 redis conformance). The mock is a contract double, not a
+/// reference backend.
 #[derive(Debug, Default)]
 struct MockRepo {
-    keys: Mutex<HashMap<String, MockState>>,
+    keys: Arc<Mutex<HashMap<String, MockState>>>,
     fail_contains: bool,
     /// `add` reports the key already exists even for an absent key,
     /// emulating the eager reservation race without pre-adding the key
@@ -32,32 +37,54 @@ struct MockRepo {
     /// `remove` fails with a synthetic error.
     fail_remove: bool,
     /// `remove` fails with a synthetic error only for the first call, then
-    /// succeeds (namespace pending-rollback recovery tests only).
+    /// succeeds; the arm exists so the red-on-main restart probe can arm a
+    /// failing rollback on the pre-mission tree — the eager path no longer
+    /// issues `remove`.
     fail_remove_once: bool,
     /// Counts `remove` invocations, for the `fail_remove_once` arm only.
     remove_seen: std::sync::atomic::AtomicUsize,
+    /// The next `claim` lands its record as `Claimed` but returns `Err`,
+    /// modeling a backend whose write succeeded and whose response was lost
+    /// (redb `spawn_blocking`, a Redis `SET NX` reply that never arrives).
+    claim_lost_response_armed: std::sync::atomic::AtomicBool,
+    /// The next `release` returns `Err` and leaves the caller's claim in
+    /// place.
+    release_failure_armed: std::sync::atomic::AtomicBool,
+    /// The next `commit` reports `LostLease` without touching state.
+    commit_lost_lease_armed: std::sync::atomic::AtomicBool,
+    /// Keys whose next `claim` reports `Committed` without touching state.
+    forced_committed: std::sync::Mutex<HashSet<String>>,
     /// Ordered record of repository operations, for race-ordering asserts.
     ops: Mutex<Vec<&'static str>>,
     /// Ordered record of `(operation, key)` pairs, for composed-key asserts.
     keyed_ops: Mutex<Vec<(&'static str, String)>>,
-    /// Parks the next `remove` mid-operation (raced-delivery tests only).
-    remove_gate: std::sync::Mutex<Option<OpGate>>,
-    /// Parks the next `add` mid-operation (raced-delivery tests only).
-    add_gate: std::sync::Mutex<Option<OpGate>>,
+    /// Ordered record of `(operation, key, ttl)` triples for the reservation
+    /// ops, so the segment's TTL plumbing can be asserted from the op log.
+    ttl_ops: Mutex<Vec<(&'static str, String, Duration)>>,
+    /// Mechanism-agnostic reservation gate: parks the next `add` OR `claim`
+    /// call and lands its state mutation from a detached task.
+    reservation_gate: std::sync::Mutex<Option<DetachedGate>>,
+    /// Parks the next `take_over` call, with the same detached-write
+    /// semantics as [`Self::reservation_gate`].
+    take_over_gate: std::sync::Mutex<Option<DetachedGate>>,
 }
 
 /// One key's record in [`MockRepo`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MockState {
     Committed,
-    Claimed(String),
+    /// A live claim until `expires_at`; afterwards the key is absent.
+    Claimed {
+        token: String,
+        expires_at: std::time::Instant,
+    },
 }
 
 /// Test-only rendezvous that parks one repository operation mid-flight.
 ///
 /// When armed, the operation records its op-log entry, signals `entered`,
-/// then awaits release. The test holds the matching [`OpGateHandle`], so the
-/// interleaving is driven by handshakes and never by sleeping.
+/// then awaits release. The test drives the interleaving with the gate handle
+/// returned by the `arm_*_gate` helpers, so it never depends on sleeping.
 struct OpGate {
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
@@ -69,14 +96,38 @@ impl std::fmt::Debug for OpGate {
     }
 }
 
-/// Test-side end of an [`OpGate`]: await [`Self::entered`] to learn the
-/// operation reached the gate, then [`Self::release`] to let it finish.
-struct OpGateHandle {
-    entered: Option<tokio::sync::oneshot::Receiver<()>>,
-    release: tokio::sync::oneshot::Sender<()>,
+/// Rendezvous that parks a reservation operation (the next `add` or `claim`,
+/// or the next `take_over`) and then performs its state mutation from a
+/// DETACHED task.
+///
+/// This is deliberately not [`MockRepo::pass_gate`]: that helper parks inside
+/// the caller's future, so aborting the caller would drop the pending write
+/// and a drop-window probe would pass vacuously. Real backends write detached
+/// from the caller (redb `spawn_blocking`, a Redis `SET NX` whose response is
+/// lost), so this gate spawns the write: once entered, releasing it lands the
+/// mutation even though the aborted caller never observes the answer.
+struct DetachedGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    settled: tokio::sync::oneshot::Sender<()>,
 }
 
-impl OpGateHandle {
+impl std::fmt::Debug for DetachedGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DetachedGate")
+    }
+}
+
+/// Test-side end of a [`DetachedGate`]: [`Self::entered`] learns the operation
+/// reached the gate, [`Self::release`] lets the detached write proceed, and
+/// [`Self::settled`] confirms the write landed.
+struct DetachedGateHandle {
+    entered: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+    settled: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl DetachedGateHandle {
     /// Bounded await of the operation's entered handshake.
     async fn entered(&mut self) -> Result<(), tokio::sync::oneshot::error::RecvError> {
         let receiver = self
@@ -85,14 +136,28 @@ impl OpGateHandle {
             .expect("entered handshake is awaited exactly once");
         tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
             .await
-            .expect("gated repository operation must signal entered")
+            .expect("gated reservation operation must signal entered")
     }
 
-    /// Let the parked operation proceed.
-    fn release(self) {
-        // The receiver may be gone if the operation's future was dropped;
-        // that is a test bug, not a release failure.
-        let _ = self.release.send(());
+    /// Let the detached write proceed.
+    fn release(&mut self) {
+        let _ = self
+            .release
+            .take()
+            .expect("release handshake is used exactly once")
+            .send(());
+    }
+
+    /// Bounded await of the detached write's completion, so a test can know
+    /// the mutation landed before its next delivery.
+    async fn settled(&mut self) -> Result<(), tokio::sync::oneshot::error::RecvError> {
+        let receiver = self
+            .settled
+            .take()
+            .expect("settled handshake is awaited exactly once");
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
+            .await
+            .expect("detached gated write must settle once released")
     }
 }
 
@@ -101,29 +166,32 @@ impl MockRepo {
         Self::default()
     }
 
-    /// Arm the `remove` gate: the next `remove` records its op, signals the
-    /// returned handle, then blocks until the handle is released.
-    fn arm_remove_gate(&self) -> OpGateHandle {
-        Self::arm(&self.remove_gate)
+    /// Arm the mechanism-agnostic reservation gate: the NEXT reservation
+    /// operation (`add` or `claim`) parks after recording its op, and lands
+    /// its state mutation from a detached task once released.
+    fn arm_reservation_gate(&self) -> DetachedGateHandle {
+        Self::arm_detached(&self.reservation_gate)
     }
 
-    /// Arm the `add` gate: the next `add` records its op, signals the
-    /// returned handle, then blocks until the handle is released.
-    fn arm_add_gate(&self) -> OpGateHandle {
-        Self::arm(&self.add_gate)
+    /// The `take_over` gate (same detached-write semantics).
+    fn arm_take_over_gate(&self) -> DetachedGateHandle {
+        Self::arm_detached(&self.take_over_gate)
     }
 
-    fn arm(slot: &std::sync::Mutex<Option<OpGate>>) -> OpGateHandle {
+    fn arm_detached(slot: &std::sync::Mutex<Option<DetachedGate>>) -> DetachedGateHandle {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
         let mut guard = slot.lock().expect("op gate lock poisoned");
-        *guard = Some(OpGate {
+        *guard = Some(DetachedGate {
             entered: entered_tx,
             release: release_rx,
+            settled: settled_tx,
         });
-        OpGateHandle {
+        DetachedGateHandle {
             entered: Some(entered_rx),
-            release: release_tx,
+            release: Some(release_tx),
+            settled: Some(settled_rx),
         }
     }
 
@@ -137,6 +205,85 @@ impl MockRepo {
         }
     }
 
+    /// Run `write` detached from the caller once the armed gate is released.
+    ///
+    /// Without an armed gate the write runs inline. With one, the caller
+    /// awaits the detached task's answer, but the task keeps the write: if the
+    /// caller's future is dropped the mutation still lands.
+    async fn gated_write<T, F, Fut>(slot: &std::sync::Mutex<Option<DetachedGate>>, write: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let gate = slot.lock().expect("op gate lock poisoned").take();
+        let Some(gate) = gate else {
+            return write().await;
+        };
+        let DetachedGate {
+            entered,
+            release,
+            settled,
+        } = gate;
+        let _ = entered.send(());
+        let task = tokio::spawn(async move {
+            let _ = release.await;
+            let value = write().await;
+            let _ = settled.send(());
+            value
+        });
+        match task.await {
+            Ok(value) => value,
+            Err(error) => panic!("detached gated write must not fail: {error}"),
+        }
+    }
+
+    fn take_one_shot(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next `claim` lands its record as `Claimed` but returns `Err`, the
+    /// lost-response window.
+    fn fail_claim_lost_response(&self) {
+        self.claim_lost_response_armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next `release` returns `Err` and leaves the caller's claim in
+    /// place.
+    fn failing_release_once(&self) {
+        self.release_failure_armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next `commit` reports `LostLease` without touching the stored
+    /// state, modeling a successor fencing over the claim before this
+    /// commit (ADR-0105 Decision 3).
+    fn fail_commit_lost_lease(&self) {
+        self.commit_lost_lease_armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next `claim` for `key` reports `Committed` without touching the
+    /// stored state.
+    fn force_claim_committed(&self, key: &str) {
+        self.forced_committed
+            .lock()
+            .expect("forced commit lock poisoned")
+            .insert(key.to_string());
+    }
+
+    /// Force the claim on `key` into the past, so the next access treats the
+    /// key as absent. A no-op when the key is absent or committed.
+    async fn expire_claim(&self, key: &str) {
+        let mut guard = self.keys.lock().await;
+        if let Some(MockState::Claimed { expires_at, .. }) = guard.get_mut(key) {
+            *expires_at = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+        }
+    }
+
     fn failing_contains() -> Self {
         Self {
             fail_contains: true,
@@ -144,23 +291,9 @@ impl MockRepo {
         }
     }
 
-    fn race_duplicate() -> Self {
-        Self {
-            force_add_duplicate: true,
-            ..Self::default()
-        }
-    }
-
     fn failing_add() -> Self {
         Self {
             fail_add: true,
-            ..Self::default()
-        }
-    }
-
-    fn failing_remove() -> Self {
-        Self {
-            fail_remove: true,
             ..Self::default()
         }
     }
@@ -204,6 +337,24 @@ impl MockRepo {
             .map(|(op, key)| ((*op).to_string(), key.clone()))
             .collect()
     }
+
+    /// Record a reservation operation in both op logs: the keyed log answers
+    /// ordering/composition asserts, the TTL log answers the segment's TTL
+    /// plumbing asserts.
+    async fn record_reservation_op(&self, op: &'static str, key: &str, ttl: Duration) {
+        self.record_keyed_op(op, key).await;
+        self.ttl_ops.lock().await.push((op, key.to_string(), ttl));
+    }
+
+    /// Ordered `(operation, key, ttl)` triples of the reservation ops.
+    async fn ttl_ops(&self) -> Vec<(String, String, Duration)> {
+        self.ttl_ops
+            .lock()
+            .await
+            .iter()
+            .map(|(op, key, ttl)| ((*op).to_string(), key.clone(), *ttl))
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -229,25 +380,37 @@ impl IdempotentRepository for MockRepo {
     async fn add(&self, key: &str) -> Result<bool, CamelError> {
         self.record_op("add").await;
         self.record_keyed_op("add", key).await;
-        Self::pass_gate(&self.add_gate).await;
         if self.fail_add {
             return Err(CamelError::ProcessorError("synthetic add failure".into()));
         }
         if self.force_add_duplicate {
             return Ok(false);
         }
-        let mut guard = self.keys.lock().await;
-        if guard.contains_key(key) {
-            return Ok(false);
-        }
-        guard.insert(key.to_string(), MockState::Committed);
-        Ok(true)
+        let keys = Arc::clone(&self.keys);
+        let key_owned = key.to_string();
+        let inserted = Self::gated_write(&self.reservation_gate, move || async move {
+            let mut guard = keys.lock().await;
+            let absent = match guard.get(&key_owned) {
+                None => true,
+                // An expired claim reads exactly like an absent key.
+                Some(MockState::Claimed { expires_at, .. }) => {
+                    *expires_at <= std::time::Instant::now()
+                }
+                Some(MockState::Committed) => false,
+            };
+            if !absent {
+                return false;
+            }
+            guard.insert(key_owned, MockState::Committed);
+            true
+        })
+        .await;
+        Ok(inserted)
     }
 
     async fn remove(&self, key: &str) -> Result<(), CamelError> {
         self.record_op("remove").await;
         self.record_keyed_op("remove", key).await;
-        Self::pass_gate(&self.remove_gate).await;
         let seen = self
             .remove_seen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -276,21 +439,67 @@ impl IdempotentRepository for MockRepo {
         token: &ReservationToken,
         ttl: Duration,
     ) -> Result<ClaimOutcome, CamelError> {
+        self.record_op("claim").await;
+        self.record_reservation_op("claim", key, ttl).await;
         validate_reservation_ttl(ttl)?;
-        let mut guard = self.keys.lock().await;
-        match guard.get(key) {
-            None => {
-                guard.insert(
-                    key.to_string(),
-                    MockState::Claimed(token.as_str().to_string()),
-                );
-                Ok(ClaimOutcome::Claimed)
-            }
-            Some(MockState::Committed) => Ok(ClaimOutcome::Committed),
-            Some(MockState::Claimed(holder)) => Ok(ClaimOutcome::HeldBy(
-                ReservationToken::new(holder.clone()).expect("stored holder token is never empty"),
-            )),
+        if self
+            .forced_committed
+            .lock()
+            .expect("forced commit lock poisoned")
+            .remove(key)
+        {
+            return Ok(ClaimOutcome::Committed);
         }
+        let lost_response = Self::take_one_shot(&self.claim_lost_response_armed);
+        let keys = Arc::clone(&self.keys);
+        let key_owned = key.to_string();
+        let token_owned = token.as_str().to_string();
+        let expires_at = std::time::Instant::now()
+            .checked_add(ttl)
+            .unwrap_or_else(std::time::Instant::now);
+        let outcome = Self::gated_write(&self.reservation_gate, move || async move {
+            let mut guard = keys.lock().await;
+            match guard.get(&key_owned).cloned() {
+                None => {
+                    guard.insert(
+                        key_owned,
+                        MockState::Claimed {
+                            token: token_owned,
+                            expires_at,
+                        },
+                    );
+                    ClaimOutcome::Claimed
+                }
+                Some(MockState::Committed) => ClaimOutcome::Committed,
+                Some(MockState::Claimed {
+                    token: holder,
+                    expires_at: held_until,
+                }) => {
+                    if held_until <= std::time::Instant::now() {
+                        // An expired claim is absent: this claim replaces it.
+                        guard.insert(
+                            key_owned,
+                            MockState::Claimed {
+                                token: token_owned,
+                                expires_at,
+                            },
+                        );
+                        ClaimOutcome::Claimed
+                    } else {
+                        ClaimOutcome::HeldBy(
+                            ReservationToken::new(holder)
+                                .expect("stored holder token is never empty"),
+                        )
+                    }
+                }
+            }
+        })
+        .await;
+        if lost_response {
+            // The write landed; only the response was lost.
+            return Err(CamelError::Io("synthetic claim response loss".into()));
+        }
+        Ok(outcome)
     }
 
     async fn take_over(
@@ -300,26 +509,46 @@ impl IdempotentRepository for MockRepo {
         new_token: &ReservationToken,
         ttl: Duration,
     ) -> Result<TakeOverOutcome, CamelError> {
+        self.record_op("take_over").await;
+        self.record_reservation_op("take_over", key, ttl).await;
         validate_reservation_ttl(ttl)?;
-        let mut guard = self.keys.lock().await;
-        match guard.get(key) {
-            None => Ok(TakeOverOutcome::Absent),
-            Some(MockState::Committed) => Ok(TakeOverOutcome::Committed),
-            Some(MockState::Claimed(holder)) => {
-                if holder == old_token.as_str() {
-                    guard.insert(
-                        key.to_string(),
-                        MockState::Claimed(new_token.as_str().to_string()),
-                    );
-                    Ok(TakeOverOutcome::TakenOver)
-                } else {
-                    Ok(TakeOverOutcome::HeldBy(
-                        ReservationToken::new(holder.clone())
-                            .expect("stored holder token is never empty"),
-                    ))
+        let keys = Arc::clone(&self.keys);
+        let key_owned = key.to_string();
+        let old_owned = old_token.as_str().to_string();
+        let new_owned = new_token.as_str().to_string();
+        let expires_at = std::time::Instant::now()
+            .checked_add(ttl)
+            .unwrap_or_else(std::time::Instant::now);
+        Ok(Self::gated_write(&self.take_over_gate, move || async move {
+            let mut guard = keys.lock().await;
+            match guard.get(&key_owned).cloned() {
+                None => TakeOverOutcome::Absent,
+                Some(MockState::Committed) => TakeOverOutcome::Committed,
+                Some(MockState::Claimed {
+                    token: holder,
+                    expires_at: held_until,
+                }) => {
+                    if held_until <= std::time::Instant::now() {
+                        TakeOverOutcome::Absent
+                    } else if holder == old_owned {
+                        guard.insert(
+                            key_owned,
+                            MockState::Claimed {
+                                token: new_owned,
+                                expires_at,
+                            },
+                        );
+                        TakeOverOutcome::TakenOver
+                    } else {
+                        TakeOverOutcome::HeldBy(
+                            ReservationToken::new(holder)
+                                .expect("stored holder token is never empty"),
+                        )
+                    }
                 }
             }
-        }
+        })
+        .await)
     }
 
     async fn commit(
@@ -327,9 +556,17 @@ impl IdempotentRepository for MockRepo {
         key: &str,
         token: &ReservationToken,
     ) -> Result<CommitOutcome, CamelError> {
+        self.record_op("commit").await;
+        self.record_keyed_op("commit", key).await;
+        if Self::take_one_shot(&self.commit_lost_lease_armed) {
+            return Ok(CommitOutcome::LostLease);
+        }
         let mut guard = self.keys.lock().await;
-        match guard.get(key) {
-            Some(MockState::Claimed(holder)) if holder == token.as_str() => {
+        match guard.get(key).cloned() {
+            Some(MockState::Claimed {
+                token: holder,
+                expires_at,
+            }) if holder == token.as_str() && expires_at > std::time::Instant::now() => {
                 guard.insert(key.to_string(), MockState::Committed);
                 Ok(CommitOutcome::Committed)
             }
@@ -342,9 +579,17 @@ impl IdempotentRepository for MockRepo {
         key: &str,
         token: &ReservationToken,
     ) -> Result<ReleaseOutcome, CamelError> {
+        self.record_op("release").await;
+        self.record_keyed_op("release", key).await;
+        if Self::take_one_shot(&self.release_failure_armed) {
+            return Err(CamelError::Io("synthetic release failure".into()));
+        }
         let mut guard = self.keys.lock().await;
-        match guard.get(key) {
-            Some(MockState::Claimed(holder)) if holder == token.as_str() => {
+        match guard.get(key).cloned() {
+            Some(MockState::Claimed {
+                token: holder,
+                expires_at,
+            }) if holder == token.as_str() && expires_at > std::time::Instant::now() => {
                 guard.remove(key);
                 Ok(ReleaseOutcome::Released)
             }
@@ -385,11 +630,76 @@ impl InvocationCounter {
     }
 }
 
+/// Test-side rendezvous that parks a delivery inside the child sub-pipeline.
+///
+/// The parked future IS the delivery under test, so plain pass-gate semantics
+/// are correct here (unlike the detached repository reservation gates):
+/// aborting the delivery drops the wait, and the child invocation was already
+/// recorded, so the drop is observable.
+#[derive(Debug, Default)]
+struct ChildGate {
+    slot: std::sync::Mutex<Option<OpGate>>,
+}
+
+impl ChildGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Arm the child gate: the next child invocation signals the returned
+    /// handle and then blocks until the handle releases it.
+    fn arm_child_gate(&self) -> ChildGateHandle {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.slot.lock().expect("child gate lock poisoned") = Some(OpGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        ChildGateHandle {
+            entered: Some(entered_rx),
+            release: release_tx,
+        }
+    }
+
+    /// Take the once-armed gate and park the caller inside the child.
+    async fn pass_child_gate(&self) {
+        MockRepo::pass_gate(&self.slot).await;
+    }
+}
+
+/// Test-side end of a [`ChildGate`].
+struct ChildGateHandle {
+    entered: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ChildGateHandle {
+    /// Bounded await of the child's entered handshake.
+    async fn child_entered(&mut self) -> Result<(), tokio::sync::oneshot::error::RecvError> {
+        let receiver = self
+            .entered
+            .take()
+            .expect("child entered handshake is awaited exactly once");
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
+            .await
+            .expect("the child sub-pipeline must signal entered")
+    }
+
+    /// Let the parked child invocation proceed.
+    fn release_child(self) {
+        // The receiver may be gone if the delivery was dropped; that is the
+        // drop the probe is driving, not a release failure.
+        let _ = self.release.send(());
+    }
+}
+
 /// Test segment that returns a configurable outcome and records whether
 /// it was invoked. Used to verify the segment's child-dispatch behaviour.
 struct ScriptedChild {
     outcome: PipelineOutcome,
     invoked: Arc<InvocationCounter>,
+    /// Optional parking gate for the drop-window red probes.
+    gate: Option<Arc<ChildGate>>,
 }
 
 impl OutcomePipeline for ScriptedChild {
@@ -400,6 +710,7 @@ impl OutcomePipeline for ScriptedChild {
         Box::new(Self {
             outcome: self.outcome.clone(),
             invoked: Arc::clone(&self.invoked),
+            gate: self.gate.clone(),
         })
     }
 
@@ -412,7 +723,13 @@ impl OutcomePipeline for ScriptedChild {
             &mut self.outcome,
             PipelineOutcome::Completed(Exchange::new(Message::new(""))),
         );
-        Box::pin(async move { outcome_with_exchange(outcome, exchange) })
+        let gate = self.gate.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.pass_child_gate().await;
+            }
+            outcome_with_exchange(outcome, exchange)
+        })
     }
 }
 
@@ -440,6 +757,17 @@ fn header_message_id() -> MessageIdSource {
     }))
 }
 
+/// Shared abandoned-token registry, so a test can drive two segments (a
+/// dropped delivery and its successor) over the same process-local marks.
+type SharedAbandonRegistry = Arc<std::sync::Mutex<AbandonedTokenRegistry>>;
+
+/// A registry reading the real monotonic clock.
+fn shared_abandon_registry() -> SharedAbandonRegistry {
+    Arc::new(std::sync::Mutex::new(AbandonedTokenRegistry::new(
+        Instant::now,
+    )))
+}
+
 fn build_segment(
     repo: Arc<MockRepo>,
     child_outcome: PipelineOutcome,
@@ -457,12 +785,119 @@ fn build_segment_with_rt(
     remove_on_failure: bool,
     rt: Arc<dyn RuntimeObservability>,
 ) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
+    build_segment_inner(
+        repo,
+        child_outcome,
+        eager,
+        remove_on_failure,
+        DEFAULT_RESERVATION_TTL,
+        rt,
+        None,
+        None,
+    )
+}
+
+/// Build a segment with an explicit reservation TTL.
+fn build_segment_with_ttl(
+    repo: Arc<MockRepo>,
+    child_outcome: PipelineOutcome,
+    eager: bool,
+    remove_on_failure: bool,
+    ttl: Duration,
+) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
+    build_segment_inner(
+        repo,
+        child_outcome,
+        eager,
+        remove_on_failure,
+        ttl,
+        Arc::new(NoopRuntimeObservability),
+        None,
+        None,
+    )
+}
+
+/// Build a segment whose child parks on `child_gate` for the drop-window
+/// probes.
+fn build_segment_with_child_gate(
+    repo: Arc<MockRepo>,
+    child_outcome: PipelineOutcome,
+    eager: bool,
+    remove_on_failure: bool,
+    child_gate: Arc<ChildGate>,
+) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
+    build_segment_inner(
+        repo,
+        child_outcome,
+        eager,
+        remove_on_failure,
+        DEFAULT_RESERVATION_TTL,
+        Arc::new(NoopRuntimeObservability),
+        Some(child_gate),
+        None,
+    )
+}
+
+/// Build a segment that shares `registry` with another segment.
+fn build_segment_with_registry(
+    repo: Arc<MockRepo>,
+    child_outcome: PipelineOutcome,
+    eager: bool,
+    remove_on_failure: bool,
+    ttl: Duration,
+    registry: SharedAbandonRegistry,
+) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
+    build_segment_inner(
+        repo,
+        child_outcome,
+        eager,
+        remove_on_failure,
+        ttl,
+        Arc::new(NoopRuntimeObservability),
+        None,
+        Some(registry),
+    )
+}
+
+/// Build a gated child segment that shares `registry` with another segment.
+fn build_segment_with_child_gate_and_registry(
+    repo: Arc<MockRepo>,
+    child_outcome: PipelineOutcome,
+    eager: bool,
+    remove_on_failure: bool,
+    child_gate: Arc<ChildGate>,
+    registry: SharedAbandonRegistry,
+) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
+    build_segment_inner(
+        repo,
+        child_outcome,
+        eager,
+        remove_on_failure,
+        DEFAULT_RESERVATION_TTL,
+        Arc::new(NoopRuntimeObservability),
+        Some(child_gate),
+        Some(registry),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_segment_inner(
+    repo: Arc<MockRepo>,
+    child_outcome: PipelineOutcome,
+    eager: bool,
+    remove_on_failure: bool,
+    ttl: Duration,
+    rt: Arc<dyn RuntimeObservability>,
+    child_gate: Option<Arc<ChildGate>>,
+    registry: Option<SharedAbandonRegistry>,
+) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
     let invoked = InvocationCounter::new();
     let child = ScriptedChild {
         outcome: child_outcome,
         invoked: invoked.clone(),
+        gate: child_gate,
     };
-    let segment = IdempotentConsumerSegment::new(
+    let mut segment = IdempotentConsumerSegment::new(
         repo,
         header_message_id(),
         OutcomeSegment::new(Box::new(child)),
@@ -471,8 +906,44 @@ fn build_segment_with_rt(
         OnMissingKey::Fail,
         None,
         rt,
+        ttl,
     )
     .expect("built-in segments use a valid namespace");
+    if let Some(registry) = registry {
+        segment.abandoned_tokens = registry;
+    }
+    (segment, invoked)
+}
+
+/// Build a namespaced segment that shares `registry` with another segment.
+fn build_segment_namespaced_with_registry(
+    repo: Arc<MockRepo>,
+    child_outcome: PipelineOutcome,
+    eager: bool,
+    remove_on_failure: bool,
+    ttl: Duration,
+    namespace: &str,
+    registry: SharedAbandonRegistry,
+) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
+    let invoked = InvocationCounter::new();
+    let child = ScriptedChild {
+        outcome: child_outcome,
+        invoked: invoked.clone(),
+        gate: None,
+    };
+    let mut segment = IdempotentConsumerSegment::new(
+        repo,
+        header_message_id(),
+        OutcomeSegment::new(Box::new(child)),
+        eager,
+        remove_on_failure,
+        OnMissingKey::Fail,
+        Some(namespace.to_string()),
+        Arc::new(NoopRuntimeObservability),
+        ttl,
+    )
+    .expect("test namespaces are valid");
+    segment.abandoned_tokens = registry;
     (segment, invoked)
 }
 
@@ -752,7 +1223,7 @@ async fn stopped_child_propagates_stopped() {
     );
 }
 
-// ── Test 5: eager mode + remove_on_failure rolls back key on Failed ──
+// ── Test 5: eager mode + remove_on_failure releases the claim on Failed ──
 #[tokio::test]
 async fn eager_mode_removes_key_on_failure_when_configured() {
     let repo = Arc::new(MockRepo::new());
@@ -767,6 +1238,11 @@ async fn eager_mode_removes_key_on_failure_when_configured() {
     let outcome = segment.run(ex).await;
 
     assert!(matches!(outcome, PipelineOutcome::Failed(_)));
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "release"],
+        "eager + remove_on_failure must release the claim on failure"
+    );
     assert!(
         !repo.contains_key("eager-fail").await,
         "eager + remove_on_failure must roll back the key on failure"
@@ -792,6 +1268,7 @@ async fn message_id_async_error_propagates() {
     let child = ScriptedChild {
         outcome: PipelineOutcome::Completed(Exchange::new(Message::new(""))),
         invoked: invoked.clone(),
+        gate: None,
     };
 
     let source = MessageIdSource::Async(Arc::new(|_: &Exchange| {
@@ -806,6 +1283,7 @@ async fn message_id_async_error_propagates() {
         OnMissingKey::Fail,
         None,
         Arc::new(NoopRuntimeObservability),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -895,6 +1373,7 @@ async fn missing_key_fail_is_default_async_arm() {
     let child = ScriptedChild {
         outcome: PipelineOutcome::Completed(stub_exchange()),
         invoked: invoked.clone(),
+        gate: None,
     };
     let source = MessageIdSource::Async(Arc::new(|_: &Exchange| {
         Box::pin(async { Ok(Value::Null) }) as BoxValueFuture
@@ -908,6 +1387,7 @@ async fn missing_key_fail_is_default_async_arm() {
         OnMissingKey::Fail,
         None,
         Arc::new(NoopRuntimeObservability),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -937,6 +1417,7 @@ async fn empty_key_treated_as_absent_sync_arm() {
     let child = ScriptedChild {
         outcome: PipelineOutcome::Completed(stub_exchange()),
         invoked: invoked.clone(),
+        gate: None,
     };
     let source = MessageIdSource::Sync(Arc::new(|_: &Exchange| Some(String::new())));
     let mut segment = IdempotentConsumerSegment::new(
@@ -948,6 +1429,7 @@ async fn empty_key_treated_as_absent_sync_arm() {
         OnMissingKey::Fail,
         None,
         Arc::new(NoopRuntimeObservability),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -982,6 +1464,7 @@ async fn empty_key_treated_as_absent_async_arm() {
     let child = ScriptedChild {
         outcome: PipelineOutcome::Completed(stub_exchange()),
         invoked: invoked.clone(),
+        gate: None,
     };
     let source = MessageIdSource::Async(Arc::new(|_: &Exchange| {
         Box::pin(async { Ok(Value::String(String::new())) }) as BoxValueFuture
@@ -995,6 +1478,7 @@ async fn empty_key_treated_as_absent_async_arm() {
         OnMissingKey::Process,
         None,
         Arc::new(NoopRuntimeObservability),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -1023,6 +1507,7 @@ async fn missing_key_process_forwards_with_warning() {
     let sync_child = ScriptedChild {
         outcome: PipelineOutcome::Completed(stub_exchange()),
         invoked: sync_invoked.clone(),
+        gate: None,
     };
     let sync_source = MessageIdSource::Sync(Arc::new(|_: &Exchange| None));
     let mut sync_segment = IdempotentConsumerSegment::new(
@@ -1034,6 +1519,7 @@ async fn missing_key_process_forwards_with_warning() {
         OnMissingKey::Process,
         None,
         Arc::new(NoopRuntimeObservability),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -1070,6 +1556,7 @@ async fn missing_key_process_forwards_with_warning() {
     let async_child = ScriptedChild {
         outcome: PipelineOutcome::Completed(stub_exchange()),
         invoked: async_invoked.clone(),
+        gate: None,
     };
     let async_source = MessageIdSource::Async(Arc::new(|_: &Exchange| {
         Box::pin(async { Ok(Value::Null) }) as BoxValueFuture
@@ -1083,6 +1570,7 @@ async fn missing_key_process_forwards_with_warning() {
         OnMissingKey::Process,
         None,
         Arc::new(NoopRuntimeObservability),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -1174,10 +1662,11 @@ async fn duplicate_contains_hit_sets_property_and_counter() {
 
 #[tokio::test]
 async fn eager_race_duplicate_sets_property_and_counter() {
-    // `race_duplicate` reports `contains == false` but `add == false`:
-    // the eager reservation loses the race without the key being
-    // pre-added (pre-adding would take the contains-hit path).
-    let repo = Arc::new(MockRepo::race_duplicate());
+    // `force_claim_committed` reports `Committed` for the first claim: the
+    // eager claim loses the race without the key being pre-added (pre-adding
+    // would also report Committed, but the op log is what pins the mechanism).
+    let repo = Arc::new(MockRepo::new());
+    repo.force_claim_committed("race-1");
     let (rt, metrics) = recording_rt();
     let (mut segment, child_invoked) = build_segment_with_rt(
         repo.clone(),
@@ -1200,12 +1689,12 @@ async fn eager_race_duplicate_sets_property_and_counter() {
     );
     assert!(
         !child_invoked.was_invoked(),
-        "child must NOT run when the eager reservation loses the race"
+        "child must NOT run when the eager claim reports Committed"
     );
     assert_eq!(
         repo.ops().await,
-        vec!["contains", "add"],
-        "race path must consult contains then add"
+        vec!["claim"],
+        "the race path must be decided by the atomic claim, with no contains"
     );
     let counters = metrics.counters();
     let duplicates: Vec<_> = counters
@@ -1288,413 +1777,15 @@ async fn non_eager_add_failure_keeps_success_with_error_metric() {
     );
 }
 
-// ── Pending-rollback state machine (task 1.3) ───────────────────────
-
-type SharedRollbackState = Arc<std::sync::Mutex<PendingRollbacks>>;
-
-fn shared_rollback_state() -> SharedRollbackState {
-    Arc::new(std::sync::Mutex::new(PendingRollbacks::default()))
-}
-
-/// Build a segment that shares `rollback_state` with other segments.
-///
-/// The segment is also clone-safe (task 1.4): clones share the rollback
-/// state, the repository, and the child invocation counter, so the
-/// raced-delivery tests can drive two clones over one key.
-fn build_segment_sharing_state(
-    repo: Arc<MockRepo>,
-    child_outcome: PipelineOutcome,
-    eager: bool,
-    remove_on_failure: bool,
-    rollback_state: SharedRollbackState,
-) -> (IdempotentConsumerSegment, Arc<InvocationCounter>) {
-    let (mut segment, invoked) = build_segment(repo, child_outcome, eager, remove_on_failure);
-    segment.rollback_state = rollback_state;
-    (segment, invoked)
-}
-
-/// Drive a real failed eager rollback (child `Failed`, `remove` `Err`) so
-/// `key` lands in the pending-rollback state, and return the repository
-/// and the shared state that now holds it.
-async fn seed_pending_via_failed_rollback(key: &str) -> (Arc<MockRepo>, SharedRollbackState) {
-    let repo = Arc::new(MockRepo::failing_remove());
-    let state = shared_rollback_state();
-    let (mut segment, child_invoked) = build_segment_sharing_state(
-        repo.clone(),
-        PipelineOutcome::Failed(CamelError::Io("redis down".into())),
-        true,
-        true,
-        Arc::clone(&state),
-    );
-
-    let outcome = segment.run(exchange_with_id(key)).await;
-
-    assert!(
-        matches!(outcome, PipelineOutcome::Failed(_)),
-        "seed run must fail with the child error"
-    );
-    assert!(
-        child_invoked.was_invoked(),
-        "seed run must run the child before its rollback fails"
-    );
-    let pending = pending_keys(&state);
-    assert!(
-        pending.contains(&key.to_string()),
-        "seed run must queue {key:?} for pending-rollback recovery: {pending:?}"
-    );
-    (repo, state)
-}
-
-fn in_flight_keys(state: &SharedRollbackState) -> Vec<String> {
-    state
-        .lock()
-        .expect("rollback state lock poisoned")
-        .in_flight
-        .iter()
-        .cloned()
-        .collect()
-}
-
-fn pending_keys(state: &SharedRollbackState) -> Vec<String> {
-    state
-        .lock()
-        .expect("rollback state lock poisoned")
-        .pending
-        .iter()
-        .cloned()
-        .collect()
-}
-
-// ── Test 1.3-1: a failed rollback fails the exchange with the child error ──
-#[tokio::test]
-async fn failed_rollback_preserves_child_error_and_logs_context() {
-    let repo = Arc::new(MockRepo::failing_remove());
-    let (mut segment, child_invoked) = build_segment(
-        repo.clone(),
-        PipelineOutcome::Failed(CamelError::Io("redis down".into())),
-        true, // eager
-        true, // remove_on_failure
-    );
-
-    let (sink, guard) = capture_events();
-    let outcome = segment.run(exchange_with_id("rb-1")).await;
-    let errors: Vec<CapturedEvent> = captured_events(&sink)
-        .into_iter()
-        .filter(CapturedEvent::is_error)
-        .collect();
-    drop(guard);
-
-    // Structural regression: `on_exceptions` matches the child's variant,
-    // so the child error must survive the failed rollback unwrapped.
-    match &outcome {
-        PipelineOutcome::Failed(CamelError::Io(msg)) => assert!(
-            msg.contains("redis down"),
-            "the child's Io error message must be preserved verbatim, got: {msg}"
-        ),
-        other => panic!("expected Failed(CamelError::Io), got {other:?}"),
-    }
-    assert!(
-        child_invoked.was_invoked(),
-        "child must run before its rollback can fail"
-    );
-    assert_eq!(
-        errors.len(),
-        1,
-        "failed rollback must emit exactly one ERROR log: {:?}",
-        errors.iter().map(|e| &e.message).collect::<Vec<_>>()
-    );
-    let message = &errors[0].message;
-    assert!(
-        message.contains("child_error") && message.contains("redis down"),
-        "ERROR log must carry the child error as structured context, got: {message:?}"
-    );
-    assert!(
-        message.contains("rollback_error") && message.contains("synthetic remove failure"),
-        "ERROR log must carry the rollback error as structured context, got: {message:?}"
-    );
-    assert_eq!(
-        pending_keys(&segment.rollback_state),
-        vec!["rb-1".to_string()],
-        "the key must be queued for pending-rollback recovery"
-    );
-    assert!(
-        in_flight_keys(&segment.rollback_state).is_empty(),
-        "a queued key must not be left in flight"
-    );
-    assert!(
-        repo.contains_key("rb-1").await,
-        "the stale eager reservation must remain until recovery removes it"
-    );
-}
-
-// ── Test 1.3-2: a pending removal that fails again fails without repo/child ──
-#[tokio::test]
-async fn pending_removal_fails_again_fails_without_repo_or_child() {
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback("k").await;
-    let repo = Arc::new(MockRepo::failing_remove());
-    let (mut segment, child_invoked) = build_segment_sharing_state(
-        repo.clone(),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        true,
-        Arc::clone(&state),
-    );
-
-    let ops_before = repo.ops().await.len();
-    let outcome = segment.run(exchange_with_id("k")).await;
-    let ops = repo.ops().await;
-
-    match &outcome {
-        PipelineOutcome::Failed(e) => assert!(
-            e.to_string().contains("synthetic remove failure"),
-            "the exchange must fail with the removal error, got: {e}"
-        ),
-        other => panic!("expected Failed with the removal error, got {other:?}"),
-    }
-    assert!(
-        !child_invoked.was_invoked(),
-        "child must NOT run when the recovery removal fails"
-    );
-    assert_eq!(
-        &ops[ops_before..],
-        &["remove"],
-        "a failed recovery must touch only the removal, not contains/add"
-    );
-    assert_eq!(
-        pending_keys(&state),
-        vec!["k".to_string()],
-        "the key must return to the pending state"
-    );
-    assert!(
-        in_flight_keys(&state).is_empty(),
-        "a failed recovery must not leave the key in flight"
-    );
-}
-
-// ── Test 1.3-3: a pending rollback is retried, then the child runs once ──
-#[tokio::test]
-async fn pending_rollback_retried_then_child_runs_exactly_once() {
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback("k").await;
-    let repo = Arc::new(MockRepo::new());
-    let (mut segment, child_invoked) = build_segment_sharing_state(
-        repo.clone(),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        false,
-        Arc::clone(&state),
-    );
-
-    let outcome = segment.run(exchange_with_id("k")).await;
-
-    let ex = match outcome {
-        PipelineOutcome::Completed(ex) => ex,
-        other => {
-            panic!("the recovery owner must run the child and return its outcome, got {other:?}")
-        }
-    };
-    assert!(
-        child_invoked.was_invoked(),
-        "the recovery owner must run the child exactly once"
-    );
-    assert_eq!(
-        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
-        None,
-        "the recovered delivery must never be reported as a duplicate"
-    );
-    assert!(
-        in_flight_keys(&state).is_empty(),
-        "the marker must be cleared once the reservation step resolved"
-    );
-    assert!(
-        pending_keys(&state).is_empty(),
-        "the pending key must have been consumed by its recovery owner"
-    );
-
-    // No-wedge: a third delivery follows the normal duplicate path.
-    let (mut follow_up, follow_up_invoked) = build_segment_sharing_state(
-        repo,
-        PipelineOutcome::Failed(stub_error()),
-        true,
-        false,
-        Arc::clone(&state),
-    );
-    let follow_up_outcome = follow_up.run(exchange_with_id("k")).await;
-    let ex = match follow_up_outcome {
-        PipelineOutcome::Completed(ex) => ex,
-        other => panic!("a settled key must follow the duplicate path, got {other:?}"),
-    };
-    assert_eq!(
-        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
-        Some(&Value::Bool(true)),
-        "the settled key must be reported as an observable duplicate"
-    );
-    assert!(
-        !follow_up_invoked.was_invoked(),
-        "the duplicate delivery must not run the child"
-    );
-}
-
-// ── Test 1.3-4: eager reservation resolution clears the marker ──
-#[tokio::test]
-async fn marker_cleared_on_eager_reservation_resolution() {
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback("k").await;
-    let repo = Arc::new(MockRepo::new());
-    let (mut segment, child_invoked) = build_segment_sharing_state(
-        repo.clone(),
-        PipelineOutcome::Stopped(stub_exchange()),
-        true, // eager: the marker spans removal -> reservation
-        false,
-        Arc::clone(&state),
-    );
-
-    let outcome = segment.run(exchange_with_id("k")).await;
-
-    match &outcome {
-        PipelineOutcome::Stopped(_) => {}
-        other => panic!("the recovery owner must return the child outcome, got {other:?}"),
-    }
-    assert!(
-        child_invoked.was_invoked(),
-        "the recovery owner must run the child"
-    );
-    assert!(
-        in_flight_keys(&state).is_empty(),
-        "eager reservation resolution must clear the in-flight marker"
-    );
-
-    let (mut follow_up, follow_up_invoked) = build_segment_sharing_state(
-        repo,
-        PipelineOutcome::Failed(stub_error()),
-        true,
-        false,
-        Arc::clone(&state),
-    );
-    let follow_up_outcome = follow_up.run(exchange_with_id("k")).await;
-    let ex = match follow_up_outcome {
-        PipelineOutcome::Completed(ex) => ex,
-        other => panic!("a cleared marker must follow the contains-hit path, got {other:?}"),
-    };
-    assert_eq!(
-        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
-        Some(&Value::Bool(true)),
-        "the follow-up must be an observable duplicate, not a recovery-in-progress error"
-    );
-    assert!(
-        !follow_up_invoked.was_invoked(),
-        "the duplicate follow-up must not run the child"
-    );
-}
-
-// ── Test 1.3-5: lazy bookkeeping resolution clears the marker ──
-#[tokio::test]
-async fn marker_cleared_on_lazy_bookkeeping_resolution() {
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback("k").await;
-    let repo = Arc::new(MockRepo::new());
-    let (mut segment, child_invoked) = build_segment_sharing_state(
-        repo.clone(),
-        PipelineOutcome::Completed(stub_exchange()),
-        false, // lazy: the marker spans removal -> post-child add
-        false,
-        Arc::clone(&state),
-    );
-
-    let outcome = segment.run(exchange_with_id("k")).await;
-
-    match &outcome {
-        PipelineOutcome::Completed(_) => {}
-        other => panic!("the recovery owner must return the child outcome, got {other:?}"),
-    }
-    assert!(
-        child_invoked.was_invoked(),
-        "the recovery owner must run the child"
-    );
-    assert!(
-        in_flight_keys(&state).is_empty(),
-        "the lazy post-child bookkeeping must clear the in-flight marker"
-    );
-
-    let (mut follow_up, follow_up_invoked) = build_segment_sharing_state(
-        repo,
-        PipelineOutcome::Failed(stub_error()),
-        false,
-        false,
-        Arc::clone(&state),
-    );
-    let follow_up_outcome = follow_up.run(exchange_with_id("k")).await;
-    let ex = match follow_up_outcome {
-        PipelineOutcome::Completed(ex) => ex,
-        other => panic!("a cleared marker must follow the contains-hit path, got {other:?}"),
-    };
-    assert_eq!(
-        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
-        Some(&Value::Bool(true)),
-        "the follow-up must be an observable duplicate, not a recovery-in-progress error"
-    );
-    assert!(
-        !follow_up_invoked.was_invoked(),
-        "the duplicate follow-up must not run the child"
-    );
-}
-
-// ── Test 1.3-6: fail paths clear the in-flight marker too ──
-#[tokio::test]
-async fn in_flight_failure_paths_clear_the_marker() {
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback("k").await;
-    let repo = Arc::new(MockRepo::failing_add());
-    let (mut segment, child_invoked) = build_segment_sharing_state(
-        repo.clone(),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        false,
-        Arc::clone(&state),
-    );
-
-    let outcome = segment.run(exchange_with_id("k")).await;
-
-    match &outcome {
-        PipelineOutcome::Failed(e) => assert!(
-            e.to_string().contains("synthetic add failure"),
-            "the reservation add error must fail the exchange, got: {e}"
-        ),
-        other => panic!("expected Failed from the reservation add, got {other:?}"),
-    }
-    assert!(
-        !child_invoked.was_invoked(),
-        "child must NOT run when the reservation add fails"
-    );
-    assert!(
-        in_flight_keys(&state).is_empty(),
-        "the reservation fail path must clear the in-flight marker"
-    );
-
-    let (mut follow_up, _follow_up_invoked) = build_segment_sharing_state(
-        repo,
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        false,
-        Arc::clone(&state),
-    );
-    let follow_up_outcome = follow_up.run(exchange_with_id("k")).await;
-    match &follow_up_outcome {
-        PipelineOutcome::Failed(e) => assert!(
-            !e.to_string().contains("pending-rollback recovery"),
-            "no wedged in-flight key: the follow-up must not hit the recovery error, got: {e}"
-        ),
-        other => panic!("expected Failed from the still-failing add, got {other:?}"),
-    }
-}
-
-// ── Test 1.3-7: the eager rollback retry runs the child again ──
+// ── The eager rollback retry runs the child again (claim/release) ──
 #[tokio::test]
 async fn eager_rollback_then_retry_runs_child_again() {
     let repo = Arc::new(MockRepo::new());
-    let state = shared_rollback_state();
-    let (mut first, first_invoked) = build_segment_sharing_state(
+    let (mut first, first_invoked) = build_segment(
         repo.clone(),
         PipelineOutcome::Failed(stub_error()),
         true,
         true,
-        Arc::clone(&state),
     );
 
     let first_outcome = first.run(exchange_with_id("eager-retry")).await;
@@ -1707,17 +1798,21 @@ async fn eager_rollback_then_retry_runs_child_again() {
         first_invoked.was_invoked(),
         "the first delivery must run the child"
     );
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "release"],
+        "eager rollback must release the claim on a failed child"
+    );
     assert!(
         !repo.contains_key("eager-retry").await,
-        "eager rollback must remove the reservation"
+        "eager release must drop the reservation"
     );
 
-    let (mut second, second_invoked) = build_segment_sharing_state(
-        repo,
+    let (mut second, second_invoked) = build_segment(
+        repo.clone(),
         PipelineOutcome::Failed(stub_error()),
         true,
         true,
-        Arc::clone(&state),
     );
     let second_outcome = second.run(exchange_with_id("eager-retry")).await;
 
@@ -1733,6 +1828,11 @@ async fn eager_rollback_then_retry_runs_child_again() {
     assert!(
         second_invoked.was_invoked(),
         "the eager rollback retry must run the child a second time"
+    );
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "release", "claim", "release"],
+        "the retry must claim again, never read the released key as committed"
     );
 }
 
@@ -1761,7 +1861,12 @@ async fn eager_without_rollback_keeps_at_most_once_with_observable_skip() {
     );
     assert!(
         repo.contains_key("at-most-once").await,
-        "eager without rollback must keep the reservation"
+        "eager without rollback must keep the reservation committed"
+    );
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "commit"],
+        "eager without rollback must commit the claim after the failed child"
     );
 
     let second_outcome = segment.run(exchange_with_id("at-most-once")).await;
@@ -1777,6 +1882,11 @@ async fn eager_without_rollback_keeps_at_most_once_with_observable_skip() {
         Some(&Value::Bool(true)),
         "the at-most-once skip must set the duplicate property"
     );
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "commit", "claim"],
+        "the duplicate retry must claim once and never reach the child or commit"
+    );
     let counters = metrics.counters();
     let duplicates: Vec<_> = counters
         .iter()
@@ -1786,271 +1896,6 @@ async fn eager_without_rollback_keeps_at_most_once_with_observable_skip() {
         duplicates.len(),
         1,
         "the at-most-once skip must increment the duplicate counter once: {counters:?}"
-    );
-}
-
-// ── Raced delivery windows (task 1.4) ────────────────────────────────
-//
-// Both windows are pinned by handshakes and bounded timeouts, never by
-// sleeps: the recovery owner parks inside a gated repository operation, the
-// raced clone runs to completion while the owner is parked, and only then is
-// the owner released.
-
-/// Raced delivery while the recovery owner is still inside the removal: the
-/// in-flight marker spans the removal, so the second clone fails loudly
-/// without touching the repository or the child.
-#[tokio::test]
-async fn raced_delivery_during_removal_fails_loudly() {
-    const KEY: &str = "raced-during-removal";
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback(KEY).await;
-    let repo = Arc::new(MockRepo::new());
-    let mut remove_gate = repo.arm_remove_gate();
-    let (base, invoked) = build_segment_sharing_state(
-        Arc::clone(&repo),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        true,
-        Arc::clone(&state),
-    );
-    let mut owner = base.clone();
-    let mut racer = base.clone();
-
-    // A: takes ownership and parks inside the gated removal.
-    let owner_task = tokio::spawn(async move { owner.run(exchange_with_id(KEY)).await });
-    remove_gate
-        .entered()
-        .await
-        .expect("the owner must signal that it entered the removal");
-
-    // B: same key, same shared state, owner not finished with the removal.
-    let racer_outcome =
-        tokio::time::timeout(Duration::from_secs(5), racer.run(exchange_with_id(KEY)))
-            .await
-            .expect("the raced delivery must not block");
-    let ops_at_racer_return = repo.ops().await;
-
-    match &racer_outcome {
-        PipelineOutcome::Failed(e) => assert!(
-            e.to_string().contains("pending-rollback recovery"),
-            "the raced delivery must name the recovery-in-progress reason, got: {e}"
-        ),
-        other => panic!("the raced delivery must fail loudly, got {other:?}"),
-    }
-    assert_eq!(
-        invoked.count(),
-        0,
-        "the raced delivery must not run the child"
-    );
-    assert_eq!(
-        ops_at_racer_return,
-        vec!["remove"],
-        "the raced delivery must perform no repository operation of its own"
-    );
-
-    // Release the owner: it completes the removal, reserves, and runs the child.
-    remove_gate.release();
-    let owner_outcome = tokio::time::timeout(Duration::from_secs(5), owner_task)
-        .await
-        .expect("the owner must complete once the gate is released")
-        .expect("the owner task must not panic");
-    match &owner_outcome {
-        PipelineOutcome::Completed(_) => {}
-        other => panic!("the recovery owner must run the child and complete, got {other:?}"),
-    }
-    assert_eq!(
-        invoked.count(),
-        1,
-        "the recovery owner must run the child exactly once"
-    );
-
-    // A settled key follows the normal observable-duplicate path.
-    let mut follow_up = base.clone();
-    let follow_up_outcome =
-        tokio::time::timeout(Duration::from_secs(5), follow_up.run(exchange_with_id(KEY)))
-            .await
-            .expect("the follow-up delivery must not block");
-    let ex = match follow_up_outcome {
-        PipelineOutcome::Completed(ex) => ex,
-        other => panic!("a settled key must follow the duplicate path, got {other:?}"),
-    };
-    assert_eq!(
-        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
-        Some(&Value::Bool(true)),
-        "the follow-up must be an observable duplicate"
-    );
-    assert_eq!(
-        invoked.count(),
-        1,
-        "the duplicate follow-up must not run the child"
-    );
-}
-
-/// Raced delivery between a successful removal and the owner's reservation:
-/// premature marker clearing here would let the second clone reserve and win,
-/// so this window is what pins the marker to span removal -> reservation.
-#[tokio::test]
-async fn raced_delivery_after_removal_before_reservation_fails_loudly() {
-    const KEY: &str = "raced-after-removal";
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback(KEY).await;
-    let repo = Arc::new(MockRepo::new());
-    let mut add_gate = repo.arm_add_gate();
-    let (base, invoked) = build_segment_sharing_state(
-        Arc::clone(&repo),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        true,
-        Arc::clone(&state),
-    );
-    let mut owner = base.clone();
-    let mut racer = base.clone();
-
-    // A: removal succeeds, then parks inside the pre-child reservation add.
-    let owner_task = tokio::spawn(async move { owner.run(exchange_with_id(KEY)).await });
-    add_gate
-        .entered()
-        .await
-        .expect("the owner must signal that it entered the reservation add");
-    let ops_before_racer = repo.ops().await;
-
-    // B: same key inside the removal -> reservation window.
-    let racer_outcome =
-        tokio::time::timeout(Duration::from_secs(5), racer.run(exchange_with_id(KEY)))
-            .await
-            .expect("the raced delivery must not block");
-    let ops_after_racer = repo.ops().await;
-
-    match &racer_outcome {
-        PipelineOutcome::Failed(e) => assert!(
-            e.to_string().contains("pending-rollback recovery"),
-            "the raced delivery must name the recovery-in-progress reason, got: {e}"
-        ),
-        other => panic!("the raced delivery must fail loudly, got {other:?}"),
-    }
-    assert_eq!(
-        invoked.count(),
-        0,
-        "the raced delivery must not run the child"
-    );
-    assert_eq!(
-        ops_before_racer,
-        vec!["remove", "contains", "add"],
-        "the owner must have removed and reached the reservation add before the race: {ops_before_racer:?}"
-    );
-    assert_eq!(
-        ops_after_racer, ops_before_racer,
-        "the raced delivery must perform no contains/add operation of its own"
-    );
-
-    // Release the owner: the reservation resolves Ok(true), then the child runs.
-    add_gate.release();
-    let owner_outcome = tokio::time::timeout(Duration::from_secs(5), owner_task)
-        .await
-        .expect("the owner must complete once the gate is released")
-        .expect("the owner task must not panic");
-    match &owner_outcome {
-        PipelineOutcome::Completed(_) => {}
-        other => panic!("the recovery owner must run the child and complete, got {other:?}"),
-    }
-    assert!(
-        repo.contains_key(KEY).await,
-        "the owner's reservation add must have resolved to a stored key"
-    );
-    assert_eq!(
-        invoked.count(),
-        1,
-        "the recovery owner must run the child exactly once, the raced delivery never"
-    );
-}
-
-/// A recovery owner whose future is dropped inside the gated removal leaves
-/// the in-flight marker set: the key stays wedged (every later delivery fails
-/// loudly) until a fresh segment with brand-new rollback state restarts.
-#[tokio::test]
-async fn dropped_future_leaves_the_key_wedged_until_restart() {
-    const KEY: &str = "dropped-future-wedge";
-    let (_seeding_repo, state) = seed_pending_via_failed_rollback(KEY).await;
-    let repo = Arc::new(MockRepo::new());
-    let mut remove_gate = repo.arm_remove_gate();
-    let (base, invoked) = build_segment_sharing_state(
-        Arc::clone(&repo),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        true,
-        Arc::clone(&state),
-    );
-
-    // A: the owner takes the marker and parks inside the gated removal, then
-    // its future is dropped. Cancellation is confirmed before any marker read.
-    let mut first = base.clone();
-    let task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
-    remove_gate
-        .entered()
-        .await
-        .expect("the owner must signal that it entered the removal");
-    task.abort();
-    let joined = tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("aborted owner task must finish");
-    assert!(
-        matches!(&joined, Err(e) if e.is_cancelled()),
-        "the owner join must report cancellation, got {joined:?}"
-    );
-
-    // The drop did not clear the marker: the key is still in flight.
-    assert!(
-        in_flight_keys(&state).contains(&KEY.to_string()),
-        "the dropped future must leave the in-flight marker set, got {:?}",
-        in_flight_keys(&state)
-    );
-
-    // B: a second delivery through a clone sharing the marker fails loudly.
-    let mut second = base.clone();
-    let second_outcome =
-        tokio::time::timeout(Duration::from_secs(5), second.run(exchange_with_id(KEY)))
-            .await
-            .expect("the wedged delivery must not block");
-    match &second_outcome {
-        PipelineOutcome::Failed(e) => assert!(
-            e.to_string().contains("pending-rollback recovery"),
-            "the wedged delivery must name the recovery-in-progress reason, got: {e}"
-        ),
-        other => panic!("the wedged delivery must fail loudly, got {other:?}"),
-    }
-    assert_eq!(
-        invoked.count(),
-        0,
-        "the wedged delivery must not run the child"
-    );
-    assert_eq!(
-        repo.ops().await,
-        vec!["remove"],
-        "the wedged delivery must perform no repository operation of its own"
-    );
-
-    // C: restart simulation — fresh rollback state, same repository (the
-    // aborted owner never mutated it: the gate blocks before the remove).
-    let (mut fresh, fresh_invoked) = build_segment(
-        Arc::clone(&repo),
-        PipelineOutcome::Completed(stub_exchange()),
-        true,
-        true,
-    );
-    let fresh_outcome =
-        tokio::time::timeout(Duration::from_secs(5), fresh.run(exchange_with_id(KEY)))
-            .await
-            .expect("the restarted delivery must not block");
-    match &fresh_outcome {
-        PipelineOutcome::Completed(_) => {}
-        other => panic!("the restarted delivery must complete, got {other:?}"),
-    }
-    assert_eq!(
-        fresh_invoked.count(),
-        1,
-        "the restarted delivery must run the child exactly once"
-    );
-    assert!(
-        repo.contains_key(KEY).await,
-        "the restarted segment's eager reservation add must have stored the key"
     );
 }
 
@@ -2065,6 +1910,7 @@ async fn namespace_separates_two_routes_on_a_shared_repository() {
     let child_a = ScriptedChild {
         outcome: PipelineOutcome::Completed(Exchange::new(Message::new(""))),
         invoked: counter_a.clone(),
+        gate: None,
     };
     let mut segment_a = IdempotentConsumerSegment::new(
         repo.clone(),
@@ -2075,6 +1921,7 @@ async fn namespace_separates_two_routes_on_a_shared_repository() {
         OnMissingKey::Fail,
         Some("a".into()),
         rt.clone(),
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -2082,6 +1929,7 @@ async fn namespace_separates_two_routes_on_a_shared_repository() {
     let child_b = ScriptedChild {
         outcome: PipelineOutcome::Completed(Exchange::new(Message::new(""))),
         invoked: counter_b.clone(),
+        gate: None,
     };
     let mut segment_b = IdempotentConsumerSegment::new(
         repo.clone(),
@@ -2092,6 +1940,7 @@ async fn namespace_separates_two_routes_on_a_shared_repository() {
         OnMissingKey::Fail,
         Some("b".into()),
         rt,
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -2144,61 +1993,6 @@ async fn namespace_separates_two_routes_on_a_shared_repository() {
 }
 
 #[tokio::test]
-async fn namespace_key_reaches_pending_and_in_flight() {
-    let repo = Arc::new(MockRepo::failing_remove_once());
-    let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
-    let invoked = InvocationCounter::new();
-    let child = ScriptedChild {
-        outcome: PipelineOutcome::Failed(stub_error()),
-        invoked: invoked.clone(),
-    };
-    let mut segment = IdempotentConsumerSegment::new(
-        repo.clone(),
-        header_message_id(),
-        OutcomeSegment::new(Box::new(child)),
-        true, // eager
-        true, // remove_on_failure
-        OnMissingKey::Fail,
-        Some("a".into()),
-        rt,
-    )
-    .expect("valid namespace");
-
-    let outcome = segment.run(exchange_with_id("k")).await;
-
-    assert!(
-        matches!(outcome, PipelineOutcome::Failed(_)),
-        "the failed rollback must fail the delivery, got {outcome:?}"
-    );
-    assert_eq!(
-        pending_keys(&segment.rollback_state),
-        vec!["a:k".to_string()],
-        "the pending set must hold the composed key, never the plain key"
-    );
-    assert!(
-        in_flight_keys(&segment.rollback_state).is_empty(),
-        "a queued key must not be left in flight"
-    );
-
-    let mut recovery = segment.clone();
-    let _recovery_outcome = recovery.run(exchange_with_id("k")).await;
-
-    let ops = repo.keyed_ops().await;
-    assert!(
-        ops.iter().any(|(op, key)| op == "remove" && key == "a:k"),
-        "the recovery remove must use the composed key: {ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|(op, key)| op == "remove" && key == "k"),
-        "the recovery remove must never use the plain key: {ops:?}"
-    );
-    assert!(
-        pending_keys(&segment.rollback_state).is_empty(),
-        "the successful recovery must consume the pending key"
-    );
-}
-
-#[tokio::test]
 async fn absent_namespace_keeps_the_key_unchanged() {
     let repo = Arc::new(MockRepo::new());
     let (mut segment, _invoked) = build_segment(
@@ -2237,6 +2031,7 @@ async fn empty_key_is_still_missing_before_prefixing() {
     let child = ScriptedChild {
         outcome: PipelineOutcome::Completed(stub_exchange()),
         invoked: invoked.clone(),
+        gate: None,
     };
     let mut segment = IdempotentConsumerSegment::new(
         repo.clone(),
@@ -2247,6 +2042,7 @@ async fn empty_key_is_still_missing_before_prefixing() {
         OnMissingKey::Fail,
         Some("a".into()),
         rt,
+        DEFAULT_RESERVATION_TTL,
     )
     .expect("valid namespace");
 
@@ -2314,6 +2110,7 @@ fn constructor_backstop_rejects_invalid_namespace() {
         let child = ScriptedChild {
             outcome: PipelineOutcome::Completed(stub_exchange()),
             invoked,
+            gate: None,
         };
         let err = match IdempotentConsumerSegment::new(
             repo,
@@ -2324,6 +2121,7 @@ fn constructor_backstop_rejects_invalid_namespace() {
             OnMissingKey::Fail,
             Some(invalid.to_string()),
             Arc::new(NoopRuntimeObservability),
+            DEFAULT_RESERVATION_TTL,
         ) {
             Ok(_) => panic!("invalid namespace {invalid:?} must fail construction"),
             Err(e) => e.to_string(),
@@ -2367,5 +2165,1075 @@ async fn mock_repo_fenced_ops_roundtrip() {
     assert!(
         repo.contains_key("k").await,
         "a committed key must read as present"
+    );
+}
+
+#[tokio::test]
+async fn mock_repo_ttl_recorded() {
+    let repo = MockRepo::new();
+    let token = ReservationToken::new("token-ttl").expect("non-empty token");
+    let ttl = Duration::from_secs(30);
+
+    assert_eq!(
+        repo.claim("ttl-key", &token, ttl).await.expect("claim"),
+        ClaimOutcome::Claimed
+    );
+    assert_eq!(
+        repo.ttl_ops().await,
+        vec![("claim".to_string(), "ttl-key".to_string(), ttl)],
+        "the mock's op log must record the ttl each reservation op receives"
+    );
+}
+
+// ── Reservation TTL parse (task 1.2) ─────────────────────────────────
+
+#[test]
+fn parse_reservation_ttl_default_bounds_and_errors() {
+    assert_eq!(
+        parse_reservation_ttl(None).expect("absent reservation_ttl uses the default"),
+        DEFAULT_RESERVATION_TTL,
+        "absent reservation_ttl must resolve to the documented default"
+    );
+    assert_eq!(
+        parse_reservation_ttl(None).expect("absent reservation_ttl uses the default"),
+        Duration::from_secs(300),
+        "the default is 300 s"
+    );
+    assert_eq!(
+        parse_reservation_ttl(Some("30s")).expect("30s is within bounds"),
+        Duration::from_secs(30)
+    );
+    for invalid in ["abc", "0s", "25h"] {
+        let err = parse_reservation_ttl(Some(invalid))
+            .expect_err("an invalid reservation_ttl must be rejected");
+        assert!(
+            matches!(err, CamelError::Config(_)),
+            "{invalid:?} must reject with CamelError::Config, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("reservation_ttl"),
+            "the error for {invalid:?} must name the field: {err}"
+        );
+    }
+}
+
+// ── Abandoned-token registry + drop guard (task 1.2) ─────────────────
+
+#[test]
+fn abandoned_registry_purges_expired_and_bounds_capacity() {
+    // Settable clock: expiry is driven by moving the clock, never by sleeping.
+    let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let clock_handle = Arc::clone(&clock);
+    let mut registry = AbandonedTokenRegistry::new(move || {
+        *clock_handle.lock().expect("test clock lock poisoned")
+    });
+    let base = *clock.lock().expect("test clock lock poisoned");
+
+    for index in 0..1100 {
+        let token = ReservationToken::new(format!("overflow-{index}")).expect("non-empty token");
+        registry.mark_abandoned(token, Duration::from_secs(1));
+        assert!(
+            registry.len() <= 1024,
+            "the registry must stay within its 1024-entry bound (after index {index})"
+        );
+    }
+    assert_eq!(
+        registry.len(),
+        1024,
+        "overflow must evict earliest-deadline marks down to the bound"
+    );
+
+    // A longer-lived mark survives the eviction and stays observable.
+    let fresh = ReservationToken::new("purge-me").expect("non-empty token");
+    registry.mark_abandoned(fresh.clone(), Duration::from_secs(2));
+    assert!(
+        registry.is_abandoned(&fresh),
+        "a live mark must report abandoned"
+    );
+    assert_eq!(
+        registry.len(),
+        1024,
+        "the longer-deadline mark evicts one earliest-deadline peer"
+    );
+
+    // Advance past every deadline: the next access purges them all.
+    *clock.lock().expect("test clock lock poisoned") = base + Duration::from_secs(3);
+    assert!(
+        !registry.is_abandoned(&fresh),
+        "a purged (expired) mark must report not-abandoned: loud failure until expiry, never a skip"
+    );
+    assert_eq!(
+        registry.len(),
+        0,
+        "expired marks must be purged on the next registry access"
+    );
+}
+
+#[test]
+fn abandon_guard_marks_current_token_on_drop() {
+    let registry: Arc<std::sync::Mutex<AbandonedTokenRegistry>> = Arc::new(std::sync::Mutex::new(
+        AbandonedTokenRegistry::new(Instant::now),
+    ));
+    let token1 = ReservationToken::new("token-1").expect("non-empty token");
+    let token2 = ReservationToken::new("token-2").expect("non-empty token");
+    let ttl = Duration::from_secs(60);
+
+    // token1's own abandonment is arranged explicitly: the retarget must not
+    // be what marks it.
+    registry
+        .lock()
+        .expect("registry lock poisoned")
+        .mark_abandoned(token1.clone(), ttl);
+
+    let mut guard = AbandonGuard::arm(Arc::clone(&registry), token1.clone(), ttl);
+    guard.retarget(token2.clone(), ttl);
+    {
+        let mut live = registry.lock().expect("registry lock poisoned");
+        assert!(
+            !live.is_abandoned(&token2),
+            "retarget must not mark the new token"
+        );
+        assert_eq!(
+            live.len(),
+            1,
+            "retarget must not add a mark; only the arranged token1 mark exists"
+        );
+        assert!(
+            live.is_abandoned(&token1),
+            "the arranged token1 mark must remain untouched by the retarget"
+        );
+    }
+
+    drop(guard);
+    let mut after_drop = registry.lock().expect("registry lock poisoned");
+    assert!(
+        after_drop.is_abandoned(&token2),
+        "Drop must mark the CURRENT (retargeted) token abandoned"
+    );
+    assert_eq!(
+        after_drop.len(),
+        2,
+        "Drop must add exactly the current token's mark"
+    );
+    drop(after_drop);
+
+    let token3 = ReservationToken::new("token-3").expect("non-empty token");
+    let disarmed = AbandonGuard::arm(Arc::clone(&registry), token3.clone(), ttl);
+    disarmed.disarm();
+    assert!(
+        !registry
+            .lock()
+            .expect("registry lock poisoned")
+            .is_abandoned(&token3),
+        "disarm must consume the guard without marking its token"
+    );
+}
+
+// ── Red probes: ADR-0105 eager claim/commit windows (mission 708) ────
+//
+// Each probe drives only the segment (never `claim`/`commit` directly) and
+// asserts what the claim/commit lifecycle must make true. Against the
+// add/remove tree this mission replaces they are RED; the rewrite turns them
+// green without touching their assertions. Interleaving is driven by gate
+// handshakes + `tokio::spawn`/`abort`, never by sleeping.
+
+/// A delivery dropped while parked inside the child must not consume the key:
+/// the claim was never committed, so the next delivery re-runs the child.
+#[tokio::test]
+async fn eager_delivery_dropped_during_child_recovers_on_next_delivery() {
+    const KEY: &str = "eager-drop-during-child";
+    let repo = Arc::new(MockRepo::new());
+    let child_gate = ChildGate::new();
+    let (base, invoked) = build_segment_with_child_gate(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        Arc::clone(&child_gate),
+    );
+    let mut child_handle = child_gate.arm_child_gate();
+
+    let mut first = base.clone();
+    let task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    child_handle
+        .child_entered()
+        .await
+        .expect("the delivery must reach the child sub-pipeline");
+    task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("aborted delivery task must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the delivery join must report cancellation, got {joined:?}"
+    );
+    child_handle.release_child();
+
+    let mut second = base.clone();
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), second.run(exchange_with_id(KEY)))
+            .await
+            .expect("the follow-up delivery must not block");
+    let ex = match second_outcome {
+        PipelineOutcome::Completed(ex) => ex,
+        other => {
+            panic!("the follow-up delivery must complete after re-running the child, got {other:?}")
+        }
+    };
+    assert_eq!(
+        invoked.count(),
+        2,
+        "the follow-up delivery must re-run the child after the dropped delivery"
+    );
+    assert_eq!(
+        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+        None,
+        "a delivery that ran the child must never carry the duplicate property"
+    );
+}
+
+/// The true reservation window: an abandoned claim is never read as
+/// processed, so `contains` stays false until the child's outcome commits.
+#[tokio::test]
+async fn eager_true_reservation_window_never_reads_as_processed() {
+    const KEY: &str = "eager-true-reservation-window";
+    let repo = Arc::new(MockRepo::new());
+    let child_gate = ChildGate::new();
+    let (base, invoked) = build_segment_with_child_gate(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        Arc::clone(&child_gate),
+    );
+    let mut child_handle = child_gate.arm_child_gate();
+
+    let mut first = base.clone();
+    let task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    child_handle
+        .child_entered()
+        .await
+        .expect("the delivery must reach the child sub-pipeline");
+    task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("aborted delivery task must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the delivery join must report cancellation, got {joined:?}"
+    );
+    child_handle.release_child();
+
+    assert!(
+        !repo.contains_key(KEY).await,
+        "an abandoned claim must never read as processed while the child is unresolved"
+    );
+
+    let mut second = base.clone();
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), second.run(exchange_with_id(KEY)))
+            .await
+            .expect("the follow-up delivery must not block");
+    let ex = match second_outcome {
+        PipelineOutcome::Completed(ex) => ex,
+        other => {
+            panic!("the follow-up delivery must complete after re-running the child, got {other:?}")
+        }
+    };
+    assert_eq!(
+        invoked.count(),
+        2,
+        "the follow-up delivery must re-run the child after the abandoned claim"
+    );
+    assert_eq!(
+        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+        None,
+        "a delivery that ran the child must never carry the duplicate property"
+    );
+}
+
+/// A delivery dropped inside the reservation call must not wedge the key: the
+/// detached write lands, and the next delivery heals through the takeover
+/// path instead of silently skipping.
+#[tokio::test]
+async fn drop_during_reservation_call_does_not_wedge() {
+    const KEY: &str = "drop-during-reservation";
+    let repo = Arc::new(MockRepo::new());
+    let mut reservation_gate = repo.arm_reservation_gate();
+    let (base, invoked) = build_segment(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+    );
+
+    let mut first = base.clone();
+    let task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    reservation_gate
+        .entered()
+        .await
+        .expect("the delivery must enter the reservation operation");
+    task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("aborted delivery task must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the delivery join must report cancellation, got {joined:?}"
+    );
+    reservation_gate.release();
+    reservation_gate
+        .settled()
+        .await
+        .expect("the detached reservation write must land");
+
+    let mut second = base.clone();
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), second.run(exchange_with_id(KEY)))
+            .await
+            .expect("the follow-up delivery must not block");
+    let ex = match second_outcome {
+        PipelineOutcome::Completed(ex) => ex,
+        PipelineOutcome::Failed(e) => panic!(
+            "the follow-up delivery must not fail with a reservation-held or recovery error, got: {e}"
+        ),
+        other => {
+            panic!("the follow-up delivery must complete after re-running the child, got {other:?}")
+        }
+    };
+    assert_eq!(
+        invoked.count(),
+        1,
+        "the follow-up delivery must run the child exactly once after the detached reservation landed"
+    );
+    assert_eq!(
+        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+        None,
+        "a delivery that ran the child must never carry the duplicate property"
+    );
+}
+
+/// A claim whose write lands but whose response is lost fails loudly and
+/// never skips: the retry reports the live claim, and expiry heals it.
+#[tokio::test]
+async fn claim_lost_response_fails_loudly_and_never_skips() {
+    const KEY: &str = "claim-lost-response";
+    let repo = Arc::new(MockRepo::new());
+    repo.fail_claim_lost_response();
+    let (mut segment, invoked) = build_segment(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+    );
+
+    let first_outcome =
+        tokio::time::timeout(Duration::from_secs(5), segment.run(exchange_with_id(KEY)))
+            .await
+            .expect("the first delivery must not block");
+    match first_outcome {
+        PipelineOutcome::Failed(_) => {}
+        other => panic!(
+            "the first delivery must fail when the claim write lands without a response, got {other:?}"
+        ),
+    }
+    assert_eq!(
+        invoked.count(),
+        0,
+        "the child must not run when the claim call fails"
+    );
+
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), segment.run(exchange_with_id(KEY)))
+            .await
+            .expect("the retry must not block");
+    match second_outcome {
+        PipelineOutcome::Failed(e) => assert!(
+            e.to_string().contains("live reservation claim"),
+            "the retry must name the reservation-held reason, got: {e}"
+        ),
+        PipelineOutcome::Completed(ex) => panic!(
+            "the retry must never skip as a duplicate (duplicate property: {:?})",
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE)
+        ),
+        other => panic!("the retry must fail loudly, got {other:?}"),
+    }
+    assert_eq!(
+        invoked.count(),
+        0,
+        "the child must never run while the landed claim is live"
+    );
+
+    repo.expire_claim(KEY).await;
+
+    let third_outcome =
+        tokio::time::timeout(Duration::from_secs(5), segment.run(exchange_with_id(KEY)))
+            .await
+            .expect("the delivery after expiry must not block");
+    let ex = match third_outcome {
+        PipelineOutcome::Completed(ex) => ex,
+        other => panic!("the delivery after expiry must run the child and complete, got {other:?}"),
+    };
+    assert_eq!(
+        invoked.count(),
+        1,
+        "the delivery after expiry must run the child exactly once"
+    );
+    assert_eq!(
+        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+        None,
+        "the healed delivery must never carry the duplicate property"
+    );
+}
+
+/// A failed release leaves a live claim; a restarted process must fail loudly
+/// (never skip) until the claim expires, then re-run the child.
+#[tokio::test]
+async fn failed_release_then_restart_does_not_skip() {
+    const KEY: &str = "failed-release-restart";
+    let repo = Arc::new(MockRepo::failing_remove_once());
+    repo.failing_release_once();
+    let (mut first, first_invoked) = build_segment(
+        Arc::clone(&repo),
+        PipelineOutcome::Failed(CamelError::Io("redis down".into())),
+        true,
+        true,
+    );
+
+    let first_outcome =
+        tokio::time::timeout(Duration::from_secs(5), first.run(exchange_with_id(KEY)))
+            .await
+            .expect("the first delivery must not block");
+    match &first_outcome {
+        PipelineOutcome::Failed(CamelError::Io(msg)) => assert!(
+            msg.contains("redis down"),
+            "the child's Io error must survive the failed release verbatim, got: {msg}"
+        ),
+        other => panic!("the first delivery must fail with the child's Io error, got {other:?}"),
+    }
+    assert_eq!(
+        first_invoked.count(),
+        1,
+        "the first delivery must run the child"
+    );
+
+    // Restart: the new segment shares only the repository, not the in-process
+    // abandonment registry.
+    let (mut restarted, restarted_invoked) = build_segment(
+        Arc::clone(&repo),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        true,
+    );
+
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), restarted.run(exchange_with_id(KEY)))
+            .await
+            .expect("the restarted delivery must not block");
+    match second_outcome {
+        PipelineOutcome::Failed(e) => assert!(
+            e.to_string().contains("live reservation claim"),
+            "the restarted delivery must name the reservation-held reason, got: {e}"
+        ),
+        PipelineOutcome::Completed(ex) => panic!(
+            "the restarted delivery must never skip as a duplicate (duplicate property: {:?})",
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE)
+        ),
+        other => panic!("the restarted delivery must fail loudly, got {other:?}"),
+    }
+    assert_eq!(
+        restarted_invoked.count(),
+        0,
+        "the restarted delivery must not run the child while the claim is held"
+    );
+
+    repo.expire_claim(KEY).await;
+
+    let third_outcome =
+        tokio::time::timeout(Duration::from_secs(5), restarted.run(exchange_with_id(KEY)))
+            .await
+            .expect("the delivery after expiry must not block");
+    let ex = match third_outcome {
+        PipelineOutcome::Completed(ex) => ex,
+        other => panic!("the delivery after expiry must run the child and complete, got {other:?}"),
+    };
+    assert_eq!(
+        restarted_invoked.count(),
+        1,
+        "the delivery after expiry must run the child exactly once"
+    );
+    assert_eq!(
+        ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+        None,
+        "the healed delivery must never carry the duplicate property"
+    );
+}
+
+// ── Claim/commit lifecycle pins (ADR-0105 mission 2) ────────────────
+
+/// A completed child on the eager path produces exactly `claim` then
+/// `commit`: no `contains` read and no unconditional `add`.
+#[tokio::test]
+async fn eager_claim_commit_ordering_pins_op_log() {
+    const KEY: &str = "claim-commit-order";
+    let repo = Arc::new(MockRepo::new());
+    let (mut segment, invoked) = build_segment(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+    );
+
+    let outcome = segment.run(exchange_with_id(KEY)).await;
+
+    match &outcome {
+        PipelineOutcome::Completed(ex) => assert_eq!(
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+            None,
+            "a delivery that ran the child must never carry the duplicate property"
+        ),
+        other => panic!("expected Completed for a committed child, got {other:?}"),
+    }
+    assert_eq!(invoked.count(), 1, "the child must run exactly once");
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "commit"],
+        "the eager path must claim before the child and commit after it"
+    );
+    let keyed = repo.keyed_ops().await;
+    assert!(
+        !keyed
+            .iter()
+            .any(|(op, _)| *op == "contains" || *op == "add"),
+        "no contains and no add may appear on the eager path: {keyed:?}"
+    );
+    assert!(
+        repo.contains_key(KEY).await,
+        "commit must leave the key committed"
+    );
+}
+
+/// A failed release preserves the child error, logs both errors, and marks
+/// the claim abandoned so the next delivery heals through takeover.
+#[tokio::test]
+async fn failed_release_preserves_child_error_and_marks_claim() {
+    const KEY: &str = "failed-release-pin";
+    let repo = Arc::new(MockRepo::new());
+    repo.failing_release_once();
+    let registry = shared_abandon_registry();
+    let (mut first, first_invoked) = build_segment_with_registry(
+        repo.clone(),
+        PipelineOutcome::Failed(CamelError::Io("redis down".into())),
+        true,
+        true,
+        DEFAULT_RESERVATION_TTL,
+        Arc::clone(&registry),
+    );
+
+    let (sink, guard) = capture_events();
+    let outcome = first.run(exchange_with_id(KEY)).await;
+    let errors: Vec<CapturedEvent> = captured_events(&sink)
+        .into_iter()
+        .filter(CapturedEvent::is_error)
+        .collect();
+    drop(guard);
+
+    match &outcome {
+        PipelineOutcome::Failed(CamelError::Io(msg)) => assert!(
+            msg.contains("redis down"),
+            "the child's Io error must survive the failed release verbatim, got: {msg}"
+        ),
+        other => panic!("expected Failed(CamelError::Io), got {other:?}"),
+    }
+    assert_eq!(
+        first_invoked.count(),
+        1,
+        "the first delivery must run the child"
+    );
+    assert_eq!(
+        errors.len(),
+        1,
+        "a failed release must emit exactly one ERROR log: {:?}",
+        errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    let message = &errors[0].message;
+    assert!(
+        message.contains("child_error") && message.contains("redis down"),
+        "the ERROR log must carry the child error, got: {message:?}"
+    );
+    assert!(
+        message.contains("release_error") && message.contains("synthetic release failure"),
+        "the ERROR log must carry the release error, got: {message:?}"
+    );
+
+    let (mut recovery, recovery_invoked) = build_segment_with_registry(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        true,
+        DEFAULT_RESERVATION_TTL,
+        registry,
+    );
+    let recovery_outcome = recovery.run(exchange_with_id(KEY)).await;
+    assert!(
+        matches!(recovery_outcome, PipelineOutcome::Completed(_)),
+        "the successor must complete after taking over the abandoned claim, got {recovery_outcome:?}"
+    );
+    assert_eq!(
+        recovery_invoked.count(),
+        1,
+        "the successor must run the child exactly once via takeover"
+    );
+    assert!(
+        repo.keyed_ops()
+            .await
+            .iter()
+            .any(|(op, key)| op == "take_over" && key == KEY),
+        "the successor must heal through a fenced take_over"
+    );
+}
+
+/// A delivery racing a live claim fails loudly, never skips as a duplicate,
+/// and the winner proceeds to commit.
+#[tokio::test]
+async fn raced_delivery_against_live_claim_fails_loudly() {
+    const KEY: &str = "raced-live-claim";
+    let repo = Arc::new(MockRepo::new());
+    let child_gate = ChildGate::new();
+    let (base, invoked) = build_segment_with_child_gate(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        Arc::clone(&child_gate),
+    );
+    let mut child_handle = child_gate.arm_child_gate();
+
+    // A: claims the key and parks inside the child.
+    let mut first = base.clone();
+    let first_task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    child_handle
+        .child_entered()
+        .await
+        .expect("the first delivery must reach the child sub-pipeline");
+
+    // B: same key while A's claim is live.
+    let mut racer = base.clone();
+    let racer_outcome =
+        tokio::time::timeout(Duration::from_secs(5), racer.run(exchange_with_id(KEY)))
+            .await
+            .expect("the raced delivery must not block");
+    let ops_at_racer_return = repo.ops().await;
+
+    match &racer_outcome {
+        PipelineOutcome::Failed(e) => assert!(
+            e.to_string().contains("live reservation claim"),
+            "the raced delivery must name the reservation-held reason, got: {e}"
+        ),
+        PipelineOutcome::Completed(ex) => panic!(
+            "the raced delivery must never skip as a duplicate (duplicate property: {:?})",
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE)
+        ),
+        other => panic!("the raced delivery must fail loudly, got {other:?}"),
+    }
+    assert_eq!(
+        ops_at_racer_return,
+        vec!["claim", "claim"],
+        "the raced delivery must perform only its own claim, no add/commit"
+    );
+    assert_eq!(
+        invoked.count(),
+        1,
+        "the raced delivery must not run the child"
+    );
+
+    // Release the winner: it runs and commits.
+    child_handle.release_child();
+    let first_outcome = tokio::time::timeout(Duration::from_secs(5), first_task)
+        .await
+        .expect("the winner must complete once released")
+        .expect("the winner task must not panic");
+    match &first_outcome {
+        PipelineOutcome::Completed(ex) => assert_eq!(
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+            None,
+            "the winner must not be a duplicate"
+        ),
+        other => panic!("the winner must complete, got {other:?}"),
+    }
+    assert_eq!(
+        invoked.count(),
+        1,
+        "the winner must run the child exactly once"
+    );
+    assert_eq!(
+        repo.ops().await,
+        vec!["claim", "claim", "commit"],
+        "the winner must commit after the child"
+    );
+}
+
+/// The composed namespace key reaches `claim` and `take_over`, and the
+/// configured TTL reaches both reservation operations.
+#[tokio::test]
+async fn claim_and_takeover_use_the_composed_key() {
+    const KEY: &str = "k";
+    const TTL: Duration = Duration::from_secs(30);
+    let repo = Arc::new(MockRepo::new());
+    repo.failing_release_once();
+    let registry = shared_abandon_registry();
+
+    let (mut first, first_invoked) = build_segment_namespaced_with_registry(
+        repo.clone(),
+        PipelineOutcome::Failed(CamelError::Io("redis down".into())),
+        true,
+        true,
+        TTL,
+        "a",
+        Arc::clone(&registry),
+    );
+    let first_outcome = first.run(exchange_with_id(KEY)).await;
+    assert!(
+        matches!(first_outcome, PipelineOutcome::Failed(_)),
+        "the failed release must fail the delivery, got {first_outcome:?}"
+    );
+    assert_eq!(
+        first_invoked.count(),
+        1,
+        "the first delivery must run the child"
+    );
+
+    let (mut recovery, recovery_invoked) = build_segment_namespaced_with_registry(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        true,
+        TTL,
+        "a",
+        registry,
+    );
+    let recovery_outcome = recovery.run(exchange_with_id(KEY)).await;
+    assert!(
+        matches!(recovery_outcome, PipelineOutcome::Completed(_)),
+        "the successor must complete through the composed-key takeover, got {recovery_outcome:?}"
+    );
+    assert_eq!(
+        recovery_invoked.count(),
+        1,
+        "the successor must run the child exactly once"
+    );
+
+    let keyed = repo.keyed_ops().await;
+    assert!(
+        keyed
+            .iter()
+            .any(|(op, key)| op == "take_over" && key == "a:k"),
+        "take_over must receive the composed key: {keyed:?}"
+    );
+    assert!(
+        !keyed.iter().any(|(_, key)| key == "k"),
+        "the plain key must never reach the repository: {keyed:?}"
+    );
+
+    let ttl_ops = repo.ttl_ops().await;
+    assert!(
+        ttl_ops
+            .iter()
+            .any(|(op, key, ttl)| op == "claim" && key == "a:k" && *ttl == TTL),
+        "claim must carry the configured ttl: {ttl_ops:?}"
+    );
+    assert!(
+        ttl_ops
+            .iter()
+            .any(|(op, key, ttl)| op == "take_over" && key == "a:k" && *ttl == TTL),
+        "take_over must carry the configured ttl: {ttl_ops:?}"
+    );
+}
+
+/// An absent `reservation_ttl` reaches the claim as the documented default.
+#[tokio::test]
+async fn ttl_reaches_claim_default() {
+    let repo = Arc::new(MockRepo::new());
+    let (mut segment, _invoked) = build_segment(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+    );
+
+    let outcome = segment.run(exchange_with_id("ttl-default")).await;
+
+    assert!(matches!(outcome, PipelineOutcome::Completed(_)));
+    assert_eq!(
+        repo.ttl_ops().await,
+        vec![(
+            "claim".to_string(),
+            "ttl-default".to_string(),
+            DEFAULT_RESERVATION_TTL
+        )],
+        "the claim must carry the default reservation ttl"
+    );
+    assert_eq!(DEFAULT_RESERVATION_TTL, Duration::from_secs(300));
+}
+
+/// A configured `reservation_ttl` reaches the claim verbatim.
+#[tokio::test]
+async fn ttl_reaches_claim_configured() {
+    let repo = Arc::new(MockRepo::new());
+    let ttl = Duration::from_secs(30);
+    let (mut segment, _invoked) = build_segment_with_ttl(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        ttl,
+    );
+
+    let outcome = segment.run(exchange_with_id("ttl-configured")).await;
+
+    assert!(matches!(outcome, PipelineOutcome::Completed(_)));
+    assert_eq!(
+        repo.ttl_ops().await,
+        vec![("claim".to_string(), "ttl-configured".to_string(), ttl)],
+        "the claim must carry the configured reservation ttl"
+    );
+}
+
+/// A lost lease at commit keeps the child outcome (the child ran), logs an
+/// error, and increments the lost-lease counter with the repository label.
+#[tokio::test]
+async fn lost_lease_at_commit_keeps_outcome_and_counter() {
+    let repo = Arc::new(MockRepo::new());
+    repo.fail_commit_lost_lease();
+    let (rt, metrics) = recording_rt();
+    let (mut segment, invoked) = build_segment_with_rt(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        rt,
+    );
+
+    let (sink, guard) = capture_events();
+    let outcome = segment.run(exchange_with_id("lost-lease")).await;
+    let errors: Vec<CapturedEvent> = captured_events(&sink)
+        .into_iter()
+        .filter(CapturedEvent::is_error)
+        .collect();
+    drop(guard);
+
+    assert!(
+        matches!(outcome, PipelineOutcome::Completed(_)),
+        "the child ran, so a lost lease must keep the Completed outcome, got {outcome:?}"
+    );
+    assert_eq!(invoked.count(), 1, "the child must run once");
+    assert_eq!(
+        errors.len(),
+        1,
+        "a lost lease must emit exactly one ERROR log: {:?}",
+        errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    assert!(
+        errors[0].message.contains("lost the lease"),
+        "the ERROR log must record the lost lease, got: {:?}",
+        errors[0].message
+    );
+
+    let counters = metrics.counters();
+    let lost: Vec<_> = counters
+        .iter()
+        .filter(|(name, _, _)| name == "camel.idempotent.commit_lost_leases")
+        .collect();
+    assert_eq!(
+        lost.len(),
+        1,
+        "the lost-lease counter must be recorded exactly once: {counters:?}"
+    );
+    assert_eq!(lost[0].1, 1.0_f64);
+    assert!(
+        lost[0]
+            .2
+            .contains(&("repository".to_string(), "mock".to_string())),
+        "the lost-lease counter must carry the repository label: {:?}",
+        lost[0]
+    );
+}
+
+/// A delivery dropped inside the gated `take_over` marks the retargeted
+/// `token2` abandoned: the detached takeover lands and the next delivery
+/// recognizes the mark and heals.
+#[tokio::test]
+async fn drop_during_take_over_heals_via_retargeted_token() {
+    const KEY: &str = "drop-during-takeover";
+    let repo = Arc::new(MockRepo::new());
+    let registry = shared_abandon_registry();
+    let child_gate = ChildGate::new();
+    let (base, _base_invoked) = build_segment_with_child_gate_and_registry(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        Arc::clone(&child_gate),
+        Arc::clone(&registry),
+    );
+    let mut child_handle = child_gate.arm_child_gate();
+
+    // A: claims token1, parks in the child, then is dropped -> token1 marked.
+    let mut first = base.clone();
+    let first_task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    child_handle
+        .child_entered()
+        .await
+        .expect("the first delivery must reach the child sub-pipeline");
+    first_task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), first_task)
+        .await
+        .expect("aborted delivery task must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the delivery join must report cancellation, got {joined:?}"
+    );
+    child_handle.release_child();
+
+    // B: takes over token1 and is aborted inside the gated take_over, which
+    // lands token2 detached. The retarget must have marked token2.
+    let mut takeover_gate = repo.arm_take_over_gate();
+    let mut second = base.clone();
+    let second_task = tokio::spawn(async move { second.run(exchange_with_id(KEY)).await });
+    takeover_gate
+        .entered()
+        .await
+        .expect("the second delivery must enter take_over");
+    second_task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), second_task)
+        .await
+        .expect("aborted takeover delivery must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the takeover join must report cancellation, got {joined:?}"
+    );
+    takeover_gate.release();
+    takeover_gate
+        .settled()
+        .await
+        .expect("the detached takeover write must land");
+
+    // C: token2 is marked abandoned -> fence over it and run the child once.
+    let (mut third, third_invoked) = build_segment_with_registry(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        DEFAULT_RESERVATION_TTL,
+        registry,
+    );
+    let third_outcome =
+        tokio::time::timeout(Duration::from_secs(5), third.run(exchange_with_id(KEY)))
+            .await
+            .expect("the healing delivery must not block");
+    match &third_outcome {
+        PipelineOutcome::Completed(ex) => assert_eq!(
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE),
+            None,
+            "the healing delivery must never carry the duplicate property"
+        ),
+        other => {
+            panic!("the healing delivery must complete after re-running the child, got {other:?}")
+        }
+    }
+    assert_eq!(
+        third_invoked.count(),
+        1,
+        "the healing delivery must run the child exactly once"
+    );
+    let take_overs = repo
+        .keyed_ops()
+        .await
+        .iter()
+        .filter(|(op, _)| op == "take_over")
+        .count();
+    assert_eq!(
+        take_overs, 2,
+        "both takeovers must be attempted: the aborted token1->token2 and the healed token2->token4"
+    );
+    assert!(
+        repo.contains_key(KEY).await,
+        "the healing delivery must commit"
+    );
+}
+
+/// A purged abandoned mark degrades to the loud reservation-held failure,
+/// never a silent skip (the bounded registry may lose a mark on overflow or
+/// expiry).
+#[tokio::test]
+async fn registry_bound_respected_under_load() {
+    const KEY: &str = "purged-mark";
+    let repo = Arc::new(MockRepo::new());
+    let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let clock_for_registry = Arc::clone(&clock);
+    let registry: SharedAbandonRegistry =
+        Arc::new(std::sync::Mutex::new(AbandonedTokenRegistry::new(
+            move || *clock_for_registry.lock().expect("test clock lock poisoned"),
+        )));
+    let base_instant = *clock.lock().expect("test clock lock poisoned");
+    let child_gate = ChildGate::new();
+    let (base, _base_invoked) = build_segment_with_child_gate_and_registry(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        Arc::clone(&child_gate),
+        Arc::clone(&registry),
+    );
+    let mut child_handle = child_gate.arm_child_gate();
+
+    // Claim token1, park in the child, drop -> token1 marked abandoned.
+    let mut first = base.clone();
+    let first_task = tokio::spawn(async move { first.run(exchange_with_id(KEY)).await });
+    child_handle
+        .child_entered()
+        .await
+        .expect("the first delivery must reach the child sub-pipeline");
+    first_task.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), first_task)
+        .await
+        .expect("aborted delivery task must finish");
+    assert!(
+        matches!(&joined, Err(e) if e.is_cancelled()),
+        "the delivery join must report cancellation, got {joined:?}"
+    );
+    child_handle.release_child();
+
+    // Advance past the mark's deadline: the next registry access purges it.
+    *clock.lock().expect("test clock lock poisoned") =
+        base_instant + DEFAULT_RESERVATION_TTL + Duration::from_secs(1);
+
+    let (mut second, second_invoked) = build_segment_with_registry(
+        repo.clone(),
+        PipelineOutcome::Completed(stub_exchange()),
+        true,
+        false,
+        DEFAULT_RESERVATION_TTL,
+        registry,
+    );
+    let second_outcome =
+        tokio::time::timeout(Duration::from_secs(5), second.run(exchange_with_id(KEY)))
+            .await
+            .expect("the delivery must not block");
+    match &second_outcome {
+        PipelineOutcome::Failed(e) => assert!(
+            e.to_string().contains("live reservation claim"),
+            "a purged mark must fail loudly with the reservation-held reason, got: {e}"
+        ),
+        PipelineOutcome::Completed(ex) => panic!(
+            "a purged mark must never skip as a duplicate (duplicate property: {:?})",
+            ex.property(CAMEL_IDEMPOTENT_DUPLICATE)
+        ),
+        other => panic!("a purged mark must fail loudly, got {other:?}"),
+    }
+    assert_eq!(
+        second_invoked.count(),
+        0,
+        "a purged mark must not run the child"
     );
 }

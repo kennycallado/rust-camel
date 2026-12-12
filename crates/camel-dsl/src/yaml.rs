@@ -1912,6 +1912,7 @@ pub(crate) fn route_step_to_declarative_step(
                     remove_on_failure: body.remove_on_failure,
                     on_missing_key: body.on_missing_key,
                     namespace: body.namespace,
+                    reservation_ttl: body.reservation_ttl,
                 },
             ))
         }

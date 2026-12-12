@@ -661,11 +661,16 @@ pub struct IdempotentConsumerStepDef {
     /// compile time by `OnMissingKey::parse`.
     pub on_missing_key: Option<String>,
     /// Optional namespace prefix: when set, the step composes
-    /// `{namespace}:{key}` for every repository operation and its
-    /// pending-rollback state, so two steps with different namespaces never
-    /// treat each other's keys as duplicates on a shared repository. Must
-    /// match `^[A-Za-z0-9._-]{1,64}$`; invalid values fail route compile.
+    /// `{namespace}:{key}` for every repository operation (including `claim`,
+    /// `take_over`, `commit`, and `release`), so two steps with different
+    /// namespaces never treat each other's keys as duplicates on a shared
+    /// repository. Must match `^[A-Za-z0-9._-]{1,64}$`; invalid values fail
+    /// route compile.
     pub namespace: Option<String>,
+    /// Lease duration for the eager claim (ADR-0105); humantime string,
+    /// default `300s`, bounds `1s..=24h`; validated at route compile by
+    /// `camel_processor::parse_reservation_ttl`.
+    pub reservation_ttl: Option<String>,
 }
 
 /// Cache EIP step definition.

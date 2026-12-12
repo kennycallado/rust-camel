@@ -1,0 +1,24 @@
+{
+  "kind": "holistic-review",
+  "change": "idempotent-eager-claim-commit",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_d96105e1effem6W0PCrwtkTnU3",
+  "rounds": 2,
+  "impl_hash": "sha256:232049988ff2dda83932e356f8ea655bbda3b8f278ac97456a2ac86060b70c72",
+  "diff_base": "4d729c8be",
+  "head_at_review": "517ab8c8c",
+  "date": "2026-12-12",
+  "notes": "Round 1 APPROVE-WITH-FINDINGS (1 Important: stale pending-rollback wording in camel-dsl namespace doc comments + regenerated schema/TS artifacts; 1 Minor: dead tests.rs comment) -> fixed in 517ab8c8c -> round 2 APPROVE. Refusal conditions all pass: probes byte-identical red->green, registry bounded 1024 + deadline purge, guard holds no repo handle, no silent skip on HeldBy/Committed, every deleted assertion has a named carrier, no camel-api/backends/contract diff.",
+  "gates": {
+    "cargo_test_p_camel_processor": 0,
+    "cargo_test_p_camel_dsl": 0,
+    "cargo_test_p_camel_core_lib_test_support": 0,
+    "cargo_clippy_p_camel_processor_p_camel_dsl_all_targets_D_warnings": 0,
+    "cargo_test_workspace_lib": 0,
+    "cargo_build_workspace": 0,
+    "hexagonal_architecture_boundaries_test": 0,
+    "gates_local_sh_transient_unit": 0,
+    "openspec_validate": 0
+  }
+}

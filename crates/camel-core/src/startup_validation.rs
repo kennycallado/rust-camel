@@ -623,6 +623,7 @@ mod tests {
                 remove_on_failure: false,
                 on_missing_key: camel_processor::OnMissingKey::Fail,
                 namespace: None,
+                reservation_ttl: None,
             }],
         )
         .with_route_id("r".to_string());

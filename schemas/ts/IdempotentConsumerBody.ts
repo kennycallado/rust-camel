@@ -32,9 +32,15 @@ remove_on_failure: boolean | null,
 on_missing_key: string | null, 
 /**
  * Optional namespace prefix: when set, the step composes
- * `{namespace}:{key}` for every repository operation and its
- * pending-rollback state, so two steps with different namespaces never
- * treat each other's keys as duplicates on a shared repository. Must
- * match `^[A-Za-z0-9._-]{1,64}$`; invalid values fail route compile.
+ * `{namespace}:{key}` for every repository operation (including `claim`,
+ * `take_over`, `commit`, and `release`), so two steps with different
+ * namespaces never treat each other's keys as duplicates on a shared
+ * repository. Must match `^[A-Za-z0-9._-]{1,64}$`; invalid values fail
+ * route compile.
  */
-namespace: string | null, };
+namespace: string | null, 
+/**
+ * Lease duration for the eager claim (ADR-0105); humantime string,
+ * default `300s`, bounds `1s..=24h`; validated at route compile.
+ */
+reservation_ttl: string | null, };
