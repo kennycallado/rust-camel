@@ -69,6 +69,7 @@ rustls.workspace = true
 libc = { workspace = true }
 
 [dev-dependencies]
+camel-api = { workspace = true, features = ["test-support"] }
 camel-master = { workspace = true }
 camel-config = { workspace = true, features = ["kubernetes"] }
 toml.workspace = true

@@ -13,7 +13,7 @@
 //! `[default.idempotent_repo]` coexisting with the default `memory` backend.
 //!
 //! Reserved-claim section: the shared fenced-reservation conformance suite
-//! (`camel_core::idempotent::conformance`) runs end-to-end against a live
+//! (`camel_api::test_support`) runs end-to-end against a live
 //! Redis repository, and the raw `1` / `claimed:{token}` encodings are read
 //! back from the server directly.
 //!
@@ -50,10 +50,10 @@ use camel_api::IdempotentRepository;
 use camel_api::ReservationToken;
 use camel_api::cache::{CacheEntry, ContentType};
 use camel_api::metrics::MetricsHandle;
+use camel_api::test_support::ExpireClaim;
+use camel_api::test_support::run_idempotent_reservation_conformance;
 use camel_component_api::test_support::{TEST_LOCK_DEADLINE, acquire_deadline};
 use camel_config::CamelConfig;
-use camel_core::idempotent::conformance::ExpireClaim;
-use camel_core::idempotent::conformance::run_idempotent_reservation_conformance;
 use camel_redis_repo::RedisIdempotentRepository;
 use camel_redis_repo::{GeoUnit, RedisCacheRepository, RedisEndpointConfig};
 use redis::AsyncCommands;
@@ -467,7 +467,7 @@ async fn idempotent_registration_via_config_live() {
 // Fenced-reservation conformance suite against live Redis
 // ===========================================================================
 
-/// The shared fenced-reservation suite (`camel_core::idempotent::conformance`)
+/// The shared fenced-reservation suite (`camel_api::test_support`)
 /// driven through a live `RedisIdempotentRepository`.
 ///
 /// Forced deletion stands in for server-side expiry: Redis expires a claim

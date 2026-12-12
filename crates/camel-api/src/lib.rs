@@ -65,6 +65,8 @@ pub mod step_lifecycle;
 pub mod stream_cache;
 pub mod supervision;
 pub mod template;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod throttler;
 pub mod transaction;
 pub mod unit_of_work;

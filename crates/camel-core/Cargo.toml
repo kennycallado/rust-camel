@@ -69,6 +69,7 @@ export-internal-adapters = []
 internal-adapters = ["export-internal-adapters"]
 
 [dev-dependencies]
+camel-api = { workspace = true, features = ["test-support"] }
 camel-component-api = { workspace = true, features = ["test-support"] }
 # `time::pause` / `time::advance` in reload-loop tests require tokio test-util.
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

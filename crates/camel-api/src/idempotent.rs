@@ -247,159 +247,26 @@ pub trait IdempotentRepository: Send + Sync + std::fmt::Debug + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::test_support::FencedMapRepository;
     use std::sync::Arc;
-    use std::sync::Mutex;
-
-    /// In-memory fenced stub.
-    ///
-    /// Test-only double: it implements the token rules but ignores expiry
-    /// entirely, after `validate_reservation_ttl` has accepted the TTL. It is
-    /// not a reference implementation — real backends must compare expiry.
-    #[derive(Debug, Default)]
-    struct StubRepo {
-        state: Mutex<HashMap<String, StubState>>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum StubState {
-        Committed,
-        Claimed(String),
-    }
-
-    #[async_trait::async_trait]
-    impl IdempotentRepository for StubRepo {
-        fn name(&self) -> &str {
-            "stub"
-        }
-
-        async fn contains(&self, key: &str) -> Result<bool, CamelError> {
-            let state = self.state.lock().expect("stub state poisoned");
-            Ok(matches!(state.get(key), Some(StubState::Committed)))
-        }
-
-        async fn add(&self, key: &str) -> Result<bool, CamelError> {
-            let mut state = self.state.lock().expect("stub state poisoned");
-            if state.contains_key(key) {
-                return Ok(false);
-            }
-            state.insert(key.to_string(), StubState::Committed);
-            Ok(true)
-        }
-
-        async fn remove(&self, key: &str) -> Result<(), CamelError> {
-            let mut state = self.state.lock().expect("stub state poisoned");
-            state.remove(key);
-            Ok(())
-        }
-
-        async fn clear(&self) -> Result<(), CamelError> {
-            let mut state = self.state.lock().expect("stub state poisoned");
-            state.clear();
-            Ok(())
-        }
-
-        async fn claim(
-            &self,
-            key: &str,
-            token: &ReservationToken,
-            ttl: Duration,
-        ) -> Result<ClaimOutcome, CamelError> {
-            validate_reservation_ttl(ttl)?;
-            let mut state = self.state.lock().expect("stub state poisoned");
-            match state.get(key) {
-                None => {
-                    state.insert(
-                        key.to_string(),
-                        StubState::Claimed(token.as_str().to_string()),
-                    );
-                    Ok(ClaimOutcome::Claimed)
-                }
-                Some(StubState::Committed) => Ok(ClaimOutcome::Committed),
-                Some(StubState::Claimed(holder)) => Ok(ClaimOutcome::HeldBy(
-                    ReservationToken::new(holder.clone())
-                        .expect("stored holder token is never empty"),
-                )),
-            }
-        }
-
-        async fn take_over(
-            &self,
-            key: &str,
-            old_token: &ReservationToken,
-            new_token: &ReservationToken,
-            ttl: Duration,
-        ) -> Result<TakeOverOutcome, CamelError> {
-            validate_reservation_ttl(ttl)?;
-            let mut state = self.state.lock().expect("stub state poisoned");
-            match state.get(key) {
-                None => Ok(TakeOverOutcome::Absent),
-                Some(StubState::Committed) => Ok(TakeOverOutcome::Committed),
-                Some(StubState::Claimed(holder)) => {
-                    if holder == old_token.as_str() {
-                        state.insert(
-                            key.to_string(),
-                            StubState::Claimed(new_token.as_str().to_string()),
-                        );
-                        Ok(TakeOverOutcome::TakenOver)
-                    } else {
-                        Ok(TakeOverOutcome::HeldBy(
-                            ReservationToken::new(holder.clone())
-                                .expect("stored holder token is never empty"),
-                        ))
-                    }
-                }
-            }
-        }
-
-        async fn commit(
-            &self,
-            key: &str,
-            token: &ReservationToken,
-        ) -> Result<CommitOutcome, CamelError> {
-            let mut state = self.state.lock().expect("stub state poisoned");
-            match state.get(key) {
-                Some(StubState::Claimed(holder)) if holder == token.as_str() => {
-                    state.insert(key.to_string(), StubState::Committed);
-                    Ok(CommitOutcome::Committed)
-                }
-                _ => Ok(CommitOutcome::LostLease),
-            }
-        }
-
-        async fn release(
-            &self,
-            key: &str,
-            token: &ReservationToken,
-        ) -> Result<ReleaseOutcome, CamelError> {
-            let mut state = self.state.lock().expect("stub state poisoned");
-            match state.get(key) {
-                Some(StubState::Claimed(holder)) if holder == token.as_str() => {
-                    state.remove(key);
-                    Ok(ReleaseOutcome::Released)
-                }
-                _ => Ok(ReleaseOutcome::NotHeld),
-            }
-        }
-    }
 
     /// Stub compiles and can be stored as `Arc<dyn IdempotentRepository>`.
     #[test]
     fn stub_is_object_safe() {
-        let repo: Arc<dyn IdempotentRepository> = Arc::new(StubRepo::default());
+        let repo: Arc<dyn IdempotentRepository> = Arc::new(FencedMapRepository::new("stub"));
         assert_eq!(repo.name(), "stub");
     }
 
     #[tokio::test]
     async fn stub_contains_returns_false() {
-        let repo = StubRepo::default();
+        let repo = FencedMapRepository::new("stub");
         let result = repo.contains("any-key").await.unwrap();
         assert!(!result);
     }
 
     #[tokio::test]
     async fn stub_add_returns_true() {
-        let repo = StubRepo::default();
+        let repo = FencedMapRepository::new("stub");
         let result = repo.add("any-key").await.unwrap();
         assert!(result);
     }
@@ -442,7 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn stub_fenced_roundtrip() {
-        let repo = StubRepo::default();
+        let repo = FencedMapRepository::new("stub");
         let a = ReservationToken::new("token-a").unwrap();
         let b = ReservationToken::new("token-b").unwrap();
         let ttl = Duration::from_secs(60);

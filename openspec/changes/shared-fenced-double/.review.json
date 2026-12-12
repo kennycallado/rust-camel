@@ -1,0 +1,25 @@
+{
+  "change": "shared-fenced-double",
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "reviewer_session": "ses_d953cdbaaffevq42wE61hrcH1U",
+  "impl_hash": "sha256:1fd968a3b6179a15cbc102a4dc3135bd7c66bb200f4fec7617ba6f7119f810a4",
+  "impl_head": "ca2c7ea20ccecee4afb6e7da8ccf5e09ba4183fc",
+  "merge_base": "2d9f5277bb783145a5dfa4ad4aa3c9492d5a6bd2",
+  "findings": [
+    {
+      "severity": "minor",
+      "finding": "docs/adr/0105-idempotent-repository-ownership prose (lines 266-268) still names the three retired doubles (StubRepo/MockRepo/TestRepo).",
+      "resolution": "Not editable by this mission (order forbids ADR edits; reviewer judged non-blocking). bd follow-up rc-9uoto filed, discovered-from rc-wb4ua."
+    }
+  ],
+  "deliverables_verified": [
+    "one shared double (only fenced state machine: camel-api/src/test_support/fenced_map.rs)",
+    "three migrations (camel-api StubRepo deleted; camel-mail TestRepo thin wrapper; camel-processor MockRepo delegate keeping all injections)",
+    "no behaviour change (moved suite byte-identical except imports/docs; migration diffs touch no assertions; behaviour deltas limited to the design-sanctioned set)",
+    "drift guard (guard_tests::conformance_guard_fenced_map_repository runs all 15 M1 cases, in-crate import, zero copies)",
+    "skip_specs justification verified (dev-dependency-only growth, downward edges, no SCC)"
+  ],
+  "date": "2026-12-12"
+}

@@ -50,6 +50,8 @@ uuid = { workspace = true, features = ["rng-getrandom"] }
 
 [features]
 schema = []
+# Test-only surface for downstream dev builds (ADR-0055 non-cyclic pattern).
+test-support = ["tokio/macros"]
 
 [dev-dependencies]
 criterion.workspace = true

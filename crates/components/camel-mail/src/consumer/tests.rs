@@ -1,11 +1,10 @@
-use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use camel_api::{
     CamelError, ClaimOutcome, CommitOutcome, Exchange, IdempotentRepository, ReleaseOutcome,
-    ReservationToken, TakeOverOutcome, validate_reservation_ttl,
+    ReservationToken, TakeOverOutcome,
 };
 use camel_component_api::test_support::RecordingRuntimeObservability;
 use camel_component_api::{ConsumerContext, ExchangeEnvelope};
@@ -140,22 +139,26 @@ fn log_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
 
 /// In-memory repository double shared with the PollingConsumer tests.
 ///
-/// The fenced ops implement the token rules but ignore expiry entirely, after
-/// `validate_reservation_ttl` has accepted the TTL: a claim held here never
-/// expires, so the double is a contract stub, not a reference backend.
-#[derive(Debug, Default)]
+/// The fenced state machine is the shared
+/// [`camel_api::test_support::FencedMapRepository`]; this wrapper keeps only
+/// the failure injections and the `add` log.
+#[derive(Debug)]
 pub(crate) struct TestRepo {
-    pub(crate) seen: Mutex<HashMap<String, TestState>>,
+    pub(crate) inner: camel_api::test_support::FencedMapRepository,
     pub(crate) fail_contains: bool,
     pub(crate) fail_add: bool,
     pub(crate) adds: Mutex<Vec<String>>,
 }
 
-/// One key's record in [`TestRepo`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TestState {
-    Committed,
-    Claimed(String),
+impl Default for TestRepo {
+    fn default() -> Self {
+        Self {
+            inner: camel_api::test_support::FencedMapRepository::new("test-repo"),
+            fail_contains: false,
+            fail_add: false,
+            adds: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl TestRepo {
@@ -177,13 +180,7 @@ impl IdempotentRepository for TestRepo {
         if self.fail_contains {
             return Err(CamelError::ProcessorError("repo read failed".into()));
         }
-        Ok(matches!(
-            self.seen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(key),
-            Some(TestState::Committed)
-        ))
+        self.inner.contains(key).await
     }
 
     async fn add(&self, key: &str) -> Result<bool, CamelError> {
@@ -194,28 +191,15 @@ impl IdempotentRepository for TestRepo {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(key.to_string());
-        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.contains_key(key) {
-            return Ok(false);
-        }
-        guard.insert(key.to_string(), TestState::Committed);
-        Ok(true)
+        self.inner.add(key).await
     }
 
     async fn remove(&self, key: &str) -> Result<(), CamelError> {
-        self.seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-        Ok(())
+        self.inner.remove(key).await
     }
 
     async fn clear(&self) -> Result<(), CamelError> {
-        self.seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        Ok(())
+        self.inner.clear().await
     }
 
     async fn claim(
@@ -224,21 +208,7 @@ impl IdempotentRepository for TestRepo {
         token: &ReservationToken,
         ttl: Duration,
     ) -> Result<ClaimOutcome, CamelError> {
-        validate_reservation_ttl(ttl)?;
-        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.get(key) {
-            None => {
-                guard.insert(
-                    key.to_string(),
-                    TestState::Claimed(token.as_str().to_string()),
-                );
-                Ok(ClaimOutcome::Claimed)
-            }
-            Some(TestState::Committed) => Ok(ClaimOutcome::Committed),
-            Some(TestState::Claimed(holder)) => Ok(ClaimOutcome::HeldBy(
-                ReservationToken::new(holder.clone()).expect("stored holder token is never empty"),
-            )),
-        }
+        self.inner.claim(key, token, ttl).await
     }
 
     async fn take_over(
@@ -248,26 +218,7 @@ impl IdempotentRepository for TestRepo {
         new_token: &ReservationToken,
         ttl: Duration,
     ) -> Result<TakeOverOutcome, CamelError> {
-        validate_reservation_ttl(ttl)?;
-        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.get(key) {
-            None => Ok(TakeOverOutcome::Absent),
-            Some(TestState::Committed) => Ok(TakeOverOutcome::Committed),
-            Some(TestState::Claimed(holder)) => {
-                if holder == old_token.as_str() {
-                    guard.insert(
-                        key.to_string(),
-                        TestState::Claimed(new_token.as_str().to_string()),
-                    );
-                    Ok(TakeOverOutcome::TakenOver)
-                } else {
-                    Ok(TakeOverOutcome::HeldBy(
-                        ReservationToken::new(holder.clone())
-                            .expect("stored holder token is never empty"),
-                    ))
-                }
-            }
-        }
+        self.inner.take_over(key, old_token, new_token, ttl).await
     }
 
     async fn commit(
@@ -275,14 +226,7 @@ impl IdempotentRepository for TestRepo {
         key: &str,
         token: &ReservationToken,
     ) -> Result<CommitOutcome, CamelError> {
-        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.get(key) {
-            Some(TestState::Claimed(holder)) if holder == token.as_str() => {
-                guard.insert(key.to_string(), TestState::Committed);
-                Ok(CommitOutcome::Committed)
-            }
-            _ => Ok(CommitOutcome::LostLease),
-        }
+        self.inner.commit(key, token).await
     }
 
     async fn release(
@@ -290,14 +234,7 @@ impl IdempotentRepository for TestRepo {
         key: &str,
         token: &ReservationToken,
     ) -> Result<ReleaseOutcome, CamelError> {
-        let mut guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.get(key) {
-            Some(TestState::Claimed(holder)) if holder == token.as_str() => {
-                guard.remove(key);
-                Ok(ReleaseOutcome::Released)
-            }
-            _ => Ok(ReleaseOutcome::NotHeld),
-        }
+        self.inner.release(key, token).await
     }
 }
 

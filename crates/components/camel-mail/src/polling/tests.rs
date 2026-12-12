@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::MailPollingConsumer;
 use crate::config::ImapEndpointConfig;
-use crate::consumer::tests::{TestRepo, TestState};
+use crate::consumer::tests::TestRepo;
 use crate::error::MailError;
 use crate::headers::{CAMEL_MAIL_IN_HTML_BODY, CAMEL_MAIL_IN_UID};
 use crate::poll::Mailbox;
@@ -210,10 +210,7 @@ async fn polling_duplicate_marked_seen_then_next_candidate() {
         .with_message(1, rfc822("a", Some("A@x"), "b"))
         .with_message(2, rfc822("b", Some("B@x"), "b"));
     let repo = Arc::new(TestRepo::default());
-    repo.seen
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert("A@x".to_string(), TestState::Committed);
+    repo.add("A@x").await.expect("pre-commit A@x");
     let (mut c, conn) = consumer("&idempotentRepository=r", mb, Some(repo));
     let ex = receive(&mut c, Duration::ZERO)
         .await

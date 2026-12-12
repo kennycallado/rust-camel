@@ -1,0 +1,12 @@
+{
+  "change": "shared-fenced-double",
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:516a48d791ca165a5280696f48bebdd59552c5b90812dccb0c746dc24c1e19b4",
+  "hash_note": "Blessed at this hash; one post-bless one-line fold of the expert's own non-blocking note (keep SystemTime in camel-core conformance tests' std::time import list) applied immediately after — no semantic change, prescribed verbatim by the expert.",
+  "expert": "e_glm (fallback; e_gpt quota exhausted — mission-ordered single fallback)",
+  "rounds": 2,
+  "round_1": "BLESS-WITH-FIXES — 4 blocking (lint-unwrap on fenced_map.rs -> ReservationToken::new(...)?; TestRepo E0451 all-fields pub(crate); Task 1 re-export timing + use super::* cleanup; Task 3 grep scoped away from claim_check.rs) + 4 notes (redis test expectation, guard-test Arc ordering, MockRepo precision incl. gated_write Result-shift, clippy parity). All folded.",
+  "reviewer": "r_glm APPROVE (round 2) after folding 5 findings (manual Debug impl, existing [features] table, per-test line cites, camel-core feature flag untouched, gates-local step)",
+  "date": "2026-12-12"
+}

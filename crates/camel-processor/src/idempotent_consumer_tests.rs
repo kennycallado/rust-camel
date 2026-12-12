@@ -1,13 +1,13 @@
 use super::*;
 use async_trait::async_trait;
 use camel_api::metrics::MetricsCollector;
+use camel_api::test_support::FencedMapRepository;
 use camel_api::{
     CamelError, ClaimOutcome, CommitOutcome, Exchange, Message, ReleaseOutcome, ReservationToken,
     TakeOverOutcome, Value, validate_reservation_ttl,
 };
 use camel_component_api::health_registry::HealthCheckRegistry;
 use camel_component_api::test_support::NoopRuntimeObservability;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Duration;
 use std::time::Instant;
@@ -15,18 +15,21 @@ use tokio::sync::Mutex;
 
 // ── Test helpers ──
 
-/// In-memory mock repository backed by a `Mutex<HashMap>`. Allows tests
-/// to pre-populate keys and inspect state after the segment runs.
+/// In-memory mock repository that wraps the shared [`FencedMapRepository`]
+/// with failure injection and op logs. Allows tests to pre-populate keys and
+/// inspect state after the segment runs.
 ///
-/// The fenced ops implement the token rules and the contract's expiry rules
-/// after `validate_reservation_ttl` has accepted the TTL: an expired claim
-/// reads exactly like an absent key. Claims get a real `now + ttl` deadline;
-/// [`MockRepo::expire_claim`] forces one into the past (the forced-expiry
-/// pattern of the M1 redis conformance). The mock is a contract double, not a
-/// reference backend.
-#[derive(Debug, Default)]
+/// The fenced state machine (token rules and the contract's expiry rules after
+/// `validate_reservation_ttl` has accepted the TTL) lives in the shared double;
+/// this type only adds the injection arms, the op logs and the detached gates.
+/// [`MockRepo::expire_claim`] forces the double's claim deadline to expire
+/// immediately (the forced-expiry pattern of the M1 redis conformance). The
+/// mock is a contract double, not a reference backend.
+#[derive(Debug)]
 struct MockRepo {
-    keys: Arc<Mutex<HashMap<String, MockState>>>,
+    /// The shared fenced state machine, behind an `Arc` so the detached gates
+    /// can move it into their spawned task.
+    inner: Arc<FencedMapRepository>,
     fail_contains: bool,
     /// `add` reports the key already exists even for an absent key,
     /// emulating the eager reservation race without pre-adding the key
@@ -69,15 +72,27 @@ struct MockRepo {
     take_over_gate: std::sync::Mutex<Option<DetachedGate>>,
 }
 
-/// One key's record in [`MockRepo`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MockState {
-    Committed,
-    /// A live claim until `expires_at`; afterwards the key is absent.
-    Claimed {
-        token: String,
-        expires_at: std::time::Instant,
-    },
+impl Default for MockRepo {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(FencedMapRepository::new("mock")),
+            fail_contains: false,
+            force_add_duplicate: false,
+            fail_add: false,
+            fail_remove: false,
+            fail_remove_once: false,
+            remove_seen: std::sync::atomic::AtomicUsize::new(0),
+            claim_lost_response_armed: std::sync::atomic::AtomicBool::new(false),
+            release_failure_armed: std::sync::atomic::AtomicBool::new(false),
+            commit_lost_lease_armed: std::sync::atomic::AtomicBool::new(false),
+            forced_committed: std::sync::Mutex::new(HashSet::new()),
+            ops: Mutex::new(Vec::new()),
+            keyed_ops: Mutex::new(Vec::new()),
+            ttl_ops: Mutex::new(Vec::new()),
+            reservation_gate: std::sync::Mutex::new(None),
+            take_over_gate: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 /// Test-only rendezvous that parks one repository operation mid-flight.
@@ -273,15 +288,10 @@ impl MockRepo {
             .insert(key.to_string());
     }
 
-    /// Force the claim on `key` into the past, so the next access treats the
-    /// key as absent. A no-op when the key is absent or committed.
+    /// Force the claim on `key` to expire, so the next access treats the key
+    /// as absent. A no-op when the key is absent or committed.
     async fn expire_claim(&self, key: &str) {
-        let mut guard = self.keys.lock().await;
-        if let Some(MockState::Claimed { expires_at, .. }) = guard.get_mut(key) {
-            *expires_at = std::time::Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now);
-        }
+        self.inner.expire_claim(key).await;
     }
 
     fn failing_contains() -> Self {
@@ -307,14 +317,11 @@ impl MockRepo {
     }
 
     async fn pre_add(&self, key: &str) {
-        self.keys
-            .lock()
-            .await
-            .insert(key.to_string(), MockState::Committed);
+        let _ = self.inner.add(key).await;
     }
 
     async fn contains_key(&self, key: &str) -> bool {
-        matches!(self.keys.lock().await.get(key), Some(MockState::Committed))
+        self.inner.contains(key).await.unwrap_or(false)
     }
 
     async fn ops(&self) -> Vec<&'static str> {
@@ -371,10 +378,7 @@ impl IdempotentRepository for MockRepo {
                 "synthetic contains failure".into(),
             ));
         }
-        Ok(matches!(
-            self.keys.lock().await.get(key),
-            Some(MockState::Committed)
-        ))
+        self.inner.contains(key).await
     }
 
     async fn add(&self, key: &str) -> Result<bool, CamelError> {
@@ -386,26 +390,12 @@ impl IdempotentRepository for MockRepo {
         if self.force_add_duplicate {
             return Ok(false);
         }
-        let keys = Arc::clone(&self.keys);
+        let inner = Arc::clone(&self.inner);
         let key_owned = key.to_string();
-        let inserted = Self::gated_write(&self.reservation_gate, move || async move {
-            let mut guard = keys.lock().await;
-            let absent = match guard.get(&key_owned) {
-                None => true,
-                // An expired claim reads exactly like an absent key.
-                Some(MockState::Claimed { expires_at, .. }) => {
-                    *expires_at <= std::time::Instant::now()
-                }
-                Some(MockState::Committed) => false,
-            };
-            if !absent {
-                return false;
-            }
-            guard.insert(key_owned, MockState::Committed);
-            true
+        Self::gated_write(&self.reservation_gate, move || async move {
+            inner.add(&key_owned).await
         })
-        .await;
-        Ok(inserted)
+        .await
     }
 
     async fn remove(&self, key: &str) -> Result<(), CamelError> {
@@ -424,13 +414,11 @@ impl IdempotentRepository for MockRepo {
                 "synthetic remove failure".into(),
             ));
         }
-        self.keys.lock().await.remove(key);
-        Ok(())
+        self.inner.remove(key).await
     }
 
     async fn clear(&self) -> Result<(), CamelError> {
-        self.keys.lock().await.clear();
-        Ok(())
+        self.inner.clear().await
     }
 
     async fn claim(
@@ -451,50 +439,13 @@ impl IdempotentRepository for MockRepo {
             return Ok(ClaimOutcome::Committed);
         }
         let lost_response = Self::take_one_shot(&self.claim_lost_response_armed);
-        let keys = Arc::clone(&self.keys);
+        let inner = Arc::clone(&self.inner);
         let key_owned = key.to_string();
-        let token_owned = token.as_str().to_string();
-        let expires_at = std::time::Instant::now()
-            .checked_add(ttl)
-            .unwrap_or_else(std::time::Instant::now);
+        let token_owned = token.clone();
         let outcome = Self::gated_write(&self.reservation_gate, move || async move {
-            let mut guard = keys.lock().await;
-            match guard.get(&key_owned).cloned() {
-                None => {
-                    guard.insert(
-                        key_owned,
-                        MockState::Claimed {
-                            token: token_owned,
-                            expires_at,
-                        },
-                    );
-                    ClaimOutcome::Claimed
-                }
-                Some(MockState::Committed) => ClaimOutcome::Committed,
-                Some(MockState::Claimed {
-                    token: holder,
-                    expires_at: held_until,
-                }) => {
-                    if held_until <= std::time::Instant::now() {
-                        // An expired claim is absent: this claim replaces it.
-                        guard.insert(
-                            key_owned,
-                            MockState::Claimed {
-                                token: token_owned,
-                                expires_at,
-                            },
-                        );
-                        ClaimOutcome::Claimed
-                    } else {
-                        ClaimOutcome::HeldBy(
-                            ReservationToken::new(holder)
-                                .expect("stored holder token is never empty"),
-                        )
-                    }
-                }
-            }
+            inner.claim(&key_owned, &token_owned, ttl).await
         })
-        .await;
+        .await?;
         if lost_response {
             // The write landed; only the response was lost.
             return Err(CamelError::Io("synthetic claim response loss".into()));
@@ -512,43 +463,16 @@ impl IdempotentRepository for MockRepo {
         self.record_op("take_over").await;
         self.record_reservation_op("take_over", key, ttl).await;
         validate_reservation_ttl(ttl)?;
-        let keys = Arc::clone(&self.keys);
+        let inner = Arc::clone(&self.inner);
         let key_owned = key.to_string();
-        let old_owned = old_token.as_str().to_string();
-        let new_owned = new_token.as_str().to_string();
-        let expires_at = std::time::Instant::now()
-            .checked_add(ttl)
-            .unwrap_or_else(std::time::Instant::now);
-        Ok(Self::gated_write(&self.take_over_gate, move || async move {
-            let mut guard = keys.lock().await;
-            match guard.get(&key_owned).cloned() {
-                None => TakeOverOutcome::Absent,
-                Some(MockState::Committed) => TakeOverOutcome::Committed,
-                Some(MockState::Claimed {
-                    token: holder,
-                    expires_at: held_until,
-                }) => {
-                    if held_until <= std::time::Instant::now() {
-                        TakeOverOutcome::Absent
-                    } else if holder == old_owned {
-                        guard.insert(
-                            key_owned,
-                            MockState::Claimed {
-                                token: new_owned,
-                                expires_at,
-                            },
-                        );
-                        TakeOverOutcome::TakenOver
-                    } else {
-                        TakeOverOutcome::HeldBy(
-                            ReservationToken::new(holder)
-                                .expect("stored holder token is never empty"),
-                        )
-                    }
-                }
-            }
+        let old_owned = old_token.clone();
+        let new_owned = new_token.clone();
+        Self::gated_write(&self.take_over_gate, move || async move {
+            inner
+                .take_over(&key_owned, &old_owned, &new_owned, ttl)
+                .await
         })
-        .await)
+        .await
     }
 
     async fn commit(
@@ -561,17 +485,7 @@ impl IdempotentRepository for MockRepo {
         if Self::take_one_shot(&self.commit_lost_lease_armed) {
             return Ok(CommitOutcome::LostLease);
         }
-        let mut guard = self.keys.lock().await;
-        match guard.get(key).cloned() {
-            Some(MockState::Claimed {
-                token: holder,
-                expires_at,
-            }) if holder == token.as_str() && expires_at > std::time::Instant::now() => {
-                guard.insert(key.to_string(), MockState::Committed);
-                Ok(CommitOutcome::Committed)
-            }
-            _ => Ok(CommitOutcome::LostLease),
-        }
+        self.inner.commit(key, token).await
     }
 
     async fn release(
@@ -584,17 +498,7 @@ impl IdempotentRepository for MockRepo {
         if Self::take_one_shot(&self.release_failure_armed) {
             return Err(CamelError::Io("synthetic release failure".into()));
         }
-        let mut guard = self.keys.lock().await;
-        match guard.get(key).cloned() {
-            Some(MockState::Claimed {
-                token: holder,
-                expires_at,
-            }) if holder == token.as_str() && expires_at > std::time::Instant::now() => {
-                guard.remove(key);
-                Ok(ReleaseOutcome::Released)
-            }
-            _ => Ok(ReleaseOutcome::NotHeld),
-        }
+        self.inner.release(key, token).await
     }
 }
 

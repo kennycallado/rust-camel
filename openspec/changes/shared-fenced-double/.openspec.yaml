@@ -1,0 +1,14 @@
+schema: expert-gated
+created: 2026-12-12
+# skip_specs: test-infrastructure refactor only (bd rc-wb4ua). The change
+# extracts one shared fenced-map test double from three verbatim copies and
+# relocates the M1 conformance runner next to it; it changes no requirement,
+# scenario, public production behaviour, configuration key or runtime output.
+# The fenced reservation contract is already normative in
+# openspec/specs/idempotent/spec.md and ADR-0105. Checked: no delta
+# requirement applies — all moved code is behind dev-only test-support
+# features (off by default), no production dependency grows, the production
+# trait and its impls are untouched, and every existing assertion is
+# preserved verbatim (the M1 case list moves byte-identical, only module
+# paths change).
+skip_specs: true

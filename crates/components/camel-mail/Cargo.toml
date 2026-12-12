@@ -39,6 +39,7 @@ tower               = { workspace = true }
 
 [dev-dependencies]
 tokio               = { workspace = true, features = ["full", "test-util"] }
+camel-api           = { workspace = true, features = ["test-support"] }
 camel-component-api = { workspace = true, features = ["test-support"] }
 tempfile            = { workspace = true }
 tracing-subscriber  = { workspace = true }
