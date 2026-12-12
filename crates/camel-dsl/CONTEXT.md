@@ -5,18 +5,23 @@ Runtime can execute. The fluent Rust API lives in camel-builder.
 
 ## ADR-0012 log-policy sites
 
-All three sites in this crate are **system-broken** — DSL compile/parse failures that occur
-before any route ErrorHandler exists. The `error!` level is preserved; every call site carries
-a `// log-policy: system-broken` annotation.
+The table is the census of `// log-policy:` markers in `crates/camel-dsl/src/`
+(`grep -rn "log-policy:" crates/camel-dsl/src/`, 5 hits, bd `rc-n5d4l`). All five sites
+are **system-broken** — DSL compile/parse failures that occur before any route
+ErrorHandler exists. The `error!` level is preserved; every call site carries a
+`// log-policy: system-broken` annotation.
 
 | File | Line | Category | Annotation |
 |------|------|----------|------------|
-| `yaml.rs` | ~101 | system-broken | `// log-policy: system-broken` — YAML parse failure (`parse_yaml_to_declarative_inner`) |
-| `yaml.rs` | ~138 | system-broken | `// log-policy: system-broken` — YAML parse failure (`extract_rest_blocks`) |
-| `yaml.rs` | ~1787 | system-broken | `// log-policy: system-broken` — file read failure (`load_from_file`) |
+| `yaml.rs` | 193 | system-broken | `// log-policy: system-broken` — YAML parse failure (`parse_yaml_to_declarative_inner`) |
+| `yaml.rs` | 211 | system-broken | `// log-policy: system-broken` — YAML parse failure (`extract_rest_blocks`) |
+| `yaml.rs` | 2779 | system-broken | `// log-policy: system-broken` — routes file load failure (`load_from_file_with_env`) |
+| `yaml.rs` | 2925 | system-broken | `// log-policy: system-broken` — routes file load failure (`extract_rest_blocks_from_file_with_env`) |
+| `yaml.rs` | 2961 | system-broken | `// log-policy: system-broken` — JSON parse failure (`extract_rest_blocks_from_file_with_env`) |
 
-> Line numbers are illustrative; the `// log-policy: system-broken` annotation is the durable
-> marker. Re-verify with `rg -n '// log-policy' src/yaml.rs`.
+> Line numbers are current-HEAD census positions and are secondary to the symbol; the
+> `// log-policy: system-broken` annotation is the durable marker. Re-verify with
+> `rg -n '// log-policy' src/yaml.rs`.
 
 ## `#[non_exhaustive]` posture (crate-local)
 

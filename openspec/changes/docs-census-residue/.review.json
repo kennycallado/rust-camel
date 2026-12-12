@@ -1,0 +1,23 @@
+{
+  "kind": "holistic-review",
+  "change": "docs-census-residue",
+  "verdict": "APPROVE",
+  "findings": 0,
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:5b6079d6d1f19397b9637494821427855b8e463f8f3770cbf50aac165fc76baa",
+  "impl_head": "5b32efb02",
+  "diff_scope": "7 files, +418/-47, zero .rs/Cargo.toml (docs-only)",
+  "date": "2026-12-12",
+  "per_task_reviews": [
+    { "task": "1.1", "worker_commit": "6b987be35", "verdict": "APPROVE", "findings": 0 },
+    { "task": "1.2", "worker_commit": "29a4bf90a", "verdict": "APPROVE-WITH-FINDINGS", "findings": 2, "resolution": "park-record errata only; reviewer ruled no artifact edit" },
+    { "task": "1.3", "worker_commit": "8fcf99ea9", "verdict": "APPROVE", "findings": 0 }
+  ],
+  "gates": {
+    "lint-doc-links": 0,
+    "lint-context-citations": 0,
+    "mdbook-test": 0,
+    "cargo-fmt-check-all": 0,
+    "openspec-validate": 0
+  }
+}

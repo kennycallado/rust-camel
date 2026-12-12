@@ -5,38 +5,43 @@ subcommands for building and running Camel routes from the terminal.
 
 ## ADR-0012 log-policy sites
 
-This crate keeps eleven ADR-0012 `error!` sites. All are class **system-broken**:
-CLI/bootstrap/shutdown lifecycle failures where no `ErrorHandler` exists to own
-the ERROR. Per the ADR-0012 taxonomy (§ Taxonomy, l.19) these fall under
-letter-code **(d) CLI, bootstrap, application startup/shutdown**, distinct from
-the route-lifecycle code **(c)** (`consumer_management.rs` / `route_controller.rs`).
-Both codes share the `system-broken` class. `error!` is preserved and each call
-site carries a `// log-policy: system-broken` annotation. Sites are cited by
-enclosing symbol. Line numbers are current-HEAD positions and are secondary to
-the symbol.
+The table is the full census of `// log-policy:` markers in `crates/camel-cli/src/`
+(`grep -rn "log-policy:" crates/camel-cli/src/`, 22 hits, bd `rc-n5d4l`): 19 annotated
+`error!` call sites plus three doc-comment mentions of the convention
+(`commands/errors.rs` module docs, `commands/run.rs` module doc), which are not sites.
+All sites are class **system-broken**: CLI/bootstrap/shutdown lifecycle failures where
+no `ErrorHandler` exists to own the ERROR. Per the ADR-0012 taxonomy (§ Taxonomy, l.19)
+these fall under letter-code **(d) CLI, bootstrap, application startup/shutdown**,
+distinct from the route-lifecycle code **(c)** (`consumer_management.rs` /
+`route_controller.rs`). Both codes share the `system-broken` class. `error!` is
+preserved and each call site carries a `// log-policy: system-broken` annotation.
+Sites are cited by enclosing symbol. Line numbers are current-HEAD positions and are
+secondary to the symbol.
 
-Five former `camel run` sites moved to the boot cascade crate (ADR-0069
-section 10). The table lists them under `camel-bundles` with their new anchors.
-See `crates/camel-bundles/CONTEXT.md`.
+Five former `camel run` sites moved to the boot cascade crate (ADR-0069 section 10);
+see the log-policy note in `crates/camel-bundles/CONTEXT.md`.
 
 | Symbol | File:Line | Code / class | Description |
 |--------|-----------|--------------|-------------|
-| `fn maybe_instrument_routes` | `commands/bench_instrument.rs:99` | (d) system-broken | cannot open `BENCH_LATENCY_FILE` |
-| `async fn run` | `commands/run.rs:367` | (d) system-broken | failed to add route definition |
-| `async fn run` | `commands/run.rs:402` | (d) system-broken | route discovery failed (detail sites share the failure arm) |
-| `async fn run` | `commands/run.rs:415` | (d) system-broken | `CamelContext` start failed |
-| `async fn run` | `commands/run.rs:469` | (d) system-broken | file watcher failed |
-| `async fn run` | `commands/run.rs:513` | (d) system-broken | `BootHandle` teardown failed (log-and-continue, exit code unchanged) |
-| `async fn run_job` | `commands/job/mod.rs:450` | (d) system-broken | `camel job`: component cascade boot failed |
-| `async fn run_job` | `commands/job/mod.rs:462` | (d) system-broken | `camel job`: route loading failed |
-| `async fn run_job` | `commands/job/mod.rs:558` | (d) system-broken | `camel job`: failed to add route definition |
-| `async fn run_job` | `commands/job/mod.rs:578` | (d) system-broken | `camel job`: `CamelContext` start failed |
-| `async fn run_job` | `commands/job/mod.rs:639` | (d) system-broken | `camel job`: send apparatus failure (producer/endpoint, not a pipeline verdict) |
-| `fn boot` | `crates/camel-bundles/src/lib.rs:306` | (d) system-broken | moved to camel-bundles (boot cascade): failed to initialize SQL bundle. See `crates/camel-bundles/CONTEXT.md` |
-| `fn boot` | `crates/camel-bundles/src/lib.rs:329` | (d) system-broken | moved to camel-bundles (boot cascade): failed to initialize SurrealDB bundle. See `crates/camel-bundles/CONTEXT.md` |
-| `BootHandle::shutdown_with_deadline` | `crates/camel-bundles/src/lib.rs:103` | (d) system-broken | moved to camel-bundles (boot cascade): shutdown error from `ctx.stop`. See `crates/camel-bundles/CONTEXT.md` |
-| `BootHandle::shutdown_with_deadline` | `crates/camel-bundles/src/lib.rs:111` | (d) system-broken | moved to camel-bundles (boot cascade): JMS pool shutdown failed. See `crates/camel-bundles/CONTEXT.md` |
-| `BootHandle::shutdown_with_deadline` | `crates/camel-bundles/src/lib.rs:123` | (d) system-broken | moved to camel-bundles (boot cascade): CXF pool shutdown failed. See `crates/camel-bundles/CONTEXT.md` |
+| `fn maybe_instrument_routes` | `commands/bench_instrument.rs:207` | (d) system-broken | route carries BENCH_WINDOW sentinel Log steps but `BENCH_LATENCY_FILE` is unset; sentinels are route-mode-only markers — route left unchanged |
+| `fn maybe_instrument_routes` | `commands/bench_instrument.rs:222` | (d) system-broken | cannot open `BENCH_LATENCY_FILE` |
+| `fn pair_wrap_defs` | `commands/bench_instrument.rs:265` | (d) system-broken | route carries BENCH_WINDOW sentinel Log steps but `BENCH_LATENCY_MODE=route` is not selected — route left uninstrumented |
+| `fn route_anchor_defs` | `commands/bench_instrument.rs:294` | (d) system-broken | non-timer route carries BENCH_WINDOW sentinel Log steps; sentinels are only valid in timer-sourced routes under `BENCH_LATENCY_MODE=route` |
+| `fn inject_sentinel_anchored` | `commands/bench_instrument.rs:378` | (d) system-broken | timer route carries nested BENCH_WINDOW sentinel Log step(s) inside container steps; sentinels are valid only at the top level |
+| `fn inject_sentinel_anchored` | `commands/bench_instrument.rs:394` | (d) system-broken | invalid BENCH_WINDOW sentinel layout: expected exactly one start Log before exactly one end Log |
+| `async fn add_routes_fail_closed` | `commands/run.rs:264` | (d) system-broken | failed to add route definition |
+| `async fn drive_lifecycle` | `commands/run.rs:502` | (d) system-broken | `CamelContext` start failed |
+| `async fn drive_lifecycle` | `commands/run.rs:575` | (d) system-broken | file watcher failed |
+| `pub async fn run` | `commands/run.rs:754` | (d) system-broken | route discovery failed: template materialization failed |
+| `pub async fn run` | `commands/run.rs:759` | (d) system-broken | route discovery failure detail: path, template, route (shared failure arm) |
+| `pub async fn run` | `commands/run.rs:769` | (d) system-broken | route discovery failure detail: path, template, error (shared failure arm) |
+| `pub async fn run` | `commands/run.rs:781` | (d) system-broken | route discovery failed |
+| `async fn run_scenario_full_boot` | `commands/test/scenario.rs:840` | (d) system-broken | scenario boot shutdown failed |
+| `async fn execute_job` | `commands/job/mod.rs:1476` | (d) system-broken | `camel job`: component cascade boot failed |
+| `async fn execute_job` | `commands/job/mod.rs:1562` | (d) system-broken | `camel job`: send apparatus failure (producer/endpoint, not a pipeline verdict) |
+| `async fn setup_booted_job` | `commands/job/mod.rs:1719` | (d) system-broken | `camel job`: route loading failed |
+| `async fn setup_booted_job` | `commands/job/mod.rs:1807` | (d) system-broken | `camel job`: failed to add route definition |
+| `async fn setup_booted_job` | `commands/job/mod.rs:1815` | (d) system-broken | `camel job`: `CamelContext` start failed |
 
 ## Signal handling contract
 

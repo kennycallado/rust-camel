@@ -46,18 +46,19 @@ does not replace the defaults.
 
 > Superseded in part by [ADR-0106](0106-tls-provider-policy.md) (2026-12-09): the TLS provider is the shared seam with aws-lc-rs and post-quantum key exchange; the STARTTLS/implicit-TLS/allowCleartext/caFile posture below is unchanged.
 
-IMAP TLS uses rustls with the ring provider; SMTP (lettre) uses the process-default rustls provider and falls back to ring. The component adds no aws-lc
-dependency edge.
+IMAP TLS uses the process provider from the shared seam. SMTP (lettre) honors an
+installed process default and otherwise uses the rustls aws-lc-rs feature default.
+The component uses aws-lc-rs through the workspace TLS dependencies.
 
 Known limitation. `lettre` 0.11 cannot take an explicit rustls provider
 or client configuration: `TlsParametersBuilder::build_rustls` reads
 `CryptoProvider::get_default()` and has no injection point (verified
 against 0.11.23). The SMTP side therefore uses the process default
-provider and falls back to ring. `camel-cli` installs ring as the default at startup. A process
-that installs aws-lc as the default (for example through camel-grpc) can
-make the SMTP provider differ. The IMAP side builds its own ring-only
-configuration and is not affected. The process-level fix is tracked in
-bd rc-2bofp.
+provider and, when none is installed, the rustls aws-lc-rs feature
+default. `camel-cli` installs aws-lc-rs through the seam at startup
+(ADR-0106). IMAP builds its rustls configurations through the same seam
+provider, so IMAP and SMTP use the same provider. The process-level fix
+landed on 2026-12-10 as `1f7bf14c9` (bd rc-2bofp).
 
 ### Header classes
 
@@ -285,8 +286,9 @@ endpoint configuration types stay crate-private.
 - With a single account, a dynamically built URI fails unless its host is
   listed in the account `allowedHosts`; `?account=` skips the list.
 - A `pollEnrich` pull loses a message when the caller fails after the fetch.
-- Under a non-ring process default provider, SMTP TLS follows that
-  provider until bd rc-2bofp lands.
+- Under a process default provider installed by an embedding host, SMTP
+  TLS follows that provider (the shared seam honors an installed
+  default; ADR-0106).
 - An ambiguous send failure surfaces as an error. The operator, not the
   component, decides whether a duplicate mail is acceptable.
 
