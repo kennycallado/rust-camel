@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "wasmtime-family-51",
+  "verdict": "APPROVED",
+  "hash": "sha256:1e99199aea9f89815e704d64ecc9b382383062582c634452ab3613f80f52b5b6",
+  "expert": "@experts/e_opus",
+  "basis": "cap exception per e_opus ruling 2026-12-12 (.opencode/fleet/inbox/reference/ruling-eopus-709-713-2026-12-12.md section 709); binds to commit fb3e21042; any later artifact edit cancels it; no further gate round",
+  "conditions": {
+    "C1": "Task 1.4 tree outputs to files, record cargo tree's own exit code, grep -c wrapped as { grep -c ... || true; }",
+    "C2": "cargo metadata --locked rust-version of the 39 newly added (crate,version) pairs must each be <= 1.97 or unset; above 1.97 parks blocked: msrv-floor",
+    "Q2": "no ADR needed (ADR-0095 amendment 2026-12-06 approved the 51.0.1 line); <=5 call-site cap stands; behaviour drift parks, never patches; commit body references rc-62fsh and the ADR-0095 amendment"
+  },
+  "date": "2026-12-12"
+}

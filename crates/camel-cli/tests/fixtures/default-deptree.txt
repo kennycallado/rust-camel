@@ -9,7 +9,7 @@ ahash feature "getrandom"
 ahash feature "runtime-rng"
 ahash feature "serde"
 ahash feature "std"
-ahash v0.8.12
+ahash v0.8.17
 aho-corasick feature "perf-literal"
 aho-corasick feature "std"
 aho-corasick v1.1.5
@@ -218,140 +218,140 @@ bytes v1.12.2
 calendrical_calculations feature "default"
 calendrical_calculations v0.2.4
 camel-api feature "default"
-camel-api v0.72.0
+camel-api v0.73.0
 camel-auth feature "default"
-camel-auth v0.72.0
+camel-auth v0.73.0
 camel-bean feature "default"
-camel-bean v0.72.0
+camel-bean v0.73.0
 camel-bean-macros feature "default"
-camel-bean-macros v0.72.0 (proc-macro)
+camel-bean-macros v0.73.0 (proc-macro)
 camel-bridge feature "default"
-camel-bridge v0.72.0
-camel-bundles v0.72.0
-camel-cli v0.72.0
+camel-bridge v0.73.0
+camel-bundles v0.73.0
+camel-cli v0.73.0
 camel-component-api feature "default"
-camel-component-api v0.72.0
+camel-component-api v0.73.0
 camel-component-controlbus feature "default"
-camel-component-controlbus v0.72.0
+camel-component-controlbus v0.73.0
 camel-component-cron feature "default"
-camel-component-cron v0.72.0
+camel-component-cron v0.73.0
 camel-component-cxf feature "default"
-camel-component-cxf v0.72.0
+camel-component-cxf v0.73.0
 camel-component-direct feature "default"
-camel-component-direct v0.72.0
+camel-component-direct v0.73.0
 camel-component-exec feature "default"
-camel-component-exec v0.72.0
+camel-component-exec v0.73.0
 camel-component-file feature "default"
-camel-component-file v0.72.0
+camel-component-file v0.73.0
 camel-component-grpc feature "default"
-camel-component-grpc v0.72.0
+camel-component-grpc v0.73.0
 camel-component-http feature "default"
-camel-component-http v0.72.0
+camel-component-http v0.73.0
 camel-component-jms feature "default"
-camel-component-jms v0.72.0
+camel-component-jms v0.73.0
 camel-component-keycloak feature "default"
-camel-component-keycloak v0.72.0
+camel-component-keycloak v0.73.0
 camel-component-llm feature "default"
 camel-component-llm feature "mock"
-camel-component-llm v0.72.0
+camel-component-llm v0.73.0
 camel-component-log feature "default"
-camel-component-log v0.72.0
+camel-component-log v0.73.0
 camel-component-mail feature "default"
-camel-component-mail v0.72.0
+camel-component-mail v0.73.0
 camel-component-mcp feature "default"
-camel-component-mcp v0.72.0
+camel-component-mcp v0.73.0
 camel-component-mock feature "default"
-camel-component-mock v0.72.0
+camel-component-mock v0.73.0
 camel-component-mqtt feature "default"
 camel-component-mqtt feature "tls"
-camel-component-mqtt v0.72.0
+camel-component-mqtt v0.73.0
 camel-component-opensearch feature "default"
-camel-component-opensearch v0.72.0
+camel-component-opensearch v0.73.0
 camel-component-rabbitmq feature "default"
-camel-component-rabbitmq v0.72.0
+camel-component-rabbitmq v0.73.0
 camel-component-redis feature "default"
 camel-component-redis feature "sentinel"
-camel-component-redis v0.72.0
+camel-component-redis v0.73.0
 camel-component-seda feature "default"
-camel-component-seda v0.72.0
+camel-component-seda v0.73.0
 camel-component-sql feature "default"
 camel-component-sql feature "mysql"
 camel-component-sql feature "postgres"
 camel-component-sql feature "sqlite"
 camel-component-sql feature "tls"
-camel-component-sql v0.72.0
+camel-component-sql v0.73.0
 camel-component-stream feature "default"
-camel-component-stream v0.72.0
+camel-component-stream v0.73.0
 camel-component-timer feature "default"
-camel-component-timer v0.72.0
+camel-component-timer v0.73.0
 camel-component-validator feature "default"
-camel-component-validator v0.72.0
+camel-component-validator v0.73.0
 camel-component-wasm feature "default"
-camel-component-wasm v0.72.0
+camel-component-wasm v0.73.0
 camel-component-ws feature "default"
-camel-component-ws v0.72.0
+camel-component-ws v0.73.0
 camel-config feature "default"
 camel-config feature "otel"
-camel-config v0.72.0
+camel-config v0.73.0
 camel-core feature "default"
 camel-core feature "export-internal-adapters"
-camel-core v0.72.0
+camel-core v0.73.0
 camel-dataformat-protobuf feature "default"
-camel-dataformat-protobuf v0.72.0
+camel-dataformat-protobuf v0.73.0
 camel-dsl feature "default"
-camel-dsl v0.72.0
+camel-dsl v0.73.0
 camel-endpoint feature "default"
-camel-endpoint v0.72.0
+camel-endpoint v0.73.0
 camel-endpoint-macros feature "default"
-camel-endpoint-macros v0.72.0 (proc-macro)
+camel-endpoint-macros v0.73.0 (proc-macro)
 camel-health feature "default"
-camel-health v0.72.0
+camel-health v0.73.0
 camel-integration-test feature "default"
-camel-integration-test v0.72.0
+camel-integration-test v0.73.0
 camel-json-schema feature "default"
-camel-json-schema v0.72.0
+camel-json-schema v0.73.0
 camel-language-api feature "default"
-camel-language-api v0.72.0
+camel-language-api v0.73.0
 camel-language-js feature "default"
-camel-language-js v0.72.0
+camel-language-js v0.73.0
 camel-language-jsonpath feature "default"
-camel-language-jsonpath v0.72.0
+camel-language-jsonpath v0.73.0
 camel-language-minijinja feature "default"
-camel-language-minijinja v0.72.0
+camel-language-minijinja v0.73.0
 camel-language-rhai feature "default"
-camel-language-rhai v0.72.0
+camel-language-rhai v0.73.0
 camel-language-simple feature "default"
-camel-language-simple v0.72.0
+camel-language-simple v0.73.0
 camel-language-xpath feature "default"
-camel-language-xpath v0.72.0
+camel-language-xpath v0.73.0
 camel-lint feature "default"
-camel-lint v0.72.0
+camel-lint v0.73.0
 camel-lsp feature "default"
-camel-lsp v0.72.0
+camel-lsp v0.73.0
 camel-master feature "default"
-camel-master v0.72.0
+camel-master v0.73.0
 camel-matchers feature "default"
-camel-matchers v0.72.0
+camel-matchers v0.73.0
 camel-otel feature "default"
-camel-otel v0.72.0
+camel-otel v0.73.0
 camel-platform-kubernetes feature "default"
-camel-platform-kubernetes v0.72.0
+camel-platform-kubernetes v0.73.0
 camel-processor feature "default"
-camel-processor v0.72.0
+camel-processor v0.73.0
 camel-prometheus feature "default"
-camel-prometheus v0.72.0
+camel-prometheus v0.73.0
 camel-proto-compiler feature "default"
-camel-proto-compiler v0.72.0
+camel-proto-compiler v0.73.0
 camel-redis-repo feature "default"
-camel-redis-repo v0.72.0
+camel-redis-repo v0.73.0
 camel-template feature "default"
-camel-template v0.72.0
+camel-template v0.73.0
 camel-wit feature "default"
-camel-wit v0.72.0
+camel-wit v0.73.0
 camel-xj feature "default"
-camel-xj v0.72.0
+camel-xj v0.73.0
 camel-xslt feature "default"
-camel-xslt v0.72.0
+camel-xslt v0.73.0
 cbc feature "alloc"
 cbc feature "block-padding"
 cbc feature "default"
@@ -478,14 +478,14 @@ cpufeatures feature "default"
 cpufeatures v0.2.17
 cpufeatures v0.3.1
 cranelift-assembler-x64 feature "default"
-cranelift-assembler-x64 v0.137.4
+cranelift-assembler-x64 v0.138.1
 cranelift-assembler-x64-meta feature "default"
-cranelift-assembler-x64-meta v0.137.4
+cranelift-assembler-x64-meta v0.138.1
 cranelift-bforest feature "default"
-cranelift-bforest v0.137.4
+cranelift-bforest v0.138.1
 cranelift-bitset feature "default"
 cranelift-bitset feature "enable-serde"
-cranelift-bitset v0.137.4
+cranelift-bitset v0.138.1
 cranelift-codegen feature "enable-serde"
 cranelift-codegen feature "gimli"
 cranelift-codegen feature "host-arch"
@@ -499,29 +499,29 @@ cranelift-codegen feature "sha2"
 cranelift-codegen feature "std"
 cranelift-codegen feature "timing"
 cranelift-codegen feature "unwind"
-cranelift-codegen v0.137.4
+cranelift-codegen v0.138.1
 cranelift-codegen-meta feature "default"
 cranelift-codegen-meta feature "pulley"
-cranelift-codegen-meta v0.137.4
+cranelift-codegen-meta v0.138.1
 cranelift-codegen-shared feature "default"
-cranelift-codegen-shared v0.137.4
+cranelift-codegen-shared v0.138.1
 cranelift-control feature "fuzz"
-cranelift-control v0.137.4
+cranelift-control v0.138.1
 cranelift-entity feature "default"
 cranelift-entity feature "enable-serde"
 cranelift-entity feature "serde"
 cranelift-entity feature "serde_derive"
-cranelift-entity v0.137.4
+cranelift-entity v0.138.1
 cranelift-frontend feature "default"
 cranelift-frontend feature "std"
-cranelift-frontend v0.137.4
+cranelift-frontend v0.138.1
 cranelift-isle feature "default"
-cranelift-isle v0.137.4
+cranelift-isle v0.138.1
 cranelift-native feature "default"
 cranelift-native feature "std"
-cranelift-native v0.137.4
+cranelift-native v0.138.1
 cranelift-srcgen feature "default"
-cranelift-srcgen v0.137.4
+cranelift-srcgen v0.138.1
 crc feature "default"
 crc v3.4.0
 crc-catalog feature "default"
@@ -846,7 +846,7 @@ getrandom feature "std"
 getrandom feature "sys_rng"
 getrandom v0.2.17
 getrandom v0.3.4
-getrandom v0.4.3
+getrandom v0.4.4
 gimli feature "read"
 gimli feature "read-core"
 gimli feature "std"
@@ -912,7 +912,7 @@ hyper feature "default"
 hyper feature "http1"
 hyper feature "http2"
 hyper feature "server"
-hyper v1.13.0
+hyper v1.13.1
 hyper-rustls feature "aws-lc-rs"
 hyper-rustls feature "http1"
 hyper-rustls feature "http2"
@@ -1056,7 +1056,7 @@ kube feature "kube-derive"
 kube feature "kube-runtime"
 kube feature "runtime"
 kube feature "rustls-tls"
-kube v5.2.0
+kube v5.3.0
 kube-client feature "__non_core"
 kube-client feature "aws-lc-rs"
 kube-client feature "base64"
@@ -1083,17 +1083,17 @@ kube-client feature "tokio-util"
 kube-client feature "tower"
 kube-client feature "tower-http"
 kube-client feature "tracing"
-kube-client v5.2.0
+kube-client v5.3.0
 kube-core feature "default"
 kube-core feature "json-patch"
 kube-core feature "jsonpatch"
 kube-core feature "schema"
 kube-core feature "schemars"
-kube-core v5.2.0
+kube-core v5.3.0
 kube-derive feature "default"
-kube-derive v5.2.0 (proc-macro)
+kube-derive v5.3.0 (proc-macro)
 kube-runtime feature "default"
-kube-runtime v5.2.0
+kube-runtime v5.3.0
 lapin feature "rustls--aws_lc_rs"
 lapin feature "rustls-native-certs"
 lapin feature "tokio"
@@ -1532,9 +1532,9 @@ pulley-interpreter feature "disas"
 pulley-interpreter feature "encode"
 pulley-interpreter feature "interp"
 pulley-interpreter feature "std"
-pulley-interpreter v50.0.4
+pulley-interpreter v51.0.1
 pulley-macros feature "default"
-pulley-macros v50.0.4 (proc-macro)
+pulley-macros v51.0.1 (proc-macro)
 quick-error feature "default"
 quick-error v1.2.3
 quick-xml feature "default"
@@ -1576,7 +1576,7 @@ rcgen feature "default"
 rcgen feature "pem"
 rcgen feature "ring"
 rcgen feature "x509-parser"
-rcgen v0.14.11
+rcgen v0.14.12
 redb feature "default"
 redb feature "std"
 redb v5.0.1
@@ -1592,7 +1592,7 @@ redis feature "streams"
 redis feature "tokio"
 redis feature "tokio-comp"
 redis feature "tokio-util"
-redis v1.8.3
+redis v1.8.4
 ref-cast feature "default"
 ref-cast v1.0.27
 ref-cast-impl feature "default"
@@ -2440,14 +2440,14 @@ walkdir feature "default"
 walkdir v2.5.1
 want feature "default"
 want v0.3.2
-wasm-compose v0.261.0
+wasm-compose v0.263.0
 wasm-encoder feature "component-model"
 wasm-encoder feature "default"
 wasm-encoder feature "std"
 wasm-encoder feature "wasmparser"
-wasm-encoder v0.261.0
+wasm-encoder v0.263.0
 wasm-encoder v0.264.0
-wasm-metadata v0.261.0
+wasm-metadata v0.263.0
 wasmparser feature "component-model"
 wasmparser feature "features"
 wasmparser feature "hash-collections"
@@ -2455,11 +2455,12 @@ wasmparser feature "serde"
 wasmparser feature "simd"
 wasmparser feature "std"
 wasmparser feature "validate"
-wasmparser v0.261.0
+wasmparser v0.263.0
 wasmprinter feature "component-model"
 wasmprinter feature "default"
+wasmprinter feature "features"
 wasmprinter feature "validate"
-wasmprinter v0.261.0
+wasmprinter v0.263.0
 wasmtime feature "addr2line"
 wasmtime feature "anyhow"
 wasmtime feature "async"
@@ -2491,7 +2492,7 @@ wasmtime feature "wasmtime-jit-icache-coherence"
 wasmtime feature "wasmtime-unwinder"
 wasmtime feature "wat"
 wasmtime feature "wit-parser"
-wasmtime v50.0.4
+wasmtime v51.0.1
 wasmtime-environ feature "anyhow"
 wasmtime-environ feature "backtrace"
 wasmtime-environ feature "compile"
@@ -2505,50 +2506,50 @@ wasmtime-environ feature "gc-null"
 wasmtime-environ feature "stack-switching"
 wasmtime-environ feature "std"
 wasmtime-environ feature "threads"
-wasmtime-environ v50.0.4
+wasmtime-environ v51.0.1
 wasmtime-internal-component-macro feature "async"
 wasmtime-internal-component-macro feature "component-model-async"
 wasmtime-internal-component-macro feature "default"
-wasmtime-internal-component-macro v50.0.4 (proc-macro)
+wasmtime-internal-component-macro v51.0.1 (proc-macro)
 wasmtime-internal-component-util feature "default"
-wasmtime-internal-component-util v50.0.4
+wasmtime-internal-component-util v51.0.1
 wasmtime-internal-core feature "anyhow"
 wasmtime-internal-core feature "backtrace"
 wasmtime-internal-core feature "default"
 wasmtime-internal-core feature "serde"
 wasmtime-internal-core feature "std"
-wasmtime-internal-core v50.0.4
+wasmtime-internal-core v51.0.1
 wasmtime-internal-cranelift feature "default"
 wasmtime-internal-cranelift feature "pulley"
-wasmtime-internal-cranelift v50.0.4
+wasmtime-internal-cranelift v51.0.1
 wasmtime-internal-fiber feature "default"
 wasmtime-internal-fiber feature "std"
-wasmtime-internal-fiber v50.0.4
+wasmtime-internal-fiber v51.0.1
 wasmtime-internal-jit-debug feature "default"
 wasmtime-internal-jit-debug feature "gdb_jit_int"
 wasmtime-internal-jit-debug feature "object"
 wasmtime-internal-jit-debug feature "perf_jitdump"
 wasmtime-internal-jit-debug feature "rustix"
 wasmtime-internal-jit-debug feature "std"
-wasmtime-internal-jit-debug v50.0.4
+wasmtime-internal-jit-debug v51.0.1
 wasmtime-internal-jit-icache-coherence feature "default"
-wasmtime-internal-jit-icache-coherence v50.0.4
+wasmtime-internal-jit-icache-coherence v51.0.1
 wasmtime-internal-unwinder feature "cranelift"
 wasmtime-internal-unwinder feature "default"
-wasmtime-internal-unwinder v50.0.4
+wasmtime-internal-unwinder v51.0.1
 wasmtime-internal-versioned-export-macros feature "default"
-wasmtime-internal-versioned-export-macros v50.0.4 (proc-macro)
+wasmtime-internal-versioned-export-macros v51.0.1 (proc-macro)
 wasmtime-internal-wit-bindgen feature "async"
 wasmtime-internal-wit-bindgen feature "component-model-async"
 wasmtime-internal-wit-bindgen feature "default"
-wasmtime-internal-wit-bindgen v50.0.4
+wasmtime-internal-wit-bindgen v51.0.1
 wasmtime-wasi feature "default"
 wasmtime-wasi feature "p1"
 wasmtime-wasi feature "p2"
 wasmtime-wasi feature "p3"
-wasmtime-wasi v50.0.4
+wasmtime-wasi v51.0.1
 wasmtime-wasi-io feature "std"
-wasmtime-wasi-io v50.0.4
+wasmtime-wasi-io v51.0.1
 wast feature "component-model"
 wast feature "wasm-encoder"
 wast feature "wasm-module"
@@ -2562,11 +2563,11 @@ webpki-roots v1.0.12
 whoami feature "std"
 whoami v2.1.3
 wiggle feature "wasmtime"
-wiggle v50.0.4
+wiggle v51.0.1
 wiggle-generate feature "default"
-wiggle-generate v50.0.4
+wiggle-generate v51.0.1
 wiggle-macro feature "default"
-wiggle-macro v50.0.4 (proc-macro)
+wiggle-macro v51.0.1 (proc-macro)
 winnow feature "alloc"
 winnow feature "ascii"
 winnow feature "binary"
@@ -2576,13 +2577,13 @@ winnow feature "std"
 winnow v0.7.15
 winnow v1.0.4
 wit-component feature "default"
-wit-component v0.261.0
+wit-component v0.263.0
 wit-parser feature "decoding"
 wit-parser feature "default"
 wit-parser feature "serde"
 wit-parser feature "serde_json"
 wit-parser feature "std"
-wit-parser v0.261.0
+wit-parser v0.263.0
 witx feature "default"
 witx v0.9.1
 write16 feature "alloc"
