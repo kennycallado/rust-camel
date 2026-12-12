@@ -1,0 +1,18 @@
+{
+  "kind": "holistic-review",
+  "change": "builder-error-handler-binding",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_d94c931f8fferhttNBS23ne2ih",
+  "re_review_session": "ses_d94c6ad7bffe3mltPQtVC35JgZ",
+  "impl_hash": "sha256:ce1e7d5ae2204e04b1d0d496002abb97afe041ead7ee04bb7d2b9f258a17beed",
+  "findings": [
+    {
+      "severity": "minor",
+      "status": "resolved",
+      "summary": "no_handler_default_record duplicated the old-message absence assert inline instead of the assert_no_old_terminal_record helper",
+      "resolution": "helper call + truthful-message loop; dual-absence semantics unchanged; re-review APPROVE with reviewer-run 5/5 suite"
+    }
+  ],
+  "date": "2026-12-12"
+}

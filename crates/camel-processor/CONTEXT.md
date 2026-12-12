@@ -287,7 +287,7 @@ bd).
 | `resequencer/mod.rs` | post-driver task, continuation panic containment | system-broken | `// log-policy: system-broken` — user continuation panicked; flush drain continues (mission 700) |
 | `resequencer/mod.rs` | `ResequencerService::shutdown`, driver join backstop | system-broken | `// log-policy: system-broken` — post-driver task panicked during shutdown flush (mission 700) |
 | `resequencer/mod.rs` | `ResequencerService::shutdown`, actor join | system-broken | `// log-policy: system-broken` — actor task panicked during shutdown (mission 700) |
-| `error_handler.rs` | `fn send_to_handler`, no producer | system-broken | `// log-policy: system-broken` — no error handler configured |
+| `error_handler.rs` | `fn send_to_handler`, no producer | system-broken | `// log-policy: system-broken` — Exchange failed; the configured error handler has no delegate for this error |
 | `error_handler.rs` | `fn send_to_handler`, producer not ready | system-broken | `// log-policy: system-broken` — DLC/handler not ready |
 | `error_handler.rs` | `fn send_to_handler`, producer call failed | system-broken | `// log-policy: system-broken` — DLC/handler call failed |
 | `cache_eip.rs` | `fn write_back`, capacity-full skip | g:cache (debug skip — unclassified, follow-up bd) | `// log-policy: g:cache:capacity-full-skip` — cache at capacity, skipping write-back |

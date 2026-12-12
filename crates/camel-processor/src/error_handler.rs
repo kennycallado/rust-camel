@@ -1025,7 +1025,7 @@ async fn send_to_handler(
                 // log-policy: system-broken
                 tracing::error!(
                     error = ?exchange.error,
-                    "Exchange failed with no error handler configured"
+                    "Exchange failed; the configured error handler has no delegate for this error"
                 );
             }
             Ok(exchange)
