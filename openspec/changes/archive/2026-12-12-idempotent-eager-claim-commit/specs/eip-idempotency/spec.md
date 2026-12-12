@@ -216,11 +216,16 @@ time.
 - **WHEN** a message with key `k` is processed by each step
 - **THEN** both steps run their child sub-pipelines, and the repository ends with the keys `a:k` and `b:k`
 
-#### Scenario: claim and takeover use the composed key
+#### Scenario: pending-rollback recovery uses the composed key
 
 - **GIVEN** an eager `idempotent_consumer` step with `namespace: "a"` whose child fails and whose repository `release` fails once, leaving the claim in place and the token marked abandoned
 - **WHEN** the same key is delivered again through a clone of the step and the takeover resolves
 - **THEN** the `take_over` receives the composed key `a:k`, not the plain key `k`, as shown by the repository operation log
+
+  (The scenario keeps its historical name: the archive validator compares
+  scenario headers and rejects a MODIFIED requirement that drops one. The
+  mechanism it pins is now the fenced claim and takeover, not a
+  pending-rollback queue, which ADR-0105 removed.)
 
 #### Scenario: absent namespace keeps the key unchanged
 
