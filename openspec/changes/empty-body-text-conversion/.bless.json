@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "empty-body-text-conversion",
+  "verdict": "BLESSED",
+  "hash": "sha256:90102273309d6561bf56c77b82c6bae8d8726cd330fa8843d740fe2e435cdfea",
+  "expert": "@experts/e_glm",
+  "note": "Primary @experts/e_gpt unavailable (provider usage limit); mission-order single fallback used. Supersedes spec bless (1d5e62e). Plan gate: reviewer r_glm REJECT round 1 (harness ComponentNotFound critical) -> fixed; APPROVE-WITH-FINDINGS round 2 (2 minors, applied). Expert BLESS-WITH-FIXES round 1 (4 findings: test-name/Xml-assertion consistency, camel-processor gate, DeclarativeRoute import + routes.remove(0), exact 2-failed/2-passed red expectation) -> all applied. Round 2: BLESSED, zero findings.",
+  "rounds": 2,
+  "date": "2026-12-12"
+}

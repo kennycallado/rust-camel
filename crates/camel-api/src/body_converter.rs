@@ -130,15 +130,11 @@ pub fn convert(body: Body, target: BodyType) -> Result<Body, CamelError> {
         )),
 
         // Empty conversions
-        (Body::Empty, BodyType::Text) => Err(CamelError::TypeConversionFailed(
-            "cannot convert Empty body to Text".to_string(),
-        )),
+        (Body::Empty, BodyType::Text) => Ok(Body::Text(String::new())),
         (Body::Empty, BodyType::Json) => Err(CamelError::TypeConversionFailed(
             "cannot convert Empty body to Json".to_string(),
         )),
-        (Body::Empty, BodyType::Bytes) => Err(CamelError::TypeConversionFailed(
-            "cannot convert Empty body to Bytes".to_string(),
-        )),
+        (Body::Empty, BodyType::Bytes) => Ok(Body::Bytes(Bytes::new())),
         (Body::Empty, BodyType::Xml) => Err(CamelError::TypeConversionFailed(
             "cannot convert Empty body to Xml".to_string(),
         )),
@@ -247,9 +243,30 @@ mod tests {
     }
 
     #[test]
-    fn empty_to_text_fails() {
-        let result = convert(Body::Empty, BodyType::Text);
-        assert!(matches!(result, Err(CamelError::TypeConversionFailed(_))));
+    fn empty_converts_to_empty_text() {
+        let result = convert(Body::Empty, BodyType::Text).unwrap();
+        match result {
+            Body::Text(s) => assert!(s.is_empty()),
+            other => panic!("expected Body::Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_converts_to_empty_bytes() {
+        let result = convert(Body::Empty, BodyType::Bytes).unwrap();
+        match result {
+            Body::Bytes(b) => assert!(b.is_empty()),
+            other => panic!("expected Body::Bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_to_json_still_errors() {
+        let result = convert(Body::Empty, BodyType::Json);
+        assert!(
+            matches!(result, Err(CamelError::TypeConversionFailed(ref msg)) if msg.contains("Json")),
+            "expected TypeConversionFailed mentioning Json, got: {result:?}"
+        );
     }
 
     #[test]
@@ -403,9 +420,12 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_to_xml_fails() {
+    fn empty_to_xml_still_errors() {
         let result = convert(Body::Empty, BodyType::Xml);
-        assert!(matches!(result, Err(CamelError::TypeConversionFailed(_))));
+        assert!(
+            matches!(result, Err(CamelError::TypeConversionFailed(ref msg)) if msg.contains("Xml")),
+            "expected TypeConversionFailed mentioning Xml, got: {result:?}"
+        );
     }
 
     #[test]

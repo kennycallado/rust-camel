@@ -88,9 +88,25 @@ mod tests {
     #[tokio::test]
     async fn invalid_conversion_returns_err() {
         let exchange = Exchange::new(Message::new(Body::Empty));
-        let svc = ConvertBodyTo::new(IdentityProcessor, BodyType::Text);
+        let svc = ConvertBodyTo::new(IdentityProcessor, BodyType::Json);
         let result = svc.oneshot(exchange).await;
         assert!(matches!(result, Err(CamelError::TypeConversionFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn empty_to_text_yields_empty_text() {
+        let exchange = Exchange::new(Message::new(Body::Empty));
+        let svc = ConvertBodyTo::new(IdentityProcessor, BodyType::Text);
+        let result = svc.oneshot(exchange).await.unwrap();
+        assert_eq!(result.input.body, Body::Text(String::new()));
+    }
+
+    #[tokio::test]
+    async fn empty_to_bytes_yields_empty_bytes() {
+        let exchange = Exchange::new(Message::new(Body::Empty));
+        let svc = ConvertBodyTo::new(IdentityProcessor, BodyType::Bytes);
+        let result = svc.oneshot(exchange).await.unwrap();
+        assert_eq!(result.input.body, Body::Bytes(Bytes::new()));
     }
 
     #[tokio::test]

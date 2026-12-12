@@ -109,11 +109,13 @@ async fn main() -> Result<(), CamelError> {
     ctx.add_route_definition(route_bytes_to_text).await?;
 
     // =========================================================================
-    // Route 4: Error Path - Empty → Text (fails gracefully)
+    // Route 4: Error Path - Empty → Json (fails gracefully)
     // =========================================================================
     // Demonstrates that conversion errors are handled gracefully.
-    // Converting an Empty body to Text is not possible, so this route
-    // will trigger the error handler, which logs the error and continues.
+    // An empty JSON document is not a valid document, so Empty → Json stays
+    // strict: the conversion fails and the exchange logs the error instead of
+    // running the steps after it. Use `text`/`bytes` when an empty payload is
+    // a legitimate value: Empty → Text and Empty → Bytes succeed.
     let route_error_path = RouteBuilder::from("timer:error-path?period=2000&repeatCount=2")
         .route_id("error-path-demo")
         .process(|mut exchange| async move {
@@ -125,9 +127,9 @@ async fn main() -> Result<(), CamelError> {
             "Route 4: Starting with Empty body (will fail conversion)",
             LogLevel::Info,
         )
-        .convert_body_to(BodyType::Text) // This will fail!
+        .convert_body_to(BodyType::Json) // Fails: Empty is not a JSON document
         .log(
-            "Route 4: This log should NOT appear (conversion failed)",
+            "Route 4: Not reached - the Empty → Json conversion failed",
             LogLevel::Info,
         )
         .to("log:info?showBody=true")
@@ -149,7 +151,7 @@ async fn main() -> Result<(), CamelError> {
     println!("║  Route 1: Text → Json   (timer:text-to-json)                 ║");
     println!("║  Route 2: Json → Bytes  (timer:json-to-bytes)                ║");
     println!("║  Route 3: Bytes → Text  (timer:bytes-to-text)                ║");
-    println!("║  Route 4: Empty → Text  (error demonstration)                ║");
+    println!("║  Route 4: Empty → Json  (error demonstration)                ║");
     println!("╠══════════════════════════════════════════════════════════════╣");
     println!("║  Press Ctrl+C to stop                                        ║");
     println!("╚══════════════════════════════════════════════════════════════╝");

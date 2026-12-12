@@ -124,9 +124,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_to_text_fails_with_coercion_error() {
+    async fn empty_to_json_fails_with_coercion_error() {
         let inner = identity();
-        let mut processor = BodyCoercingProcessor::new(inner, BodyType::Text);
+        let mut processor = BodyCoercingProcessor::new(inner, BodyType::Json);
 
         let exchange = Exchange::new(Message::default()); // Body::Empty
 
@@ -135,6 +135,27 @@ mod tests {
             matches!(result, Err(CamelError::TypeConversionFailed(ref msg)) if msg.contains("body coercion failed")),
             "expected TypeConversionFailed with 'body coercion failed', got: {:?}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_to_text_coerces_to_empty_string() {
+        let inner = identity();
+        let mut processor = BodyCoercingProcessor::new(inner, BodyType::Text);
+
+        let exchange = Exchange::new(Message::default()); // Body::Empty
+
+        let result = processor
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange)
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.input.body, Body::Text(ref s) if s.is_empty()),
+            "expected empty Body::Text, got: {:?}",
+            result.input.body
         );
     }
 
