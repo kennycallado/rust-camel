@@ -1,0 +1,54 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS (all findings resolved before merge-park)",
+  "reviewer": "reviewers/r_glm (fresh eyes on the complete diff)",
+  "impl_hash_at_review": "sha256:cdf6e354eaedb515dda58cf06c1d98cfcd5acbb8197ee76f54aba16ad56d3d1e is the POST-FIX hash; the review ran against the pre-fix state (commit 6-of-6 minus the fix commit; see git log)",
+  "findings_and_resolutions": [
+    {
+      "severity": "important",
+      "finding": "flatten_discovery_error's doc block was spliced into dev_target_sources' doc comment (run.rs:830-860) — merged block attached to the wrong fn; dev_target_sources lost its docs",
+      "resolution": "repositioned flatten_discovery_error + its doc above the dev_target_sources doc block; both docs now attach to their own fns; fmt/clippy re-run green"
+    },
+    {
+      "severity": "minor",
+      "finding": "docs/testing/tracing-capture-guards.md inventory stale: two new guard copies unregistered (31/29)",
+      "resolution": "registered both copies (camel-core reload_watcher.rs mod tests in the no-natural-home list; camel-cli run_tests.rs in the sole-copy list) and bumped the count note to 33 bodies / 31 files with the mission-720/rc-psohd provenance"
+    },
+    {
+      "severity": "minor",
+      "finding": "scenario-2 level-aware test used one fixture where the blessed design named two",
+      "resolution": "watch_flatten_logs_full_text_at_debug_only now loops the namespace fixture [0] and the gen-4 query-credential fixture [6]; 3/3 flatten tests still pass"
+    },
+    {
+      "severity": "minor",
+      "finding": "spec/proposal sentinel list contains a bare `pa`, unsatisfiable against the required output line (yaml_parse contains 'pa')",
+      "resolution": "sentinel list rewritten to `pa${` with the equality-carries-it rationale in both spec.md scenario 1 and proposal.md acceptance criteria (reviewer-directed exact fix, recorded here)"
+    },
+    {
+      "severity": "minor",
+      "finding": "path() rustdoc omits VirtualStore from the None list",
+      "resolution": "rustdoc now names VirtualStore; clippy-dsl io_other_error (introduced by the probe helper construction) also fixed via std::io::Error::other"
+    }
+  ],
+  "chain_verification": "camel-dsl 16 variants ↔ 16 class arms (no _ arm, build-break real) ↔ flatten_discovery_error (path + class only) ↔ RouteError Display 'Route error: {0}' ↔ fixed WARN shape — end-to-end sound; no redact_url/loud_* left; rc-gkuom correctly out of scope (compile.rs untouched); docs/CONTEXT.md/CONTEXT-MAP.md checked — no stale durable claims",
+  "gate_table": {
+    "cargo test -p camel-cli --no-default-features --features flavor-regular,exec --no-fail-fast": "PASS (exit 0)",
+    "cargo test -p camel-core --lib --features test-support": "PASS",
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test": "PASS",
+    "cargo test -p camel-dsl": "PASS",
+    "cargo test -p camel-test --features integration-tests --no-run": "PASS",
+    "cargo clippy -p camel-cli -- -D warnings": "PASS",
+    "cargo clippy -p camel-cli --no-default-features --features flavor-regular,exec --all-targets -- -D warnings": "PASS",
+    "cargo clippy -p camel-core --all-targets -- -D warnings": "PASS",
+    "cargo clippy -p camel-dsl --all-targets -- -D warnings": "PASS",
+    "cargo fmt --check --all": "PASS",
+    "cargo xtask lint-log-levels": "PASS",
+    "cargo xtask lint-log-redaction": "PASS",
+    "cargo xtask lint-context-citations": "PASS",
+    "openspec validate watch-error-redaction --type change": "PASS",
+    "cargo test -p camel-core --lib aborted_discovery_pass_keeps_seeded_route": "PASS (scenario 4)",
+    "cargo test -p camel-cli --lib watch_flatten": "PASS (scenarios 1-3)",
+    "cargo test -p camel-dsl --lib class_strings": "PASS (closed set)",
+    "integration-verification-deferred-to-CI": "Docker/infra lanes not run locally per mission order (no gates-local.sh, no workspace build); camel-test integration-tests compile-only lane ran"
+  }
+}

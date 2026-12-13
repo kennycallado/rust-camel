@@ -564,7 +564,7 @@ pub(crate) async fn drive_lifecycle(spec: LifecycleSpec) -> Result<(), Lifecycle
                         camel_config.stream_caching.threshold,
                         watch_security_compile_context.clone(),
                     )
-                    .map_err(|e| camel_api::CamelError::RouteError(e.to_string()))
+                    .map_err(flatten_discovery_error)
                 }),
                 Some(watcher_token),
                 drain_timeout,
@@ -825,6 +825,27 @@ fn resolve_route_patterns_with(
     } else {
         defaults.to_vec()
     }
+}
+
+/// Flatten a discovery failure for the hot-reload watch boundary
+/// (rc-psohd, e_opus ruling 2026-12-13).
+///
+/// The full, unredacted error text is logged HERE at DEBUG — the only place
+/// it is logged (mission 713 C3 policy: DEBUG carries the unredacted text).
+/// The returned `CamelError::RouteError` text carries ONLY the operator path
+/// and the fixed snake_case failure class from the closed
+/// `DiscoveryError::class()` set — never `var_name`, `route_id`, `pattern`,
+/// `extension`, error, or source strings — because the reload pass logs
+/// that Display at WARN (`hot-reload: route discovery failed (reload
+/// aborted): {e}`): document bytes can never reach the loud path by
+/// construction.
+fn flatten_discovery_error(e: camel_dsl::DiscoveryError) -> camel_api::CamelError {
+    tracing::debug!(error = %e, "hot-reload: route discovery error detail");
+    camel_api::CamelError::RouteError(format!(
+        "{} ({})",
+        e.path().unwrap_or("<multiple files>"),
+        e.class()
+    ))
 }
 
 /// Snapshot of committed dev targets as `(route_id, [(path, kind)])`.

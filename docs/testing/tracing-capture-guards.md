@@ -95,7 +95,7 @@ binary are harmless: each copy has its own `OnceLock`, exactly one
 `Err`. The guard is per-binary state; per-binary duplication is
 inherent and accepted.
 
-## Inventory (31 guard bodies / 29 files)
+## Inventory (33 guard bodies / 31 files)
 
 ### Natural homes (7)
 
@@ -109,13 +109,15 @@ inherent and accepted.
 | `camel-template/src/test_support.rs` (`#[cfg(all(test, feature = "default"))]`) | `producer.rs` tests; added by mission 487 |
 | `camel-processor/src/test_log_capture.rs` (`ensure_global_registry`) | `error_handler.rs` and `do_try_segment.rs` call sites; replaced the removed `error_handler.rs` copy; now a delegation shim over the shared module, guard stays local (rc-421es) |
 
-### Per-file copies, no natural home in the binary (15)
+### Per-file copies, no natural home in the binary (16)
 
 `camel-core` lib binary (no crate-level test module):
 
 - `src/cache/disk_offload_tests.rs` (shared with
   `disk_offload_reclaim_tests.rs` within the disk-offload tree only)
 - `src/cache/redb.rs`
+- `src/hot_reload/adapters/reload_watcher.rs` (inline in `mod tests`;
+  added by mission 720 / rc-psohd for the discovery-abort WARN capture)
 - `src/lifecycle/adapters/route_controller_trait_tests.rs` (capture
   families come from the shared module; the guard body stays, rc-421es)
 - `src/lifecycle/adapters/route_compiler_span_tests.rs`
@@ -145,9 +147,12 @@ serves its own call sites):
 - `camel-component-mail/src/component.rs` (guard and `capture_sink` added
   by mission 494, 2026-11-05)
 
-### Per-file copies, sole copy in their binary (9 bodies / 7 files)
+### Per-file copies, sole copy in their binary (10 bodies / 8 files)
 
 - `camel-bundles/src/lib.rs` (inline in `logquiet_regression_tests`)
+- `camel-cli/src/commands/run_tests.rs` (sole guard in the camel-cli lib
+  test binary; added by mission 720 / rc-psohd for the `watch_flatten_*`
+  flatten captures)
 - `camel-cxf/src/pool_env_test.rs` (inline in `capture_sink`;
   floor added by rc-6jarb)
 - `camel-cxf/tests/consumer_profile_test.rs`
@@ -172,8 +177,10 @@ camel-platform-kubernetes trio in `src/platform_service.rs`
 copies of those three functions.
 
 Count note (2026-11-01; `camel-mail` added 2026-11-05 by mission 494;
-re-verified 2026-11-06 by mission 513, rc-c436d):
-the groups sum 7 + 15 + 9 = 31 guard bodies across 7 + 15 + 7 = 29 files
+re-verified 2026-11-06 by mission 513, rc-c436d; `camel-core`
+`reload_watcher.rs` and `camel-cli` `run_tests.rs` added 2026-12-13 by
+mission 720, rc-psohd):
+the groups sum 7 + 16 + 10 = 33 guard bodies across 7 + 16 + 8 = 31 files
 (`camel-ws/src/lib.rs` contributes 3 bodies in 1 file). Verified with:
 
 ```sh

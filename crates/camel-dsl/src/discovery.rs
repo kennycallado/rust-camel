@@ -126,6 +126,60 @@ pub enum DiscoveryError {
     InvalidVirtualSourcePlan { path: String, reason: String },
 }
 
+impl DiscoveryError {
+    /// Fixed operator-facing failure class for the watch-path logging
+    /// boundary (rc-psohd, e_opus ruling 2026-12-13): one snake_case string
+    /// per variant, from a CLOSED set — the flattened `CamelError` text the
+    /// hot-reload WARN renders is `"<path> (<class>)"` and must never carry
+    /// document bytes. The match is exhaustive with no `_` arm so a new
+    /// variant fails the build until it declares its class.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::GlobPattern(_) => "glob_pattern",
+            Self::GlobAccess { .. } => "glob_access",
+            Self::Io { .. } => "io",
+            Self::Yaml { .. } => "yaml_parse",
+            Self::Env { .. } => "env_missing",
+            Self::Json { .. } => "json_parse",
+            Self::UnsupportedExtension { .. } => "unsupported_extension",
+            Self::JsonRequiresExplicitPattern { .. } => "json_requires_explicit_pattern",
+            Self::ReservedDocumentSuffix { .. } => "reserved_document_suffix",
+            Self::DuplicateRouteId { .. } => "duplicate_route_id",
+            Self::MaterializationFailed { .. } => "materialization_failed",
+            Self::MaterializationFailures { .. } => "materialization_failures",
+            Self::TemplateSpec { .. } => "template_spec",
+            Self::VirtualStore(_) => "virtual_store",
+            Self::MalformedVirtualConfig { .. } => "malformed_virtual_config",
+            Self::InvalidVirtualSourcePlan { .. } => "invalid_virtual_source_plan",
+        }
+    }
+
+    /// The operator-facing route file path carried by this variant, when the
+    /// variant names one file (`None` for `GlobPattern` — no file involved —
+    /// the aggregate `MaterializationFailures`, which spans files; its
+    /// per-file failures each carry their own path — and `VirtualStore`,
+    /// which carries no path field).
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::GlobPattern(_) => None,
+            Self::GlobAccess { path, .. }
+            | Self::Io { path, .. }
+            | Self::Yaml { path, .. }
+            | Self::Env { path, .. }
+            | Self::Json { path, .. }
+            | Self::UnsupportedExtension { path, .. }
+            | Self::JsonRequiresExplicitPattern { path, .. }
+            | Self::ReservedDocumentSuffix { path }
+            | Self::DuplicateRouteId { path, .. }
+            | Self::MaterializationFailed { path, .. }
+            | Self::TemplateSpec { path, .. }
+            | Self::MalformedVirtualConfig { path, .. }
+            | Self::InvalidVirtualSourcePlan { path, .. } => Some(path),
+            Self::MaterializationFailures { .. } | Self::VirtualStore(_) => None,
+        }
+    }
+}
+
 /// A single template materialization failure, carrying the file path it
 /// originated from — Pass 2 iterates specs collected across multiple files.
 #[derive(Debug, Clone)]
@@ -1118,6 +1172,93 @@ fn materialize_templated_routes(
 
 #[cfg(test)]
 mod tests {
+    /// rc-psohd (e_opus ruling 2026-12-13): the watch-path logging boundary
+    /// renders `"<path> (<class>)"`. The class set is CLOSED: distinct
+    /// snake_case strings, no brace or colon, one per variant — and the
+    /// match has no `_` arm, so a new variant breaks the build here.
+    #[test]
+    fn class_strings_are_distinct_and_brace_colon_free() {
+        let e = || std::io::Error::other("probe");
+        let p = || "routes/api.yaml".to_string();
+        let errors = vec![
+            DiscoveryError::GlobPattern(glob::Pattern::new("[").expect_err("invalid pattern")),
+            DiscoveryError::GlobAccess {
+                path: p(),
+                source: e(),
+            },
+            DiscoveryError::Io {
+                path: p(),
+                source: e(),
+            },
+            DiscoveryError::Yaml {
+                path: p(),
+                error: "x".into(),
+            },
+            DiscoveryError::Env {
+                path: p(),
+                var_name: "V".into(),
+            },
+            DiscoveryError::Json {
+                path: p(),
+                error: "x".into(),
+            },
+            DiscoveryError::UnsupportedExtension {
+                path: p(),
+                extension: "txt".into(),
+            },
+            DiscoveryError::JsonRequiresExplicitPattern {
+                path: p(),
+                pattern: "routes/*".into(),
+            },
+            DiscoveryError::ReservedDocumentSuffix { path: p() },
+            DiscoveryError::DuplicateRouteId {
+                path: p(),
+                route_id: "r".into(),
+            },
+            DiscoveryError::MaterializationFailed {
+                path: p(),
+                source: camel_api::template::TemplateError::MissingParameter("p".into()),
+            },
+            DiscoveryError::MaterializationFailures {
+                failures: Vec::new(),
+            },
+            DiscoveryError::TemplateSpec {
+                path: p(),
+                error: "x".into(),
+            },
+            DiscoveryError::VirtualStore(crate::embedded_store::StoreError::InvalidUtf8),
+            DiscoveryError::MalformedVirtualConfig {
+                path: p(),
+                error: "x".into(),
+            },
+            DiscoveryError::InvalidVirtualSourcePlan {
+                path: p(),
+                reason: "x".into(),
+            },
+        ];
+        assert_eq!(errors.len(), 16, "one instance per variant");
+        let classes: std::collections::HashSet<&str> = errors.iter().map(|e| e.class()).collect();
+        assert_eq!(classes.len(), 16, "class strings must be distinct");
+        for class in &classes {
+            assert!(
+                !class.contains('{') && !class.contains(':') && !class.contains('}'),
+                "class must be a plain snake_case token: {class}"
+            );
+        }
+        // Aggregate and no-file variants carry no operator path.
+        assert!(errors[0].path().is_none(), "GlobPattern names no file");
+        assert!(
+            errors[11].path().is_none(),
+            "MaterializationFailures is the aggregate variant"
+        );
+        assert!(errors[13].path().is_none(), "VirtualStore names no file");
+        assert_eq!(
+            errors[3].path(),
+            Some("routes/api.yaml"),
+            "Yaml names its file"
+        );
+    }
+
     use super::*;
     use camel_component_api::test_support::EnvGuard;
     use std::io::Write;

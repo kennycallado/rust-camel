@@ -1,0 +1,28 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVED-WITH-FIXES (fixes applied verbatim; apply authorized by the verdict)",
+  "expert": "experts/e_gpt (plan bless, fresh dispatch)",
+  "hash_at_verdict": "sha256:2b224d6bae5ad44e059670805def1c763cfa2ddaf27d11b6557160baa58baf81",
+  "hash_after_fixes": "sha256:b8fd3defb4f9339699e5f5b64320be489a0c348c38dfacff648d98ca5d19cce9",
+  "plan_fixes_applied": [
+    "readiness-vs-pass1: version baseline read AFTER await_ready (watcher sends version 1 before readiness); fresh baseline before the second trigger; empty files",
+    "survival assertion on controller.runtime_route_ids() (RuntimeExecutionHandle); DirectComponent registered + context started before spawn; route/publication assertions inside block_on; captured-log inspection outside",
+    "WARN oracle sharpened: exactly one discovery-abort event at WARN, message ENTIRELY the fixed shape (no substring acceptance)",
+    "task 1.2 failure waiver removed (green gates required by the ruling)",
+    "prior review fixes retained: RouteError payload stub oracle, sync #[test] + enable_all() runtime inside capture_logs (no nesting, no pause), RouteDefinition::new().with_route_id(), publish_logger reuse + inlined spawn, camel-test --features integration-tests --no-run lane"
+  ],
+  "plan_review": "r_glm APPROVE-WITH-FINDINGS (both Importants + three Minors applied verbatim before the bless)",
+  "spec_blessing": {
+    "kind": "spec",
+    "verdict": "APPROVED-BY-RULING",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-720-2026-12-13.md (e_opus, cap exception — Q2)",
+    "hash": "sha256:1562776a1db5a91373965d878aa202ece2938f0027b5e5f1b8093b43dff1b1d2",
+    "note": "Cap-exception blessing per the ruling: four gate dispatches (e_gpt x3 + e_glm fallback) rejected the prefix-redaction renderer on leak shapes; the ruling REJECTS the prefix-redaction design, adopts class-only at WARN (DiscoveryError::class()/path(), flatten_discovery_error with DEBUG-only full text, fixed WARN shape + discover_fn contract), and blesses the rewritten artifacts bound to this hash. Q1/Q2/Q3/Q4 executed: renderer deleted with its 6 tests; spec Requirement + scenarios rewritten (ten fixtures, exact class-only shape, DEBUG-present/INFO-absent, credential-free fixed shape, seeded-route abort); design pivot paragraph; camel-dsl closed-set unit test; residual sentence removed (DEBUG-by-policy); Q4a per-action WARN probe LEAKED (bd rc-gkuom filed, out of 720 scope); Q4b hot_reload_integration.rs clean; Q4c boot path confirmed (LifecycleFailure::Discovery -> stderr/exit); Q4d camel-dsl already in the AGENTS.md lane set."
+  },
+  "prior_spec_gate_rounds": [
+    {"round": 1, "expert": "experts/e_gpt", "verdict": "REJECTED", "hash": "sha256:012ff656b5731ac16659385e1030bc4a686c1d193f74c5fbbbef63d405e62a93"},
+    {"round": 2, "expert": "experts/e_gpt", "verdict": "REJECTED", "hash": "sha256:57143b26f23419b9118f7cade080a0a2d3811624d8489d4aa422632840cb9366"},
+    {"round": 3, "expert": "experts/e_gpt", "verdict": "REJECTED", "hash": "sha256:64e3a16bfc59eb40d7e0d20d2297ea1c28b330e45f3507d7e073dc3e532c1dda"},
+    {"round": 4, "expert": "experts/e_glm", "verdict": "REJECTED", "hash": "sha256:47eb9f5a5c703b5103b6598d5fedee36eae56720d5a0ab1763b5cfe37d71a0c8"}
+  ]
+}

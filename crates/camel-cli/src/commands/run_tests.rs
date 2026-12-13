@@ -1088,3 +1088,142 @@ async fn run_seam_preserves_the_typed_host_capability_error() {
         Ok(ids) => panic!("host admission must fail closed, registered {ids:?}"),
     }
 }
+
+// ===== rc-psohd: watch-path discovery-failure flattening (class-only at
+// WARN, e_opus ruling 2026-12-13). The flattening point builds the loud
+// text from the typed `DiscoveryError` (operator path + closed-set class);
+// the full text is logged at DEBUG here and nowhere else.
+
+/// Install a bare registry as the process-global tracing default, once per
+/// test binary — the callsite-interest cure (see
+/// `docs/testing/tracing-capture-guards.md`; pattern from camel-core
+/// `route_controller_trait_tests.rs`). Sibling tests in this binary hit
+/// shared callsites without a subscriber and would poison the cached
+/// interest for the thread-local captures below.
+fn ensure_global_tracing_default() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if INIT.set(()).is_ok() {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    }
+}
+
+/// The ten credential-bearing guard-rejection texts (mission 720 probe
+/// generations R1-R4), as `DiscoveryError::Yaml { error }` details.
+fn credential_fixture_details() -> Vec<String> {
+    vec![
+        "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:pa${body}@host/x' contains runtime template token '${body}' (template class): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{{secret-sentinel}}@host/x' contains runtime template token '{{secret-sentinel}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        {
+            let slot = format!("{{{{secret-sentinel-{}{}}}", "p".repeat(180), "}}");
+            format!("YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{slot}@host/x' contains runtime template token '{slot}' (mustache placeholder): static destination URIs are sent literally")
+        },
+        "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{{secret-sentinel?x}}@host/x' contains runtime template token '{{secret-sentinel?x}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:secret-sentinel{{tenant?x}}@host/x' contains runtime template token '{{tenant?x}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{{piece@slot-tail-sentinel}}/x' contains runtime template token '{{piece@slot-tail-sentinel}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI 'kafka:orders?brokers=127.0.0.1:9092&password=hunter2&topic={{topic}}' contains runtime template token '{{topic}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI 'mcp:call?server=s&password=hunter2&tool={{tool}}' contains runtime template token '{{tool}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI '//user:secret-sentinel{{x}}@host/x' contains runtime template token '{{x}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+        "YAML parse error in routes/api.yaml: step 'to' URI 'foo:\\u:secret-sentinel{{x}}@e/' contains runtime template token '{{x}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
+    ]
+}
+
+/// Scenario 1: every credential fixture flattens to the exact class-only
+/// shape; no fixture sentinel reaches the INFO-floor capture. The exact
+/// equality carries the `pa` sentinel (the class string `yaml_parse`
+/// contains the substring "pa" — the equality proves nothing else renders),
+/// so the scan uses the unambiguous credential bytes `pa${`.
+#[test]
+fn watch_flatten_renders_class_only_for_credential_fixtures() {
+    ensure_global_tracing_default();
+    for detail in credential_fixture_details() {
+        let captured = camel_component_api::test_support::log_capture::capture_logs(|| {
+            let err = flatten_discovery_error(camel_dsl::DiscoveryError::Yaml {
+                path: "routes/api.yaml".into(),
+                error: detail.clone(),
+            });
+            assert_eq!(
+                err.to_string(),
+                "Route error: routes/api.yaml (yaml_parse)",
+                "flattened text for fixture: {detail}"
+            );
+        });
+        for sentinel in [
+            "hunter2",
+            "secret-sentinel",
+            "slot-tail-sentinel",
+            "pa${",
+            "${",
+            "{{",
+        ] {
+            assert!(
+                !captured.contains(sentinel),
+                "sentinel {sentinel} reached the INFO-floor capture"
+            );
+        }
+    }
+}
+
+/// Scenario 2: the full unredacted text is logged at DEBUG (present under
+/// the DEBUG+ capture, absent under the INFO-floor capture — level-aware
+/// proof; the flattening fn logs nothing above DEBUG). Level-awareness is
+/// callsite-level, so the loop covers the namespace fixture and the gen-4
+/// query-credential fixture (the two shape families).
+#[test]
+fn watch_flatten_logs_full_text_at_debug_only() {
+    ensure_global_tracing_default();
+    let details = vec![
+        credential_fixture_details()[0].clone(),
+        credential_fixture_details()[6].clone(),
+    ];
+    for detail in details {
+        let (_, events, _) =
+            camel_component_api::test_support::log_capture::capture_debugs_with_span_records(
+                || {
+                    let _ = flatten_discovery_error(camel_dsl::DiscoveryError::Yaml {
+                        path: "routes/api.yaml".into(),
+                        error: detail.clone(),
+                    });
+                },
+            );
+        assert!(
+            events.iter().any(|line| line.contains(&detail)),
+            "DEBUG capture must carry the full unredacted text: {events:?}"
+        );
+        let captured = camel_component_api::test_support::log_capture::capture_logs(|| {
+            let _ = flatten_discovery_error(camel_dsl::DiscoveryError::Yaml {
+                path: "routes/api.yaml".into(),
+                error: detail.clone(),
+            });
+        });
+        assert!(
+            !captured.contains(&detail),
+            "INFO-floor capture must not carry the full text: {captured}"
+        );
+        assert!(
+            !captured.contains("yaml_parse"),
+            "INFO-floor capture must not carry the loud text either"
+        );
+    }
+}
+
+/// Scenario 3: a credential-free failure keeps the same fixed shape, and the
+/// aggregate variant (no operator path) renders `<multiple files>`.
+#[test]
+fn watch_flatten_keeps_fixed_shape_for_credential_free_failures() {
+    ensure_global_tracing_default();
+    let err = flatten_discovery_error(camel_dsl::DiscoveryError::Yaml {
+        path: "routes/broken.yaml".into(),
+        error: "unknown field 'mode', expected one of `id`, `from`, `steps`".into(),
+    });
+    assert_eq!(
+        err.to_string(),
+        "Route error: routes/broken.yaml (yaml_parse)"
+    );
+    let err = flatten_discovery_error(camel_dsl::DiscoveryError::MaterializationFailures {
+        failures: Vec::new(),
+    });
+    assert_eq!(
+        err.to_string(),
+        "Route error: <multiple files> (materialization_failures)"
+    );
+}

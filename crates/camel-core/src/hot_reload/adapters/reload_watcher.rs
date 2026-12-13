@@ -79,7 +79,14 @@ impl ReloadWatcher {
 /// * `watch_dirs` — route root directories to monitor recursively.
 /// * `controller` — live route controller to apply reload actions to.
 /// * `discover_fn` — called after each debounced route-file event to load
-///   the current set of route definitions from disk.
+///   the current set of route definitions from disk. CONTRACT (rc-psohd,
+///   e_opus ruling 2026-12-13): the Err Display is logged at WARN
+///   (`hot-reload: route discovery failed (reload aborted): {e}`); it MUST
+///   NOT carry document text. Production closures flatten through
+///   `camel-cli` `flatten_discovery_error`, which emits only the operator
+///   path and the fixed snake_case class from the closed
+///   `camel_dsl::DiscoveryError::class()` set and logs the full text at
+///   DEBUG once.
 /// * `dev_provider` — synchronous snapshot of committed dev targets as
 ///   `(route_id, [(path, kind)])` pairs. Parent directories of every source are
 ///   watched (non-recursively) so asset edits can trigger a reload: template
@@ -246,7 +253,14 @@ where
                 let new_defs = match discover() {
                     Ok(defs) => defs,
                     Err(e) => {
-                        tracing::warn!("hot-reload: route discovery failed: {e}");
+                        // C3 (rc-psohd, e_opus ruling 2026-12-13): class-only
+                        // at WARN — the flattened Err Display is produced by
+                        // the CLI's `flatten_discovery_error` and carries
+                        // ONLY the operator path and the fixed failure class
+                        // (see the `discover_fn` contract). The full text is
+                        // logged at DEBUG by that flattening point, nowhere
+                        // else.
+                        tracing::warn!("hot-reload: route discovery failed (reload aborted): {e}");
                         return Ok(PassOutcome::aborted_pass());
                     }
                 };
@@ -1305,6 +1319,22 @@ mod tests {
                 .expect("publish log poisoned")
                 .push((rebuilt.to_vec(), removed.to_vec()));
         })
+    }
+
+    /// Install a bare registry as the process-global tracing default, once per
+    /// test binary. Guards the `capture_logs` tests against callsite-interest
+    /// poisoning: `tracing` caches each callsite's `Interest` process-wide
+    /// from its FIRST macro execution, evaluated against the executing
+    /// thread's dispatcher. Subscriber-less sibling tests can cache
+    /// `Interest::never` first, so a later thread-local `with_default`
+    /// capture silently drops events. The global registry heals prior poison
+    /// and floors future interest evaluations at `sometimes` (the
+    /// `route_controller_trait_tests` pattern; bd rc-img5).
+    fn ensure_global_tracing_default() {
+        static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if INIT.set(()).is_ok() {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        }
     }
 
     /// Dispatch bound the loop tests exercise: the production bound helper
@@ -3020,5 +3050,170 @@ mod tests {
         .await;
 
         stop_watcher(shutdown, handle).await;
+    }
+
+    /// Spec scenario 4: a discovery failure after the seed aborts the pass —
+    /// the seeded route keeps running, nothing is published, and the WARN is
+    /// entirely the fixed class-only shape.
+    ///
+    /// Real time, real filesystem: the 20ms debounce elapses naturally and the
+    /// 2s helper timeouts fail fast. The whole lifecycle runs on a dedicated
+    /// current-thread runtime inside a synchronous `capture_logs` closure so
+    /// the thread-local fmt subscriber spans the spawned watcher task's WARN
+    /// (a current-thread runtime polls every spawned task on this thread).
+    #[test]
+    fn aborted_discovery_pass_keeps_seeded_route_and_publishes_nothing() {
+        ensure_global_tracing_default();
+
+        let captured = camel_component_api::test_support::log_capture::capture_logs(|| {
+            let tmp = tempfile::tempdir().expect("temp dir");
+            let routes = tmp.path().join("routes");
+            fs::create_dir_all(&routes).expect("create routes");
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current-thread runtime");
+
+            runtime.block_on(async {
+                let mut ctx = CamelContext::builder()
+                    .build()
+                    .await
+                    .expect("context build");
+                ctx.register_component(camel_component_direct::DirectComponent::new());
+                ctx.start().await.expect("context start");
+                let controller = ctx.runtime_execution_handle();
+
+                // Stateful stub: pass 1 seeds the canonical minimal route;
+                // pass 2 returns the exact payload `flatten_discovery_error`
+                // produces (Display renders `Route error: <payload>`).
+                let calls = Arc::new(AtomicUsize::new(0));
+                let discover_calls = Arc::clone(&calls);
+                let discover = move || {
+                    if discover_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(vec![
+                            RouteDefinition::new("direct://seed", vec![]).with_route_id("seeded"),
+                        ])
+                    } else {
+                        Err(CamelError::RouteError(
+                            "routes/api.yaml (yaml_parse)".to_string(),
+                        ))
+                    }
+                };
+
+                let published: PublishLog = Arc::new(Mutex::new(Vec::new()));
+                let publish = publish_logger(Arc::clone(&published));
+                let route_id = "seeded".to_string();
+                let provider = move || {
+                    template_kind_sources(
+                        TemplateReloadRegistry::global()
+                            .route_watch_sources()
+                            .into_iter()
+                            .filter(|(route, _)| route.as_str() == route_id.as_str())
+                            .collect::<Vec<(String, Vec<PathBuf>)>>(),
+                    )
+                };
+
+                let (ready_tx, ready_rx) = watch::channel(false);
+                let (version_tx, mut version_rx) = watch::channel(0u64);
+                let shutdown = CancellationToken::new();
+                let handle = tokio::spawn(watch_and_reload_with_barriers(
+                    vec![routes.clone()],
+                    controller.clone(),
+                    discover,
+                    provider,
+                    publish,
+                    Some(shutdown.clone()),
+                    Duration::from_millis(50),
+                    Duration::from_millis(20),
+                    ready_tx,
+                    version_tx,
+                ));
+
+                await_ready(ready_rx).await;
+                // The watcher sends version 1 before readiness: baseline AFTER
+                // await_ready or the seed pass is mistaken for readiness.
+                let base_version = *version_rx.borrow();
+
+                fs::write(routes.join("first.yaml"), "").expect("seed route file");
+                await_version_after(&mut version_rx, base_version).await;
+
+                // Pass 1 applied the seed and published it exactly once.
+                let after_seed = controller
+                    .runtime_route_ids()
+                    .await
+                    .expect("runtime route ids after seed");
+                assert!(
+                    after_seed.iter().any(|id| id == "seeded"),
+                    "pass 1 must apply the seeded route: {after_seed:?}"
+                );
+                {
+                    let log = published.lock().expect("publish log poisoned");
+                    assert_eq!(log.len(), 1, "pass 1 must publish exactly once: {log:?}");
+                    assert_eq!(log[0].0, vec!["seeded".to_string()]);
+                    assert!(log[0].1.is_empty(), "pass 1 removes nothing: {log:?}");
+                }
+
+                let base_version = *version_rx.borrow();
+                fs::write(routes.join("second.yaml"), "").expect("failing route file");
+                await_version_after(&mut version_rx, base_version).await;
+
+                // Pass 2 aborted: the seed survives and nothing is published.
+                let after_failure = controller
+                    .runtime_route_ids()
+                    .await
+                    .expect("runtime route ids after aborted pass");
+                assert!(
+                    after_failure.iter().any(|id| id == "seeded"),
+                    "aborted pass must keep the seeded route: {after_failure:?}"
+                );
+                assert_eq!(
+                    published.lock().expect("publish log poisoned").len(),
+                    1,
+                    "an aborted pass must publish nothing"
+                );
+
+                stop_watcher(shutdown, handle).await;
+                ctx.stop().await.expect("context stop");
+            });
+        });
+
+        let expected = "hot-reload: route discovery failed (reload aborted): \
+                        Route error: routes/api.yaml (yaml_parse)";
+
+        let abort_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("route discovery failed"))
+            .collect();
+        assert_eq!(
+            abort_lines.len(),
+            1,
+            "exactly one abort line, no duplicate: {captured}"
+        );
+
+        let warn_abort_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains(" WARN ") && line.contains("route discovery failed"))
+            .collect();
+        assert_eq!(
+            warn_abort_lines.len(),
+            1,
+            "exactly one discovery-abort WARN: {captured}"
+        );
+        assert!(
+            warn_abort_lines[0].ends_with(expected),
+            "WARN message must be entirely the fixed shape (no appended payload): {}",
+            warn_abort_lines[0]
+        );
+
+        // No document-derived detail may appear in the capture.
+        assert!(
+            !captured.contains("step 'to'"),
+            "capture must not carry document step text: {captured}"
+        );
+        assert!(
+            !captured.contains("URI '"),
+            "capture must not carry document URI text: {captured}"
+        );
     }
 }
