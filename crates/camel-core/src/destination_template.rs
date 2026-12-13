@@ -42,7 +42,7 @@ const RUNTIME_NAMESPACES: [(&str, &str); 5] = [
 
 /// First offending runtime template token found in a destination URI.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TemplateToken {
+pub enum TemplateToken {
     /// A `${namespace…}` slot whose namespace resolves per exchange.
     Namespace {
         /// The full token text, from `${` through `}` (or to the end of the
@@ -61,7 +61,7 @@ pub(crate) enum TemplateToken {
 
 impl TemplateToken {
     /// Token text as it appears in the URI.
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         match self {
             Self::Namespace { token, .. } | Self::Mustache { token } => token,
         }
@@ -83,7 +83,7 @@ impl TemplateToken {
 /// do not stop the scan: a later slot may offend. An unterminated `${…` or
 /// `{{…` is classified by its available text.
 #[must_use]
-pub(crate) fn runtime_template_token(uri: &str) -> Option<TemplateToken> {
+pub fn runtime_template_token(uri: &str) -> Option<TemplateToken> {
     let location = uri.split_once('?').map_or(uri, |(loc, _)| loc);
     match (namespace_offender(location), mustache_offender(uri)) {
         (Some((namespace_at, namespace)), Some((mustache_at, mustache))) => {
@@ -146,7 +146,7 @@ fn mustache_offender(uri: &str) -> Option<(usize, TemplateToken)> {
 /// `step` is the document verb (`to`, `wire_tap`, `enrich`, `poll_enrich`);
 /// the non-send verbs carry a qualifier because `routing_slip` is not a
 /// semantic replacement for a side copy or a reply merge.
-pub(crate) fn destination_rejection_error(
+pub fn destination_rejection_error(
     step: &str,
     uri: &str,
     token: &TemplateToken,
@@ -275,17 +275,6 @@ mod tests {
     fn env_and_arg_namespaces_legal() {
         assert_eq!(runtime_template_token("seda:x/${env:VAR}"), None);
         assert_eq!(runtime_template_token("seda:x/${arg:NAME}"), None);
-    }
-
-    #[test]
-    fn escaped_runtime_token_still_rejected() {
-        // `$${header.x}` interpolates to the literal `${header.x}` — the
-        // escape preserves the runtime token, and the guard rejects it.
-        let interpolated =
-            crate::env_interpolation::interpolate_env_with("seda:x/$${header.x}", &|_| None)
-                .expect("the escape form resolves without a lookup hit");
-        assert!(interpolated.contains("${header.x}"));
-        assert_namespace(&interpolated, "header", "${header.x}");
     }
 
     #[test]

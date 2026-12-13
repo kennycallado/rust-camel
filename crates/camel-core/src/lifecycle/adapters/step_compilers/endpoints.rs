@@ -37,6 +37,7 @@ fn compile_to(
     uri: &str,
     intercept_target: Option<&str>,
 ) -> Result<CompileOutcome, CamelError> {
+    super::guard_static_destination("to", uri)?;
     match (resolve_send(ctx, uri), intercept_target) {
         (Err(e), Some(target)) => Err(enrich_intercept_error(e, target)),
         (Err(e), None) => Err(e),
@@ -68,6 +69,7 @@ fn compile_to_layered(
     factory: &LayerFactory,
     intercept_target: Option<&str>,
 ) -> Result<CompileOutcome, CamelError> {
+    super::guard_static_destination("to_layered", uri)?;
     let resolved = match (resolve_send(ctx, uri), intercept_target) {
         (Err(e), Some(target)) => return Err(enrich_intercept_error(e, target)),
         (Err(e), None) => return Err(e),
@@ -108,6 +110,11 @@ fn compile_divert(
     real_uri: &str,
     copy_uri: &str,
 ) -> Result<CompileOutcome, CamelError> {
+    // Both legs are static destinations: reject a templated leg before ANY
+    // endpoint resolution, so neither leg is ever created from a URI that
+    // cannot be resolved statically.
+    super::guard_static_destination("to", real_uri)?;
+    super::guard_static_destination("wire_tap", copy_uri)?;
     // Real side: the un-intercepted resolution path, verbatim. The real
     // send's FINAL URI is the authored URI, so its joined-sql wrap is
     // judged here (sqltrans-exec 1.3); the copy stage below stays unwrapped
@@ -195,6 +202,7 @@ impl StepCompiler for EndpointsCompiler {
 
             // ── WireTap ──
             BuilderStep::WireTap { uri } => {
+                super::guard_static_destination("wire_tap", &uri)?;
                 // WireTap needs the same lifecycle capture as `To`. The
                 // shared `resolve_producer` helper does not surface the
                 // endpoint, so use the parallel
@@ -1299,6 +1307,218 @@ mod tests {
             ex.property("served_by").and_then(|v| v.as_str()),
             Some("mock"),
             "SkipTo must substitute the target before the LayeredTo wrap"
+        );
+    }
+
+    // --- destination-template guard (compile boundary) ---
+    //
+    // RED baseline: the `mock:` component below resolves every templated URI,
+    // so compilation SUCCEEDS silently. The guard (a later task) must reject
+    // at the very start of each arm, before resolution.
+
+    /// Compiles one endpoint step against a component context that resolves
+    /// `mock:` — the red baseline then accepts every templated URI silently.
+    fn compile_endpoint_step(
+        step: BuilderStep,
+        intercept: crate::intercept::InterceptRules,
+    ) -> Result<Option<CompiledStep>, CamelError> {
+        let pc = ProducerContext::default();
+        let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+        let languages: super::super::SharedLanguageRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let beans: Arc<Mutex<BeanRegistry>> = Arc::new(Mutex::new(BeanRegistry::new()));
+        let component_ctx: Arc<dyn ComponentContext> =
+            Arc::new(TestCompilerContext::new().with(Arc::new(TaggedComponent { scheme: "mock" })));
+        let staging = FunctionStagingMode::DirectAdd;
+        let idempotent_repositories = IdempotentRegistry::new();
+        let claim_check_repositories = ClaimCheckRegistry::new();
+        let cache_repositories = crate::CacheRegistry::new();
+
+        let mut ctx = make_ctx(
+            &pc,
+            rt,
+            &languages,
+            &beans,
+            component_ctx,
+            &staging,
+            &idempotent_repositories,
+            &claim_check_repositories,
+            &cache_repositories,
+        );
+        ctx.intercept = intercept;
+
+        let mut registry = StepCompilerRegistry::new();
+        registry.register(Box::new(EndpointsCompiler));
+        registry.compile_step(step, 0, &ctx)
+    }
+
+    /// Unwraps a compile result that must be a rejection, returning its text.
+    fn compile_rejection(
+        result: Result<Option<CompiledStep>, CamelError>,
+        surface: &str,
+    ) -> String {
+        match result {
+            Ok(_) => panic!("{surface} must be rejected at compile time"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    fn assert_rejection_contains(message: &str, fragments: &[&str]) {
+        for fragment in fragments {
+            assert!(
+                message.contains(fragment),
+                "rejection {message:?} must contain {fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_rejects_templated_to_uri() {
+        let message = compile_rejection(
+            compile_endpoint_step(
+                BuilderStep::To("mock:x/${header.id}".into()),
+                crate::intercept::InterceptRules::default(),
+            ),
+            "a templated To URI",
+        );
+        assert_rejection_contains(
+            &message,
+            &[
+                "mock:x/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+                "step 'to'",
+            ],
+        );
+    }
+
+    #[test]
+    fn compile_rejects_templated_layered_to_uri() {
+        let message = compile_rejection(
+            compile_endpoint_step(
+                BuilderStep::LayeredTo {
+                    uri: "mock:x/${header.id}".into(),
+                    factory: LayerFactory::new(tower::limit::ConcurrencyLimitLayer::new(4)),
+                },
+                crate::intercept::InterceptRules::default(),
+            ),
+            "a templated LayeredTo URI",
+        );
+        assert_rejection_contains(
+            &message,
+            &[
+                "mock:x/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+                "step 'to_layered'",
+            ],
+        );
+    }
+
+    #[test]
+    fn compile_rejects_templated_wire_tap_uri() {
+        let message = compile_rejection(
+            compile_endpoint_step(
+                BuilderStep::WireTap {
+                    uri: "mock:x/${body}".into(),
+                },
+                crate::intercept::InterceptRules::default(),
+            ),
+            "a templated WireTap URI",
+        );
+        assert_rejection_contains(
+            &message,
+            &[
+                "mock:x/${body}",
+                "namespace 'body'",
+                "a wire tap is a side send",
+                "routing_slip",
+                "recipient_list",
+                "step 'wire_tap'",
+            ],
+        );
+    }
+
+    #[test]
+    fn compile_rejects_templated_skip_to_target() {
+        let intercept =
+            crate::intercept::InterceptRules::new(vec![crate::intercept::InterceptRule {
+                uri: "mock:entry".into(),
+                action: InterceptAction::SkipTo {
+                    uri: "mock:x/${header.id}".into(),
+                },
+            }])
+            .expect("a mock: intercept target is a valid rule");
+
+        let message = compile_rejection(
+            compile_endpoint_step(BuilderStep::To("mock:entry".into()), intercept),
+            "a templated SkipTo target",
+        );
+        assert_rejection_contains(
+            &message,
+            &[
+                "mock:x/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+                "step 'to'",
+            ],
+        );
+    }
+
+    #[test]
+    fn compile_rejects_templated_divert_real_leg() {
+        let intercept =
+            crate::intercept::InterceptRules::new(vec![crate::intercept::InterceptRule {
+                uri: "mock:entry/${header.id}".into(),
+                action: InterceptAction::DivertCopyTo {
+                    uri: "mock:tap".into(),
+                },
+            }])
+            .expect("a mock: divert target is a valid rule");
+
+        let message = compile_rejection(
+            compile_endpoint_step(BuilderStep::To("mock:entry/${header.id}".into()), intercept),
+            "a templated DivertCopyTo real leg",
+        );
+        assert_rejection_contains(
+            &message,
+            &[
+                "mock:entry/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+                "step 'to'",
+            ],
+        );
+    }
+
+    #[test]
+    fn compile_rejects_templated_divert_copy_leg() {
+        let intercept =
+            crate::intercept::InterceptRules::new(vec![crate::intercept::InterceptRule {
+                uri: "mock:entry".into(),
+                action: InterceptAction::DivertCopyTo {
+                    uri: "mock:tap/${body}".into(),
+                },
+            }])
+            .expect("a mock: divert target is a valid rule");
+
+        let message = compile_rejection(
+            compile_endpoint_step(BuilderStep::To("mock:entry".into()), intercept),
+            "a templated DivertCopyTo copy leg",
+        );
+        assert_rejection_contains(
+            &message,
+            &[
+                "mock:tap/${body}",
+                "namespace 'body'",
+                "a wire tap is a side send",
+                "routing_slip",
+                "recipient_list",
+                "step 'wire_tap'",
+            ],
         );
     }
 }

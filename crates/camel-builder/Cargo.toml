@@ -27,6 +27,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time
 camel-component-timer.workspace = true
 camel-component-direct.workspace = true
 camel-component-mock.workspace = true
+camel-component-file.workspace = true
 
 [lints]
 workspace = true

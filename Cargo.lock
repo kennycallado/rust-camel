@@ -1508,6 +1508,7 @@ dependencies = [
  "camel-auth",
  "camel-component-api",
  "camel-component-direct",
+ "camel-component-file",
  "camel-component-mock",
  "camel-component-timer",
  "camel-core",

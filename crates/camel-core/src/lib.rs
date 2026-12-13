@@ -59,6 +59,7 @@ pub mod component_metadata_catalog;
 pub mod context;
 mod context_builder;
 pub mod datasource;
+pub mod destination_template;
 pub mod health_registry;
 pub mod host_profile;
 pub(crate) mod hot_reload;

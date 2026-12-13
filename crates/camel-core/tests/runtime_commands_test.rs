@@ -869,3 +869,276 @@ async fn register_route_accepts_advanced_canonical_steps() {
         RuntimeQueryResult::RouteStatus { ref status, .. } if status == "Registered"
     ));
 }
+
+// ---------------------------------------------------------------------------
+// destination-template guard at the canonical registration boundary
+// ---------------------------------------------------------------------------
+
+/// Runtime bus wired to a real controller actor, with `timer:` and `mock:`
+/// registered so a templated `mock:` URI would resolve silently on the RED
+/// baseline.
+async fn canonical_guard_runtime() -> Arc<RuntimeBus> {
+    let registry = Arc::new(std::sync::Mutex::new(Registry::new()));
+    registry
+        .lock()
+        .expect("registry lock poisoned")
+        .register(std::sync::Arc::new(TimerComponent::new()));
+    registry
+        .lock()
+        .expect("registry lock poisoned")
+        .register(std::sync::Arc::new(MockComponent::new()));
+
+    let (controller, _actor_join) = spawn_controller_actor(DefaultRouteController::with_languages(
+        Arc::clone(&registry),
+        simple_languages(),
+        Arc::new(camel_api::NoopPlatformService::default()),
+    ));
+    let runtime = Arc::new(
+        RuntimeBus::new(
+            Arc::new(InMemoryRouteRepository::default()),
+            Arc::new(InMemoryProjectionStore::default()),
+            Arc::new(InMemoryEventPublisher::default()),
+            Arc::new(InMemoryCommandDedup::default()),
+        )
+        .with_execution(Arc::new(RuntimeExecutionAdapter::new(controller.clone()))),
+    );
+
+    let runtime_handle: Arc<dyn camel_api::RuntimeHandle> = runtime.clone();
+    controller.set_runtime_handle(runtime_handle).await.unwrap();
+
+    runtime
+}
+
+fn canonical_guard_spec(route_id: &str, steps: Vec<CanonicalStepSpec>) -> CanonicalRouteSpec {
+    CanonicalRouteSpec {
+        route_id: route_id.to_string(),
+        from: "timer:tick".to_string(),
+        steps,
+        circuit_breaker: None,
+        auto_startup: None,
+        startup_order: None,
+        concurrency: None,
+        version: camel_api::CANONICAL_CONTRACT_VERSION,
+    }
+}
+
+fn assert_contains(message: &str, fragments: &[&str]) {
+    for fragment in fragments {
+        assert!(
+            message.contains(fragment),
+            "message {message:?} must contain {fragment:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn canonical_register_rejects_templated_to_with_persisted_failure() {
+    let runtime = canonical_guard_runtime().await;
+    let spec = canonical_guard_spec(
+        "guard-to",
+        vec![CanonicalStepSpec::To {
+            uri: "mock:x/${header.id}".into(),
+        }],
+    );
+
+    let err = runtime
+        .execute(RuntimeCommand::RegisterRoute {
+            spec,
+            command_id: "c-register-guard-to".into(),
+            causation_id: None,
+        })
+        .await
+        .expect_err("a templated canonical `to` must be rejected")
+        .to_string();
+    let fragments = [
+        "mock:x/${header.id}",
+        "namespace 'header'",
+        "routing_slip",
+        "recipient_list",
+    ];
+    assert_contains(&err, &fragments);
+
+    // C7: the rejection is PERSISTED, not only returned.
+    let aggregate = runtime
+        .repo()
+        .load("guard-to")
+        .await
+        .unwrap()
+        .expect("the rejected registration must persist an aggregate");
+    match aggregate.state() {
+        RouteRuntimeState::Failed(text) => assert_contains(text, &fragments),
+        other => panic!("expected RouteRuntimeState::Failed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn canonical_register_rejects_templated_wire_tap() {
+    let runtime = canonical_guard_runtime().await;
+    let spec = canonical_guard_spec(
+        "guard-wire-tap",
+        vec![CanonicalStepSpec::WireTap {
+            uri: "mock:x/${body}".into(),
+        }],
+    );
+
+    let err = runtime
+        .execute(RuntimeCommand::RegisterRoute {
+            spec,
+            command_id: "c-register-guard-wire-tap".into(),
+            causation_id: None,
+        })
+        .await
+        .expect_err("a templated canonical `wire_tap` must be rejected")
+        .to_string();
+    assert_contains(
+        &err,
+        &[
+            "mock:x/${body}",
+            "namespace 'body'",
+            "a wire tap is a side send",
+            "routing_slip",
+            "recipient_list",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn canonical_register_accepts_clean_to() {
+    let runtime = canonical_guard_runtime().await;
+    let spec = canonical_guard_spec(
+        "guard-to-clean",
+        vec![CanonicalStepSpec::To {
+            uri: "mock:clean-canonical".into(),
+        }],
+    );
+
+    runtime
+        .execute(RuntimeCommand::RegisterRoute {
+            spec,
+            command_id: "c-register-guard-to-clean".into(),
+            causation_id: None,
+        })
+        .await
+        .expect("a clean canonical `to` must register");
+}
+
+/// C7 sentinel A. DELIBERATE MATERIALIZATION: the spec's sentinel URI is
+/// http-shaped, but this harness has no http component and the guard fires
+/// before endpoint creation. The `mock://` scheme therefore carries the same
+/// userinfo + query redaction properties through `camel_api::redact::redact_url`
+/// (both the authority userinfo and everything from `?` are masked).
+#[tokio::test]
+async fn canonical_register_redacts_credential_uri_sentinels() {
+    let runtime = canonical_guard_runtime().await;
+    let spec = canonical_guard_spec(
+        "guard-credential-uri",
+        vec![CanonicalStepSpec::To {
+            uri: "mock://user:s3cret-sentinel@host/x/${header.id}?authPassword=top-secret-sentinel"
+                .into(),
+        }],
+    );
+
+    let err = runtime
+        .execute(RuntimeCommand::RegisterRoute {
+            spec,
+            command_id: "c-register-guard-credential-uri".into(),
+            causation_id: None,
+        })
+        .await
+        .expect_err("a templated canonical `to` must be rejected")
+        .to_string();
+    assert_contains(
+        &err,
+        &["namespace 'header'", "routing_slip", "recipient_list"],
+    );
+    for sentinel in ["s3cret-sentinel", "top-secret-sentinel"] {
+        assert!(
+            !err.contains(sentinel),
+            "the rejection must not echo the credential sentinel {sentinel:?}: {err:?}"
+        );
+    }
+
+    let aggregate = runtime
+        .repo()
+        .load("guard-credential-uri")
+        .await
+        .unwrap()
+        .expect("the rejected registration must persist an aggregate");
+    match aggregate.state() {
+        RouteRuntimeState::Failed(text) => {
+            assert_contains(
+                text,
+                &["namespace 'header'", "routing_slip", "recipient_list"],
+            );
+            for sentinel in ["s3cret-sentinel", "top-secret-sentinel"] {
+                assert!(
+                    !text.contains(sentinel),
+                    "the persisted failure must not echo the credential sentinel {sentinel:?}: {text:?}"
+                );
+            }
+        }
+        other => panic!("expected RouteRuntimeState::Failed, got {other:?}"),
+    }
+}
+
+/// C7 sentinel B. The unterminated `{{` starts BEFORE the `?`, so the
+/// classifier's mustache token runs to the end of the URI and swallows the
+/// query credential; only the `[redacted]` token rendering may surface it.
+#[tokio::test]
+async fn canonical_register_redacts_captured_token_sentinels() {
+    let runtime = canonical_guard_runtime().await;
+    let spec = canonical_guard_spec(
+        "guard-captured-token",
+        vec![CanonicalStepSpec::To {
+            uri: "mock:x/{{id?authPassword=leaked-sentinel".into(),
+        }],
+    );
+
+    let err = runtime
+        .execute(RuntimeCommand::RegisterRoute {
+            spec,
+            command_id: "c-register-guard-captured-token".into(),
+            causation_id: None,
+        })
+        .await
+        .expect_err("a mustache placeholder destination must be rejected")
+        .to_string();
+    assert_contains(
+        &err,
+        &[
+            "mustache placeholder",
+            "routing_slip",
+            "recipient_list",
+            "runtime template token '[redacted]'",
+        ],
+    );
+    assert!(
+        !err.contains("leaked-sentinel"),
+        "the rejection must not echo the captured query credential: {err:?}"
+    );
+
+    let aggregate = runtime
+        .repo()
+        .load("guard-captured-token")
+        .await
+        .unwrap()
+        .expect("the rejected registration must persist an aggregate");
+    match aggregate.state() {
+        RouteRuntimeState::Failed(text) => {
+            assert_contains(
+                text,
+                &[
+                    "mustache placeholder",
+                    "routing_slip",
+                    "recipient_list",
+                    "runtime template token '[redacted]'",
+                ],
+            );
+            assert!(
+                !text.contains("leaked-sentinel"),
+                "the persisted failure must not echo the captured query credential: {text:?}"
+            );
+        }
+        other => panic!("expected RouteRuntimeState::Failed, got {other:?}"),
+    }
+}

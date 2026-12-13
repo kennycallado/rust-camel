@@ -14,6 +14,7 @@ use camel_api::{
 use camel_component_api::{ComponentContext, RuntimeObservability};
 use camel_endpoint::parse_uri;
 
+use crate::destination_template::TemplateToken;
 use crate::intercept::InterceptRules;
 use crate::lifecycle::adapters::route_controller::SharedLanguageRegistry;
 use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
@@ -380,6 +381,41 @@ pub(super) fn resolve_send(
         body_contract,
         lifecycle,
     })
+}
+
+/// Reject a static destination URI that carries a runtime template token.
+///
+/// Classification always runs on the RAW `uri`; only the rendered rejection
+/// is redacted, so credentials never reach the error message. This is the
+/// one compile-boundary guard for every static-destination surface (`to`,
+/// `wire_tap`, `enrich`, `poll_enrich`).
+pub(super) fn guard_static_destination(step: &str, uri: &str) -> Result<(), CamelError> {
+    match crate::destination_template::runtime_template_token(uri) {
+        Some(token) => Err(render_rejection(step, uri, &token)),
+        None => Ok(()),
+    }
+}
+
+/// Render a runtime-token rejection with URI and token text redacted.
+///
+/// The token text is echoed only when the redacted URI still contains it
+/// verbatim; a token that swallowed a credential-shaped span (for example a
+/// mustache placeholder that ran into the query) renders as `[redacted]`.
+fn render_rejection(step: &str, uri: &str, token: &TemplateToken) -> CamelError {
+    let redacted_uri = camel_api::redact::redact_url(uri);
+    let display = if redacted_uri.contains(token.text()) {
+        token.text().to_string()
+    } else {
+        "[redacted]".to_string()
+    };
+    let display_token = match token {
+        TemplateToken::Namespace { class, .. } => TemplateToken::Namespace {
+            token: display,
+            class,
+        },
+        TemplateToken::Mustache { .. } => TemplateToken::Mustache { token: display },
+    };
+    crate::destination_template::destination_rejection_error(step, &redacted_uri, &display_token)
 }
 
 /// Parse a URI and create a producer, also returning the endpoint's
@@ -1696,6 +1732,69 @@ mod transacted_lowering_tests {
         assert!(
             matches!(compiled, CompiledStep::Segment { .. }),
             "the block must lower into a Segment, got {compiled:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::destination_template::{destination_rejection_error, runtime_template_token};
+
+    /// C4: a credential-free URI renders exactly the raw builder output — the
+    /// same message every existing compile-boundary test pins.
+    #[test]
+    fn guard_message_is_byte_identical_for_credential_free_uris() {
+        for uri in ["mock:x/${header.id}", "mock:x/${body}"] {
+            let guarded = guard_static_destination("to", uri)
+                .expect_err("a runtime template token must be rejected");
+            let token = runtime_template_token(uri).expect("classifier finds the token");
+            let raw = destination_rejection_error("to", uri, &token);
+            assert_eq!(guarded.to_string(), raw.to_string(), "message for {uri}");
+        }
+    }
+
+    #[test]
+    fn guard_renders_credential_uri_redacted() {
+        let uri =
+            "mock://user:s3cret-sentinel@host/x/${header.id}?authPassword=top-secret-sentinel";
+        let message = guard_static_destination("to", uri)
+            .expect_err("a runtime template token must be rejected")
+            .to_string();
+        for expected in ["namespace 'header'", "routing_slip", "recipient_list"] {
+            assert!(
+                message.contains(expected),
+                "message {message:?} must contain {expected:?}"
+            );
+        }
+        for forbidden in ["s3cret-sentinel", "top-secret-sentinel"] {
+            assert!(
+                !message.contains(forbidden),
+                "message {message:?} must not leak {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_renders_captured_token_redacted() {
+        let uri = "mock:x/{{id?authPassword=leaked-sentinel";
+        let message = guard_static_destination("to", uri)
+            .expect_err("a runtime template token must be rejected")
+            .to_string();
+        for expected in [
+            "mustache placeholder",
+            "routing_slip",
+            "recipient_list",
+            "[redacted]",
+        ] {
+            assert!(
+                message.contains(expected),
+                "message {message:?} must contain {expected:?}"
+            );
+        }
+        assert!(
+            !message.contains("leaked-sentinel"),
+            "message {message:?} must not leak the credential"
         );
     }
 }

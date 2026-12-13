@@ -2649,12 +2649,12 @@ fn validate_route(route: &DeclarativeRoute) -> Result<(), CamelError> {
 /// Load-time guard for a static destination URI: a `${…}` token from a
 /// runtime namespace (or a `{{…}}` placeholder) in the URI location would be
 /// sent literally instead of per exchange, so loading rejects it and names the
-/// dynamic-destination alternatives. See [`crate::destination_template`].
+/// dynamic-destination alternatives. See [`camel_core::destination_template`].
 fn guard_static_destination(step: &str, uri: &str) -> Result<(), CamelError> {
-    match crate::destination_template::runtime_template_token(uri) {
-        Some(token) => Err(crate::destination_template::destination_rejection_error(
-            step, uri, &token,
-        )),
+    match camel_core::destination_template::runtime_template_token(uri) {
+        Some(token) => {
+            Err(camel_core::destination_template::destination_rejection_error(step, uri, &token))
+        }
         None => Ok(()),
     }
 }
@@ -2917,12 +2917,18 @@ fn validate_error_handler(eh: &DeclarativeErrorHandler) -> Result<(), CamelError
     if let Some(ref retry) = eh.retry {
         validate_redelivery_policy(retry)?;
     }
+    if let Some(ref uri) = eh.dead_letter_channel {
+        guard_static_destination("dead_letter_channel", uri)?;
+    }
     if let Some(ref exceptions) = eh.on_exceptions {
         for clause in exceptions {
             if !clause.steps.is_empty() && clause.handled_by.is_some() {
                 return Err(CamelError::ConfigValidation(
                     ConfigValidationError::OnExceptionStepsHandledByConflict,
                 ));
+            }
+            if let Some(ref uri) = clause.handled_by {
+                guard_static_destination("handled_by", uri)?;
             }
             if let Some(ref retry) = clause.retry {
                 validate_redelivery_policy(retry)?;
@@ -9578,6 +9584,15 @@ routes:
         destination_doc(&format!("      - to: \"{uri}\"\n"))
     }
 
+    /// Route document whose `error_handler:` body is the supplied
+    /// pre-indented YAML lines (6 spaces, same shape as
+    /// `yaml.rs::test_parse_yaml_to_declarative_parses_on_exceptions`).
+    fn destination_error_handler_doc(error_handler_yaml: &str) -> String {
+        format!(
+            "routes:\n  - id: destination-guard-eh\n    from: \"direct:in\"\n    error_handler:\n{error_handler_yaml}"
+        )
+    }
+
     /// Loads `doc` and returns the rendered rejection.
     fn load_rejection(doc: &str) -> String {
         match crate::yaml::parse_yaml(doc) {
@@ -9696,6 +9711,23 @@ routes:
             uri, "seda:x/${env:VAR}/${arg:NAME}",
             "the escapes must stay literal load-time-namespace text"
         );
+    }
+
+    #[test]
+    fn escaped_runtime_token_still_rejected() {
+        // `$${header.x}` interpolates to the literal `${header.x}` — the
+        // escape preserves the runtime token, and the guard rejects it.
+        let interpolated =
+            crate::env_interpolation::interpolate_env_with("seda:x/$${header.x}", &|_| None)
+                .expect("the escape form resolves without a lookup hit");
+        assert!(interpolated.contains("${header.x}"));
+        match camel_core::destination_template::runtime_template_token(&interpolated) {
+            Some(camel_core::destination_template::TemplateToken::Namespace { token, class }) => {
+                assert_eq!(class, "header");
+                assert_eq!(token, "${header.x}");
+            }
+            other => panic!("expected a namespace token, got {other:?}"),
+        }
     }
 
     #[test]
@@ -9873,5 +9905,80 @@ routes:
         .expect("template substitution runs before the destination guard");
 
         assert_eq!(compiled.len(), 1);
+    }
+
+    // --- destination-template guard (error-handler document surfaces) ---
+    //
+    // RED baseline: `dead_letter_channel` and `handled_by` are resolved
+    // without any destination guard, so a templated URI loads silently.
+
+    #[test]
+    fn error_handler_document_rejects_templated_dead_letter_channel() {
+        let doc = destination_error_handler_doc(
+            "      dead_letter_channel: \"kafka:dlq/${header.id}\"\n",
+        );
+        assert_message_contains(
+            &load_rejection(&doc),
+            &[
+                "step 'dead_letter_channel'",
+                "kafka:dlq/${header.id}",
+                "namespace 'header'",
+                "routing_slip",
+                "recipient_list",
+            ],
+        );
+    }
+
+    #[test]
+    fn error_handler_document_accepts_clean_dead_letter_channel() {
+        let doc = destination_error_handler_doc("      dead_letter_channel: \"log:clean-dlc\"\n");
+        crate::yaml::parse_yaml(&doc).expect("a clean dead_letter_channel must load");
+    }
+
+    #[test]
+    fn error_handler_document_rejects_templated_handled_by() {
+        let doc = destination_error_handler_doc(
+            "      on_exceptions:\n        - kind: \"Io\"\n          handled_by: \"seda:x/${exception.message}\"\n",
+        );
+        assert_message_contains(
+            &load_rejection(&doc),
+            &[
+                "step 'handled_by'",
+                "seda:x/${exception.message}",
+                "namespace 'exception'",
+                "routing_slip",
+                "recipient_list",
+            ],
+        );
+    }
+
+    #[test]
+    fn error_handler_document_accepts_clean_handled_by() {
+        let doc = destination_error_handler_doc(
+            "      on_exceptions:\n        - kind: \"Io\"\n          handled_by: \"mock:clean-handled\"\n",
+        );
+        crate::yaml::parse_yaml(&doc).expect("a clean handled_by must load");
+    }
+
+    /// Anti-false-positive pin: a templated `from:` URI is not a static
+    /// destination, so this guard must leave it legal.
+    #[test]
+    fn templated_from_uri_stays_legal() {
+        let doc = "\
+routes:
+  - id: destination-guard-from
+    from: \"direct:${header.id}\"
+    steps:
+      - to: \"log:info\"
+";
+        crate::yaml::parse_yaml(doc).expect("a templated from URI is not a static destination");
+    }
+
+    /// Anti-false-positive pin: language delegates (`jsonpath`, …) are legal
+    /// `${…}` namespaces, not runtime lookups.
+    #[test]
+    fn destination_jsonpath_delegate_stays_legal() {
+        crate::yaml::parse_yaml(&destination_to_doc("seda:x/${jsonpath:$.a}"))
+            .expect("a language delegate destination must load");
     }
 }

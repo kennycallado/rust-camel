@@ -1,0 +1,14 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "r_glm (holistic gate, fresh eyes on the whole diff; re-review after one-line fix also APPROVE)",
+  "impl_hash": "eb0fc10e1d65e01691e00bb560778168a654793473c1e607bf3c6f955d9e05f4",
+  "worktree_commit": "82be72b8a",
+  "merge_base": "578091ca96c81414596cb5cac941277309b9a4aa",
+  "date": "2026-12-13",
+  "scope": "17 files: destination_template.rs moved camel-dsl -> camel-core (verbatim + blessed visibility deltas), guard helper + 8 call sites (endpoints/transforms/route_compiler_ext), DSL validate_error_handler guard, 33 new tests (21 rejection + 12 accept/pin) across core/dsl/builder, builder dev-only file dep, openspec artifacts",
+  "findings_history": [
+    "Minor (fixed, re-reviewed APPROVE): poll_enrich rejection test did not pin token text — one assertion line added (82be72b8a), suite 14/14",
+    "Minor (accepted with rationale, Task 1.4 review): no dedicated core-level test for resolve_error_handler guards — builder dlc/handled_by rejection tests exercise that path end-to-end asserting step 'dead_letter_channel'/'handled_by'"
+  ],
+  "verification_highlights": "29/29 blessed scenarios assertion-matched; ordering invariants (guards before ANY endpoint resolution) verified in code; classifier byte-identity vs 578091ca confirmed (only the 4 blessed visibility deltas + test relocation); no per-exchange path touched; blessed artifacts untouched since 5e6c60b86 except tasks.md; no .opencode/.github/flake.nix/ADR edits; routing_slip + recipient_list named in every rejection path; docs/examples alignment: destination_template referenced in no .md file — nothing invalidated"
+}

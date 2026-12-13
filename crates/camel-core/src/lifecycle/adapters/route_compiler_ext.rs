@@ -50,6 +50,7 @@ use crate::lifecycle::adapters::route_helpers::{
 };
 use crate::lifecycle::adapters::route_registry::RouteRegistry;
 use crate::lifecycle::adapters::step_compilers::CompiledStep;
+use crate::lifecycle::adapters::step_compilers::guard_static_destination;
 use crate::lifecycle::application::route_definition::{BuilderStep, RouteDefinition};
 use crate::shared::components::domain::Registry;
 use crate::shared::observability::domain::DetailLevel;
@@ -79,6 +80,18 @@ pub(super) fn resolve_error_handler(
     business_seam_bypass: bool,
     reply_seam: bool,
 ) -> Result<DefaultRouteErrorHandler, CamelError> {
+    // Reject templated static destinations BEFORE any producer resolution:
+    // neither the dead-letter channel nor a `handled_by` handler may be
+    // created from a URI that only resolves at runtime.
+    if let Some(ref uri) = config.dlc_uri {
+        guard_static_destination("dead_letter_channel", uri)?;
+    }
+    for policy in &config.policies {
+        if let Some(ref uri) = policy.handled_by {
+            guard_static_destination("handled_by", uri)?;
+        }
+    }
+
     // Resolve DLC URI → producer.
     let dlc_producer = if let Some(ref uri) = config.dlc_uri {
         let parsed = camel_endpoint::parse_uri(uri)?;
