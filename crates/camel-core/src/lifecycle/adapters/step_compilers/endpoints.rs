@@ -1383,7 +1383,7 @@ mod tests {
         assert_rejection_contains(
             &message,
             &[
-                "mock:x/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -1407,7 +1407,7 @@ mod tests {
         assert_rejection_contains(
             &message,
             &[
-                "mock:x/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -1430,7 +1430,7 @@ mod tests {
         assert_rejection_contains(
             &message,
             &[
-                "mock:x/${body}",
+                "${body}",
                 "namespace 'body'",
                 "a wire tap is a side send",
                 "routing_slip",
@@ -1458,12 +1458,16 @@ mod tests {
         assert_rejection_contains(
             &message,
             &[
-                "mock:x/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
                 "step 'to'",
             ],
+        );
+        assert!(
+            !message.contains("mock:x/${header.id}"),
+            "rejection {message:?} must omit the URI field"
         );
     }
 
@@ -1485,7 +1489,7 @@ mod tests {
         assert_rejection_contains(
             &message,
             &[
-                "mock:entry/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -1512,7 +1516,7 @@ mod tests {
         assert_rejection_contains(
             &message,
             &[
-                "mock:tap/${body}",
+                "${body}",
                 "namespace 'body'",
                 "a wire tap is a side send",
                 "routing_slip",

@@ -6,9 +6,12 @@
 //! would reach the external system as literal text. Registration must reject
 //! it and name the dynamic-destination alternatives.
 //!
-//! RED baseline: `mock:` (and `file:` for the poll_enrich pair) resolve these
-//! URIs, so the rejection tests record SILENT ACCEPTANCE — registration
-//! returns `Ok`.
+//! These tests pin the rejection message contract: token echo (the bare token
+//! text, since the URI field is omitted from the message), the namespace
+//! class, the send-semantics qualifier, the dynamic-destination alternatives,
+//! and the step name. The rejection fires on `main` — `mock:` (and `file:`
+//! for the poll_enrich pair) resolve these URIs, so acceptance would be
+//! silent.
 
 use camel_builder::{RouteBuilder, StepAccumulator};
 use camel_component_mock::MockComponent;
@@ -53,7 +56,7 @@ async fn builder_to_rejects_templated_uri_at_registration() {
     assert_fragments(
         &err,
         &[
-            "mock:x/${header.id}",
+            "${header.id}",
             "namespace 'header'",
             "routing_slip",
             "recipient_list",
@@ -93,7 +96,7 @@ async fn builder_to_layered_rejects_templated_uri_at_registration() {
     assert_fragments(
         &err,
         &[
-            "mock:x/${header.id}",
+            "${header.id}",
             "namespace 'header'",
             "routing_slip",
             "recipient_list",
@@ -133,7 +136,7 @@ async fn builder_wire_tap_rejects_templated_uri_at_registration() {
     assert_fragments(
         &err,
         &[
-            "mock:x/${body}",
+            "${body}",
             "namespace 'body'",
             "a wire tap is a side send",
             "routing_slip",
@@ -174,7 +177,7 @@ async fn builder_enrich_rejects_templated_uri_at_registration() {
     assert_fragments(
         &err,
         &[
-            "mock:x/${header.id}",
+            "${header.id}",
             "namespace 'header'",
             "enrichment merges the reply",
             "routing_slip",
@@ -198,9 +201,9 @@ async fn builder_enrich_accepts_clean_uri_at_registration() {
         .expect("a clean `enrich` must register");
 }
 
-/// RED baseline: the `file:` endpoint creates and exposes a polling consumer
-/// for `p-${header.id}`, so this templated URI REGISTERS silently — that IS
-/// the red recorded for this surface.
+/// The `file:` endpoint would create and expose a polling consumer for
+/// `p-${header.id}`; the guard rejects it on `main`, and this test pins the
+/// rejection message for that surface.
 #[tokio::test]
 async fn builder_poll_enrich_rejects_templated_uri_at_registration() {
     let ctx = test_context_with_file().await;
@@ -224,7 +227,7 @@ async fn builder_poll_enrich_rejects_templated_uri_at_registration() {
             "routing_slip",
             "recipient_list",
             "step 'poll_enrich'",
-            "p-${header.id}",
+            "${header.id}",
         ],
     );
 }
@@ -262,7 +265,7 @@ async fn builder_dead_letter_channel_rejects_templated_uri() {
         &err,
         &[
             "step 'dead_letter_channel'",
-            "mock:dlq/${header.id}",
+            "${header.id}",
             "namespace 'header'",
             "routing_slip",
             "recipient_list",
@@ -304,7 +307,7 @@ async fn builder_on_exception_handled_by_rejects_templated_uri() {
         &err,
         &[
             "step 'handled_by'",
-            "mock:x/${exception.message}",
+            "${exception.message}",
             "namespace 'exception'",
             "routing_slip",
             "recipient_list",

@@ -951,7 +951,7 @@ async fn canonical_register_rejects_templated_to_with_persisted_failure() {
         .expect_err("a templated canonical `to` must be rejected")
         .to_string();
     let fragments = [
-        "mock:x/${header.id}",
+        "${header.id}",
         "namespace 'header'",
         "routing_slip",
         "recipient_list",
@@ -993,7 +993,7 @@ async fn canonical_register_rejects_templated_wire_tap() {
     assert_contains(
         &err,
         &[
-            "mock:x/${body}",
+            "${body}",
             "namespace 'body'",
             "a wire tap is a side send",
             "routing_slip",
@@ -1049,7 +1049,12 @@ async fn canonical_register_redacts_credential_uri_sentinels() {
         .to_string();
     assert_contains(
         &err,
-        &["namespace 'header'", "routing_slip", "recipient_list"],
+        &[
+            "namespace 'header'",
+            "routing_slip",
+            "recipient_list",
+            "runtime template token '${header.id}'",
+        ],
     );
     for sentinel in ["s3cret-sentinel", "top-secret-sentinel"] {
         assert!(
@@ -1068,12 +1073,92 @@ async fn canonical_register_redacts_credential_uri_sentinels() {
         RouteRuntimeState::Failed(text) => {
             assert_contains(
                 text,
-                &["namespace 'header'", "routing_slip", "recipient_list"],
+                &[
+                    "namespace 'header'",
+                    "routing_slip",
+                    "recipient_list",
+                    "runtime template token '${header.id}'",
+                ],
             );
             for sentinel in ["s3cret-sentinel", "top-secret-sentinel"] {
                 assert!(
                     !text.contains(sentinel),
                     "the persisted failure must not echo the credential sentinel {sentinel:?}: {text:?}"
+                );
+            }
+        }
+        other => panic!("expected RouteRuntimeState::Failed, got {other:?}"),
+    }
+}
+
+/// Clipped authority window. A token that runs into a `/`, `?`, or `#` closer
+/// makes `redact_url` end the authority window early, so
+/// `https://user:secret-sentinel{{tenant?x}}@host/x` renders as
+/// `https://user:secret-sentinel{{tenant?[redacted]` — the window
+/// `user:secret-sentinel{{tenant` carries no `@`, so nothing is masked with
+/// `***`; the render merely truncates at the `?` and appends `[redacted]`,
+/// and the credential prefix survives precisely because no window masks it.
+/// The veto must fire here and omit the URI field entirely while still
+/// naming the token class, the alternatives, and the redacted token.
+///
+/// Task 1.1 recorded the builder-level RED for this fixture; this pins the
+/// aggregate-level (returned + persisted) contract.
+#[tokio::test]
+async fn canonical_register_rejects_clipped_authority_window() {
+    let runtime = canonical_guard_runtime().await;
+    let spec = canonical_guard_spec(
+        "guard-clipped-authority",
+        vec![CanonicalStepSpec::To {
+            uri: "https://user:secret-sentinel{{tenant?x}}@host/x".into(),
+        }],
+    );
+
+    let err = runtime
+        .execute(RuntimeCommand::RegisterRoute {
+            spec,
+            command_id: "c-register-guard-clipped-authority".into(),
+            causation_id: None,
+        })
+        .await
+        .expect_err("a mustache placeholder destination must be rejected")
+        .to_string();
+    assert_contains(
+        &err,
+        &[
+            "mustache placeholder",
+            "routing_slip",
+            "recipient_list",
+            "runtime template token '[redacted]'",
+        ],
+    );
+    for forbidden in ["secret-sentinel", "URI '"] {
+        assert!(
+            !err.contains(forbidden),
+            "the rejection must not contain {forbidden:?}: {err:?}"
+        );
+    }
+
+    let aggregate = runtime
+        .repo()
+        .load("guard-clipped-authority")
+        .await
+        .unwrap()
+        .expect("the rejected registration must persist an aggregate");
+    match aggregate.state() {
+        RouteRuntimeState::Failed(text) => {
+            assert_contains(
+                text,
+                &[
+                    "mustache placeholder",
+                    "routing_slip",
+                    "recipient_list",
+                    "runtime template token '[redacted]'",
+                ],
+            );
+            for forbidden in ["secret-sentinel", "URI '"] {
+                assert!(
+                    !text.contains(forbidden),
+                    "the persisted failure must not contain {forbidden:?}: {text:?}"
                 );
             }
         }

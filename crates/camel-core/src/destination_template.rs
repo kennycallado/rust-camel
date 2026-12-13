@@ -146,6 +146,17 @@ fn mustache_offender(uri: &str) -> Option<(usize, TemplateToken)> {
 /// `step` is the document verb (`to`, `wire_tap`, `enrich`, `poll_enrich`);
 /// the non-send verbs carry a qualifier because `routing_slip` is not a
 /// semantic replacement for a side copy or a reply merge.
+///
+/// The URI field is omitted: [`camel_api::redact::redact_url`] cannot prove
+/// the URI bytes safe. Its authority window closes at the first `/`, `?`, or
+/// `#` (e.g. a `?` riding into the query), so a token that runs into one of
+/// those closers (`https://user:secret{{tenant?x}}@host/x`)
+/// renders `https://user:secret{{tenant?[redacted]` — the credential
+/// survives inside what looks like a redacted URI. The token echoes only
+/// when BOTH gates hold: the redacted URI still contains the token text
+/// byte-for-byte, AND no `@` follows the token's first raw occurrence (an
+/// `@` anywhere later may be an authority marker whose window the redactor
+/// closed early). `uri.find` returning `None` vetoes as well.
 pub fn destination_rejection_error(
     step: &str,
     uri: &str,
@@ -156,12 +167,18 @@ pub fn destination_rejection_error(
         "enrich" | "poll_enrich" => " — enrichment merges the reply",
         _ => "",
     };
+    let redacted_uri = camel_api::redact::redact_url(uri);
+    let display = match uri.find(token.text()) {
+        Some(start) if !uri[start..].contains('@') && redacted_uri.contains(token.text()) => {
+            token.text().to_string()
+        }
+        _ => "[redacted]".to_string(),
+    };
     // allow-secret: template token, not a credential
     camel_api::CamelError::Config(format!(
-        "step '{step}' URI '{uri}' contains runtime template token '{}' ({}): \
+        "step '{step}' contains runtime template token '{display}' ({}): \
          static destination URIs are sent literally{step_clause}; use routing_slip \
          for a single computed destination or recipient_list for fan-out",
-        token.text(),
         token.class_description(),
     ))
 }
@@ -169,6 +186,95 @@ pub fn destination_rejection_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renders the rejection for `uri`, panicking when the classifier finds
+    /// no token (every fixture below carries one).
+    fn rejection_message(uri: &str) -> String {
+        let token = runtime_template_token(uri)
+            .unwrap_or_else(|| panic!("classifier finds no token in {uri}"));
+        destination_rejection_error("to", uri, &token).to_string()
+    }
+
+    #[test]
+    fn authority_window_leak_is_gone() {
+        let message = rejection_message("https://user:secret-sentinel{{tenant?x}}@host/x");
+        for expected in [
+            "mustache placeholder",
+            "routing_slip",
+            "recipient_list",
+            "runtime template token '[redacted]'",
+        ] {
+            assert!(
+                message.contains(expected),
+                "message {message:?} must contain {expected:?}"
+            );
+        }
+        for forbidden in ["secret-sentinel", "URI '"] {
+            assert!(
+                !message.contains(forbidden),
+                "message {message:?} must not contain {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_simple_token_vetoed() {
+        let message = rejection_message("https://user:${header.secret-sentinel?x}@host/x");
+        for expected in ["namespace 'header'", "runtime template token '[redacted]'"] {
+            assert!(
+                message.contains(expected),
+                "message {message:?} must contain {expected:?}"
+            );
+        }
+        for forbidden in ["secret-sentinel", "URI '", "${header.secret-sentinel"] {
+            assert!(
+                !message.contains(forbidden),
+                "message {message:?} must not contain {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn later_window_and_slash_in_token_vetoed() {
+        for uri in [
+            "https://name@outer/a//user:${header.secret-sentinel?x}@host/x",
+            "https://user:secret{{a/b}}@host/x",
+        ] {
+            let message = rejection_message(uri);
+            assert!(
+                message.contains("runtime template token '[redacted]'"),
+                "message {message:?} must contain the redacted token field"
+            );
+            for forbidden in ["secret-sentinel", "user:secret", "URI '"] {
+                assert!(
+                    !message.contains(forbidden),
+                    "message {message:?} must not contain {forbidden:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scheme_less_query_credential_leak_is_gone() {
+        let message = rejection_message(
+            "kafka:orders?brokers=127.0.0.1:9092&password=hunter2&topic={{topic}}",
+        );
+        for expected in [
+            "runtime template token '[redacted]'",
+            "mustache placeholder",
+        ] {
+            assert!(
+                message.contains(expected),
+                "message {message:?} must contain {expected:?}"
+            );
+        }
+        for forbidden in ["hunter2", "URI '"] {
+            assert!(
+                !message.contains(forbidden),
+                "message {message:?} must not contain {forbidden:?}"
+            );
+        }
+    }
 
     fn assert_namespace(uri: &str, expected_class: &str, expected_text: &str) {
         match runtime_template_token(uri) {
@@ -331,7 +437,6 @@ mod tests {
         for expected in [
             "routing_slip",
             "recipient_list",
-            uri,
             "${header.id}",
             "namespace 'header'",
             "step 'to'",
@@ -341,6 +446,10 @@ mod tests {
                 "message {config:?} must contain {expected:?}"
             );
         }
+        assert!(
+            !config.contains("http://pbx/x/${header.id}"),
+            "message {config:?} must omit the URI field"
+        );
 
         let wire_tap = destination_rejection_error("wire_tap", uri, &token).to_string();
         assert!(wire_tap.contains("a wire tap is a side send"));

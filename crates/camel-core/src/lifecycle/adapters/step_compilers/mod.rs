@@ -14,7 +14,6 @@ use camel_api::{
 use camel_component_api::{ComponentContext, RuntimeObservability};
 use camel_endpoint::parse_uri;
 
-use crate::destination_template::TemplateToken;
 use crate::intercept::InterceptRules;
 use crate::lifecycle::adapters::route_controller::SharedLanguageRegistry;
 use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
@@ -385,37 +384,18 @@ pub(super) fn resolve_send(
 
 /// Reject a static destination URI that carries a runtime template token.
 ///
-/// Classification always runs on the RAW `uri`; only the rendered rejection
-/// is redacted, so credentials never reach the error message. This is the
-/// one compile-boundary guard for every static-destination surface (`to`,
-/// `wire_tap`, `enrich`, `poll_enrich`).
+/// Classification always runs on the RAW `uri`; the builder owns rendering
+/// and both redaction gates, so credentials never reach the error message.
+/// This is the one compile-boundary guard — and the builder the one
+/// renderer — for every static-destination surface (`to`, `wire_tap`,
+/// `enrich`, `poll_enrich`).
 pub(super) fn guard_static_destination(step: &str, uri: &str) -> Result<(), CamelError> {
     match crate::destination_template::runtime_template_token(uri) {
-        Some(token) => Err(render_rejection(step, uri, &token)),
+        Some(token) => Err(crate::destination_template::destination_rejection_error(
+            step, uri, &token,
+        )),
         None => Ok(()),
     }
-}
-
-/// Render a runtime-token rejection with URI and token text redacted.
-///
-/// The token text is echoed only when the redacted URI still contains it
-/// verbatim; a token that swallowed a credential-shaped span (for example a
-/// mustache placeholder that ran into the query) renders as `[redacted]`.
-fn render_rejection(step: &str, uri: &str, token: &TemplateToken) -> CamelError {
-    let redacted_uri = camel_api::redact::redact_url(uri);
-    let display = if redacted_uri.contains(token.text()) {
-        token.text().to_string()
-    } else {
-        "[redacted]".to_string()
-    };
-    let display_token = match token {
-        TemplateToken::Namespace { class, .. } => TemplateToken::Namespace {
-            token: display,
-            class,
-        },
-        TemplateToken::Mustache { .. } => TemplateToken::Mustache { token: display },
-    };
-    crate::destination_template::destination_rejection_error(step, &redacted_uri, &display_token)
 }
 
 /// Parse a URI and create a producer, also returning the endpoint's

@@ -9621,28 +9621,36 @@ routes:
             assert_message_contains(
                 &message,
                 &[
-                    uri,
                     token,
                     "namespace 'header'",
                     "routing_slip",
                     "recipient_list",
                 ],
             );
+            assert!(
+                !message.contains("URI '"),
+                "message {message:?} must omit the URI field"
+            );
         }
     }
 
     #[test]
     fn load_rejects_body_and_exchange_property_and_exception_in_to() {
-        for (uri, class) in [
-            ("seda:x/${body}", "namespace 'body'"),
+        for (uri, class, token) in [
+            ("seda:x/${body}", "namespace 'body'", "${body}"),
             (
                 "kafka:orders/${exchangeProperty.key}",
                 "namespace 'exchangeProperty'",
+                "${exchangeProperty.key}",
             ),
-            ("kafka:dlq/${exception.message}", "namespace 'exception'"),
+            (
+                "kafka:dlq/${exception.message}",
+                "namespace 'exception'",
+                "${exception.message}",
+            ),
         ] {
             let message = load_rejection(&destination_to_doc(uri));
-            assert_message_contains(&message, &[uri, class, "routing_slip", "recipient_list"]);
+            assert_message_contains(&message, &[class, token, "routing_slip", "recipient_list"]);
         }
     }
 
@@ -9652,7 +9660,7 @@ routes:
         let message = load_rejection(&destination_to_doc(uri));
         assert_message_contains(
             &message,
-            &[uri, "${property.key}", "namespace 'exchangeProperty'"],
+            &["${property.key}", "namespace 'exchangeProperty'"],
         );
     }
 
@@ -9663,13 +9671,70 @@ routes:
         assert_message_contains(
             &message,
             &[
-                uri,
                 "{{id}}",
                 "mustache placeholder",
                 "routing_slip",
                 "recipient_list",
             ],
         );
+    }
+
+    /// The rejection omits the URI field: `redact_url` cannot prove the URI
+    /// bytes safe, so the credential riding inside the token or its authority
+    /// window must never reach the message. Five fixtures, one per leak shape,
+    /// all through the document loader. RED evidence for these fixtures is the
+    /// shared builder's own recorded failure (same fixtures, same builder).
+    #[test]
+    fn load_rejects_credential_uris_without_uri_field() {
+        // (fixture, forbidden live credential, expected class lines)
+        let fixtures: [(&str, &str, &[&str]); 5] = [
+            (
+                "https://user:secret-sentinel{{tenant?x}}@host/x",
+                "secret-sentinel",
+                &["mustache placeholder"],
+            ),
+            (
+                "https://user:${header.secret-sentinel?x}@host/x",
+                "secret-sentinel",
+                &["namespace 'header'", "[redacted]"],
+            ),
+            (
+                "https://name@outer/a//user:${header.secret-sentinel?x}@host/x",
+                "secret-sentinel",
+                &["namespace 'header'", "[redacted]"],
+            ),
+            (
+                "https://user:secret{{a/b}}@host/x",
+                "user:secret",
+                &["mustache placeholder", "[redacted]"],
+            ),
+            (
+                "kafka:orders?brokers=127.0.0.1:9092&password=hunter2&topic={{topic}}",
+                "hunter2",
+                &["mustache placeholder"],
+            ),
+        ];
+        for (uri, forbidden_credential, expected) in fixtures {
+            let message = load_rejection(&destination_to_doc(uri));
+            assert_message_contains(
+                &message,
+                &[
+                    expected,
+                    &[
+                        "runtime template token '[redacted]'",
+                        "routing_slip",
+                        "recipient_list",
+                    ],
+                ]
+                .concat(),
+            );
+            for forbidden in [forbidden_credential, "URI '"] {
+                assert!(
+                    !message.contains(forbidden),
+                    "message {message:?} for {uri:?} must not contain {forbidden:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9763,7 +9828,12 @@ routes:
     #[test]
     fn load_rejects_templated_wire_tap_enrich_poll_enrich() {
         let uri = "seda:x/${header.id}";
-        let shared = [uri, "namespace 'header'", "routing_slip", "recipient_list"];
+        let shared = [
+            "${header.id}",
+            "namespace 'header'",
+            "routing_slip",
+            "recipient_list",
+        ];
 
         let wire_tap = load_rejection(&destination_doc(&format!("      - wire_tap: \"{uri}\"\n")));
         assert_message_contains(
@@ -9808,7 +9878,7 @@ routes:
         assert_message_contains(
             &load_rejection(&on_miss),
             &[
-                "seda:x/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -9830,7 +9900,7 @@ routes:
         assert_message_contains(
             &load_rejection(breaker_fallback),
             &[
-                "seda:x/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -9852,7 +9922,7 @@ routes:
         assert_message_contains(
             &canonical_rejection(to_json),
             &[
-                "seda:x/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -9863,7 +9933,7 @@ routes:
         assert_message_contains(
             &canonical_rejection(wire_tap_json),
             &[
-                "seda:x/${body}",
+                "${body}",
                 "namespace 'body'",
                 "routing_slip",
                 "recipient_list",
@@ -9921,7 +9991,7 @@ routes:
             &load_rejection(&doc),
             &[
                 "step 'dead_letter_channel'",
-                "kafka:dlq/${header.id}",
+                "${header.id}",
                 "namespace 'header'",
                 "routing_slip",
                 "recipient_list",
@@ -9944,7 +10014,7 @@ routes:
             &load_rejection(&doc),
             &[
                 "step 'handled_by'",
-                "seda:x/${exception.message}",
+                "${exception.message}",
                 "namespace 'exception'",
                 "routing_slip",
                 "recipient_list",

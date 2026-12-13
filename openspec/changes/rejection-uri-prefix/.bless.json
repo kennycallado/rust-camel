@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:c528b09f314d04afe813432b204ad05ead0541999807818835727e9249d19f0a",
+  "expert": "@experts/e_gpt",
+  "date": "2026-12-13",
+  "session": "ses_d903c39beffe4mBUYDEGFgyMYb",
+  "mission": 724,
+  "dispatch": "3 rounds (initial + 2 re-bless) of the 4-dispatch cap",
+  "findings": "round1 BLESS-WITH-FIXES: DSL token pins lost when URI entries were the only token pin, header-fixture URI-field omission, exact redacted-field assertions, vacuous F4 sentinel (user:secret), canonical echo pin for veto-does-not-overfire, field-scoped omission wording, RED/GREEN sequencing wording, two missing final lanes (full camel-builder, sql_deadline_ordering); round2 BLESS-WITH-FIXES: task 2.1 step-1 RED sequencing contradiction + F1-F5 exact-field consistency; round3 BLESS",
+  "provenance": [
+    "reviewer loop r_glm: round1 REJECT (Critical: six endpoints.rs interception pins missing from inventory — folded into task 1.1 with skip_to_target URI-absence assertion), round2 APPROVE",
+    "spec blessed at sha256:b5bd7ccc… (commit 868da8fa8), unchanged through the plan rounds",
+    "expert probe of main confirmed all five fixture RED behaviors and the exact authority render https://user:secret-sentinel{{tenant?[redacted]"
+  ],
+  "bd": "rc-gkuom"
+}
