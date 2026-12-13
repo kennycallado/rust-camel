@@ -1114,7 +1114,9 @@ fn credential_fixture_details() -> Vec<String> {
         "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:pa${body}@host/x' contains runtime template token '${body}' (template class): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
         "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{{secret-sentinel}}@host/x' contains runtime template token '{{secret-sentinel}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),
         {
+            // allow-secret: test fixture sentinel token, no credential
             let slot = format!("{{{{secret-sentinel-{}{}}}", "p".repeat(180), "}}");
+            // allow-secret: test fixture URI text, no credential
             format!("YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{slot}@host/x' contains runtime template token '{slot}' (mustache placeholder): static destination URIs are sent literally")
         },
         "YAML parse error in routes/api.yaml: step 'to' URI 'https://user:{{secret-sentinel?x}}@host/x' contains runtime template token '{{secret-sentinel?x}}' (mustache placeholder): static destination URIs are sent literally; use routing_slip for a single computed destination or recipient_list for fan-out".into(),

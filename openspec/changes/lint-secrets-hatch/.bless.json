@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "change": "lint-secrets-hatch",
+  "verdict": "BLESS",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:97f3cae92c375e34c14bb5996c432c6f9ee3057196fd11dee23f8ae50b92db8e",
+  "date": "2026-12-13",
+  "notes": [
+    "Supersedes spec bless (50054bcf…). Reviewer loop first: r_glm APPROVE-WITH-FINDINGS (2 minors, both fixed pre-bless: fn locator 1112, AC4 stat path-scoping).",
+    "Non-blocking low (design.md:66-67): 'Its comment' ambiguous which hatch lands in violation 2's window — tasks.md specifies the correct placement; design prose left as blessed to keep the hash stable.",
+    "Expert verified: fixtures not live credentials (CONTEXT-MAP.md:209, run_tests.rs:1112-1119); in-memory patch rustfmt-stable; each flagged line sees only its own hatch under the real window check; tasks check diff scope + all five gates."
+  ]
+}

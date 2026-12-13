@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-13
+# skip_specs: comment-only gate-repair change (lint suppression comments);
+# no requirement, scenario, or capability surface changes — see proposal.md
+# "Spec impact".
+skip_specs: true
