@@ -741,24 +741,17 @@ async fn skill_file_is_served_through_resources_read() {
         "notes\n",
     )
     .expect("write spaced fixture");
-    // A file name carrying LITERAL backslashes (valid on Unix): its manifest
-    // URI percent-encodes them as `%5C`, and the round-trip below proves the
-    // catalog serves it from the manifest. `skill_uri_escapes` only guards
-    // non-manifest URIs, so a manifest URI containing `%5C` must not be
-    // rejected.
-    #[cfg(unix)]
-    std::fs::write(
-        root.path()
-            .join("code-review/references/weird\\..\\name.md"),
-        "weird\n",
-    )
-    .expect("write backslash fixture");
+    // The deliberate `%5C` (percent-encoded backslash) manifest round trip
+    // lives in `backslash_manifest_uri_round_trips_when_filesystem_accepts`
+    // below: a literal-backslash file name is rejected by `windows_names`
+    // filesystems (ntfs3 mounts answer EINVAL on open), so it cannot be part
+    // of this portable fixture.
 
     let bind = next_bind();
     let (addr, _handle) = spawn_with_root(&bind, Some(root.path())).await;
 
     let client = common::raw_rmcp_client(addr).await;
-    let mut expected: Vec<(&str, &str)> = vec![
+    let expected: [(&str, &str); 3] = [
         ("skill://code-review/SKILL.md", "code-review/SKILL.md"),
         (
             "skill://code-review/references/checklist.md",
@@ -769,15 +762,6 @@ async fn skill_file_is_served_through_resources_read() {
             "code-review/references/my notes.md",
         ),
     ];
-    // A file name carrying LITERAL backslashes (valid on Unix) is advertised
-    // as a percent-encoded `%5C` segment; the round-trip below proves it is
-    // served from the manifest, not rejected by `skill_uri_escapes` (which
-    // only guards non-manifest URIs).
-    #[cfg(unix)]
-    expected.push((
-        "skill://code-review/references/weird%5C..%5Cname.md",
-        "code-review/references/weird\\..\\name.md",
-    ));
     for &(uri, relative) in &expected {
         let result = client
             .peer()
@@ -855,6 +839,159 @@ async fn skill_file_is_served_through_resources_read() {
             ),
             other => panic!("expected text contents for {}, got {other:?}", file.uri),
         }
+    }
+}
+
+/// A literal backslash in a fixture name is only writable on filesystems that
+/// accept it (not `windows_names` mounts such as ntfs3, which answer EINVAL),
+/// so the deliberate `%5C` manifest round trip is probe-guarded rather than
+/// part of the portable fixture above. The probe IS the fixture write: no
+/// extra file pollutes the catalog scanned at `spawn_with_root`.
+#[cfg(unix)]
+#[tokio::test]
+async fn backslash_manifest_uri_round_trips_when_filesystem_accepts() {
+    /// The spelling the manifest must advertise: each backslash becomes `%5C`.
+    const BACKSLASH_URI: &str = "skill://code-review/references/weird%5C..%5Cname.md";
+    /// The same file as a path relative to the skills root.
+    const BACKSLASH_RELATIVE: &str = "code-review/references/weird\\..\\name.md";
+
+    let root = TempDir::new("backslash-roundtrip");
+    // `std::fs::write` does not create parent directories, so the fixture tree
+    // (including `code-review/references/`) must exist before the probe write.
+    write_code_review_fixture(root.path());
+    if let Err(error) = std::fs::write(root.path().join(BACKSLASH_RELATIVE), "weird\n") {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            panic!(
+                "the fixture directory must exist before the probe write; a missing path is \
+                 a test bug, not a hostile filesystem: {error}"
+            );
+        }
+        eprintln!(
+            "skipping: filesystem rejects backslash file names, probe write failed: {error} \
+             — %5C manifest round-trip coverage needs a filesystem that accepts the name"
+        );
+        return;
+    }
+
+    let bind = next_bind();
+    let (addr, _handle) = spawn_with_root(&bind, Some(root.path())).await;
+    let client = common::raw_rmcp_client(addr).await;
+
+    // The hardcoded spelling: the catalog serves the literal a client can
+    // construct, with the full private-metadata contract.
+    let result = client
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(BACKSLASH_URI))
+        .await
+        .unwrap_or_else(|error| panic!("{BACKSLASH_URI} must be served, got {error:?}"));
+    assert_eq!(result.ttl_ms, Some(0), "{BACKSLASH_URI} must carry ttlMs 0");
+    assert_eq!(
+        result.cache_scope,
+        Some(CacheScope::Private),
+        "{BACKSLASH_URI} must be private"
+    );
+    let expected_bytes =
+        std::fs::read(root.path().join(BACKSLASH_RELATIVE)).expect("read backslash fixture file");
+    let expected_text = std::str::from_utf8(&expected_bytes).expect("backslash fixture is UTF-8");
+    match &result.contents[0] {
+        ResourceContents::TextResourceContents {
+            text, mime_type, ..
+        } => {
+            assert_eq!(
+                text, expected_text,
+                "{BACKSLASH_URI} must return the on-disk bytes"
+            );
+            assert_eq!(
+                mime_type.as_deref(),
+                Some("text/markdown"),
+                "{BACKSLASH_URI} must be served as text/markdown"
+            );
+        }
+        other => panic!("expected text contents for {BACKSLASH_URI}, got {other:?}"),
+    }
+
+    // Manifest-to-read round trip: the `%5C` spelling `skills/list` advertises
+    // — not the hardcoded literal above — must resolve to the same file.
+    let manifest = client
+        .peer()
+        .list_skills(None)
+        .await
+        .expect("skills/list must succeed");
+    let code_review = manifest
+        .skills
+        .iter()
+        .find(|skill| skill.uri == "skill://code-review/SKILL.md")
+        .expect("code-review must be listed");
+    let SkillResources::Files(files) = &code_review.resources else {
+        panic!(
+            "a static skill must list its files, got {:?}",
+            code_review.resources
+        );
+    };
+    assert_eq!(
+        files.len(),
+        3,
+        "the manifest must advertise exactly the three fixture files: {:?}",
+        files.iter().map(|file| &file.uri).collect::<Vec<_>>()
+    );
+    let advertised: HashSet<&str> = files.iter().map(|file| file.uri.as_str()).collect();
+    for uri in [
+        "skill://code-review/SKILL.md",
+        "skill://code-review/references/checklist.md",
+        BACKSLASH_URI,
+    ] {
+        assert!(
+            advertised.contains(uri),
+            "the manifest must advertise {uri}, got {:?}",
+            files.iter().map(|file| &file.uri).collect::<Vec<_>>()
+        );
+    }
+    let backslash = files
+        .iter()
+        .find(|file| file.uri == BACKSLASH_URI)
+        .expect("the manifest must advertise the backslash file with its %5C spelling");
+    let advertised_result = client
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(backslash.uri.clone()))
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "manifest URI {} must be readable, got {error:?}",
+                backslash.uri
+            )
+        });
+    assert_eq!(
+        advertised_result.ttl_ms,
+        Some(0),
+        "manifest URI {} must carry ttlMs 0",
+        backslash.uri
+    );
+    assert_eq!(
+        advertised_result.cache_scope,
+        Some(CacheScope::Private),
+        "manifest URI {} must be private",
+        backslash.uri
+    );
+    match &advertised_result.contents[0] {
+        ResourceContents::TextResourceContents {
+            text, mime_type, ..
+        } => {
+            assert_eq!(
+                text, expected_text,
+                "manifest URI {} must return its on-disk bytes",
+                backslash.uri
+            );
+            assert_eq!(
+                mime_type.as_deref(),
+                Some("text/markdown"),
+                "manifest URI {} must be served as text/markdown",
+                backslash.uri
+            );
+        }
+        other => panic!(
+            "expected text contents for {}, got {other:?}",
+            backslash.uri
+        ),
     }
 }
 

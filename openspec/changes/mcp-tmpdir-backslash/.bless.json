@@ -1,0 +1,11 @@
+{
+  "kind": "plan",
+  "change": "mcp-tmpdir-backslash",
+  "verdict": "BLESSED",
+  "rounds": 2,
+  "hash": "sha256:6917311a9cada665c5c6f215b6ba80d4b78eed6fc72854aedb19586500eec0ff",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-13",
+  "spec_rounds": 2,
+  "notes": "Spec: round 1 BLESS-WITH-FIXES (full assertion set, --show-output visibility), round 2 BLESSED. Plan review (r_glm): round 1 BLOCK (probe-before-fixture ENOENT, anchor ambiguity), round 2 CLEAN. Plan bless: round 1 BLESS-WITH-FIXES (artifact sync, EINVAL qualification, mission gates in acceptance, mut cleanup), round 2 BLESSED. Expert independently probed: ENOENT with missing parent on both mounts; EINVAL on /home/shared/tmp, success on /tmp."
+}

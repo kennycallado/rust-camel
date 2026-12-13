@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-12-13
+# skip_specs: test-fixture-only change (one test file in camel-component-mcp).
+# No requirement, scenario, or production behavior changes; the mcp-component
+# spec canon (percent-encoded manifest URIs served from the catalog) is
+# untouched.
+skip_specs: true
