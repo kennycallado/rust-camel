@@ -1247,11 +1247,33 @@ they are load-time namespaces resolved by env interpolation before this check
 text merely contains `$` or a single `{` SHALL remain legal — the guard
 classifies namespaces and placeholder pairs, it is not a substring ban. The
 `routing_slip` and `recipient_list` steps SHALL remain legal with template
-expressions in their own fields: they are the supported alternatives. The
-error SHALL name the offending URI, the offending token, its token class, and
-both supported alternatives (`routing_slip` for a single computed destination,
+expressions in their own fields: they are the supported alternatives.
+
+The error SHALL name the offending token, its token class, and both supported
+alternatives (`routing_slip` for a single computed destination,
 `recipient_list` for fan-out), with a per-step qualifier for the non-send
 steps (`wire_tap` is a side send, `enrich`/`poll_enrich` merge the reply).
+The error SHALL omit the URI field entirely — it SHALL NOT render the URI,
+though token text (which is itself derived from the URI) is still subject to
+the containment rule below. The URI field is dropped because the canonical
+URL redactor cannot prove URI bytes safe: a `?` or `#` inside a token closes
+the authority window before the `@`, so the credential prefix of an authority
+URI survives the redacted render and its common prefix with the raw URI alike
+(rc-gkuom; historical note: earlier revisions required the error to name the
+offending URI, which leaked credential bytes for these shapes). The token
+text is echoed only when BOTH gates pass: the canonical redaction of the URI
+still contains it byte-for-byte, AND no `@` follows the token's first raw
+occurrence in the URI — any later `@` may sit outside a masked authority
+window, because a `/`, `?`, or `#` inside or before the token closes a
+window early and leaves the apparent userinfo up to that `@` unmasked (a
+token clipped at the introducer — e.g. `${header.secret-sentinel` — may
+carry credential bytes that survive the render, and a token in a later
+authority window behind a benign first one is equally exposed). When either
+gate fails (a token can swallow following query values, e.g. an
+`authPassword`, or precede an `@`) the token renders `[redacted]`. The
+message keeps the failing step, the token
+class, the per-step qualifier, and the remediation hint, so the author still
+learns which step failed and why.
 
 #### Scenario: header namespace in the to URI location is rejected
 
@@ -1260,8 +1282,9 @@ steps (`wire_tap` is a side send, `enrich`/`poll_enrich` merge the reply).
   `- to: "http://pbx/x/${ header.id }"`, and one with the unterminated form
   `- to: "http://pbx/x/${header.id"`
 - **WHEN** each route loads
-- **THEN** each load fails naming the URI, the token, the `header` namespace
-  class, and the alternatives `routing_slip` and `recipient_list`
+- **THEN** each load fails naming the token, the `header` namespace
+  class, and the alternatives `routing_slip` and `recipient_list`, with the
+  URI field omitted
 
 #### Scenario: body namespace in the to URI location is rejected
 
@@ -1380,6 +1403,36 @@ steps (`wire_tap` is a side send, `enrich`/`poll_enrich` merge the reply).
   route loads
 - **THEN** the route loads with the substituted URI
 
+#### Scenario: a namespace token clipped at the query renders redacted
+
+- **GIVEN** three route documents: one with
+  `- to: "https://user:${header.secret-sentinel?x}@host/x"` — the `?` clips the
+  namespace token at `${header.secret-sentinel` and closes the authority window
+  before the `@`, so the clipped token survives the canonical redaction
+  byte-for-byte; one with
+  `- to: "https://name@outer/a//user:${header.secret-sentinel?x}@host/x"` — a
+  benign first authority window precedes the token, and the token's own window
+  closes at the `?` before its `@`; and one with
+  `- to: "https://user:secret{{a/b}}@host/x"` — the `/` inside the mustache
+  token closes the window before an `@` that no window ever covers
+- **WHEN** each document loads
+- **THEN** each load fails naming the token class (`header` namespace for the
+  first two, `mustache placeholder` for the third) and the alternatives, and
+  each message contains neither `secret-sentinel` nor the substring `URI '`,
+  with the token field rendered `[redacted]`
+
+#### Scenario: credential-bearing templated URI omits the URI field
+
+- **GIVEN** a route document with
+  `- to: "https://user:secret-sentinel{{tenant?x}}@host/x"` (the `?` inside the
+  mustache token closes the authority window before the `@`) and a second
+  document with
+  `- to: "kafka:orders?brokers=127.0.0.1:9092&password=hunter2&topic={{topic}}"`
+- **WHEN** each document loads
+- **THEN** each load fails with the token-class message naming the
+  alternatives, and neither message contains `secret-sentinel`, `hunter2`, or
+  the substring `URI '`
+
 ### Requirement: convert_body_to empty-body totality
 
 The body converter `camel_api::body_converter::convert` SHALL convert an
@@ -1449,18 +1502,27 @@ for `${…}` tokens the URI location — the text before the first `?` — is in
 `{{…}}` mustache placeholders are inspected in the whole URI.
 
 The rejection SHALL reuse the same classifier and message shape as the route-document
-guard: the offending URI, the offending token, its token class, and both alternatives
+guard: the offending token, its token class, and both alternatives
 (`routing_slip` for a single computed destination, `recipient_list` for fan-out), with
 the per-step qualifier for `wire_tap` (side send) and `enrich`/`poll_enrich`
 (enrichment merges the reply). The check SHALL run once per route build, never per
 exchange. Because the canonical registration failure text is persisted into the
 `RouteFailed` journal event, the compile-boundary diagnostic SHALL redact credential
-bytes at rendering time while classification still runs on the raw authored URI: the
-URI field SHALL render through the canonical URL-redaction helper
-(`camel_api::redact::redact_url` — userinfo masked, query and fragment dropped behind
-sentinels), and the token field SHALL render the token text only when the redacted URI
-still contains it byte-for-byte — otherwise (an unterminated token can swallow
-following query values, e.g. an `authPassword`) it SHALL render `[redacted]`. The
+bytes at rendering time while classification still runs on the raw authored URI, and —
+like the document guard — SHALL omit the URI field entirely (it SHALL NOT render the
+URI; rc-gkuom; historical note: the earlier rendering through the canonical
+URL-redaction helper `camel_api::redact::redact_url` leaked the authority credential
+prefix when a `?` inside the token closed the authority window before the `@`, and
+those bytes also survive the common prefix of that render with the raw URI, so no
+prefix-based rendering is safe). The token field SHALL render the token text only when
+BOTH gates pass: the canonical redaction of the URI still contains it byte-for-byte,
+AND no `@` follows the token's first raw occurrence in the URI (a later `@` may sit
+outside a masked authority window — a window closed early by a `/`, `?`, or `#` inside
+or before the token leaves the apparent userinfo up to that `@` unmasked).
+Otherwise (an unterminated token can swallow following query values, e.g. an
+`authPassword`, or a token clipped at the introducer can carry userinfo bytes, e.g.
+`${header.secret-sentinel`, or a token can sit in a later authority window behind a
+benign first one) it SHALL render `[redacted]`. The
 message keeps its shape, token class, qualifiers, and alternatives; synthetic
 credential bytes in a rejected destination URI SHALL appear in neither the returned
 error nor the persisted failure text.
@@ -1487,7 +1549,7 @@ authoritative and unchanged.
   `CanonicalRouteSpec` whose `to` step URI carries `mock:x/${header.id}` in the URI
   location
 - **WHEN** the route registers through the camel-core `RegisterRoute` command
-- **THEN** registration fails naming the URI, the token, the `header` namespace class,
+- **THEN** registration fails naming the token, the `header` namespace class,
   and the alternatives `routing_slip` and `recipient_list`
 
 #### Scenario: canonical registration failure text is persisted on the aggregate
@@ -1508,6 +1570,20 @@ authoritative and unchanged.
   `s3cret-sentinel` or `top-secret-sentinel`, while the message still names the token,
   its class, and both alternatives
 
+#### Scenario: an authority window closed by a token omits the URI field
+
+- **GIVEN** a running runtime whose `mock` component is registered and a
+  `CanonicalRouteSpec` whose `to` step URI is
+  `https://user:secret-sentinel{{tenant?x}}@host/x` — the `?` inside the mustache
+  token closes the authority window before the `@` (the guard fires before endpoint
+  creation, so the scheme needs no registered component)
+- **WHEN** registration fails on the guard and the failure text is read back from the
+  persisted aggregate
+- **THEN** neither the returned error nor the persisted failure text contains
+  `secret-sentinel` or the substring `URI '`, the message names the `mustache
+  placeholder` class and both alternatives, and the token field renders `[redacted]`
+  because the canonical redaction of the URI no longer contains the token text
+
 #### Scenario: a token that captured credential bytes renders redacted
 
 - **GIVEN** a running runtime whose `mock` component is registered and a
@@ -1519,8 +1595,8 @@ authoritative and unchanged.
   persisted aggregate
 - **THEN** neither the returned error nor the persisted failure text contains
   `leaked-sentinel`, the message still names the `mustache placeholder` class and both
-  alternatives, and the token field renders `[redacted]` because the redacted URI no
-  longer contains the token text
+  alternatives, and the token field renders `[redacted]` because the canonical
+  redaction of the URI no longer contains the token text
 
 #### Scenario: canonical RegisterRoute lowering rejects a templated wire_tap URI
 
@@ -1640,8 +1716,8 @@ authoritative and unchanged.
 #### Scenario: builder on_exception handled_by with a clean URI registers
 
 - **GIVEN** a `RouteBuilder` route with an `on_exception` clause whose `handled_by` URI
-  is `mock:clean-handled` and a running `CamelContext` with the `mock` component
-  registered
+  is `mock:clean-handled` and a running `CamelContext` with the `mock`
+  component registered
 - **WHEN** the built `RouteDefinition` is added to the context
 - **THEN** registration succeeds
 
@@ -1650,7 +1726,7 @@ authoritative and unchanged.
 - **GIVEN** a route compilation whose `to` step carries a clean URI covered by a
   `SkipTo` interception rule whose target URI carries `mock:x/${header.id}`
 - **WHEN** the route compiles
-- **THEN** compilation fails naming the target URI, the token, its class, and the
+- **THEN** compilation fails naming the token, its class, and the
   alternatives
 
 #### Scenario: compile boundary rejects a templated DivertCopyTo copy leg
@@ -1658,7 +1734,7 @@ authoritative and unchanged.
 - **GIVEN** a route compilation whose `to` step carries a clean URI covered by a
   `DivertCopyTo` interception rule whose copy URI carries `mock:tap/${body}`
 - **WHEN** the route compiles
-- **THEN** compilation fails naming the copy URI, the `body` class, the side-send
+- **THEN** compilation fails naming the `body` class, the side-send
   qualifier, and the alternatives
 
 #### Scenario: compile boundary rejects a templated DivertCopyTo real leg
@@ -1666,7 +1742,7 @@ authoritative and unchanged.
 - **GIVEN** a route compilation whose `to` step URI carries `mock:x/${header.id}` and
   is covered by a `DivertCopyTo` interception rule whose copy URI is clean
 - **WHEN** the route compiles
-- **THEN** compilation fails naming the real-leg URI, the token, the `header` class,
+- **THEN** compilation fails naming the token, the `header` class,
   and the alternatives, reported as `to`
 
 #### Scenario: document dead_letter_channel is rejected at load
@@ -1674,7 +1750,7 @@ authoritative and unchanged.
 - **GIVEN** a route document whose route-level `error_handler.dead_letter_channel` URI
   carries `kafka:dlq/${header.id}`
 - **WHEN** the document loads
-- **THEN** loading fails naming the URI, the token, the `header` class, and the
+- **THEN** loading fails naming the token, the `header` class, and the
   alternatives
 
 #### Scenario: document dead_letter_channel with a clean URI loads
@@ -1689,7 +1765,7 @@ authoritative and unchanged.
 - **GIVEN** a route document with an `on_exceptions` clause whose `handled_by` URI
   carries `seda:x/${exception.message}`
 - **WHEN** the document loads
-- **THEN** loading fails naming the URI, the token, the `exception` class, and the
+- **THEN** loading fails naming the token, the `exception` class, and the
   alternatives
 
 #### Scenario: document on_exception handled_by with a clean URI loads
