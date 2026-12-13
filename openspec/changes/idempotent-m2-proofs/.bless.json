@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:c6be53aaff98c2034859899468e75b45d98670ef7487fa0cdb0461eab0d24e71",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-13",
+  "rounds": "initial + 3 re-bless rounds (cap reached with BLESS on round 3); findings on earlier rounds: de9bb62d1 unreachable-from-main provenance chain, gate-A-only probe extraction, park-json structural check + blocked shape, module prefix idempotent_consumer::tests, lane/fixture attribution",
+  "scope": "report-only proof mission; approves the plan, not the proof results"
+}

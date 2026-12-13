@@ -1,0 +1,18 @@
+{
+  "kind": "holistic-review",
+  "change": "idempotent-m2-proofs",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_d906c89d9ffeV95SGhjicdsOAN",
+  "rounds": 1,
+  "impl_hash": "sha256:50a4cafdf7f48927c93e054203237a5d90b0f824c58de4d44a8efd0605cefd99",
+  "diff_base": "125c82467",
+  "head_at_review": "eee16e6ad",
+  "date": "2026-12-13",
+  "notes": "Report-only proof mission; no product diff. Reviewer verified every material claim in evidence.md against ground truth: probe line anchors and assertion ranges (idempotent_consumer_tests.rs:2247/2287-2296/2423/2454-2464/2481-2485/2496/2524-2552/2564-2568), MockRepo lost-response one-shot (441-453), archive EXPECTED RED quotes (tasks.md:20/23/24), AGENTS.md lane rows byte-identical, fixture attribution (redis_repositories_test.rs:480, forced-deletion expiry), provenance chain re-run against main (de9bb62d1 unreachable; e1acfbb31 sole parentless root; rev-list --count main = 15), residuals confirmed via falsification search (conformance.rs panics on any backend Err; no redb reopen-mid-claim-to-HeldBy test exists). Gate A re-run by the reviewer: exit 0. Gate B accepted on dispatch ground truth + internal consistency (43+994=1037). close_sentences cleared verbatim for the master.",
+  "gates": {
+    "cargo_test_p_camel_processor_lib_idempotent": 0,
+    "cargo_test_p_camel_processor": 0,
+    "openspec_validate": 0
+  }
+}
