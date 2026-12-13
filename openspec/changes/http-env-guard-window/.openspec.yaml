@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-13
+# skip_specs: test-harness correctness change (bd rc-rhq9p). Fixes a flaky
+# test-only race: six `reqwest::get` call sites in camel-http test code build
+# clients that read SSL_CERT_FILE/SSL_CERT_DIR from the process environment
+# while sibling TLS tests hold EnvGuard with those variables emptied. No
+# requirement, scenario, capability, or production behavior changes; the
+# production HTTP/TLS surface is untouched (constraint from mission 725).
+skip_specs: true

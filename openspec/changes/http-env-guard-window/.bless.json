@@ -1,0 +1,15 @@
+{
+  "kind": "plan",
+  "change": "http-env-guard-window",
+  "verdict": "BLESS",
+  "expert": "experts/e_glm",
+  "hash": "sha256:ac5dc54a4efae9598ef9227a6395ebd73701541c9fb195e2b6cc5303c2f468e0",
+  "date": "2026-12-13",
+  "notes": [
+    "Supersedes spec bless (sha256:3054ab66…). Reviewer loop first: r_glm round 1 APPROVE-WITH-FINDINGS (1 critical probe use-after-move E0382, 2 important: 56→63 count + 4 missing xtask lints, 3 minors), all fixed; round 2 APPROVE.",
+    "Plan-bless round 1: BLESS-WITH-FIXES (5 fixes: reqwest Error Debug-vs-Display matcher, probe panic-safe join order, cargo test multi-filter -- syntax + five-fns/six-sites count, rustfmt edition-2024 import order, <worktree>/env-prefix hygiene).",
+    "Plan-bless round 2: BLESS — all five verified, rustfmt --check clean, openspec validate passes.",
+    "Primary e_gpt unavailable both gates (openai/gpt-5.6-sol model error); mission-authorized single fallback e_glm used per gate.",
+    "Non-blocking: acceptance bullet 2 line-wrap still says 'six fixed tests' — resolved by the (step 5) 5-fns/6-sites statement."
+  ]
+}

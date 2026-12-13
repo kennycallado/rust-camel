@@ -3551,7 +3551,9 @@ async fn staged_listener_first_spawn_serves_without_second_bind() {
     );
     // The probe clone shares the socket, so service is proven by an HTTP
     // response, not by accepting on the probe.
-    let resp = reqwest::get(format!("http://127.0.0.1:{port}/__staged_probe__"))
+    let resp = plain_http_test_client()
+        .get(format!("http://127.0.0.1:{port}/__staged_probe__"))
+        .send()
         .await
         .expect("http request against staged listener must connect");
     assert!(
@@ -3686,7 +3688,9 @@ async fn unstaged_spawn_binds_legacy() {
         )
         .await
         .expect("legacy bind spawn");
-    let resp = reqwest::get(format!("http://127.0.0.1:{port}/__legacy_probe__"))
+    let resp = plain_http_test_client()
+        .get(format!("http://127.0.0.1:{port}/__legacy_probe__"))
+        .send()
         .await
         .expect("connect to freshly bound port must succeed");
     assert!(resp.status().as_u16() >= 200);
@@ -3695,6 +3699,80 @@ async fn unstaged_spawn_binds_legacy() {
         Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
         "bound addr must be the legacy bound (host, port)"
     );
+}
+
+/// Regression (bd rc-rhq9p, mission 725): a plain test client build
+/// must not observe a sibling TLS test's CA-less env window. The
+/// window is armed by a holder thread; the builder's
+/// `EnvGuard::acquire` (inside `plain_http_test_client`) serializes
+/// BEHIND the holder, so the build reads the restored environment.
+/// The `window_open` flag + `done` channel make the assertion
+/// deterministic: on the pass path the builder can only read the flag
+/// AFTER the holder flipped it back to false; a mutant that removes
+/// the acquire from the helper builds under the armed window and
+/// reads true (or panics on Linux), failing both assertions. Bounded
+/// barrier/recv_timeout loop — no sleeps.
+#[test]
+fn plain_client_build_survives_sibling_ca_less_env_window() {
+    use camel_component_api::test_support::EnvGuard;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    const ITERATIONS: usize = 4;
+    const WINDOW_HOLD: Duration = Duration::from_millis(50);
+
+    for _ in 0..ITERATIONS {
+        let empty_ca_dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap(test)
+        let empty_ca_file = empty_ca_dir.path().join("empty-ca-bundle.pem");
+        std::fs::write(&empty_ca_file, b"").expect("write empty CA file"); // allow-unwrap(test)
+
+        let window_open = Arc::new(AtomicBool::new(false));
+        let window_live = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+
+        let h_flag = window_open.clone();
+        let h_live = window_live.clone();
+        let h_file = empty_ca_file.clone();
+        let h_dir = empty_ca_dir.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let mut env = EnvGuard::acquire();
+            env.and_set("SSL_CERT_FILE", &h_file);
+            env.and_set("SSL_CERT_DIR", &h_dir);
+            h_flag.store(true, Ordering::Release);
+            h_live.wait(); // window armed; builder released
+            let early = done_rx.recv_timeout(WINDOW_HOLD);
+            h_flag.store(false, Ordering::Release);
+            drop(env); // restore under the held lock; frees the builder
+            assert!(
+                matches!(early, Err(RecvTimeoutError::Timeout)),
+                "builder observed the armed window: {early:?}"
+            );
+        });
+
+        let b_flag = window_open.clone();
+        let b_live = window_live.clone();
+        let builder = std::thread::spawn(move || {
+            b_live.wait();
+            let _client = plain_http_test_client();
+            let saw_open = b_flag.load(Ordering::Acquire);
+            let _ = done_tx.send(saw_open); // receiver may be gone
+            assert!(
+                !saw_open,
+                "plain client build ran while the sibling window was armed"
+            );
+        });
+
+        // Join BOTH threads before asserting anything here: both must
+        // terminate even when their internal assertions fail, so no
+        // thread is leaked holding ENV_LOCK.
+        let holder_res = holder.join();
+        let builder_res = builder.join();
+        holder_res.expect("holder thread assertion"); // allow-unwrap(test)
+        builder_res.expect("builder thread assertion"); // allow-unwrap(test)
+    }
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -3845,11 +3923,15 @@ async fn distinct_keys_stage_independently() {
         Some(addr2),
         "P2 bound addr must be its own listener"
     );
-    let r1 = reqwest::get(format!("http://127.0.0.1:{}/__distinct__", addr1.port()))
+    let r1 = plain_http_test_client()
+        .get(format!("http://127.0.0.1:{}/__distinct__", addr1.port()))
+        .send()
         .await
         .expect("connect P1");
     assert!(r1.status().as_u16() >= 200);
-    let r2 = reqwest::get(format!("http://127.0.0.1:{}/__distinct__", addr2.port()))
+    let r2 = plain_http_test_client()
+        .get(format!("http://127.0.0.1:{}/__distinct__", addr2.port()))
+        .send()
         .await
         .expect("connect P2");
     assert!(r2.status().as_u16() >= 200);
@@ -3935,7 +4017,9 @@ async fn with_listener_direct_spawn_keyed_by_actual_addr() {
         )
         .await
         .expect("direct spawn from un-staged listener");
-    let resp = reqwest::get(format!("http://127.0.0.1:{port}/__with_listener__"))
+    let resp = plain_http_test_client()
+        .get(format!("http://127.0.0.1:{port}/__with_listener__"))
+        .send()
         .await
         .expect("connect on actual port");
     assert!(resp.status().as_u16() >= 200);
@@ -3990,7 +4074,9 @@ async fn test_dispatch_handler_returns_404_for_unknown_path() {
     // Wait for server to start
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    let resp = reqwest::get(format!("http://127.0.0.1:{port}/unknown"))
+    let resp = plain_http_test_client()
+        .get(format!("http://127.0.0.1:{port}/unknown"))
+        .send()
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 404);

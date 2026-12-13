@@ -1,0 +1,14 @@
+{
+  "kind": "holistic-review",
+  "change": "http-env-guard-window",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "git:a6354386ce5a3ea7f169d9d925853fd14ab095d8",
+  "plan_bless_hash": "sha256:ac5dc54a4efae9598ef9227a6395ebd73701541c9fb195e2b6cc5303c2f468e0",
+  "date": "2026-12-13",
+  "notes": [
+    "One Minor (non-blocking): blessed single-test commands in tasks.md use `-- --exact <bare fn name>`, which selects 0 tests (libtest canonical path is tests::<fn>); real verification was genuine — reviewer independently re-ran tests::plain_client_build_survives_sibling_ca_less_env_window (1 passed, 0.21s) and confirmed the probe timings (8/8 starved twice, 352/362ms) are impossible from a vacuous run. Suggested follow-up: future blessed single-test steps use substring filters or full module paths.",
+    "One Informational (non-blocking): design.md's mutant-kill claim is near-certain rather than strictly deterministic (kill depends on builder completing within the 50ms recv window; pass path IS deterministic). Mutants harness is informational per AGENTS.md; no change required.",
+    "Landed diff == blessed tasks.md Task 1.2 exactly (six mechanical call-site replacements, regression test verbatim, no assertion weakened); only lib_tests.rs in crates/; skip_specs honored; docs/examples show zero drift; no AB-BA deadlock (one-way REGISTRY_TEST_MUTEX -> ENV_LOCK); poison-cascade structurally impossible (env.rs poison recovery)."
+  ]
+}
