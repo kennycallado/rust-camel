@@ -1,0 +1,33 @@
+{
+  "change": "dependabot-93",
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "date": "2026-12-13",
+  "impl_hash": "git 79d4dc17b chore(deps): bump rmcp, surrealdb, serde, rand (Cargo.lock only, 111+/111-)",
+  "scope": "full branch diff vs merge-base c534bf405: Cargo.lock + openspec/changes/dependabot-93 artifacts; no source, no manifests, no scripts",
+  "findings": [
+    {
+      "level": "minor",
+      "text": "design.md probe-5 wasmtime-wasi sentence (dep-ref rewrite) never materialized in the landed diff; design.md stays frozen (blessed) — the park must carry the corrected observed statement instead",
+      "resolution": "park carries the corrected statement: package-set delta names no deny-set family; full lock diff greps zero deny-set names"
+    },
+    {
+      "level": "minor",
+      "text": "park-text obligations: warm-vs-cold timing disclosure (1.2), MSRV sentence verbatim per ruling Q4, corrected sandbox answer (1.4)",
+      "resolution": "all three written verbatim into the park report"
+    },
+    {
+      "level": "observation",
+      "text": "metadata-graph view omits 4 target/feature-gated lock entries (duct, mimalloc, libmimalloc-sys, openssl-src); reviewer verified via full-lockfile extraction that those 4 are unchanged and the full-lock delta equals the metadata delta; zero deny-set names at both views",
+      "resolution": "recorded here; no action"
+    }
+  ],
+  "bless_binding_recheck": "sha256:44c0f788067e76d411b3842bece69c14b8e0d5c5c3a4b7c9cc0d8789f6e7d0db replicated bit-for-bit over 293c5a892 content (artifact_hash algorithm, checkbox-normalized, .bless.json/.review.json excluded); working-tree delta vs blessed commit = TMPDIR paragraph + checkbox flips only",
+  "task_verdicts": {
+    "1.1": "APPROVE-WITH-FINDINGS (1 minor: Q3 commit-body bullet — resolved by amend to 79d4dc17b)",
+    "1.2": "APPROVE-WITH-FINDINGS (2 minor recording items — resolved: bd comment, park disclosure)",
+    "1.3": "APPROVE-WITH-FINDINGS (1 minor: env-block override recorded in tasks.md)",
+    "1.4": "APPROVE-WITH-FINDINGS (1 minor: sandbox answer corrected for park text)"
+  }
+}

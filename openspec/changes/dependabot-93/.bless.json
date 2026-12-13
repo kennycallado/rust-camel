@@ -1,0 +1,19 @@
+{
+  "kind": "plan",
+  "change": "dependabot-93",
+  "verdict": "APPROVED",
+  "approval_mode": "one-time cap exception (e_opus ruling 2026-12-13)",
+  "expert": "experts/e_opus",
+  "hash": "sha256:44c0f788067e76d411b3842bece69c14b8e0d5c5c3a4b7c9cc0d8789f6e7d0db",
+  "bound_commit": "293c5a892 plan(dependabot-93): drop the bespoke lock verifier (e_opus ruling)",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-717-2026-12-13.md",
+  "supersedes": "spec bless hash 2d18a5b9… (kind: spec, e_gpt round 2)",
+  "conditions": [
+    "evidence = cargo metadata --locked package-set diff + full git diff Cargo.lock, read by a person — no parser, no counts",
+    "stop rule: name@version changes outside {rmcp, rmcp-macros, serde, serde_core, serde_derive, rand 0.10.x, surrealdb*, surrealmx} or jsonwebtoken removals beyond 10.4.0, or any deny-set name → unexplained-drift",
+    "commit via explicit path; git show --stat HEAD = Cargo.lock only",
+    "cargo tree -i jsonwebtoken -e features in the park; native backend must be aws_lc_rs, else STOP+escalate",
+    "MSRV: locked consumer check on 1.97.0, else 'floor unproven locally, owned by CI (ADR-0095)' — never 'no trigger'"
+  ],
+  "date": "2026-12-13"
+}
