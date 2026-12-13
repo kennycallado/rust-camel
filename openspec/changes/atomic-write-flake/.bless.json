@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "atomic-write-flake",
+  "verdict": "APPROVED",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:f0a4030786ecd36dad3be643f10eb7bd1f305e4b7ff73e26311ebd07f1a3ff76",
+  "rounds": 1,
+  "date": "2026-12-13",
+  "note": "Plan bless round 1 (initial dispatch returned BLESS-WITH-FIXES x5, all applied). Supersedes spec blessing sha256:e753986076be94cb8d687fbf5c36befb6c69a8b84fb55c9b1f3a96325af099e2."
+}

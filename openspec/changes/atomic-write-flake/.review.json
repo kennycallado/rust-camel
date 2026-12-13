@@ -1,0 +1,27 @@
+{
+  "kind": "holistic-review",
+  "change": "atomic-write-flake",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "sessionID": "ses_d90b9b50bffe5KWPWmPFt3BPUX",
+  "impl_hash": "sha256:517bbdb6e1f17b7c597f48ff4c526b63433d8f6bef68ad0b701024db8519bc5d",
+  "head": "54460ceb5",
+  "date": "2026-12-13",
+  "findings": [
+    {
+      "severity": "absurd-minor",
+      "note": "bd rc-3680l description wording deviates cosmetically from the pinned task-2.2 block (Fix: vs Fix (change atomic-write-flake):; change name in the Probe sentence) — content and acceptance criteria fully satisfied, no action required."
+    }
+  ],
+  "gates": {
+    "cargo test -p camel-component-file": 0,
+    "cargo test -p camel-file --lib": "N/A — no crate named camel-file; the file crate is camel-component-file, covered by the lane run",
+    "cargo clippy -p camel-component-file --all-targets -- -D warnings": 0,
+    "cargo fmt --check --all": 0,
+    "cargo xtask lint-test-sleep": 0,
+    "cargo xtask lint-unwrap": 0,
+    "cargo xtask lint-context-citations": 0,
+    "openspec validate atomic-write-flake --type change": 0
+  },
+  "note": "Change confined to crates/components/camel-file/** + openspec artifacts; no workspace build / gates-local.sh per mission order. Post-bless amendment: delta-spec citation made content-based after task 2.1 reviewer finding (recorded in .bless.json)."
+}

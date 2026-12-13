@@ -42,6 +42,16 @@ Spec reference: `docs/superpowers/specs/2026-06-20-rc-o6o-framework-contract-bug
 - **`durable` URI param**: boolean, default `false`. When `true`, the producer fsyncs the
   temp file and the parent directory after the atomic rename, in the order
   (temp → rename → parent dir). Crash-safe but slower. Errors propagate (caller opted into strict durability); users who want lenient behavior leave `durable=false`.
+- **Test-environment precondition (rc-3680l)**: the two `durable=true` lib tests
+  (`atomic_write_durable_true_succeeds_and_persists_content`,
+  `atomic_write_durable_still_persists_content_after_the_migration`) skip with a printed
+  named reason when their tempdir is on ntfs3 (`statfs` magic `0x7366746e`, e.g.
+  `TMPDIR=/home/shared/tmp`): kernel ntfs3 can return spurious `EINVAL` from fsync on
+  healthy files (unlocked `ni_write_parents` race, D5) and stall writes 45 s+ (D1 family),
+  tripping the configured write_timeout wrappers — neither defect was observed on
+  ext4/tmpfs during the rc-3680l probe. Point `TMPDIR` at a POSIX-local filesystem
+  (ext4/tmpfs) to execute the full assertions. This precondition is test-side only; the
+  production durability contract above is unchanged.
 - **`doneFileName` URI param**: done-marker filename pattern with `${file:name}`
   substitution. The substituted name passes through the SAME confinement as the body
   write (`validate_relative_filename` + `validate_path_is_within_base`) and is written
