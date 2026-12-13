@@ -1,8 +1,10 @@
+mod base64;
 mod csv;
 mod form;
 // `pub(crate)` so the TAR.GZ stream splitter can reuse the bounded
 // single-member GZIP decoder without widening the public data-format API.
 pub(crate) mod gzip;
+mod hex;
 mod json;
 mod tar;
 mod tar_gz;
@@ -11,9 +13,11 @@ mod test_util;
 mod xml;
 mod zip;
 
+pub use base64::{Base64Config, Base64DataFormat};
 pub use csv::{CAMEL_CSV_HEADER_RECORD, CsvConfig, CsvDataFormat, QuoteMode, RecordSeparator};
 pub use form::{FormConfig, FormDataFormat};
 pub use gzip::{GzipConfig, GzipDataFormat};
+pub use hex::{HexConfig, HexDataFormat};
 pub use json::{JsonConfig, JsonDataFormat};
 pub use tar::{TarConfig, TarDataFormat};
 pub use tar_gz::{TarGzConfig, TarGzDataFormat};
@@ -35,6 +39,10 @@ pub fn builtin_data_format_with_config(
     let df: Arc<dyn DataFormat> = match name {
         "json" => Arc::new(JsonDataFormat::new(parse_cfg::<JsonConfig>(name, config)?)),
         "csv" => Arc::new(CsvDataFormat::new(parse_cfg::<CsvConfig>(name, config)?)),
+        "base64" => Arc::new(Base64DataFormat::new(parse_cfg::<Base64Config>(
+            name, config,
+        )?)),
+        "hex" => Arc::new(HexDataFormat::new(parse_cfg::<HexConfig>(name, config)?)),
         "form" => Arc::new(FormDataFormat::new(parse_cfg::<FormConfig>(name, config)?)),
         "xml" => Arc::new(XmlDataFormat::new(parse_cfg::<XmlConfig>(name, config)?)),
         "zip" => Arc::new(ZipDataFormat::new(parse_cfg::<ZipConfig>(name, config)?)),

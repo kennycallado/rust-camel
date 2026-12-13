@@ -1,0 +1,21 @@
+{
+  "kind": "holistic-review",
+  "change": "base64-hex-data-formats",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "date": "2026-12-13",
+  "findings": {
+    "resolved": [
+      "minor: docs/src/eip/marshal-unmarshal.md:46 stale built-in enumeration — updated to the full ten-format list (reviewer-dictated wording)",
+      "minor: docs/src/extending/index.md:9 stale enumeration — updated (form, base64, hex added)",
+      "minor: exec:echo?resultBody=json GIVEN not pinned end-to-end — result_body_default_stays_json now loops both URIs (no-query + explicit json); suite 4/4 green, fmt/clippy re-run clean"
+    ],
+    "absurd-deferred": [
+      "lib.rs None | Some(\"\") arm duplicates parser's empty-query handling (plan-mandated both)",
+      "dev-dep ordering / dep-style cosmetics in exec and camel-processor Cargo.toml (plan-verbatim strings)",
+      "exec CONTEXT.md lines 70/98 pre-existing unconditional JSON prose — fold into a later docs pass"
+    ]
+  },
+  "spec_coverage": "all 9 data-formats scenarios and all 7 component-exec scenarios mapped to named passing tests",
+  "notes": "Default json path verified bit-identical (verbatim relocation into the Json match arm). No new log sites. No schema impact. Gate table in park report; cargo doc camel-processor failure is pre-existing rc-04vho (error_handler.rs untouched by diff; -A rustdoc::private_intra_doc_links proves zero new warnings)."
+}

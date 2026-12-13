@@ -20,6 +20,7 @@ camel-json-schema.workspace = true
 camel-language-api.workspace = true
 csv.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures = { workspace = true }
 humantime = { workspace = true }
@@ -36,6 +37,7 @@ regex.workspace = true
 zip.workspace = true
 async-stream.workspace = true
 flate2.workspace = true
+hex = { workspace = true }
 tar.workspace = true
 
 [dev-dependencies]

@@ -14,6 +14,7 @@ pub use audit::ExecAuditEvent;
 pub use bundle::ExecBundle;
 pub use config::{ArgPolicy, EnvPolicy, ExecGlobalConfig, ExecProfile, OutputMode, Sandbox};
 pub use endpoint::ExecEndpoint;
+pub use endpoint::ExecResultBody;
 pub use error::ExecError;
 pub use producer::{ExecProducer, ExecResult};
 
@@ -21,6 +22,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use camel_component_api::{CamelError, Component, ComponentContext, Endpoint};
+
+use crate::endpoint::parse_exec_query;
 
 /// Factory for `exec:{profile-name}` endpoints.
 ///
@@ -64,12 +67,17 @@ impl Component for ExecComponent {
             ))
         })?;
 
-        // Strip optional query string
-        let profile_name = profile_name
-            .split_once('?')
-            .map(|(p, _)| p)
-            .unwrap_or(profile_name)
-            .to_string();
+        // Split the optional query string off the profile name. The query is
+        // parsed BEFORE the profile lookup so a malformed query on an unknown
+        // profile still surfaces as InvalidUri, never EndpointCreationFailed.
+        let (profile_name, query) = match profile_name.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (profile_name, None),
+        };
+        let result_body = match query {
+            None | Some("") => ExecResultBody::Json,
+            Some(q) => parse_exec_query(uri, q)?,
+        };
 
         if profile_name.is_empty() {
             return Err(CamelError::InvalidUri("exec: profile name required".into()));
@@ -77,16 +85,19 @@ impl Component for ExecComponent {
 
         // Fail-fast: verify the profile exists at endpoint creation time,
         // not deferred to producer call.
-        if self.config.profile(&profile_name).is_none() {
+        if self.config.profile(profile_name).is_none() {
             return Err(CamelError::EndpointCreationFailed(format!(
                 "exec profile {profile_name:?} not configured"
             )));
         }
 
-        Ok(Box::new(ExecEndpoint::new(
-            uri.to_string(),
-            profile_name,
-            Arc::clone(&self.config),
-        )))
+        Ok(Box::new(
+            ExecEndpoint::new(
+                uri.to_string(),
+                profile_name.to_string(),
+                Arc::clone(&self.config),
+            )
+            .with_result_body(result_body),
+        ))
     }
 }

@@ -184,6 +184,9 @@ camel-json-schema | local | cargo test -p camel-json-schema
 # --- camel-error-cleanup-context (mission 641): crates whose error paths now
 #     read the cleanup primary; own tests/ suites
 camel-component-grpc | local | cargo test -p camel-component-grpc
+# --- base64-hex-data-formats (rc-u7bsf): own tests/ suite incl. the
+#     resultBody=stdout + unmarshal(base64) route composition proof
+camel-component-exec | local | cargo test -p camel-component-exec
 camel-component-ws | local | cargo test -p camel-component-ws
 camel-language-simple | local | cargo test -p camel-language-simple
 # the carry test (Task 1.6) lives in the lib; tests/ needs containers

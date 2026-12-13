@@ -71,10 +71,10 @@ pub use content_enricher::{EnrichService, PollEnrichService};
 pub use content_negotiation::{ContentNegotiationCheck, ContentNegotiationProcessor};
 pub use convert_body::ConvertBodyTo;
 pub use data_format::{
-    CAMEL_CSV_HEADER_RECORD, CsvConfig, CsvDataFormat, GzipConfig, GzipDataFormat, JsonConfig,
-    JsonDataFormat, QuoteMode, RecordSeparator, TarConfig, TarDataFormat, TarGzConfig,
-    TarGzDataFormat, XmlConfig, XmlDataFormat, ZipConfig, ZipDataFormat, builtin_data_format,
-    builtin_data_format_with_config,
+    Base64Config, Base64DataFormat, CAMEL_CSV_HEADER_RECORD, CsvConfig, CsvDataFormat, GzipConfig,
+    GzipDataFormat, HexConfig, HexDataFormat, JsonConfig, JsonDataFormat, QuoteMode,
+    RecordSeparator, TarConfig, TarDataFormat, TarGzConfig, TarGzDataFormat, XmlConfig,
+    XmlDataFormat, ZipConfig, ZipDataFormat, builtin_data_format, builtin_data_format_with_config,
 };
 pub use delayer::DelayerService;
 pub use do_try::CatchMatcher;

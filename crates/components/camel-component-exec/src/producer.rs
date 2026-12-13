@@ -16,6 +16,7 @@ use tower::Service;
 
 use crate::audit::{ExecAuditEvent, emit};
 use crate::config::{ExecGlobalConfig, ExecProfile};
+use crate::endpoint::ExecResultBody;
 use crate::error::ExecError;
 use crate::headers::{
     CAMEL_EXEC_ARGS, CAMEL_EXEC_EXIT_ACCEPTED, CAMEL_EXEC_EXIT_CODE, CAMEL_EXEC_PROFILE,
@@ -32,6 +33,7 @@ pub struct ExecProducer {
     pub(crate) host_env: Arc<HashMap<String, String>>,
     pub(crate) semaphore: Arc<Semaphore>,
     pub(crate) rt: Option<Arc<dyn RuntimeObservability>>,
+    pub(crate) result_body: ExecResultBody,
 }
 
 impl Clone for ExecProducer {
@@ -43,6 +45,7 @@ impl Clone for ExecProducer {
             host_env: Arc::clone(&self.host_env),
             semaphore: Arc::clone(&self.semaphore),
             rt: self.rt.clone(),
+            result_body: self.result_body,
         }
     }
 }
@@ -84,6 +87,7 @@ impl ExecProducer {
             host_env: Arc::new(host_env),
             semaphore,
             rt,
+            result_body: ExecResultBody::Json,
         }
     }
 
@@ -149,22 +153,27 @@ impl ExecProducer {
         let accepted = exit_code
             .map(|c| self.profile.accepted_exit_codes.contains(&c))
             .unwrap_or(false);
-        let body_out = ExecResult {
-            exit_code,
-            stdout: b64(&raw.stdout),
-            stderr: b64(&raw.stderr),
-            stdout_truncated: raw.stdout_truncated,
-            stderr_truncated: raw.stderr_truncated,
-            timed_out: raw.timed_out,
-            profile: self.profile.name.clone(),
-            duration_ms: start.elapsed().as_millis() as u64,
+        ex.input.body = match self.result_body {
+            ExecResultBody::Stdout => Body::Bytes(raw.stdout.clone()),
+            ExecResultBody::Json => {
+                let body_out = ExecResult {
+                    exit_code,
+                    stdout: b64(&raw.stdout),
+                    stderr: b64(&raw.stderr),
+                    stdout_truncated: raw.stdout_truncated,
+                    stderr_truncated: raw.stderr_truncated,
+                    timed_out: raw.timed_out,
+                    profile: self.profile.name.clone(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+                Body::Json(serde_json::to_value(&body_out).map_err(|e| {
+                    pack(
+                        &self.route_id,
+                        ExecError::InvalidArgs(format!("serialize result: {e}")),
+                    )
+                })?)
+            }
         };
-        ex.input.body = Body::Json(serde_json::to_value(&body_out).map_err(|e| {
-            pack(
-                &self.route_id,
-                ExecError::InvalidArgs(format!("serialize result: {e}")),
-            )
-        })?);
         let h = &mut ex.input.headers;
         h.insert(
             CAMEL_EXEC_PROFILE.to_string(),
@@ -462,6 +471,7 @@ mod tests {
             host_env: Arc::new(HashMap::new()),
             semaphore: Arc::new(Semaphore::new(1)),
             rt: None,
+            result_body: ExecResultBody::Json,
         }
     }
 

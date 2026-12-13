@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "base64-hex-data-formats",
+  "verdict": "APPROVED",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:b32b2870731a3b0bd3548d13527cfeb3c7248ca69bb75920bb8a2dd12e65db76",
+  "rounds": 3,
+  "date": "2026-12-13",
+  "notes": "Round 1 APPROVED-WITH-FIXES (3 important: decode_slice exact-size allocation, whole-query fail-closed incl. empty segments + parse-before-profile-lookup, executable RED checks; 2 minor: exec.md prose qualification, Cargo.lock commits). Round 2 APPROVED-WITH-FIXES (1 critical: DecodeSliceError not DecodeError; 2 important: dead getter removed, composition RED = negative-control run; 1 minor: Cargo.lock in 1.1/1.2). Round 3 APPROVED, no open findings. Reviewer loop (r_glm): round 1 APPROVE-WITH-FINDINGS 11 findings (all applied), round 2 APPROVE-WITH-FINDINGS 3 minors (all applied)."
+}

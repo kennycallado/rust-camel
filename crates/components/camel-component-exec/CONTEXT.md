@@ -16,7 +16,10 @@ _Avoid_: plugin, package
 **ExecComponent**:
 The `Component` impl (scheme `"exec"`). Owns `Arc<ExecGlobalConfig>`. Creates
 `ExecEndpoint`s from URIs, verifying the requested profile exists at endpoint
-creation time (not deferred to produce).
+creation time (not deferred to produce). It parses the URI query before it
+creates the endpoint: `resultBody=json|stdout` (default `json`), and an unknown,
+duplicate, or malformed option fails closed with the URI redacted through
+`redact_url_fail_closed`.
 _Avoid_: executor, runner
 
 **ExecEndpoint**:
@@ -28,7 +31,9 @@ _Avoid_: command endpoint, job endpoint
 The `Service<Exchange>` impl that runs the enforcement flow: resolve args,
 arg-policy eval, shell reject, env build, cwd confinement, stdin cap, semaphore
 acquire, spawn+timeout+drain, result population, metrics+audit. Materialized-only
-in v1.
+in v1. `resultBody=stdout` swaps the `ExecResult` JSON body for
+`Body::Bytes(stdout)` (the truncated bytes when stdout was truncated); the
+headers do not change.
 _Avoid_: command runner, process executor
 
 **ArgPolicy**:

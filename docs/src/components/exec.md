@@ -97,10 +97,12 @@ The full example, with a second `date` profile, lives in [`examples/exec-example
 ## URI
 
 ```text
-exec:{profile-name}
+exec:{profile-name}[?resultBody=json|stdout]
 ```
 
 The path segment names the `Profile` to run. The component verifies the profile exists at endpoint creation time. A missing profile fails route startup, not the first invocation.
+
+The query takes one key, `resultBody`. `json` is the default and sets the body to the `ExecResult` JSON. `stdout` sets the body to the raw stdout bytes as `Body::Bytes`, with no base64 wrapper. The endpoint rejects an unknown key, an unknown value, a duplicate `resultBody`, an empty segment, and a pair without `=`; the error names the reason and carries the URI redacted as `?[redacted]`. Headers do not change with `resultBody`.
 
 | Aspect | Behavior |
 | --- | --- |
@@ -109,6 +111,7 @@ The path segment names the `Profile` to run. The component verifies the profile 
 | Shell | rejected unless `allow_shell = true` |
 | Default args policy | deny all non-empty args |
 | Default exit codes | `[0]` |
+| `resultBody` | `json` (default) or `stdout` |
 
 ## Configuration
 
@@ -185,7 +188,7 @@ Input and output headers travel on the Exchange.
 | `CamelExecStdoutTruncated` | output | bool | `true` if stdout exceeded `stdout_max_bytes` |
 | `CamelExecStderrTruncated` | output | bool | `true` if stderr exceeded `stderr_max_bytes` |
 
-The body after a producer call is a JSON `ExecResult`:
+With the default `resultBody=json`, the body after a producer call is a JSON `ExecResult`:
 
 ```json
 {
@@ -202,9 +205,11 @@ The body after a producer call is a JSON `ExecResult`:
 
 `stdout` and `stderr` are base64 strings. Raw bytes would make pathological JSON. The `CamelExecStderr` header is lossy-UTF8 for use inside `choice()` and `log:` predicates. The dual representation is intentional.
 
+With `resultBody=stdout`, the body is `Body::Bytes` holding the raw stdout, base64-free. If stdout was truncated, the body holds the truncated bytes and `CamelExecStdoutTruncated` stays authoritative. The headers are the same as in the JSON form.
+
 ## Non-error outcomes
 
-A timeout or an exit code outside `accepted_exit_codes` does not return `Err`. The producer returns `Ok(exchange)` with the `ExecResult` body and headers set. This is forced by the `Service<Exchange>` contract: the Tower trait discards the mutated exchange on `Err`, and these outcomes carry output the route should see.
+A timeout or an exit code outside `accepted_exit_codes` does not return `Err`. The producer returns `Ok(exchange)` with the headers set and, for the default `resultBody=json`, the `ExecResult` body; `resultBody=stdout` returns the raw stdout bytes as the body instead. This is forced by the `Service<Exchange>` contract: the Tower trait discards the mutated exchange on `Err`, and these outcomes carry output the route should see.
 
 Branch on outcome with `CamelExecExitAccepted`:
 
@@ -228,7 +233,7 @@ Only pre- and during-spawn failures return `Err`: arg policy denial, shell rejec
 
 `timeout_secs` bounds the whole spawn-to-exit window. The `Child` handle is held outside the `tokio::select!` so the kill path can fire after the timeout. On Unix, the producer sends `SIGKILL` to the entire process group (`libc::kill(-pgid, SIGKILL)`). On Windows v1, the producer calls `child.start_kill()` on the immediate child. Process-group tree-kill via Job Objects is a post-v1 change. `kill_on_drop(true)` is set as defense in depth.
 
-When the timeout fires, drain tasks for stdout and stderr keep running. After the kill, pipes close and the tasks finish with whatever bytes they captured. The `ExecResult` carries the partial output plus `timed_out: true` and `exit_code: null`.
+When the timeout fires, drain tasks for stdout and stderr keep running. After the kill, pipes close and the tasks finish with whatever bytes they captured. Under `resultBody=json`, the `ExecResult` carries the partial output plus `timed_out: true` and `exit_code: null`; `resultBody=stdout` puts the partial stdout bytes in the body. The headers carry `CamelExecTimedOut: true` in both modes, and `CamelExecExitCode` is omitted because there is no exit code.
 
 ## Errors
 

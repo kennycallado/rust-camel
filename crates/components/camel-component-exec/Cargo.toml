@@ -30,6 +30,8 @@ base64 = { workspace = true }
 camel-component-api = { workspace = true, features = ["test-support"] }
 camel-builder = { workspace = true }
 camel-core = { workspace = true }
+camel-component-direct = { workspace = true }
+camel-processor = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 
