@@ -9,6 +9,8 @@
 //! permissions, escape/missing/placeholder asset paths, file-valued
 //! secrets) exit 2 with named diagnostics and no usable output.
 
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -17,16 +19,17 @@ use camel_cli::compile::store::{
 };
 use camel_cli::compile::trailer::{self, TrailerV2};
 
-/// Seed a fresh project directory with the committed fixture tree.
-fn project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+use common::ArtifactScratch;
+
+/// Seed the existing scratch directory at `dir` with the committed fixture
+/// tree.
+fn project_in(dir: &Path) {
     copy_tree(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/assets")
             .as_path(),
-        dir.path(),
+        dir,
     );
-    dir
 }
 
 /// Recursively copy the fixture tree into the project root.
@@ -146,7 +149,8 @@ routes:
 
 #[test]
 fn compile_embeds_tls_document_and_uri_param_assets() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(dir.path().join("app.yaml"), TLS_DOC).expect("write document");
 
     let output = compile_extra(
@@ -227,7 +231,8 @@ fn compile_pins_span_offsets_to_normalized_bytes() {
     // the moment a raw-text search is substituted for the normalized
     // search: the declared references sit after several CRLF lines, so
     // raw offsets overshoot the decoded store's bytes.
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(dir.path().join("app.yaml"), tls_doc_crlf_bom()).expect("write document");
 
     let output = compile_extra(
@@ -294,7 +299,8 @@ fn compile_pins_span_offsets_to_normalized_bytes() {
 
 #[test]
 fn compile_collects_grpc_tls_uri_params() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -358,7 +364,8 @@ routes:
 /// (r5batteries Task 1.2).
 #[test]
 fn compile_collects_grpc_protofile_uri_param() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::create_dir_all(dir.path().join("protos")).expect("mkdir protos");
     std::fs::write(
         dir.path().join("protos/helloworld.proto"),
@@ -419,7 +426,8 @@ routes:
 /// (r5batteries Task 1.2).
 #[test]
 fn compile_rejects_absolute_grpc_protofile() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -444,7 +452,8 @@ routes:
 
 #[test]
 fn compile_collects_uri_scheme_and_sql_file_assets() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -502,7 +511,8 @@ routes:
 
 #[test]
 fn compile_rejects_wasm_uri_operand() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -531,7 +541,8 @@ routes:
 
 #[test]
 fn compile_rejects_beans_plugin_and_permissions_wasm_path() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(dir.path().join("app.yaml"), TLS_DOC).expect("write document");
 
     // A [beans.<name>] plugin entry fails closed, naming the bean.
@@ -591,7 +602,7 @@ fn compile_rejects_beans_plugin_and_permissions_wasm_path() {
     )
     .expect("write profile beans config");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_camel"));
-    cmd.env_clear().current_dir(&dir);
+    cmd.env_clear().current_dir(dir.path());
     cmd.arg("compile").arg("app.yaml").arg("-o").arg("out4.bin");
     cmd.arg("--config").arg("prod-beans.toml");
     cmd.arg("--profile").arg("prod");
@@ -607,7 +618,8 @@ fn compile_rejects_beans_plugin_and_permissions_wasm_path() {
 
 #[test]
 fn compile_registry_name_wasm_field_is_not_an_asset() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -639,7 +651,8 @@ routes:
 
 #[test]
 fn compile_expands_static_dir_deterministically_and_fails_on_symlink() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     // Varied creation order: the tree enumerates in a different order
     // than the canonical sort.
     std::fs::create_dir_all(dir.path().join("www/sub")).expect("mkdir www/sub");
@@ -725,7 +738,8 @@ fn compile_nested_static_trees_dedupe_per_file() {
     // files: the `claimed` set is consulted per walked FILE, so the
     // store keeps exactly one asset entry per unique file — never a
     // duplicate that surfaces as an opaque DuplicatePath (review F3).
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -774,111 +788,130 @@ static_dir:
 
 #[test]
 fn compile_rejects_asset_escape_missing_placeholder_and_secret() {
-    // Traversal: `..` cannot escape the selected root.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: ../outside.pem\n",
-    )
-    .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("cert") && stderr.contains("certificate"),
-        "rejection must name the field and class: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Traversal: `..` cannot escape the selected root.
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: ../outside.pem\n",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("cert") && stderr.contains("certificate"),
+            "rejection must name the field and class: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Symlink escape: a declared path inside the root resolving outside
-    // it through a symlink is confined.
-    let dir = project();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("/etc/hostname", dir.path().join("certs/escape.pem"))
-        .expect("create escape symlink");
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: certs/escape.pem\n",
-    )
-    .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("escape.pem") && stderr.contains("certificate"),
-        "rejection must name the field, class, and path: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Symlink escape: a declared path inside the root resolving outside
+        // it through a symlink is confined.
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", dir.path().join("certs/escape.pem"))
+            .expect("create escape symlink");
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: certs/escape.pem\n",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("escape.pem") && stderr.contains("certificate"),
+            "rejection must name the field, class, and path: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Missing file: reject-missing at compile time.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: certs/absent.pem\n",
-    )
-    .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("certs/absent.pem") && stderr.contains("certificate"),
-        "rejection must name the field, class, and path: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Missing file: reject-missing at compile time.
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: certs/absent.pem\n",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("certs/absent.pem") && stderr.contains("certificate"),
+            "rejection must name the field, class, and path: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Dynamic placeholder: an unknowable asset path cannot be embedded.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: ${env:TLS_CERT_PATH}\n",
-    )
-    .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("cert") && stderr.contains("${env:"),
-        "rejection must name the field and the placeholder: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Dynamic placeholder: an unknowable asset path cannot be embedded.
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      cert: ${env:TLS_CERT_PATH}\n",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("cert") && stderr.contains("${env:"),
+            "rejection must name the field and the placeholder: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Absolute TLS URI parameter: a root-relative compile-known path is
-    // required.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: 'https://localhost:8443?tlsCert=/etc/pki/cert.pem'\n",
-    )
-    .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("tlsCert") && stderr.contains("root-relative"),
-        "rejection must name the parameter and require a root-relative path: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Absolute TLS URI parameter: a root-relative compile-known path is
+        // required.
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: 'https://localhost:8443?tlsCert=/etc/pki/cert.pem'\n",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("tlsCert") && stderr.contains("root-relative"),
+            "rejection must name the parameter and require a root-relative path: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // File-valued secret fields stay rejected.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\nsecrets:\n  file: secret.txt\n",
-    )
-    .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("secrets") && stderr.contains("secret file"),
-        "rejection must name the secret field and class: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // File-valued secret fields stay rejected.
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\nsecrets:\n  file: secret.txt\n",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("secrets") && stderr.contains("secret file"),
+            "rejection must name the secret field and class: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 }
 
 #[test]
 fn compile_dedupes_shared_asset_targets_with_alias_table() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -985,7 +1018,8 @@ fn compile_mixed_context_declared_string_records_context_per_site() {
     // operand of the same document: the table records one entry PER
     // CONTEXT, each with its own span — the mixed declaration never
     // collapses into a first-seen-wins entry (review F1).
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("app.yaml"),
         "\
@@ -1049,7 +1083,8 @@ routes:
 
 #[test]
 fn compile_max_payload_bytes_flag_moves_cap() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     // Programmatic >16 MiB <32 MiB fixture: the bulk sits in a YAML
     // comment, so the document stays schema-valid while its normalized
     // byte length clears the default cap. No multi-MB fixture is
@@ -1097,7 +1132,8 @@ fn compile_max_payload_bytes_flag_moves_cap() {
 
 #[test]
 fn compile_rejects_invalid_max_payload_bytes() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(dir.path().join("app.yaml"), PLAIN_DOC).expect("write document");
 
     // Zero and non-numeric values exit 2 with a value diagnostic before
@@ -1125,7 +1161,8 @@ fn compile_rejects_invalid_max_payload_bytes() {
 
 #[test]
 fn artifact_mode_is_0700_with_secret_class_and_0755_without() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
 
     // A private-key asset under --embed-secrets: the artifact is
     // written mode 0700.
@@ -1261,7 +1298,8 @@ fn artifact_mode_is_0700_with_secret_class_and_0755_without() {
 
 #[test]
 fn compile_secret_embed_requires_opt_in_flag() {
-    let dir = project();
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
     std::fs::write(
         dir.path().join("key.yaml"),
         "routes:\n  - id: tls\n    from: timer:t\n    steps:\n      - to: log:x\n    tls:\n      key: certs/tls.key\n",

@@ -37,6 +37,8 @@
 //! UPDATE_GOLDENS=1 cargo test -p camel-cli --test config_compile_parity
 //! ```
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -44,6 +46,8 @@ use camel_cli::compile::sources::{self, SourceError, SourceSelection};
 use camel_cli::compile::store::VirtualDocumentStore;
 use camel_cli::compile::trailer::{self, TrailerKind};
 use camel_config::CamelConfig;
+
+use common::ArtifactScratch;
 
 /// The committed fixture project, anchored at the camel-cli crate.
 fn fixture_dir() -> PathBuf {
@@ -131,7 +135,7 @@ fn resolved_config_toml(store: &VirtualDocumentStore) -> String {
 /// runtime-resolved merged configuration byte-for-byte.
 #[test]
 fn compiled_artifact_resolved_config_production_golden() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel.toml", &["production"], &artifact);
@@ -151,7 +155,7 @@ fn compiled_artifact_resolved_config_production_golden() {
 /// runtime-resolved merged configuration byte-for-byte.
 #[test]
 fn compiled_artifact_resolved_config_qa_golden() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel.toml", &["qa"], &artifact);
@@ -173,7 +177,7 @@ fn compiled_artifact_resolved_config_qa_golden() {
 /// is the authority), and no artifact may be written.
 #[test]
 fn compile_partial_profile_absence_error_locked() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel-partial.toml", &["production", "qa"], &artifact);
@@ -198,7 +202,7 @@ fn compile_partial_profile_absence_error_locked() {
 /// include-only diagnostic and no artifact may be written.
 #[test]
 fn compile_include_only_profile_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel-strict.toml", &["prod"], &artifact);
@@ -223,7 +227,7 @@ fn compile_include_only_profile_rejected() {
 /// gate (the frozen per-profile error form).
 #[test]
 fn compile_include_only_profile_defers_to_total_absence() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel-strict.toml", &["prod", "qa"], &artifact);
@@ -247,7 +251,7 @@ fn compile_include_only_profile_defers_to_total_absence() {
 /// default-section selection valid.
 #[test]
 fn compile_no_profiles_default_config_accepted() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel.toml", &[], &artifact);
@@ -279,7 +283,7 @@ fn compile_no_profiles_default_config_accepted() {
 /// (`watch = true`).
 #[test]
 fn compile_mixed_profile_selection_accepted() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel-mixed.toml", &["prod", "canary"], &artifact);
@@ -306,7 +310,7 @@ fn compile_mixed_profile_selection_accepted() {
 /// region).
 #[test]
 fn compile_flat_config_include_profile_accepted() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let artifact = dir.path().join("app.bin");
 
     let output = compile_with_profiles("Camel-flat.toml", &["prod"], &artifact);

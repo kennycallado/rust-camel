@@ -1,0 +1,11 @@
+{
+  "kind": "spec",
+  "verdict": "APPROVED-BY-RULING",
+  "hash": "sha256:7afceb68e229770051e088c36a9adcddb09c21eaaaa5882d0dcc275d41fdb911",
+  "expert": "e_opus (ruling, no dispatch)",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-721-2026-12-13.md",
+  "ruling_quote": "Q2 — blessable by this ruling, no further dispatch. Bound to the rewritten spec's hash; void if the spec goes beyond these requirements. The implementation code review (r_gpt) stays mandatory.",
+  "scope": "Spec contains exactly R1-R5 per the ruling: shared ArtifactScratch, compile-spawning tests in the four suites audited per CARGO_BIN_EXE_camel site (rejection-path included), dead-PID prefix sweep (real spawned-and-reaped child, live-PID and .tmpXXXXXX kept), roundtrip roomiest-fit, no assertion weakened. Floor/skip/lock/reaper requirements deleted from spec.md, design.md, proposal.md.",
+  "amendments": "Hash covers the ruling-phrasing alignment of R1 scenario (b) and the R5 SIGKILL-scenario precision (sweep-invoking suite, dedicated probe TMPDIR), after the r_glm plan review and two r_gpt holistic reviews; tasks.md carries the corrected migration recipe (matches! probe returning bool, per-case scoped scratches for the path-escape test, named sweep-capable suite in Task 1.7).",
+  "date": "2026-12-13"
+}

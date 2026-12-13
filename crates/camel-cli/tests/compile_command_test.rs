@@ -8,6 +8,8 @@
 //! artifact is decoded through `decode_artifact` and, since r2embed
 //! Task 1.1 / Task 2.2, carries `store_schema: 2` with `manifest_schema: 3`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -15,6 +17,8 @@ use camel_cli::compile::signature;
 use camel_cli::compile::store::{StoreIndex, VirtualDocumentStore};
 use camel_cli::compile::trailer::{self, TrailerKind, TrailerV2};
 use ed25519_dalek::SigningKey;
+
+use common::ArtifactScratch;
 
 /// A minimal supported single-route document.
 const ROUTE_DOC: &str = "\
@@ -82,7 +86,7 @@ fn entry_paths(store: &VirtualDocumentStore) -> Vec<String> {
 
 #[test]
 fn compile_writes_executable_with_valid_trailer() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
 
     let output = compile(dir.path(), "app.yaml", "app.bin", None);
@@ -131,60 +135,66 @@ fn compile_writes_executable_with_valid_trailer() {
 
 #[test]
 fn compile_rejects_external_assets_before_output() {
-    // Endpoint asset field: certificate.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
+    {
+        // Endpoint asset field: certificate.
+        let dir = ArtifactScratch::new();
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\nrest:\n  - port: 8443\n    cert: server.pem\n    key: server.key\n",
     )
     .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr_of(&output).contains("cert"),
-        "rejection must name the certificate field: {}",
-        stderr_of(&output)
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            stderr_of(&output).contains("cert"),
+            "rejection must name the certificate field: {}",
+            stderr_of(&output)
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Camel.toml in the compile working directory (no --config given).
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("Camel.toml"), "[default]\n").expect("write Camel.toml");
-    std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr_of(&output).contains("Camel.toml"),
-        "rejection must name Camel.toml: {}",
-        stderr_of(&output)
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Camel.toml in the compile working directory (no --config given).
+        let dir = ArtifactScratch::new();
+        std::fs::write(dir.path().join("Camel.toml"), "[default]\n").expect("write Camel.toml");
+        std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            stderr_of(&output).contains("Camel.toml"),
+            "rejection must name Camel.toml: {}",
+            stderr_of(&output)
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Dynamic asset path: forbidden field whose value is an ${env:} placeholder.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
+    {
+        // Dynamic asset path: forbidden field whose value is an ${env:} placeholder.
+        let dir = ArtifactScratch::new();
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\nrest:\n  - port: 8443\n    cert: ${env:TLS_CERT_PATH}\n",
     )
     .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr_of(&output).contains("cert"),
-        "rejection must name the dynamic asset field: {}",
-        stderr_of(&output)
-    );
-    assert!(
-        stderr_of(&output).contains("${env:"),
-        "dynamic placeholder rejections must surface the placeholder: {}",
-        stderr_of(&output)
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            stderr_of(&output).contains("cert"),
+            "rejection must name the dynamic asset field: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains("${env:"),
+            "dynamic placeholder rejections must surface the placeholder: {}",
+            stderr_of(&output)
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 }
 
 #[test]
 fn compile_preserves_env_expression_not_value() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:${env:COMPILE_TEST_NAME}\n",
@@ -222,35 +232,39 @@ fn compile_preserves_env_expression_not_value() {
 
 #[test]
 fn compile_rejects_invalid_utf8_and_oversize_payload() {
-    // Invalid UTF-8.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("app.yaml"), [0xFF, 0xFE, b'x']).expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr_of(&output).contains("UTF-8"),
-        "rejection must name UTF-8: {}",
-        stderr_of(&output)
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Invalid UTF-8.
+        let dir = ArtifactScratch::new();
+        std::fs::write(dir.path().join("app.yaml"), [0xFF, 0xFE, b'x']).expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            stderr_of(&output).contains("UTF-8"),
+            "rejection must name UTF-8: {}",
+            stderr_of(&output)
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Payload over the 16 MiB limit.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let oversized = vec![b'a'; trailer::MAX_PAYLOAD_BYTES + 1];
-    std::fs::write(dir.path().join("app.yaml"), oversized).expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr_of(&output).contains("16 MiB"),
-        "rejection must name the payload limit: {}",
-        stderr_of(&output)
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    {
+        // Payload over the 16 MiB limit.
+        let dir = ArtifactScratch::new();
+        let oversized = vec![b'a'; trailer::MAX_PAYLOAD_BYTES + 1];
+        std::fs::write(dir.path().join("app.yaml"), oversized).expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            stderr_of(&output).contains("16 MiB"),
+            "rejection must name the payload limit: {}",
+            stderr_of(&output)
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 }
 
 #[test]
 fn compile_rejects_non_native_target() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
 
     // A triple that differs from the native host on any Linux runner.
@@ -272,13 +286,14 @@ fn compile_rejects_non_native_target() {
 
 #[test]
 fn compile_rejects_job_with_external_dependencies() {
-    // Without --config there is no selected root: the external route
-    // source is rejected (compile performs no ambient configuration
-    // discovery, so routeFilesFromRoot has no anchor).
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("ingest.job.yaml"),
-        "\
+    {
+        // Without --config there is no selected root: the external route
+        // source is rejected (compile performs no ambient configuration
+        // discovery, so routeFilesFromRoot has no anchor).
+        let dir = ArtifactScratch::new();
+        std::fs::write(
+            dir.path().join("ingest.job.yaml"),
+            "\
 routeFilesFromRoot:
   - routes/*.yaml
 execute:
@@ -287,25 +302,27 @@ execute:
   send:
     to: direct:start
 ",
-    )
-    .expect("write document");
+        )
+        .expect("write document");
 
-    let output = compile(dir.path(), "ingest.job.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("routeFilesFromRoot"),
-        "rejection must name the external route source: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+        let output = compile(dir.path(), "ingest.job.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("routeFilesFromRoot"),
+            "rejection must name the external route source: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Document-level profile selection is a config dependency: profiles
-    // are selected through --profile against an explicit --config, never
-    // declared inside the job document.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("ingest.job.yaml"),
-        "\
+    {
+        // Document-level profile selection is a config dependency: profiles
+        // are selected through --profile against an explicit --config, never
+        // declared inside the job document.
+        let dir = ArtifactScratch::new();
+        std::fs::write(
+            dir.path().join("ingest.job.yaml"),
+            "\
 profiles:
   - prod
 execute:
@@ -314,35 +331,37 @@ execute:
   send:
     to: direct:start
 ",
-    )
-    .expect("write document");
+        )
+        .expect("write document");
 
-    let output = compile(dir.path(), "ingest.job.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("profiles"),
-        "rejection must name the config dependency: {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+        let output = compile(dir.path(), "ingest.job.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("profiles"),
+            "rejection must name the config dependency: {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // With an explicitly selected --config, the job's resolved route
-    // sources are embedded and the artifact carries them.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("Camel.toml"),
-        "[default]\nlog_level = \"info\"\n",
-    )
-    .expect("write config");
-    std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
-    std::fs::write(
-        dir.path().join("routes").join("in.yaml"),
-        "routes:\n  - id: in\n    from: direct:start\n    steps:\n      - to: log:in\n",
-    )
-    .expect("write route source");
-    std::fs::write(
-        dir.path().join("ingest.job.yaml"),
-        "\
+    {
+        // With an explicitly selected --config, the job's resolved route
+        // sources are embedded and the artifact carries them.
+        let dir = ArtifactScratch::new();
+        std::fs::write(
+            dir.path().join("Camel.toml"),
+            "[default]\nlog_level = \"info\"\n",
+        )
+        .expect("write config");
+        std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
+        std::fs::write(
+            dir.path().join("routes").join("in.yaml"),
+            "routes:\n  - id: in\n    from: direct:start\n    steps:\n      - to: log:in\n",
+        )
+        .expect("write route source");
+        std::fs::write(
+            dir.path().join("ingest.job.yaml"),
+            "\
 routeFiles:
   - routes/in.yaml
 execute:
@@ -351,33 +370,35 @@ execute:
   send:
     to: direct:start
 ",
-    )
-    .expect("write document");
+        )
+        .expect("write document");
 
-    let output = compile_full(
-        dir.path(),
-        "ingest.job.yaml",
-        "out.bin",
-        None,
-        Some("Camel.toml"),
-        &[],
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "resolved job sources must compile: {}",
-        stderr_of(&output)
-    );
-    let (_, store, _) = decode_v2(&std::fs::read(dir.path().join("out.bin")).expect("artifact"));
-    assert_eq!(
-        entry_paths(&store),
-        vec!["Camel.toml", "ingest.job.yaml", "routes/in.yaml"]
-    );
-    assert_eq!(store.index.entry_point, "ingest.job.yaml");
-    assert_eq!(
-        store.index.source_plan.references,
-        vec!["ingest.job.yaml", "routes/in.yaml"]
-    );
+        let output = compile_full(
+            dir.path(),
+            "ingest.job.yaml",
+            "out.bin",
+            None,
+            Some("Camel.toml"),
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "resolved job sources must compile: {}",
+            stderr_of(&output)
+        );
+        let (_, store, _) =
+            decode_v2(&std::fs::read(dir.path().join("out.bin")).expect("artifact"));
+        assert_eq!(
+            entry_paths(&store),
+            vec!["Camel.toml", "ingest.job.yaml", "routes/in.yaml"]
+        );
+        assert_eq!(store.index.entry_point, "ingest.job.yaml");
+        assert_eq!(
+            store.index.source_plan.references,
+            vec!["ingest.job.yaml", "routes/in.yaml"]
+        );
+    }
 }
 
 /// r3jobs Task 1.1: for a job-kind entry document, configuration `routes`
@@ -389,7 +410,7 @@ execute:
 /// (`duplicate source`, exit 2) if the patterns seeded the plan.
 #[test]
 fn compile_job_ignores_config_route_patterns() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::create_dir_all(dir.path().join("conf")).expect("mkdir conf");
     std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
     std::fs::write(
@@ -499,7 +520,7 @@ execute:
 /// nothing is not itself a resolution error — the zero-entry outcome is.
 #[test]
 fn compile_job_rejects_zero_route_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::create_dir_all(dir.path().join("conf")).expect("mkdir conf");
     std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
     // The config's `routes` pattern WOULD mask the zero-entry count
@@ -571,7 +592,7 @@ execute:
 /// rule wording.
 #[test]
 fn compile_job_rejects_zero_route_files_from_root() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::create_dir_all(dir.path().join("conf")).expect("mkdir conf");
     std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
     std::fs::write(
@@ -646,7 +667,7 @@ execute:
 /// patterns in one family always have.
 #[test]
 fn compile_job_rejects_duplicate_declared_route_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::create_dir_all(dir.path().join("conf")).expect("mkdir conf");
     std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
     // Plain configuration: include + [default], NO `routes` patterns —
@@ -777,7 +798,7 @@ fn write_multi_entry_fixture(dir: &Path) {
 /// embeds all four route files as kind `route`.
 #[test]
 fn compile_job_multi_entry_plan_order() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     write_multi_entry_fixture(dir.path());
 
     let output = compile_full(
@@ -837,7 +858,7 @@ fn compile_job_multi_entry_plan_order() {
 /// byte-identical artifacts.
 #[test]
 fn compile_job_multi_entry_deterministic_bytes() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     write_multi_entry_fixture(dir.path());
 
     let first = compile_full(
@@ -884,7 +905,7 @@ fn compile_job_multi_entry_deterministic_bytes() {
 /// message keys, not private-key files, and must compile.
 #[test]
 fn compile_allows_ordinary_key_fields() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: demo\n    from: timer:tick?period=1s\n    steps:\n      - set_header:\n          key: my-header\n          value: my-value\n      - remove_header:\n          key: other-header\n      - to: log:demo\n",
@@ -911,60 +932,66 @@ fn compile_allows_ordinary_key_fields() {
 /// embedded).
 #[test]
 fn compile_rejects_forbidden_schemes_in_nested_uri_fields() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
+    {
+        let dir = ArtifactScratch::new();
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - wire_tap: wasm:module.wasm\n",
     )
     .expect("write document");
 
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("wasm:module.wasm"),
-        "rejection must name the nested endpoint 'wasm:module.wasm': {stderr}"
-    );
-    assert!(
-        !dir.path().join("out.bin").exists(),
-        "no output artifact for a wasm operand"
-    );
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("wasm:module.wasm"),
+            "rejection must name the nested endpoint 'wasm:module.wasm': {stderr}"
+        );
+        assert!(
+            !dir.path().join("out.bin").exists(),
+            "no output artifact for a wasm operand"
+        );
+    }
 
-    // Collected operand schemes compile from nested URI fields.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("assets")).expect("mkdir assets");
-    std::fs::write(dir.path().join("assets/style.xsl"), "<xsl:stylesheet/>")
-        .expect("write stylesheet fixture");
-    std::fs::write(dir.path().join("assets/shape.xsd"), "<xs:schema/>")
-        .expect("write schema fixture");
-    std::fs::write(
+    {
+        // Collected operand schemes compile from nested URI fields.
+        let dir = ArtifactScratch::new();
+        std::fs::create_dir_all(dir.path().join("assets")).expect("mkdir assets");
+        std::fs::write(dir.path().join("assets/style.xsl"), "<xsl:stylesheet/>")
+            .expect("write stylesheet fixture");
+        std::fs::write(dir.path().join("assets/shape.xsd"), "<xs:schema/>")
+            .expect("write schema fixture");
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - poll_enrich: xslt:assets/style.xsl\n    error_handler:\n      dead_letter_channel: validator:assets/shape.xsd\n",
     )
     .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "collected xslt/validator operands must compile: {}",
-        stderr_of(&output)
-    );
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "collected xslt/validator operands must compile: {}",
+            stderr_of(&output)
+        );
+    }
 
-    // The full `{uri: ...}` enrich form is checked too; an allowed scheme
-    // stays permitted.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
+    {
+        // The full `{uri: ...}` enrich form is checked too; an allowed scheme
+        // stays permitted.
+        let dir = ArtifactScratch::new();
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - poll_enrich:\n          uri: direct:extra\n      - to: log:x\n",
     )
     .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "allowed nested enrich scheme must compile: {}",
-        stderr_of(&output)
-    );
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "allowed nested enrich scheme must compile: {}",
+            stderr_of(&output)
+        );
+    }
 }
 
 /// Regression: the endpoint-scheme check must reach `scatter_gather.endpoints`
@@ -973,64 +1000,70 @@ fn compile_rejects_forbidden_schemes_in_nested_uri_fields() {
 /// `xslt:`/`validator:` operands are collected assets and compile.
 #[test]
 fn compile_rejects_forbidden_schemes_in_scatter_gather_endpoints() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
+    {
+        let dir = ArtifactScratch::new();
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - scatter_gather:\n          endpoints:\n            - wasm:module.wasm\n",
     )
     .expect("write document");
 
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = stderr_of(&output);
-    assert!(
-        stderr.contains("wasm:module.wasm"),
-        "rejection must name the scatter_gather endpoint 'wasm:module.wasm': {stderr}"
-    );
-    assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("wasm:module.wasm"),
+            "rejection must name the scatter_gather endpoint 'wasm:module.wasm': {stderr}"
+        );
+        assert!(!dir.path().join("out.bin").exists(), "no output artifact");
+    }
 
-    // Collected operand schemes compile from scatter_gather endpoints.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("assets")).expect("mkdir assets");
-    std::fs::write(dir.path().join("assets/style.xsl"), "<xsl:stylesheet/>")
-        .expect("write stylesheet fixture");
-    std::fs::write(dir.path().join("assets/shape.xsd"), "<xs:schema/>")
-        .expect("write schema fixture");
-    std::fs::write(
+    {
+        // Collected operand schemes compile from scatter_gather endpoints.
+        let dir = ArtifactScratch::new();
+        std::fs::create_dir_all(dir.path().join("assets")).expect("mkdir assets");
+        std::fs::write(dir.path().join("assets/style.xsl"), "<xsl:stylesheet/>")
+            .expect("write stylesheet fixture");
+        std::fs::write(dir.path().join("assets/shape.xsd"), "<xs:schema/>")
+            .expect("write schema fixture");
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - scatter_gather:\n          endpoints:\n            - xslt:assets/style.xsl\n            - validator:assets/shape.xsd\n",
     )
     .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "out.bin", None);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "collected scatter_gather operand schemes must compile: {}",
-        stderr_of(&output)
-    );
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "collected scatter_gather operand schemes must compile: {}",
+            stderr_of(&output)
+        );
+    }
 
-    // Allowed schemes and runtime ${env:} expressions in scatter_gather
-    // endpoints stay permitted.
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
+    {
+        // Allowed schemes and runtime ${env:} expressions in scatter_gather
+        // endpoints stay permitted.
+        let dir = ArtifactScratch::new();
+        std::fs::write(
         dir.path().join("app.yaml"),
         "routes:\n  - id: r\n    from: timer:t\n    steps:\n      - scatter_gather:\n          endpoints:\n            - direct:a\n            - ${env:SCATTER_TARGET}\n",
     )
     .expect("write document");
-    let output = compile(dir.path(), "app.yaml", "app.bin", None);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "allowed scatter_gather endpoints must compile: {}",
-        stderr_of(&output)
-    );
+        let output = compile(dir.path(), "app.yaml", "app.bin", None);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "allowed scatter_gather endpoints must compile: {}",
+            stderr_of(&output)
+        );
+    }
 }
 
 /// Regression: `*.job.json` is rejected explicitly instead of silently
 /// compiling as a route document.
 #[test]
 fn compile_rejects_job_json_suffix_explicitly() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.job.json"), ROUTE_DOC).expect("write document");
 
     let output = compile(dir.path(), "app.job.json", "out.bin", None);
@@ -1047,7 +1080,7 @@ fn compile_rejects_job_json_suffix_explicitly() {
 /// compile never deletes or truncates a pre-existing artifact.
 #[test]
 fn compile_preserves_existing_output_on_failure() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
 
     // First compile succeeds and leaves no temp file behind.
@@ -1087,7 +1120,7 @@ fn compile_preserves_existing_output_on_failure() {
 /// tree produce byte-identical artifacts.
 #[test]
 fn compile_embeds_ordered_routes_config_includes_and_profiles() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let root = dir.path();
     const CONFIG: &str = concat!(
         "include = [\"conf/base.toml\"]\n",
@@ -1217,7 +1250,7 @@ fn compile_embeds_ordered_routes_config_includes_and_profiles() {
 /// references.
 #[test]
 fn compile_without_config_does_not_discover_ambient_config() {
-    let outer = tempfile::tempdir().expect("tempdir");
+    let outer = ArtifactScratch::new();
     let proj = outer.path().join("proj");
     std::fs::create_dir_all(proj.join("routes")).expect("mkdir routes");
     std::fs::write(
@@ -1263,22 +1296,19 @@ fn compile_without_config_does_not_discover_ambient_config() {
 /// with a named diagnostic and leave no usable output.
 #[test]
 fn compile_rejects_path_escape_duplicate_and_invalid_name() {
-    /// Fresh project: config with a route pattern, routes dir, entry doc.
-    fn project() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("Camel.toml"),
-            "routes = [\"routes/*.yaml\"]\n",
-        )
-        .expect("write config");
-        std::fs::create_dir_all(dir.path().join("routes")).expect("mkdir routes");
-        std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
-        dir
+    /// Fresh project in `dir`: config with a route pattern, routes dir, entry
+    /// doc. Each case owns a fresh scratch and calls this once, so there is no
+    /// inter-case fixture state to reset.
+    fn project(dir: &Path) {
+        std::fs::write(dir.join("Camel.toml"), "routes = [\"routes/*.yaml\"]\n")
+            .expect("write config");
+        std::fs::create_dir_all(dir.join("routes")).expect("mkdir routes");
+        std::fs::write(dir.join("app.yaml"), ROUTE_DOC).expect("write document");
     }
 
     /// Run one rejection case; assert exit 2, stderr keyword, no output.
-    fn reject(dir: &tempfile::TempDir, doc: &str, keyword: &str) {
-        let output = compile_full(dir.path(), doc, "out.bin", None, Some("Camel.toml"), &[]);
+    fn reject(dir: &Path, doc: &str, keyword: &str) {
+        let output = compile_full(dir, doc, "out.bin", None, Some("Camel.toml"), &[]);
         assert_eq!(
             output.status.code(),
             Some(2),
@@ -1291,100 +1321,133 @@ fn compile_rejects_path_escape_duplicate_and_invalid_name() {
             "case must be named with '{keyword}': {stderr}"
         );
         assert!(
-            !dir.path().join("out.bin").exists(),
+            !dir.join("out.bin").exists(),
             "no usable output for '{keyword}'"
         );
     }
 
     // Traversal: a declared source path with a `..` component.
-    let dir = project();
-    std::fs::write(dir.path().parent().unwrap().join("outside.yaml"), ROUTE_DOC)
-        .expect("write outside file");
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routeFiles:\n  - ../outside.yaml\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
-    )
-    .expect("write document");
-    reject(&dir, "app.yaml", "../outside.yaml");
+    {
+        let dir = ArtifactScratch::new();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("create proj dir");
+        project(&proj);
+        // The escape target sits beside `proj`, inside the scratch, so RAII
+        // removes it with the case.
+        std::fs::write(proj.parent().unwrap().join("outside.yaml"), ROUTE_DOC)
+            .expect("write outside file");
+        std::fs::write(
+            proj.join("app.yaml"),
+            "routeFiles:\n  - ../outside.yaml\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
+        )
+        .expect("write document");
+        reject(&proj, "app.yaml", "../outside.yaml");
+    }
 
     // Absolute: a declared absolute source path.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routeFiles:\n  - /etc/hostname\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
-    )
-    .expect("write document");
-    reject(&dir, "app.yaml", "absolute");
+    {
+        let dir = ArtifactScratch::new();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("create proj dir");
+        project(&proj);
+        std::fs::write(
+            proj.join("app.yaml"),
+            "routeFiles:\n  - /etc/hostname\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
+        )
+        .expect("write document");
+        reject(&proj, "app.yaml", "absolute");
+    }
 
     // Symlink escape: a matched file under root resolves outside it.
-    let dir = project();
-    let outside = dir.path().parent().unwrap().join("escaped.yaml");
-    std::fs::write(&outside, ROUTE_DOC).expect("write outside file");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, dir.path().join("routes").join("escape.yaml"))
-        .expect("symlink");
-    reject(&dir, "app.yaml", "outside");
+    {
+        let dir = ArtifactScratch::new();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("create proj dir");
+        project(&proj);
+        // The link target is a sibling of `proj`, inside the scratch.
+        let outside = proj.parent().unwrap().join("escaped.yaml");
+        std::fs::write(&outside, ROUTE_DOC).expect("write outside file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, proj.join("routes").join("escape.yaml"))
+            .expect("symlink");
+        reject(&proj, "app.yaml", "outside");
+    }
 
     // Missing: a literal source that resolves to nothing.
-    let dir = project();
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routeFiles:\n  - routes/nope.yaml\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
-    )
-    .expect("write document");
-    reject(&dir, "app.yaml", "nope.yaml");
+    {
+        let dir = ArtifactScratch::new();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("create proj dir");
+        project(&proj);
+        std::fs::write(
+            proj.join("app.yaml"),
+            "routeFiles:\n  - routes/nope.yaml\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
+        )
+        .expect("write document");
+        reject(&proj, "app.yaml", "nope.yaml");
+    }
 
     // Duplicate overlap: a literal and a wildcard claim the same file.
-    let dir = project();
-    std::fs::write(dir.path().join("routes").join("a.yaml"), ROUTE_DOC).expect("write route");
-    std::fs::write(
-        dir.path().join("app.yaml"),
-        "routeFiles:\n  - routes/a.yaml\n  - routes/*.yaml\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
-    )
-    .expect("write document");
-    reject(&dir, "app.yaml", "duplicate");
+    {
+        let dir = ArtifactScratch::new();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("create proj dir");
+        project(&proj);
+        std::fs::write(proj.join("routes").join("a.yaml"), ROUTE_DOC).expect("write route");
+        std::fs::write(
+            proj.join("app.yaml"),
+            "routeFiles:\n  - routes/a.yaml\n  - routes/*.yaml\nroutes:\n  - id: r\n    from: timer:t\n    steps:\n      - to: log:x\n",
+        )
+        .expect("write document");
+        reject(&proj, "app.yaml", "duplicate");
+    }
 
     // Non-UTF-8 source name: the primary document's on-disk name is not
     // UTF-8, so no canonical logical path exists for it. The argument is
     // passed as the raw OsString — the lossy form would name a different
     // (nonexistent) file.
-    let dir = project();
-    #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStringExt as _;
-        let name = std::ffi::OsString::from_vec(vec![0xFF, 0xFE, b'.', b'y', b'a', b'm', b'l']);
-        let doc = dir.path().join(name);
-        // Filesystems such as ntfs3 reject non-UTF-8 names outright
-        // (EINVAL); the rejection path under test cannot even be reached
-        // there, so skip the sub-case instead of failing the suite.
-        if let Err(e) = std::fs::write(&doc, ROUTE_DOC) {
-            assert!(
-                e.raw_os_error() == Some(22),
-                "unexpected error writing non-UTF-8 named document: {e}"
-            );
-        } else {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_camel"));
-            cmd.env_clear().current_dir(dir.path());
-            cmd.args(["compile", "-o", "out.bin"])
-                .arg(&doc)
-                .arg("--config")
-                .arg("Camel.toml");
-            let output = cmd.output().expect("spawn `camel compile`");
-            assert_eq!(
-                output.status.code(),
-                Some(2),
-                "non-UTF-8 document name must be rejected: {}",
-                stderr_of(&output)
-            );
-            assert!(
-                stderr_of(&output).to_lowercase().contains("utf-8"),
-                "rejection must name UTF-8: {}",
-                stderr_of(&output)
-            );
-            assert!(
-                !dir.path().join("out.bin").exists(),
-                "no usable output for the non-UTF-8 name"
-            );
+        let dir = ArtifactScratch::new();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("create proj dir");
+        project(&proj);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let name = std::ffi::OsString::from_vec(vec![0xFF, 0xFE, b'.', b'y', b'a', b'm', b'l']);
+            let doc = proj.join(name);
+            // Filesystems such as ntfs3 reject non-UTF-8 names outright
+            // (EINVAL); the rejection path under test cannot even be reached
+            // there, so skip the sub-case instead of failing the suite.
+            if let Err(e) = std::fs::write(&doc, ROUTE_DOC) {
+                assert!(
+                    e.raw_os_error() == Some(22),
+                    "unexpected error writing non-UTF-8 named document: {e}"
+                );
+            } else {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_camel"));
+                cmd.env_clear().current_dir(&proj);
+                cmd.args(["compile", "-o", "out.bin"])
+                    .arg(&doc)
+                    .arg("--config")
+                    .arg("Camel.toml");
+                let output = cmd.output().expect("spawn `camel compile`");
+                assert_eq!(
+                    output.status.code(),
+                    Some(2),
+                    "non-UTF-8 document name must be rejected: {}",
+                    stderr_of(&output)
+                );
+                assert!(
+                    stderr_of(&output).to_lowercase().contains("utf-8"),
+                    "rejection must name UTF-8: {}",
+                    stderr_of(&output)
+                );
+                assert!(
+                    !proj.join("out.bin").exists(),
+                    "no usable output for the non-UTF-8 name"
+                );
+            }
         }
     }
 }
@@ -1393,7 +1456,7 @@ fn compile_rejects_path_escape_duplicate_and_invalid_name() {
 /// each under the per-document limit, whose total exceeds 16 MiB.
 #[test]
 fn compile_embedded_bytes_enforce_aggregate_cap() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(
         dir.path().join("Camel.toml"),
         "routes = [\"routes/*.yaml\"]\n",
@@ -1434,7 +1497,7 @@ fn compile_embedded_bytes_enforce_aggregate_cap() {
 /// embedded entry recoverable from the store.
 #[test]
 fn compile_copies_executable_with_v2_trailer() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let root = dir.path();
     const CONFIG: &str = "include = [\"conf/base.toml\"]\nroutes = [\"routes/*.yaml\"]\n[prod]\nlog_level = \"warn\"\n";
     std::fs::write(root.join("Camel.toml"), CONFIG).expect("write config");
@@ -1516,7 +1579,7 @@ fn compile_copies_executable_with_v2_trailer() {
 /// preserved) instead of colliding on its logical path.
 #[test]
 fn compile_repeated_profile_flag_is_deduplicated() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     let root = dir.path();
     const CONFIG: &str = "[prod]\nlog_level = \"warn\"\n";
     std::fs::write(root.join("Camel.toml"), CONFIG).expect("write config");
@@ -1610,7 +1673,7 @@ fn seed_key(byte: u8) -> SigningKey {
 
 #[test]
 fn sign_emits_envelope_alongside_artifact() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed.key", 0x52);
 
@@ -1656,7 +1719,7 @@ fn sign_emits_envelope_alongside_artifact() {
 
 #[test]
 fn signed_manifest_records_fingerprint_only() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed.key", 0x52);
 
@@ -1743,7 +1806,7 @@ fn signed_manifest_records_fingerprint_only() {
 
 #[test]
 fn unsigned_compile_stays_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
 
     let first = compile(dir.path(), "app.yaml", "app1.bin", None);
@@ -1805,7 +1868,7 @@ fn assert_signing_rejection(dir: &Path, extra_args: &[&str], env: &[(&str, &str)
 
 #[test]
 fn sign_input_validation_rejections() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed.key", 0x52);
     std::fs::write(dir.path().join("short.key"), [0x41; 31]).expect("write 31-byte key");
@@ -1891,7 +1954,7 @@ fn sign_input_validation_rejections() {
 /// the unpaired-envelope boot failure (r_glm holistic finding).
 #[test]
 fn unsigned_recompile_removes_stale_envelope() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed.key", 0x52);
 
@@ -1926,7 +1989,7 @@ fn unsigned_recompile_removes_stale_envelope() {
 
 #[test]
 fn sign_key_from_env() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed_a.key", 0x51);
     write_seed(dir.path(), "seed_b.key", 0x52);
@@ -1980,7 +2043,7 @@ fn sign_key_from_env() {
 
 #[test]
 fn require_signature_flag_flows_to_manifest() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed.key", 0x52);
 
@@ -2017,7 +2080,7 @@ fn require_signature_flag_flows_to_manifest() {
 
 #[test]
 fn envelope_write_failure_removes_artifact() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     write_seed(dir.path(), "seed.key", 0x52);
     // A directory at the envelope path makes the publish rename fail.

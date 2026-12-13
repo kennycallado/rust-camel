@@ -12,7 +12,7 @@ use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -460,4 +460,315 @@ pub fn run_binary(
         out_buf.lock().expect("stdout lock").clone(),
         err_buf.lock().expect("stderr lock").clone(),
     )
+}
+
+/// Process-wide serialization of compile-spawning tests inside one test
+/// binary (openspec change `cli-tmpdir-footprint`). Every
+/// [`ArtifactScratch`] holds this lock for its whole lifetime, so libtest's
+/// default parallel threads never compile artifacts concurrently: one
+/// writer at a time, and the previous scratch directory's cleanup is
+/// attempted before the next writer starts. A compiled artifact embeds the
+/// full `camel` binary (~290 MB) and tests deploy copies of it inside the
+/// scratch — ~0.6 GiB of live temp footprint per test body — so serializing
+/// the writers bounds the peak. The mutex is process-static, i.e. one slot
+/// per test binary; cargo runs test binaries one after another, and
+/// concurrent lane invocations are separate processes, accepted by design.
+#[allow(dead_code)] // each test binary compiles its own copy of this module
+pub fn scratch_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Exclusive scratch workspace for one compile-spawning test: it owns a
+/// temp directory tree and holds the [`scratch_mutex`] writer slot for its
+/// whole lifetime, so dropping it attempts to delete the tree and then
+/// frees the slot deterministically — including on assertion panic (a plain
+/// `tempfile::tempdir()` leaks its ~0.6 GiB when the test process is
+/// SIGKILLed, because the RAII cleanup never runs).
+///
+/// `dir` is declared FIRST on purpose: Rust drops struct fields in
+/// declaration order, so `TempDir::drop` runs before `_guard` releases the
+/// mutex. The cleanup is attempted before the next writer can start; the
+/// deletion itself is best-effort, because `TempDir::drop` ignores errors.
+///
+/// Scope: the mutex is process-static, so there is one writer slot per test
+/// binary. Exactly one scratch may be alive per thread: a second `new()` in
+/// the same thread blocks on the mutex until the first drops. Multi-case
+/// tests therefore scope each case. The fields stay private; `path()` and
+/// `Deref<Target = Path>` are the only accessors, so a migrated test binds
+/// `let dir = ArtifactScratch::new();` and its existing `dir.path()` /
+/// `dir.join(...)` calls keep compiling unchanged.
+#[allow(dead_code)] // each test binary compiles its own copy of this module
+pub struct ArtifactScratch {
+    dir: tempfile::TempDir,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl ArtifactScratch {
+    /// Run the once-per-process dead-PID sweep, take the writer slot, and
+    /// create the scratch directory under `std::env::temp_dir()` with the
+    /// `camel-cli-scratch-<pid>-XXXXXX` shape the sweep recognises.
+    #[allow(dead_code)] // each test binary compiles its own copy of this module
+    pub fn new() -> Self {
+        sweep_dead_scratches_once();
+        let guard = scratch_mutex()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("camel-cli-scratch-{}-", std::process::id()))
+            .tempdir()
+            .expect("create camel-cli-scratch dir");
+        Self { dir, _guard: guard }
+    }
+
+    /// Root of the scratch directory.
+    #[allow(dead_code)] // each test binary compiles its own copy of this module
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Deref for ArtifactScratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// Run [`sweep_dead_scratches`] once per test process, before the first
+/// scratch is created: the first `ArtifactScratch::new()` pays for it, the
+/// rest are no-ops.
+fn sweep_dead_scratches_once() {
+    static SWEEP: OnceLock<()> = OnceLock::new();
+    SWEEP.get_or_init(sweep_dead_scratches);
+}
+
+/// Sweep the OS temp directory for scratch directories left behind by dead
+/// test processes. Production entry point; see
+/// [`sweep_dead_scratches_in`] for the scan and delete rules.
+fn sweep_dead_scratches() {
+    sweep_dead_scratches_in(&std::env::temp_dir());
+}
+
+/// Delete the `camel-cli-scratch-<pid>-<suffix>` directories under `root`
+/// whose owning test process is gone, so a SIGKILLed run does not leak its
+/// ~0.6 GiB per scratch.
+///
+/// Only real directories are considered: `DirEntry::file_type` reads the
+/// directory entry itself and does not follow symlinks, so a symlink (or a
+/// plain file) is never passed to `remove_dir_all` and its target is
+/// untouched. The full `camel-cli-scratch-<pid>-<suffix>` shape is
+/// required: a bare `camel-cli-scratch-<pid>` is kept, because it cannot be
+/// told apart from a path someone else created.
+///
+/// Only `ESRCH` from `kill(pid, 0)` deletes. Every other outcome keeps the
+/// entry: a successful probe means the owner is alive, `EPERM` means the
+/// PID exists (most likely another user's test), an unparsable name is not
+/// ours, and legacy `.tmpXXXXXX` names never match the prefix. `read_dir`
+/// and `file_type` errors are ignored: a sweep is an opportunistic
+/// cleanup, not a test precondition. A sweep racing an orphaned compile
+/// child is harmless — that output is already garbage and the space frees
+/// when the child closes its files.
+///
+/// The root is a parameter so the structural test can drive the scan
+/// against a private temp root instead of racing a sibling test's startup
+/// sweep over the shared OS temp directory.
+fn sweep_dead_scratches_in(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let Some(rest) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix("camel-cli-scratch-"))
+        else {
+            continue;
+        };
+        // Require the full `<pid>-<suffix>` shape: the PID is the segment
+        // up to the first `-`, and neither part may be empty.
+        let Some((digits, suffix)) = rest.split_once('-') else {
+            continue;
+        };
+        if digits.is_empty() || suffix.is_empty() {
+            continue;
+        }
+        let Some(pid) = digits
+            .parse::<u32>()
+            .ok()
+            .and_then(|pid| i32::try_from(pid).ok())
+        else {
+            continue;
+        };
+        // SAFETY: `kill` with signal 0 only probes PID existence and
+        // permission; it neither reads nor writes the target's memory.
+        let probe = unsafe { libc::kill(pid, 0) };
+        if probe == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Structural checks for [`ArtifactScratch`] and the dead-PID sweep. They
+/// assert invariants, never timing: no sleeps, no deadlines, and the
+/// sequential steps inside one test function keep libtest thread
+/// scheduling out of the assertions.
+#[cfg(test)]
+mod artifact_scratch_tests {
+    use std::sync::TryLockError;
+
+    use super::ArtifactScratch;
+    use super::artifact_spawn_lock;
+    use super::scratch_mutex;
+    use super::sweep_dead_scratches_in;
+
+    /// A PID that was genuinely dead and reaped: spawn `sh -c "exit 0"`,
+    /// reap it, and return its PID. PID reuse between the reap and the
+    /// sweep is possible in principle; the window is tiny and a reused PID
+    /// only makes the sweep keep the probe, failing this structural test.
+    fn dead_pid() -> u32 {
+        // The probe is a fork like any other: hold the spawn lock across it
+        // so no artifact write fd can be inherited (a probe child holding one
+        // would make a concurrent `execve` of that artifact fail with
+        // ETXTBSY). The lock ends before `wait`, matching every other fork
+        // site in this module: only the spawn window needs it.
+        let mut child = {
+            let _guard = artifact_spawn_lock().lock().expect("artifact spawn lock");
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg("exit 0")
+                .spawn()
+                .expect("spawn `sh -c 'exit 0'`")
+        };
+        let pid = child.id();
+        let status = child.wait().expect("reap `sh -c 'exit 0'`");
+        assert!(status.success(), "probe child must exit 0: {status:?}");
+        pid
+    }
+
+    #[test]
+    fn scratch_exclusion_then_drop_frees_dir_and_lock() {
+        let path = {
+            let scratch = ArtifactScratch::new();
+            // Exclusion is cross-thread: probe from ANOTHER thread (a same-
+            // thread `try_lock` only proves that std's `Mutex` is not
+            // reentrant). The probe thread joins immediately, so no timing
+            // enters the assertion: the slot is held by `scratch` for this
+            // thread's whole scope.
+            let blocked = std::thread::spawn(|| {
+                matches!(scratch_mutex().try_lock(), Err(TryLockError::WouldBlock))
+            })
+            .join()
+            .expect("join the exclusivity probe thread");
+            assert!(
+                blocked,
+                "a second scratch must not take the writer slot while one is alive"
+            );
+
+            let probe = scratch.path().join("probe.txt");
+            std::fs::write(&probe, b"probe").expect("write probe file");
+            assert!(
+                probe.exists(),
+                "probe file must exist while the scratch is alive"
+            );
+
+            scratch.path().to_path_buf()
+        };
+
+        assert!(
+            !path.exists(),
+            "dropping the scratch must delete its directory: {}",
+            path.display()
+        );
+
+        // Release is proven by a BLOCKING re-acquisition: it waits until
+        // every current holder releases. Holders are RAII-scoped to test
+        // bodies, so they release at test end; no time bound is asserted,
+        // and unlike a non-blocking probe this cannot race a sibling
+        // libtest thread.
+        let guard = scratch_mutex()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(guard);
+    }
+
+    #[test]
+    fn sweep_removes_dead_pid_keeps_live_and_legacy() {
+        // Every fixture lives in a PRIVATE root and the scanner is driven
+        // against that root, so a sibling test's startup sweep over the
+        // shared OS temp directory (ArtifactScratch::new ->
+        // sweep_dead_scratches_once) cannot delete the dead-PID fixture
+        // before the sweep under test runs. `root` is RAII.
+        let root = tempfile::tempdir().expect("create private sweep root");
+        let pid = dead_pid();
+
+        // (1) A well-formed scratch owned by a dead PID: deleted.
+        let dead_dir = root.path().join(format!("camel-cli-scratch-{pid}-probe"));
+        std::fs::create_dir(&dead_dir).expect("create dead-PID fixture");
+
+        // (2) The same shape minus the `-suffix` part: kept, because it is
+        // not the full scratch name the sweep creates.
+        let bare_dir = root.path().join(format!("camel-cli-scratch-{pid}"));
+        std::fs::create_dir(&bare_dir).expect("create bare-name fixture");
+
+        // (3) A symlink named like a well-formed dead-PID scratch: kept,
+        // and the real directory it points at survives.
+        let link_target = root.path().join("link-target");
+        std::fs::create_dir(&link_target).expect("create symlink target");
+        let link = root
+            .path()
+            .join(format!("camel-cli-scratch-{pid}-probe-link"));
+        std::os::unix::fs::symlink(&link_target, &link).expect("create symlink fixture");
+
+        // (4) A live scratch of this very process: kept (the PID is alive).
+        let own_dir = root
+            .path()
+            .join(format!("camel-cli-scratch-{}-probe", std::process::id()));
+        std::fs::create_dir(&own_dir).expect("create own-PID fixture");
+
+        // (5) A legacy `.tmpXXXXXX` entry: kept (never matches the prefix).
+        let legacy_dir = root.path().join(".tmpXXXXXX-probe");
+        std::fs::create_dir(&legacy_dir).expect("create legacy fixture");
+
+        sweep_dead_scratches_in(root.path());
+
+        assert!(
+            !dead_dir.exists(),
+            "sweep must delete the dead-PID scratch: {}",
+            dead_dir.display()
+        );
+        assert!(
+            bare_dir.is_dir(),
+            "sweep must keep a scratch name without a `-suffix` part: {}",
+            bare_dir.display()
+        );
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "sweep must keep a symlink rather than follow or remove it: {}",
+            link.display()
+        );
+        assert!(
+            link_target.is_dir(),
+            "the symlink target must survive the sweep: {}",
+            link_target.display()
+        );
+        assert!(
+            own_dir.is_dir(),
+            "sweep must keep the live own-PID scratch: {}",
+            own_dir.display()
+        );
+        assert!(
+            legacy_dir.is_dir(),
+            "sweep must keep legacy tempdir names: {}",
+            legacy_dir.display()
+        );
+    }
 }

@@ -195,6 +195,12 @@ camel-component-rabbitmq | local | cargo test -p camel-component-rabbitmq --lib
 camel-component-file | local | cargo test -p camel-component-file
 # --- camel-cli: declared deliberately (mission 601) — the lane sweep
 #     fail-safe asked for this declaration; matches ci.yml:288
+#     compile-spawning suites (compile_command, compile_asset, config_compile_parity,
+#     compiled_asset_manifest) hold an `ArtifactScratch`: `camel-cli-scratch-<pid>-*`
+#     under TMPDIR, one writer per test binary, dead-PID sweep at first use;
+#     compiled_artifact/compiled_asset_roundtrip keep their guarded roomiest-fit
+#     fixture roots (8 GiB / 3 GiB floors). Budgets: ext4 TMPDIR peak <= 1 GiB with
+#     a roomier target dir; ntfs3 total harness-owned <= 8 GiB.
 camel-cli | local | cargo test -p camel-cli --no-default-features --features flavor-regular,exec --no-fail-fast
 # --- camel-component-mock: own tests/ suite
 camel-component-mock | local | cargo test -p camel-component-mock

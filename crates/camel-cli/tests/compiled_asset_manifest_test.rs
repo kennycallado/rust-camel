@@ -5,9 +5,13 @@
 //! classes, lengths, digests, `artifact_kind`, and `total_embedded_bytes`
 //! and exit 0 without booting any route.
 
+mod common;
+
 use std::process::Command;
 
 use camel_cli::compile::trailer;
+
+use common::ArtifactScratch;
 
 /// A route whose `xslt:` URI operand references a public-class stylesheet
 /// asset next to the document.
@@ -24,7 +28,7 @@ const XSLT_BYTES: &[u8] = b"<xsl:stylesheet version=\"1.0\"/>\n";
 
 #[test]
 fn artifact_manifest_prints_assets_without_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ArtifactScratch::new();
     std::fs::write(dir.path().join("app.yaml"), ROUTE_DOC).expect("write document");
     std::fs::write(dir.path().join("transform.xslt"), XSLT_BYTES).expect("write asset");
 
@@ -53,11 +57,11 @@ fn artifact_manifest_prints_assets_without_boot() {
 
     // Run the artifact from a clean deploy directory: only the artifact
     // binary is present, no source tree.
-    let deploy = tempfile::tempdir().expect("tempdir");
-    std::fs::copy(dir.path().join("out.bin"), deploy.path().join("app.bin"))
-        .expect("deploy the artifact");
-    let mut run = Command::new(deploy.path().join("app.bin"));
-    run.env_clear().current_dir(deploy.path());
+    let deploy = dir.path().join("deploy");
+    std::fs::create_dir_all(&deploy).expect("create deploy dir");
+    std::fs::copy(dir.path().join("out.bin"), deploy.join("app.bin")).expect("deploy the artifact");
+    let mut run = Command::new(deploy.join("app.bin"));
+    run.env_clear().current_dir(&deploy);
     run.arg("--manifest");
     let report = run.output().expect("spawn the artifact");
     let stdout = String::from_utf8_lossy(&report.stdout).into_owned();

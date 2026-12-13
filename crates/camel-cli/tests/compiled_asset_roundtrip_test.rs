@@ -90,11 +90,39 @@ fn free_bytes(path: &Path) -> Option<u64> {
     Some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
-/// The root directory for this suite's large writes: the OS temp
-/// directory when it has room, otherwise the workspace target directory
-/// (resolved from this file's manifest dir — cargo runs test processes
-/// with the crate directory as cwd, where a bare `target` would not
-/// resolve).
+/// The candidate with the most free space among those that offer at least
+/// `required` bytes, with the EARLIEST candidate winning exact ties (the
+/// scan keeps a candidate only when it is strictly roomier than the best
+/// one so far). `None` when no candidate qualifies.
+fn pick_roomiest(
+    candidates: &[PathBuf],
+    required: u64,
+    free_of: impl Fn(&Path) -> Option<u64>,
+) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, u64)> = None;
+    for candidate in candidates {
+        let Some(free) = free_of(candidate) else {
+            continue;
+        };
+        if free < required {
+            continue;
+        }
+        let roomier = match &best {
+            Some((_, best_free)) => free > *best_free,
+            None => true,
+        };
+        if roomier {
+            best = Some((candidate.clone(), free));
+        }
+    }
+    best.map(|(path, _)| path)
+}
+
+/// The root directory for this suite's large writes: the roomiest of the
+/// OS temp directory and the workspace target directory that still has at
+/// least [`REQUIRED_ROOT_FREE`] bytes (the workspace target is resolved
+/// from this file's manifest dir — cargo runs test processes with the
+/// crate directory as cwd, where a bare `target` would not resolve).
 fn fixture_root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -106,10 +134,8 @@ fn fixture_root() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or(workspace_target);
         let candidates = [std::env::temp_dir(), target];
-        for candidate in &candidates {
-            if free_bytes(candidate).is_some_and(|free| free >= REQUIRED_ROOT_FREE) {
-                return candidate.clone();
-            }
+        if let Some(root) = pick_roomiest(&candidates, REQUIRED_ROOT_FREE, free_bytes) {
+            return root;
         }
         panic!(
             "no fixture root has the required free space: need {REQUIRED_ROOT_FREE} bytes, \
@@ -122,6 +148,78 @@ fn fixture_root() -> PathBuf {
         )
     })
     .clone()
+}
+
+/// Injected free-space table for [`fixture_root_roomiest_candidate`]:
+/// paths absent from `table` report no free space (`None`).
+#[cfg(test)]
+fn injected_free(table: &[(PathBuf, Option<u64>)]) -> impl Fn(&Path) -> Option<u64> + '_ {
+    move |path| {
+        table
+            .iter()
+            .find(|(candidate, _)| candidate.as_path() == path)
+            .and_then(|(_, free)| *free)
+    }
+}
+
+/// Roomiest-above-requirement selection, exercised through injected
+/// free-space values so no real filesystem space is inspected.
+#[cfg(test)]
+#[test]
+fn fixture_root_roomiest_candidate() {
+    let first = PathBuf::from("/candidates/first");
+    let second = PathBuf::from("/candidates/second");
+    let candidates = [first.clone(), second.clone()];
+    let required = 100;
+
+    // Second candidate roomier: it wins.
+    let second_roomier = [(first.clone(), Some(150)), (second.clone(), Some(900))];
+    assert_eq!(
+        pick_roomiest(&candidates, required, injected_free(&second_roomier)),
+        Some(second.clone()),
+        "the roomier second candidate must win"
+    );
+
+    // First candidate roomier: the scan order does not matter.
+    let first_roomier = [(first.clone(), Some(900)), (second.clone(), Some(150))];
+    assert_eq!(
+        pick_roomiest(&candidates, required, injected_free(&first_roomier)),
+        Some(first.clone()),
+        "the roomier first candidate must win"
+    );
+
+    // Exact tie: the earliest candidate wins.
+    let tied = [(first.clone(), Some(500)), (second.clone(), Some(500))];
+    assert_eq!(
+        pick_roomiest(&candidates, required, injected_free(&tied)),
+        Some(first.clone()),
+        "an exact tie must keep the earliest candidate"
+    );
+
+    // Below-requirement candidates are skipped, unknown ones too.
+    let below = [
+        (first.clone(), Some(required - 1)),
+        (second.clone(), Some(required)),
+    ];
+    assert_eq!(
+        pick_roomiest(&candidates, required, injected_free(&below)),
+        Some(second.clone()),
+        "a candidate under the requirement must be skipped"
+    );
+    let unavailable = [(first.clone(), None), (second.clone(), Some(0))];
+    assert_eq!(
+        pick_roomiest(&candidates, required, injected_free(&unavailable)),
+        None,
+        "unavailable and under-requirement candidates must not qualify"
+    );
+
+    // Nothing qualifies.
+    let all_below = [(first.clone(), Some(1)), (second.clone(), Some(99))];
+    assert_eq!(
+        pick_roomiest(&candidates, required, injected_free(&all_below)),
+        None,
+        "no qualifying candidate must yield None"
+    );
 }
 
 /// The single cache directory for this test process's compiled fixtures.
