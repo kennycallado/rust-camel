@@ -194,11 +194,11 @@ async fn http_multiple_mounts_same_port_isolation() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Bundle registration — HttpBundle registers http and https schemes
+// Test 4: Bundle registration — HttpBundle registers http, https and sse schemes
 // ---------------------------------------------------------------------------
 
 #[test]
-fn http_bundle_registers_http_and_https_schemes() {
+fn http_bundle_registers_http_https_and_sse_schemes() {
     struct TestRegistrar {
         schemes: Vec<String>,
     }
@@ -211,10 +211,21 @@ fn http_bundle_registers_http_and_https_schemes() {
         }
     }
 
+    // Run A: empty config
     let bundle = HttpBundle::from_toml(toml::Value::Table(toml::map::Map::new())).unwrap();
     let mut registrar = TestRegistrar { schemes: vec![] };
     bundle.register_all(&mut registrar);
-    assert_eq!(registrar.schemes, vec!["http", "https"]);
+    registrar.schemes.sort();
+    assert_eq!(registrar.schemes, vec!["http", "https", "sse"]);
+
+    // Run B: non-default config
+    let mut table = toml::map::Map::new();
+    table.insert("connect_timeout_ms".to_string(), toml::Value::Integer(1000));
+    let bundle = HttpBundle::from_toml(toml::Value::Table(table)).unwrap();
+    let mut registrar = TestRegistrar { schemes: vec![] };
+    bundle.register_all(&mut registrar);
+    registrar.schemes.sort();
+    assert_eq!(registrar.schemes, vec!["http", "https", "sse"]);
 }
 
 // ---------------------------------------------------------------------------

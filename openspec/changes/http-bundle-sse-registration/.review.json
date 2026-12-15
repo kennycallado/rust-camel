@@ -1,0 +1,11 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "r_glm",
+  "scope": "holistic (complete diff vs merge-base main c00235c6c: 3 commits, 6 files +250/-0; code change is crates/camel-test/tests/http_test.rs Test 4 only)",
+  "impl_hash": "sha256:920eb85f83f33ca37173069e5e63a5e140c2f3c20e4f138d509f990f3738128a",
+  "head": "46814364b3101ee8c54bd218fb9f2065058a16c4",
+  "date": "2026-12-15",
+  "findings": [],
+  "discarded_absurd_minors": [],
+  "verification": "Reviewer re-ran cargo test -p camel-test --features integration-tests http_bundle (renamed test ok, 3 passed, 0 failed), re-verified the evidence ruling fresh (c8ee43b23 touched zero camel-test files; SseComponent::scheme() -> sse at sse.rs:496; zero openspec/specs files previously mentioned HttpBundle/register_all; no docs statement contradicts the delta), and confirmed workspace-wide no stale vec![\"http\",\"https\"] assertions remain. Gate table recorded by the conductor (all exit 0): filtered lane test, --no-run integration surface, clippy -p camel-test --features integration-tests --all-targets -D warnings, fmt --check --all, lint-test-sleep (471=471), lint-unwrap, lint-context-citations, openspec validate."
+}
