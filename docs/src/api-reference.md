@@ -28,7 +28,8 @@ each crate:
 
 - [`camel-api`](https://docs.rs/camel-api/) - core types: `Exchange`, `Message`,
   `Body`, `CamelError`, `Processor`, `BoxProcessor`, `PipelineOutcome`, the CQRS
-  bus traits, and `CanonicalRouteSpec`.
+  bus traits, `CanonicalRouteSpec`, and the target-neutral clock seam `clock`
+  (`now`, `wall_now`, `sleep`, `timeout`).
 - [`camel-core`](https://docs.rs/camel-core/) - `CamelContext`, route lifecycle,
   hot reload, and the component, language, function, and service registries.
 - [`camel-builder`](https://docs.rs/camel-builder/) - the fluent `RouteBuilder`

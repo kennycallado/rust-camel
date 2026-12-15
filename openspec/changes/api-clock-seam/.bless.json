@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "api-clock-seam",
+  "verdict": "APPROVED",
+  "hash": "sha256:4511cd2b6ccecaab2f43244d5b7ce53851bb5b532f5076223fc568d848d21c3c",
+  "expert": "@experts/e_gpt",
+  "rounds": ["APPROVED-WITH-FIXES (3 findings)", "APPROVED-WITH-FIXES (1 finding)", "APPROVED"],
+  "reviewer_loop": ["APPROVE-WITH-FINDINGS (6)", "APPROVE-WITH-FINDINGS (2)", "applied verbatim"],
+  "date": "2026-12-15"
+}

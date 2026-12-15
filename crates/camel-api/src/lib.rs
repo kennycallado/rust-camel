@@ -12,6 +12,7 @@ pub mod body_converter;
 pub mod cache;
 pub mod circuit_breaker;
 pub mod claim_check;
+pub mod clock;
 pub mod component_metadata;
 pub mod component_metrics;
 pub mod config_instruments;
@@ -82,6 +83,7 @@ pub use body_converter::{BodyType, convert as convert_body};
 pub use cache::{CacheEntry, CacheRepository, CacheStats, ContentType};
 pub use circuit_breaker::CircuitBreakerConfig;
 pub use claim_check::ClaimCheckRepository;
+pub use clock::{Elapsed, now, sleep, timeout, wall_now};
 pub use component_metrics::ComponentMetrics;
 pub use component_metrics::ComponentMetricsLevers;
 pub use config_instruments::{

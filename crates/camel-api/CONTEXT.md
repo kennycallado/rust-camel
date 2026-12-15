@@ -26,6 +26,34 @@ New contract enums use `#[non_exhaustive]` from birth; a closed-set exception ne
 `/// exhaustive-by-contract: <rationale>` note. ADR-0049 Rule 3 governs public structs (out of
 the enum mandate). Compliance is enforced by `cargo xtask lint-non-exhaustive`.
 
+## Clock
+
+`camel_api::clock` is the target-neutral clock seam. It exposes four free functions
+(also re-exported at the crate root):
+
+- `now() -> clock::Instant` returns the current monotonic clock reading.
+- `wall_now() -> clock::SystemTime` returns the current wall-clock time.
+- `sleep(Duration)` returns an awaitable timer that waits for the given duration.
+- `timeout(Duration, future)` resolves to `Result<T, clock::Elapsed>`; the future
+  wins when both the future and the deadline are ready.
+
+On native and WASI targets the module re-exports `std::time` and `tokio::time`
+unchanged, so sleep and timeout keep Tokio's own semantics. The JavaScript backend
+runs only on `wasm32-unknown-unknown`. There only, two duration rules differ from
+Tokio: sub-millisecond sleep remainders round up to the next whole millisecond, and
+sleeps longer than `i32::MAX` milliseconds are split into chunks. Native and WASI
+have neither rule because they pass through to Tokio. Wall-clock and monotonic resolution
+are host-provided (JS `Date.now()` is millisecond-granular; native and WASI follow the
+platform), and hosts may coarsen them.
+
+On every target, a zero duration sleep is ready at once, `timeout` polls the future
+before the timer, and dropping a `sleep` (and so a `timeout`) cancels it. Some JS
+hosts freeze the monotonic clock during CPU-only work. For that reason sleep uses a
+timer (`setTimeout`) instead of clock arithmetic.
+
+Verification boundary: the JS compile check is deferred (no local wasm target and no
+configured CI lane), and JS-host runtime behaviour is UNVERIFIED without a JS host.
+
 ## Language
 
 **SpanKindHint**:

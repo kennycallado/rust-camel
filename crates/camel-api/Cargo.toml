@@ -47,6 +47,13 @@ ts-rs.workspace = true
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 uuid = { workspace = true, features = ["rng-getrandom"] }
+# The JavaScript clock/timer backend (camel_api::clock): web-time for the
+# clocks, gloo-timers (plain setTimeout) for sleep, wasm-bindgen-futures
+# for the local task bridge. WASI targets keep std/Tokio and must not
+# pull these in.
+web-time = "1"
+gloo-timers = { version = "0.3", features = ["futures"] }
+wasm-bindgen-futures = "0.4"
 
 [features]
 schema = []
@@ -56,7 +63,7 @@ test-support = ["tokio/macros"]
 [dev-dependencies]
 criterion.workspace = true
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [[bench]]
 name = "exchange"

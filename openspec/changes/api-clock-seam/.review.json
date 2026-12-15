@@ -1,0 +1,12 @@
+{
+  "kind": "holistic-review",
+  "change": "api-clock-seam",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "impl_hash": "sha256:87c4ba884dde30196b7eef615cb3d1bf4e958437721e90ad0b3eaccdd4dd3e79",
+  "base": "606bbd2c9",
+  "head": "b0f02aaf2664817a6fadd90bdeb0b039902ee032",
+  "findings": ["1 minor non-blocking: CONTEXT.md ## Clock 28 lines vs ~25 soft budget; reviewer ruled no fix required; fold resolution sentence into frozen-clock paragraph on future edit"],
+  "scenarios_verified": 10,
+  "date": "2026-12-15"
+}
