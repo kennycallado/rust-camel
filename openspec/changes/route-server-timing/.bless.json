@@ -1,0 +1,17 @@
+{
+  "verdict": "APPROVED-BY-RULING",
+  "kind": "plan",
+  "expert": "@experts/e_opus",
+  "session": null,
+  "date": "2026-12-15",
+  "hash": "sha256:62319fe0ca988139126bb46aa384a84257ffbfcc6ec9cd19f035166211111999",
+  "ruling": "/home/kenny/dev/rust-camel/.opencode/fleet/inbox/reference/ruling-eopus-727-simplify-2026-12-15.md",
+  "ruling_summary": "Evidence-protocol cap ruling: the sidecar/monitor/contamination machinery is DELETED (Q1) — another concurrent cargo only adds load, so a green run under it is STRONGER evidence, and the contamination excuse for a red run is forbidden. NEW RULE: every run counts; no discard, no retry; any red run (exit != 0 or a grep hit) blocks the mission — stop and park with the log and the measured delta, whatever else was running. pgrep -c -x cargo before/after each shape is information only, never a gate. The three load shapes (fulld x3, famA x10 on 4 cores, famC x10 on 1 core), trap-based hog cleanup, set +e status capture/propagation, distinct per-run logs, the four greps at 0, M3->M2->M1 with clean diff after each, the gate sweep, the bd follow-up and the residual sentence are KEPT. The simplified plan is BLESSED BY THIS RULING, bound to this hash. ZERO more gate windows on this change. Q3: SLOW_DELAY_MS=25_000 with the citation '16.39 s < delay < 30 s consumer timeout'; ORDERING_WINDOW_MS derived; the 408 rider; M3 red delta >= 25000 ms; M2 red non-408; M1 first-attempt fail with M1-ATTEMPT exactly once + CONFIRMED_FORCE_EXIT_MISS. Q4: ONE execution pass; stop and park on a red run, a probe that does not go red, or a code-review REJECT; then ship what is proven (Task 1.2 merges alone, rc-rgq6h closes on it; the drain amendment goes to a new p2 bd discovered-from rc-vviig with the red log attached, rc-vviig stays open). Normal code review of the 25_000 amendment: one review + at most one re-review.",
+  "prior_rulings": [
+    "ruling-eopus-727-2026-12-13.md (spec cap exception)",
+    "ruling-eopus-727-plan-2026-12-15.md (plan cap exception + cfg override)",
+    "ruling-eopus-727-evidence-2026-12-15.md (evidence ruling: 30 s — deterministic 408)",
+    "ruling-eopus-727-consumer-timeout-2026-12-15.md (25 s + fresh window)",
+    "ruling-eopus-727-simplify-2026-12-15.md (protocol simplified, this bless)"
+  ]
+}

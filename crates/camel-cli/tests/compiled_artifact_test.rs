@@ -31,6 +31,10 @@ mod common;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1215,6 +1219,43 @@ fn run_child() -> i32 {
             return 2;
         }
     };
+    // Test-only boot latch (bd rc-rgq6h): when the second-signal flow
+    // sets the latch env, pre-install a global subscriber whose writer
+    // holds the `block_on` caller at the earliest boot marker until two
+    // test-only tokio signal witness listeners have both fired. The
+    // runtime's own subscriber assembly uses `try_init()` and fails
+    // silently once a global subscriber is set, so this one wins. A
+    // failed install is fail-closed: boot must never proceed unwitnessed.
+    #[cfg(unix)]
+    {
+        if std::env::var(LATCH_ENV).as_deref() == Ok(LATCH_MARKER) {
+            use tracing_subscriber::layer::Layer as _;
+            use tracing_subscriber::layer::SubscriberExt as _;
+            use tracing_subscriber::util::SubscriberInitExt as _;
+
+            let caller_thread = std::thread::current().id();
+            let latch = Arc::new(BootLatch {
+                caller_thread,
+                marker_seen: AtomicBool::new(false),
+                int_fired: AtomicBool::new(false),
+                term_fired: AtomicBool::new(false),
+            });
+            let installed = tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(LatchWriter(Arc::clone(&latch)))
+                        .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+                )
+                .try_init();
+            if let Err(e) = installed {
+                eprintln!(
+                    "route-server-timing boot latch: global subscriber install failed: {e}: \
+                     {LATCH_FAIL_MARK}"
+                );
+                std::process::exit(3);
+            }
+        }
+    }
     tokio::runtime::Runtime::new()
         .expect("tokio runtime")
         .block_on(async { camel_cli::compile::runtime::run_embedded_document_code(request).await })
@@ -2529,12 +2570,20 @@ rest:
 /// deploy → spawn → assertions), retrying the ENTIRE flow exactly once
 /// when its failure text carries [`BIND_RACE_MARK`]: the race window
 /// is millisecond-scale and a second collision is not observed in
-/// practice. Any other failure fails the test immediately. Copied
-/// convention from `job_coexistence_test`.
+/// practice. Any other failure fails the test immediately. Failures
+/// carrying [`CONFIRMED_FORCE_EXIT_MISS`] (a witnessed INT+TERM pair
+/// that still exited 0 — a real guard defect) or [`LATCH_FAIL_MARK`]
+/// (the boot latch failed closed) never retry, even when the captured
+/// output legitimately contains `Address already in use` (bd rc-rgq6h).
+/// Copied convention from `job_coexistence_test`.
 fn with_bind_race_retry(flow: impl Fn() -> Result<(), String>) {
     match flow() {
         Ok(()) => {}
-        Err(e) if e.contains(BIND_RACE_MARK) => {
+        Err(e)
+            if e.contains(BIND_RACE_MARK)
+                && !e.contains(CONFIRMED_FORCE_EXIT_MISS)
+                && !e.contains(LATCH_FAIL_MARK) =>
+        {
             if let Err(retry) = flow() {
                 panic!("listener flow failed on retry after bind race: {retry}");
             }
@@ -3015,6 +3064,26 @@ fn wait_for_marker_tight(
             return false;
         }
         if let Ok(Some(_)) = child.0.try_wait() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Poll the captured buffers for `marker` at 5 ms steps up to
+/// `timeout`, without a child-death probe: the detached
+/// [`spawn_drained`] reader threads can transiently miss lines even
+/// after the child has exited, so the bounded poll is the only
+/// observation point.
+fn wait_for_drained_marker(drained: &Drained, marker: &str, timeout: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if drained.out.lock().expect("stdout lock").contains(marker)
+            || drained.err.lock().expect("stderr lock").contains(marker)
+        {
+            return true;
+        }
+        if start.elapsed() >= timeout {
             return false;
         }
         thread::sleep(Duration::from_millis(5));
@@ -3603,27 +3672,228 @@ fn route_server_boot_signal_is_buffered() {
 /// [`SERVE_TEST`]).
 const SECOND_SIGNAL_TEST: &str = "route_server_second_signal_force_exits";
 
+/// Failure-class mark embedded in every boot-latch fail-closed error path
+/// (child stderr diagnostics and parent error texts). [`with_bind_race_retry`]
+/// never retries any failure carrying it; stays UNGATED because that retry
+/// predicate is ungated (bd rc-rgq6h).
+const LATCH_FAIL_MARK: &str = "boot latch failed closed";
+
+/// Dedicated mark for a confirmed force-exit miss: a witnessed INT+TERM
+/// pair delivered while boot was held at the latch marker still exited 0.
+/// That is a real guard defect, never a bind race, so
+/// [`with_bind_race_retry`] must never retry it. Stays UNGATED because the
+/// retry predicate is ungated (bd rc-rgq6h).
+const CONFIRMED_FORCE_EXIT_MISS: &str = "CONFIRMED_FORCE_EXIT_MISS";
+
+/// Env var that tells the harness child to install the pre-boot tracing
+/// latch subscriber. Read ONLY in [`run_child`]; the flow passes it through
+/// [`spawn_child`]'s `envs` parameter.
+#[cfg(unix)]
+const LATCH_ENV: &str = "CAMEL_TEST_BOOT_LATCH_MARKER";
+
+/// The value of [`LATCH_ENV`] (must equal the env's value for the latch to
+/// arm) and the boot-marker substring that triggers it.
+#[cfg(unix)]
+const LATCH_MARKER: &str = "from the embedded virtual store";
+
+/// Test-only boot-latch state shared between the pre-installed tracing
+/// writer and the two witness tasks (bd rc-rgq6h).
+#[cfg(unix)]
+struct BootLatch {
+    /// Thread that calls `block_on`; the marker must be observed there and
+    /// the latch blocks THAT thread.
+    caller_thread: std::thread::ThreadId,
+    /// First marker line seen flag (compare-exchange, fires exactly once).
+    marker_seen: AtomicBool,
+    /// Set by the SIGINT witness once its listener receives a signal.
+    int_fired: AtomicBool,
+    /// Set by the SIGTERM witness once its listener receives a signal.
+    term_fired: AtomicBool,
+}
+
+#[cfg(unix)]
+impl BootLatch {
+    /// Hold boot at the marker line: check the caller thread, arm two
+    /// test-only tokio signal witness listeners on the current runtime,
+    /// forward the complete line to stdout (flushing and dropping the lock
+    /// before any wait), then wait bounded for BOTH witnesses before
+    /// letting boot continue. Every failure path fails closed with exit 3
+    /// and a diagnostic embedding [`LATCH_FAIL_MARK`].
+    fn on_marker_line(self: &Arc<Self>, line: &[u8]) {
+        // (a) the marker must be observed on the `block_on` caller thread:
+        // the latch holds THAT thread so boot cannot continue.
+        if std::thread::current().id() != self.caller_thread {
+            eprintln!(
+                "route-server-timing boot latch: marker observed off the block_on caller \
+                 thread: {LATCH_FAIL_MARK}"
+            );
+            std::process::exit(3);
+        }
+        // (b) arm the witness listeners on the current runtime.
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(e) => {
+                eprintln!(
+                    "route-server-timing boot latch: no tokio runtime context for the \
+                     witnesses: {e}: {LATCH_FAIL_MARK}"
+                );
+                std::process::exit(3);
+            }
+        };
+        let mut int = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        {
+            Ok(signal) => signal,
+            Err(e) => {
+                eprintln!(
+                    "route-server-timing boot latch: cannot install the SIGINT witness \
+                     listener: {e}: {LATCH_FAIL_MARK}"
+                );
+                std::process::exit(3);
+            }
+        };
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(e) => {
+                    eprintln!(
+                        "route-server-timing boot latch: cannot install the SIGTERM witness \
+                     listener: {e}: {LATCH_FAIL_MARK}"
+                    );
+                    std::process::exit(3);
+                }
+            };
+        let _int_witness = handle.spawn({
+            let latch = Arc::clone(self);
+            async move {
+                int.recv().await;
+                latch.int_fired.store(true, Ordering::SeqCst);
+            }
+        });
+        let _term_witness = handle.spawn({
+            let latch = Arc::clone(self);
+            async move {
+                term.recv().await;
+                latch.term_fired.store(true, Ordering::SeqCst);
+            }
+        });
+        // (c) forward the complete event line to stdout, flushing and
+        // dropping the lock before any waiting. The fmt layer would swallow
+        // a returned Err and let boot continue, so a failed write/flush is
+        // handled here as a fail-closed exit.
+        let write_result = {
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            out.write_all(line).and_then(|()| out.flush())
+        };
+        if let Err(e) = write_result {
+            eprintln!(
+                "route-server-timing boot latch: marker line write to stdout failed: {e}: \
+                 {LATCH_FAIL_MARK}"
+            );
+            std::process::exit(3);
+        }
+        // (d) bounded witness wait: boot resumes only once BOTH signals are
+        // provably notified; a timeout fails closed rather than boot
+        // unsupervised.
+        let start = Instant::now();
+        loop {
+            if self.int_fired.load(Ordering::SeqCst) && self.term_fired.load(Ordering::SeqCst) {
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(60) {
+                eprintln!(
+                    "route-server-timing boot latch: witnesses did not both fire within 60s: \
+                     {LATCH_FAIL_MARK}"
+                );
+                std::process::exit(3);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Pre-installed global-subscriber writer: forwards every event to stdout,
+/// intercepting the first marker line to arm and wait on the boot latch.
+#[cfg(unix)]
+struct LatchWriter(Arc<BootLatch>);
+
+#[cfg(unix)]
+struct LatchStdout(Arc<BootLatch>);
+
+#[cfg(unix)]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LatchWriter {
+    type Writer = LatchStdout;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LatchStdout(Arc::clone(&self.0))
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Write for LatchStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let contains_marker = String::from_utf8_lossy(buf).contains(LATCH_MARKER);
+        if contains_marker
+            && self
+                .0
+                .marker_seen
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            // The fmt layer hands over the complete formatted event line in
+            // one `write_all`; the latch forwards it itself after arming.
+            self.0.on_marker_line(buf);
+            return Ok(buf.len());
+        }
+        let mut out = std::io::stdout().lock();
+        out.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().lock().flush()
+    }
+}
+
 /// One full force-exit flow: fresh port → doc → compile → deploy →
-/// spawn → INT+TERM pair at the EARLIEST boot marker, delivered as ONE
-/// `sh -c` invocation → exit 1 with the `forcing exit` WARN. `Err`
-/// carries the failure text; the [`BIND_RACE_MARK`] signature inside it
-/// makes the caller retry the whole flow once (see
-/// [`with_bind_race_retry`]).
+/// spawn with the boot-latch env (`CAMEL_TEST_BOOT_LATCH_MARKER`) → wait
+/// for the boot marker (`from the embedded virtual store`), which the
+/// child forwards only after arming its two test-only tokio signal
+/// witness listeners (SIGINT and SIGTERM) and holding the `block_on`
+/// caller thread at the marker → deliver the INT+TERM pair as ONE
+/// `sh -c` invocation with BOTH kill statuses checked (`&&`) → both
+/// witnesses fire, boot resumes, and the shutdown select + force-exit
+/// guard consume the two queued signals → exit 1 with the `forcing exit`
+/// WARN. No SIGSTOP, no retry: a latch fail-closed (child exit 3, error
+/// embedding [`LATCH_FAIL_MARK`]) and a confirmed exit-0 after a witnessed
+/// pair (error starting with [`CONFIRMED_FORCE_EXIT_MISS`]) bypass
+/// [`with_bind_race_retry`]; bind races still retry. bd rc-rgq6h.
+#[cfg(unix)]
 fn second_signal_force_exit_flow() -> Result<(), String> {
     let port = free_port();
     let (deploy, artifact) = compile_and_deploy_listener(&rest_listener_doc(port))?;
-    let mut child = spawn_child(SECOND_SIGNAL_TEST, deploy.path(), &artifact, &[], &[]);
+    let mut child = spawn_child(
+        SECOND_SIGNAL_TEST,
+        deploy.path(),
+        &artifact,
+        &[],
+        &[(LATCH_ENV, LATCH_MARKER)],
+    );
     let drained = spawn_drained(&mut child);
     // The EARLIEST artifact boot marker (see [`boot_signal_buffered_flow`]):
-    // the whole boot stretch stays open as the pair-delivery window, and
-    // the 5 ms poll keeps marker-observation staleness well under it.
-    if !wait_for_marker_tight(
-        &mut child,
-        &drained,
-        "from the embedded virtual store",
-        Duration::from_secs(30),
-    ) {
+    // the child forwards it only after both witnesses are armed, and the
+    // 5 ms poll keeps marker-observation staleness well under the boot
+    // stretch that stays open as the pair-delivery window.
+    if !wait_for_marker_tight(&mut child, &drained, LATCH_MARKER, Duration::from_secs(30)) {
         let captured = drained.captured();
+        if let Ok(Some(status)) = child.0.try_wait()
+            && status.code() == Some(3)
+        {
+            return Err(format!(
+                "{LATCH_FAIL_MARK}: the boot latch failed closed before the marker \
+                 (exit 3):\n{captured}"
+            ));
+        }
         return Err(format!("artifact never reached mid-boot:\n{captured}"));
     }
     // The escape-hatch pair as ONE shell invocation: `kill` is a shell
@@ -3631,6 +3901,7 @@ fn second_signal_force_exit_flow() -> Result<(), String> {
     // gap that can push the second signal past teardown under load —
     // the same discipline as
     // `run_signal_test::second_sigterm_during_teardown_force_exits`.
+    // BOTH kill statuses are checked via `&&`.
     let pair = {
         let _guard = common::artifact_spawn_lock()
             .lock()
@@ -3638,24 +3909,54 @@ fn second_signal_force_exit_flow() -> Result<(), String> {
         Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "kill -INT {pid}; kill -TERM {pid}",
+                "kill -INT {pid} && kill -TERM {pid}",
                 pid = child.id()
             ))
             .status()
             .map_err(|e| format!("spawn signal pair: {e}"))?
     };
     if !pair.success() {
-        return Err(format!("signal pair returned non-zero: {pair:?}"));
+        let captured = drained.captured();
+        if let Ok(Some(status)) = child.0.try_wait()
+            && status.code() == Some(3)
+        {
+            return Err(format!(
+                "{LATCH_FAIL_MARK}: the boot latch failed closed during pair delivery \
+                 (exit 3):\n{captured}"
+            ));
+        }
+        return Err(format!(
+            "signal pair returned non-zero: {pair:?}:\n{captured}"
+        ));
     }
     let code = wait_exit_code(&mut child, Duration::from_secs(90));
-    let captured = drained.captured();
+    if code == 3 {
+        let captured = drained.captured();
+        return Err(format!(
+            "{LATCH_FAIL_MARK}: the boot latch failed closed (exit 3):\n{captured}"
+        ));
+    }
+    if code == 0 {
+        let captured = drained.captured();
+        return Err(format!(
+            "{CONFIRMED_FORCE_EXIT_MISS}: the buffered second signal must force-exit 1; \
+             exit 0 after a witnessed INT+TERM pair means the force-exit arm never \
+             fired:\n{captured}"
+        ));
+    }
     if code != 1 {
+        let captured = drained.captured();
         return Err(format!(
             "the buffered second signal must force-exit 1; exit 0 means \
              the force-exit arm never fired, -1 means a \
              default-disposition kill, got {code}:\n{captured}"
         ));
     }
+    // Bounded WARN capture: the detached `spawn_drained` readers can miss
+    // a line the child already wrote, so poll the drained buffers before
+    // asserting, then take a fresh capture for the failure text.
+    wait_for_drained_marker(&drained, "forcing exit", Duration::from_secs(5));
+    let captured = drained.captured();
     if !captured.contains("forcing exit") {
         return Err(format!(
             "the force exit must log its `forcing exit` WARN:\n{captured}"
@@ -3670,7 +3971,16 @@ fn second_signal_force_exit_flow() -> Result<(), String> {
 /// already-queued second during teardown → exit 1 within 90 s with the
 /// `forcing exit` WARN (openspec r5routesrv, cli-compile "Second signal
 /// force-exits during teardown").
+///
+/// Deflaked via the test-only boot latch (bd rc-rgq6h): the child
+/// pre-installs a tracing latch that verifies the marker is on the
+/// `block_on` caller thread, arms two test-only tokio signal witness
+/// listeners, and holds boot at the marker until both witnesses fire;
+/// the parent delivers the pair only after the child forwards the marker.
+/// Any latch failure fails closed with child exit 3; a witnessed pair
+/// yielding exit 0 is a confirmed force-exit miss; neither ever retries.
 #[test]
+#[cfg(unix)]
 fn route_server_second_signal_force_exits() {
     child_guard();
     with_bind_race_retry(second_signal_force_exit_flow);

@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-12-13
+# skip_specs: test-only timing-budget fix (one integration test file); no
+# requirement, scenario, or capability surface changes — the cli-compile spec
+# already states the normative contract ("the configured drain budget",
+# force-exit code 1) without any wall-clock number. See proposal.md "Spec impact".
+skip_specs: true
