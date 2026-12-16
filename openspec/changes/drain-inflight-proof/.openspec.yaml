@@ -1,0 +1,12 @@
+schema: expert-gated
+created: 2026-12-15
+# skip_specs: test-harness correctness change (bd rc-t1x40, discovered-from
+# rc-vviig). Amends ONE test flow in
+# crates/camel-cli/tests/compiled_artifact_test.rs (HTTP drain proof shape);
+# no requirement, scenario, capability, or production behavior changes. The
+# drained behavior under test is canon cli-compile "First signal drains
+# gracefully and exits 0", which the amended test continues to satisfy —
+# the change makes that proof non-vacuous under evidence-squeeze load
+# (event-gated in-flight marker instead of a wall-clock ordering window).
+# Constraint from mission 731; design authority e_opus ruling 2026-12-15.
+skip_specs: true

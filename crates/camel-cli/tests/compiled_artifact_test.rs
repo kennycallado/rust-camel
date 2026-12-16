@@ -2517,14 +2517,24 @@ fn free_port() -> u16 {
     port
 }
 
-/// One raw HTTP/1.1 GET over a fresh TCP connection: a 5 s read
-/// timeout, `Connection: close`, read to EOF, the status code parsed
-/// from the status line, and the full body String returned; `None` on
-/// any connect/read failure.
+/// One raw HTTP/1.1 GET over a fresh TCP connection with the default
+/// 5 s read timeout (see [`http_get_with_read_timeout`]).
 fn http_get(port: u16, path: &str) -> Option<(u16, String)> {
+    http_get_with_read_timeout(port, path, Duration::from_secs(5))
+}
+
+/// One raw HTTP/1.1 GET over a fresh TCP connection: `read_timeout`,
+/// `Connection: close`, read to EOF, the status code parsed from the
+/// status line, and the full body String returned; `None` on any
+/// connect/read failure.
+fn http_get_with_read_timeout(
+    port: u16,
+    path: &str,
+    read_timeout: Duration,
+) -> Option<(u16, String)> {
     use std::io::{Read, Write};
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_read_timeout(Some(read_timeout)).ok()?;
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
@@ -2637,6 +2647,50 @@ fn compile_and_deploy_listener_files(
 /// exactly one `rest.yaml`, so their call sites stay one-argument clean.
 fn compile_and_deploy_listener(doc: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
     compile_and_deploy_listener_files(&[("rest.yaml", doc)])
+}
+
+/// Embedded config for [`drain_inflight_flow`]: an 8 s drain budget,
+/// below the 10 s default so the mission bound `20 s gate timeout +
+/// drain budget < 30 s consumer timeout` holds (20 + 8 = 28 < 30).
+const DRAIN_CONFIG_TOML: &str = "drain_timeout_ms = 8000\n";
+
+/// Compile+deploy one `rest.yaml` with an optional embedded
+/// `Camel.toml`: write both into a fresh source tempdir on the fixture
+/// root, `camel compile` with `--config Camel.toml` when a config is
+/// given (plain `compile` otherwise), and deploy the artifact into a
+/// fresh source-free directory.
+fn compile_and_deploy_listener_config(
+    doc: &str,
+    config_toml: Option<&str>,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let src = tempfile::Builder::new()
+        .prefix("camel-routesrv-src-")
+        .tempdir_in(fixture_root())
+        .map_err(|e| format!("source tempdir: {e}"))?;
+    std::fs::write(src.path().join("rest.yaml"), doc)
+        .map_err(|e| format!("write rest.yaml: {e}"))?;
+    let output = match config_toml {
+        Some(config_toml) => {
+            std::fs::write(src.path().join("Camel.toml"), config_toml)
+                .map_err(|e| format!("write Camel.toml: {e}"))?;
+            compile_full(
+                src.path(),
+                "rest.yaml",
+                "rest.bin",
+                &[],
+                Some("Camel.toml"),
+                &[],
+            )
+        }
+        None => compile(src.path(), "rest.yaml", "rest.bin", &[]),
+    };
+    if output.status.code() != Some(0) {
+        return Err(format!(
+            "entry document must compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(deploy_artifact(&src.path().join("rest.bin")))
 }
 
 /// One full serve flow: fresh port → doc → compile → deploy → spawn
@@ -3013,12 +3067,15 @@ const DRAIN_BP_TEST: &str = "route_server_drains_backpressured_client";
 /// [`ws_drain_flow`] (same re-entry mechanism as [`SERVE_TEST`]).
 const WS_DRAIN_TEST: &str = "route_server_drains_inflight_ws_exchange";
 
-/// The slow listener document: the same shape as [`rest_listener_doc`]
-/// but the back route is `direct:slow` with the steps `log:
-/// "slow-enter"` (the observable request-entry marker), `delay` of
-/// `delay_ms`, then `set_body: "slow-pong"`; the operation is
+/// The event-gated slow listener document: the same shape as
+/// [`rest_listener_doc`] but the back route is `direct:slow` with the
+/// steps `log: "slow-enter"` (the observable request-entry marker),
+/// `poll_enrich` on the gate file `<gate_dir>/gate` (a 100 ms poll
+/// delay and 20 s timeout, so the exchange blocks until the parent
+/// writes the gate), `convert_body_to: text` (the request body becomes
+/// the gate value), then `log: "slow-exit"`; the operation is
 /// `GET /slow` under the same `/api` base, targeting `direct:slow`.
-fn slow_rest_doc(port: u16, delay_ms: u64) -> String {
+fn gate_rest_doc(port: u16, gate_dir: &Path) -> String {
     format!(
         "\
 routes:
@@ -3026,8 +3083,11 @@ routes:
     from: direct:slow
     steps:
       - log: \"slow-enter\"
-      - delay: {delay_ms}
-      - set_body: \"slow-pong\"
+      - poll_enrich:
+          uri: \"file:{}?fileName=gate&delay=100\"
+          timeout: 20000
+      - convert_body_to: text
+      - log: \"slow-exit\"
 rest:
   - host: 127.0.0.1
     port: {port}
@@ -3036,7 +3096,8 @@ rest:
       - method: GET
         path: /slow
         to: direct:slow
-"
+",
+        gate_dir.display()
     )
 }
 
@@ -3090,17 +3151,26 @@ fn wait_for_drained_marker(drained: &Drained, marker: &str, timeout: Duration) -
     }
 }
 
-/// One full drain flow: fresh port → slow doc (3 s delay route) →
-/// compile → deploy → spawn with `--report` → boot → GET `/api/slow`
-/// on a thread → `slow-enter` observed (the request is PROVABLY inside
-/// the delayed step) → SIGTERM mid-delay → the in-flight response
-/// still completes inside the drain budget → exit 0 → the exact
-/// completed report. `Err` carries the failure text; the
-/// [`BIND_RACE_MARK`] signature inside it makes the caller retry the
-/// whole flow once (see [`with_bind_race_retry`]).
+/// One full event-gated drain flow: fresh port → dedicated gate dir →
+/// `gate_rest_doc` compiled with the embedded [`DRAIN_CONFIG_TOML`] →
+/// deploy → spawn with `--report` → boot → GET `/api/slow` on a thread
+/// → `slow-enter` observed (the exchange is PROVABLY blocked in the
+/// `poll_enrich` gate step) → SIGTERM → `Received SIGTERM` ack observed
+/// → a deterministic 2.5 s wait → gate file written → the in-flight
+/// response carries the gate value → exit 0 → the exact completed
+/// report. `Err` carries the failure text; the [`BIND_RACE_MARK`]
+/// signature inside it makes the caller retry the whole flow once (see
+/// [`with_bind_race_retry`]).
 fn drain_inflight_flow() -> Result<(), String> {
     let port = free_port();
-    let (deploy, artifact) = compile_and_deploy_listener(&slow_rest_doc(port, 3000))?;
+    let gate_dir = tempfile::Builder::new()
+        .prefix("camel-drain-gate-")
+        .tempdir_in(fixture_root())
+        .map_err(|e| format!("gate tempdir: {e}"))?;
+    let (deploy, artifact) = compile_and_deploy_listener_config(
+        &gate_rest_doc(port, gate_dir.path()),
+        Some(DRAIN_CONFIG_TOML),
+    )?;
     let mut child = spawn_child(
         DRAIN_TEST,
         deploy.path(),
@@ -3113,34 +3183,57 @@ fn drain_inflight_flow() -> Result<(), String> {
         let captured = drained.captured();
         return Err(format!("artifact never booted:\n{captured}"));
     }
-    // Fire the request on a thread; the flow then waits for the
-    // request-entry log, so the signal below lands while the exchange
-    // is inside the delayed step, not merely queued at the listener.
+    // Fire the request on a thread with a read timeout longer than the
+    // gate timeout + drain budget; the flow waits for the request-entry
+    // log, so the signal below lands while the exchange is blocked in
+    // the gate step, not merely queued at the listener.
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(http_get(port, "/api/slow"));
+        let _ = tx.send(http_get_with_read_timeout(
+            port,
+            "/api/slow",
+            Duration::from_secs(35),
+        ));
     });
     if !wait_for_marker_tight(&mut child, &drained, "slow-enter", Duration::from_secs(20)) {
         let captured = drained.captured();
         return Err(format!(
-            "request never reached the delayed step (missing `slow-enter`):\n{captured}"
+            "request never reached the gate step (missing `slow-enter`):\n{captured}"
         ));
     }
-    // SIGTERM lands immediately after the `slow-enter` marker, i.e.
-    // ≈0 s into the 3 s delay step, so the full 3 s still fit inside
-    // the 10 s default drain budget (`default_drain_timeout_ms` in
-    // camel-config); the response must still be delivered, then exit 0.
+    // SIGTERM lands while the exchange is still blocked in the gate
+    // step; the artifact must acknowledge it (`Received SIGTERM`) while
+    // draining, then the gate file is written post-ack.
     send_signal(&child.0, "-TERM");
-    match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(Some((200, body))) if body.contains("slow-pong") => {}
+    if !wait_for_drained_marker(&drained, "Received SIGTERM", Duration::from_secs(20)) {
+        let captured = drained.captured();
+        return Err(format!("artifact never acknowledged SIGTERM:\n{captured}"));
+    }
+    // allow-test-sleep: M2-determinism gate delay (mission 731 / bd rc-t1x40): drain_timeout_ms=1000 must find the exchange still in flight when the 1 s budget expires
+    thread::sleep(Duration::from_millis(2500));
+    let gate_value = format!(
+        "drain-gate-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos()
+    );
+    std::fs::write(gate_dir.path().join("gate"), &gate_value)
+        .map_err(|e| format!("write gate: {e}\nARTIFACT LOG:\n{}", drained.captured()))?;
+    match rx.recv_timeout(Duration::from_secs(35)) {
+        Ok(Some((200, body))) if body == gate_value => {}
         Ok(other) => {
             return Err(format!(
-                "in-flight request must complete 200 with a `slow-pong` body \
-                 inside the drain budget, got {other:?}"
+                "in-flight request must complete 200 with the gate body inside the drain \
+                 budget, got {other:?} (expected {gate_value:?})\nARTIFACT LOG:\n{}",
+                drained.captured()
             ));
         }
         Err(e) => {
-            return Err(format!("in-flight request never completed within 20s: {e}"));
+            let captured = drained.captured();
+            return Err(format!(
+                "in-flight request never completed within 35s: {e}\nARTIFACT LOG:\n{captured}"
+            ));
         }
     }
     let code = wait_exit_code(&mut child, Duration::from_secs(30));
@@ -3150,31 +3243,38 @@ fn drain_inflight_flow() -> Result<(), String> {
             drained.captured()
         ));
     }
-    let report = std::fs::read_to_string(deploy.path().join("drain.json"))
-        .map_err(|e| format!("route report must be written: {e}"))?;
+    let report = std::fs::read_to_string(deploy.path().join("drain.json")).map_err(|e| {
+        format!(
+            "route report must be written: {e}\nARTIFACT LOG:\n{}",
+            drained.captured()
+        )
+    })?;
     if report.trim() != COMPLETED_ROUTE_REPORT {
         return Err(format!(
-            "report must be exactly {COMPLETED_ROUTE_REPORT}, got {report}"
+            "report must be exactly {COMPLETED_ROUTE_REPORT}, got {report}\nARTIFACT LOG:\n{}",
+            drained.captured()
         ));
     }
     Ok(())
 }
 
-/// The serving artifact with a 3 s listener route, request provably in
-/// flight (the `slow-enter` marker fired) → SIGTERM immediately after
-/// the marker, ≈0 s into the 3 s delay → the in-flight response
-/// `slow-pong` is still delivered inside the 10 s drain budget, and the
-/// process exits 0 (openspec r5routesrv, cli-compile
-/// "First signal drains gracefully and exits 0").
+/// The serving artifact with an event-gated listener route (exchange
+/// blocked in `poll_enrich` on a gate file), request provably in flight
+/// (the `slow-enter` marker fired) → SIGTERM immediately after the
+/// marker, acknowledged by `Received SIGTERM` → a post-ack gate write
+/// releases the exchange → the in-flight response carries the gate
+/// value inside the embedded 8 s drain budget, and the process exits 0
+/// (openspec r5routesrv, cli-compile "First signal drains gracefully
+/// and exits 0").
 #[test]
 fn route_server_drains_inflight_request() {
     child_guard();
     with_bind_race_retry(drain_inflight_flow);
 }
 
-/// The backpressure listener document: the same shape as [`slow_rest_doc`]
-/// (`log: "slow-enter"`, `delay`, then the body), but the delay step is
-/// followed by a `body_len`-byte literal body instead of `slow-pong`.
+/// The backpressure listener document: a `direct:slow` route with the
+/// steps `log: "slow-enter"`, `delay`, then a `body_len`-byte literal
+/// body (instead of a fixed reply).
 /// The body must exceed the 4 MB Linux `tcp_wmem` maximum: kernel socket
 /// buffers cannot absorb it, so the server's write provably stalls while
 /// the client holds with only the headers consumed — the exchange stays
@@ -3408,13 +3508,12 @@ fn route_server_drains_backpressured_client() {
     with_bind_race_retry(drain_backpressure_flow);
 }
 
-/// The slow WebSocket listener document: the same step chain as
-/// [`slow_rest_doc`] (`log: "slow-enter"`, `delay`, `set_body:
-/// "slow-pong"`) hung off a `ws://` consumer instead of a REST
-/// operation. The `to:` producer targets the same `ws://` URI the
-/// consumer serves: because a local consumer exists, the producer runs
-/// in server-send mode and echoes back on the sender's connection key
-/// (the same shape as `examples/ws-server`).
+/// The slow WebSocket listener document: the step chain `log:
+/// "slow-enter"`, `delay`, `set_body: "slow-pong"` hung off a `ws://`
+/// consumer instead of a REST operation. The `to:` producer targets the
+/// same `ws://` URI the consumer serves: because a local consumer
+/// exists, the producer runs in server-send mode and echoes back on the
+/// sender's connection key (the same shape as `examples/ws-server`).
 fn ws_slow_doc(port: u16, delay_ms: u64) -> String {
     format!(
         "\

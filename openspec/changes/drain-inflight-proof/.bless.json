@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVED-BY-RULING",
+  "hash": "sha256:2caa12b0c084422b28e16353adccd25a4604b5bf0bb4899df4a7ae4fcf995982",
+  "expert": "e_opus-ruling-2026-12-15",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-t1x40-2026-12-15.md",
+  "review": "r_glm APPROVE-WITH-FINDINGS (ses_d856386c5ffeyDHF7P64Fh35uP): 3 important + 5 minor, all folded verbatim (slow_rest_doc deletion, mission-HEAD-pinned mutation worktrees, 1.2/1.4 joint-resolution contingency, settle_all usize fix, gate-write ? propagation, wait_for_drained_marker port note, 2.5s-delay authority re-citation, stale doc-comment rewrite)",
+  "note": "Mission 731: design and plan blessed by the e_opus ruling per owner-approved override channel; no e_gpt gate window dispatched."
+}
