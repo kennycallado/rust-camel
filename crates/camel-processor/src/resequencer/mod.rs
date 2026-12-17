@@ -10,7 +10,9 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -21,6 +23,7 @@ use tower::Service;
 pub mod batch;
 pub mod stream;
 
+use camel_api::clock;
 use camel_api::{
     BoxProcessor, CamelError, MetricsCollector, StepLifecycle, StepShutdownReason,
     exchange::Exchange, message::Message, processor::SyncBoxProcessor,
@@ -119,7 +122,7 @@ pub struct ResequencerService {
     /// Metric counter for InOut exchanges that reach the resequencer.
     inout_counter: Arc<AtomicU64>,
     /// Rate-limit last-warn timestamp (TokioMutex for async safety).
-    last_inout_warn: Arc<TokioMutex<Option<Instant>>>,
+    last_inout_warn: Arc<TokioMutex<Option<clock::Instant>>>,
     /// Optional metrics collector for operational counters.
     metrics: Option<Arc<dyn MetricsCollector>>,
     /// Route ID for metric labels.
@@ -347,7 +350,7 @@ impl Service<Exchange> for ResequencerService {
                         "resequencer:inout_warning",
                     );
                 }
-                let now = Instant::now();
+                let now = clock::now();
                 let mut last_guard = last_inout_warn.lock().await;
                 let should_warn = last_guard
                     .map(|t| now.duration_since(t) >= INOUT_WARN_INTERVAL)
@@ -448,7 +451,7 @@ impl StepLifecycle for ResequencerService {
         };
         if let Some(handle) = actor_handle_to_await {
             // 5s deadline for actor to finish processing remaining input
-            match tokio::time::timeout(Duration::from_secs(5), handle).await {
+            match clock::timeout(Duration::from_secs(5), handle).await {
                 Ok(Ok(())) => {}
                 Ok(Err(join_err)) if join_err.is_panic() => {
                     let (_is_panic, detail) = crate::panic_detail::join_error_parts(join_err);
@@ -496,7 +499,7 @@ impl StepLifecycle for ResequencerService {
             guard.take()
         };
         if let Some(handle) = driver_handle_to_await {
-            let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            let result = clock::timeout(Duration::from_secs(5), handle).await;
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(join_err)) if join_err.is_panic() => {

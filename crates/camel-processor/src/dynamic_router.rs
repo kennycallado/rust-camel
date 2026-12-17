@@ -1,11 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use tower::Service;
 use tower::ServiceExt;
 
+use camel_api::clock;
 use camel_api::endpoint_pipeline::{CAMEL_SLIP_ENDPOINT, EndpointPipelineConfig, EndpointResolver};
 use camel_api::{CamelError, DynamicRouterConfig, Exchange, Value};
 
@@ -45,7 +45,7 @@ impl Service<Exchange> for DynamicRouterService {
         let pipeline = self.pipeline.clone();
 
         Box::pin(async move {
-            let start = Instant::now();
+            let start = clock::now();
             let mut iterations = 0;
             let mut last_destinations: Option<String> = None;
 
@@ -60,7 +60,7 @@ impl Service<Exchange> for DynamicRouterService {
                 }
 
                 if let Some(timeout) = config.timeout
-                    && start.elapsed() > timeout
+                    && clock::now().duration_since(start) > timeout
                 {
                     return Err(CamelError::ProcessorError(format!(
                         "Dynamic router timed out after {:?}",

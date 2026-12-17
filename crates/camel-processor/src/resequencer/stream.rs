@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use camel_api::clock;
 use camel_api::exchange::Exchange;
 use camel_api::resequencer::{CapacityPolicy, GapPolicy};
 use camel_language_api::Expression;
@@ -203,7 +204,7 @@ impl StreamPolicy {
 
         let handle = tokio::spawn(async move {
             tokio::select! {
-                _ = tokio::time::sleep(gap_timeout) => {
+                _ = clock::sleep(gap_timeout) => {
                     if cancel_clone.is_cancelled() {
                         return;
                     }

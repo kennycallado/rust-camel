@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tower::Service;
 
 use async_trait::async_trait;
+use camel_api::clock;
 use camel_api::{
     CamelError, HostRequirements, MetricsCollector, StepLifecycle, StepShutdownReason,
     aggregator::{
@@ -208,7 +209,7 @@ pub const CAMEL_AGGREGATED_COMPLETION_REASON: &str = "CamelAggregatedCompletionR
 struct Bucket {
     exchanges: Vec<Exchange>,
     claims: Vec<Option<InFlightClaim>>,
-    last_updated: Instant,
+    last_updated: clock::Instant,
 }
 
 impl Bucket {
@@ -216,14 +217,14 @@ impl Bucket {
         Self {
             exchanges: Vec::new(),
             claims: Vec::new(),
-            last_updated: Instant::now(),
+            last_updated: clock::now(),
         }
     }
 
     fn push(&mut self, exchange: Exchange, claim: Option<InFlightClaim>) {
         self.exchanges.push(exchange);
         self.claims.push(claim);
-        self.last_updated = Instant::now();
+        self.last_updated = clock::now();
     }
 
     /// Split the bucket into its exchanges and their stashed claims
@@ -233,7 +234,7 @@ impl Bucket {
     }
 
     fn is_expired(&self, ttl: Duration) -> bool {
-        Instant::now().duration_since(self.last_updated) >= ttl
+        clock::now().duration_since(self.last_updated) >= ttl
     }
 }
 
@@ -560,7 +561,7 @@ impl AggregatorService {
         }
 
         // Await all handles with a deadline.
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = clock::timeout(Duration::from_secs(5), async {
             for (key, handle) in handles {
                 match handle.await {
                     Ok(()) => {}
@@ -692,7 +693,7 @@ impl Service<Exchange> for AggregatorService {
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(interval) => {
+                        _ = clock::sleep(interval) => {
                             let mut guard =
                                 buckets.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(ttl) = ttl {
@@ -1189,7 +1190,7 @@ fn spawn_timeout_task(
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
         tokio::select! {
-            _ = tokio::time::sleep(timeout) => {
+            _ = clock::sleep(timeout) => {
                 let should_proceed = {
                     let mut tt_guard = timeout_tasks.lock().unwrap_or_else(|e| e.into_inner());
                     if cancel_clone.is_cancelled() {

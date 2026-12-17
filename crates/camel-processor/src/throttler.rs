@@ -1,15 +1,19 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[cfg(test)]
+use std::time::Instant;
 
 use camel_api::CAMEL_STOP;
+use camel_api::clock;
 use camel_api::{CamelError, ConfigValidationError, ThrottleStrategy, ThrottlerConfig};
 
 pub struct RateLimiter {
     tokens: f64,
     max_tokens: f64,
     refill_rate: f64,
-    last_refill: Instant,
+    last_refill: clock::Instant,
 }
 
 impl RateLimiter {
@@ -19,12 +23,12 @@ impl RateLimiter {
             tokens: max_requests as f64,
             max_tokens: max_requests as f64,
             refill_rate,
-            last_refill: Instant::now(),
+            last_refill: clock::now(),
         }
     }
 
     fn try_acquire(&mut self) -> bool {
-        let now = Instant::now();
+        let now = clock::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * self.refill_rate).min(self.max_tokens);
@@ -139,7 +143,7 @@ impl camel_api::OutcomePipeline for ThrottleSegment {
                             limiter.time_until_next_token()
                         };
                         if wait_time > Duration::ZERO {
-                            tokio::time::sleep(wait_time).await;
+                            clock::sleep(wait_time).await;
                         }
                         let acquired = {
                             let mut limiter = self.limiter.lock().unwrap(); // allow-unwrap
@@ -374,5 +378,50 @@ mod tests {
             }
             other => panic!("expected Stopped propagation, got {:?}", other),
         }
+    }
+
+    /// Determinism proof (rc-ydjug): gating, not virtual refill — on native
+    /// `clock::now()` is std `Instant` and tokio pause does not freeze it, so refill is
+    /// injected by fixture mutation; `max_tokens = 0.0` guards the window before the
+    /// first Pending poll against real-clock refill during a scheduler stall.
+    #[tokio::test(start_paused = true)]
+    async fn throttle_gated_call_is_timer_gated() {
+        use std::task::Poll;
+        // Q3: the outer timeout bounds the WHOLE proof body, not just the gated await.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let config = ThrottlerConfig::new(1, Duration::from_secs(1));
+            let mut seg = segment(config);
+            let limiter = seg.limiter.clone(); // clone BEFORE creating the future
+            let ex = Exchange::new(Message::new("test"));
+            assert!(matches!(seg.run(ex).await, PipelineOutcome::Completed(_)));
+            limiter.lock().expect("limiter lock").max_tokens = 0.0;
+            let ex = Exchange::new(Message::new("test"));
+            let mut fut = std::pin::pin!(seg.run(ex));
+            assert!(
+                matches!(futures::poll!(fut.as_mut()), Poll::Pending),
+                "second call must be Pending with an empty token budget"
+            );
+            let wait = {
+                let mut l = limiter.lock().expect("limiter lock");
+                let wait = l.time_until_next_token();
+                assert!(
+                    wait > Duration::ZERO,
+                    "armed wait must be positive, got {wait:?}"
+                );
+                l.max_tokens = 1.0;
+                l.last_refill -= Duration::from_secs(1); // deterministic full-period refill
+                wait
+            };
+            let virtual_start = tokio::time::Instant::now();
+            let outcome = fut.await;
+            assert!(matches!(outcome, PipelineOutcome::Completed(_)));
+            assert!(
+                virtual_start.elapsed() >= wait,
+                "virtual elapsed must cover the recorded armed wait, got {:?} < {wait:?}",
+                virtual_start.elapsed()
+            );
+        })
+        .await
+        .expect("paused auto-advance must complete the proof within 30 virtual seconds");
     }
 }

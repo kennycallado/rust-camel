@@ -26,8 +26,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 
+use camel_api::clock;
 use camel_api::{
     BoxValueFuture, CamelError, ClaimOutcome, CommitOutcome, Exchange, IdempotentRepository,
     OutcomePipeline, OutcomeSegment, PipelineOutcome, ReservationToken, TakeOverOutcome, Value,
@@ -205,15 +205,15 @@ const ABANDONED_TOKEN_CAPACITY: usize = 1024;
 /// the lock is never held across an `.await`.
 struct AbandonedTokenRegistry {
     /// Abandoned token → deadline after which the claim is provably dead.
-    entries: HashMap<ReservationToken, Instant>,
-    /// Clock source; production passes [`Instant::now`], tests inject a
+    entries: HashMap<ReservationToken, clock::Instant>,
+    /// Clock source; production passes [`clock::now`], tests inject a
     /// settable clock so expiry is driven without sleeping.
-    now: Box<dyn Fn() -> Instant + Send + Sync>,
+    now: Box<dyn Fn() -> clock::Instant + Send + Sync>,
 }
 
 impl AbandonedTokenRegistry {
     /// Build a registry that reads the current time from `now`.
-    fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+    fn new(now: impl Fn() -> clock::Instant + Send + Sync + 'static) -> Self {
         Self {
             entries: HashMap::new(),
             now: Box::new(now),
@@ -425,7 +425,7 @@ impl IdempotentConsumerSegment {
             namespace,
             rt,
             reservation_ttl,
-            abandoned_tokens: Arc::new(Mutex::new(AbandonedTokenRegistry::new(Instant::now))),
+            abandoned_tokens: Arc::new(Mutex::new(AbandonedTokenRegistry::new(clock::now))),
         })
     }
 

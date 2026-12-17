@@ -3,10 +3,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tower::{Layer, Service};
 
+use camel_api::clock;
 use camel_api::metrics::MetricsCollector;
 use camel_api::{BoxProcessor, CamelError, CircuitBreakerConfig, Exchange};
 
@@ -29,7 +30,7 @@ const STATE_HALF_OPEN_PROBE_FREE: u8 = 3;
 struct SharedBreakerState {
     state: AtomicU8,
     consecutive_failures: AtomicU32,
-    opened_at: Mutex<Option<Instant>>,
+    opened_at: Mutex<Option<clock::Instant>>,
 }
 
 /// Outcome of an attempt to claim the half-open probe after expiry.
@@ -56,7 +57,7 @@ impl SharedBreakerState {
     /// The closure re-loads `state` under the lock and acts only if it still
     /// shows the expected state, so qualification, timestamp publication, and
     /// the state CAS are atomic against recovery.
-    fn with_transition(&self, f: impl FnOnce(&mut Option<Instant>) -> bool) -> bool {
+    fn with_transition(&self, f: impl FnOnce(&mut Option<clock::Instant>) -> bool) -> bool {
         let mut guard = self.opened_at.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
@@ -69,7 +70,7 @@ impl SharedBreakerState {
     fn try_transition_to_half_open(&self, open_duration: Duration) -> HalfOpenTransition {
         let opened_at = self.opened_at.lock().unwrap_or_else(|e| e.into_inner());
         let expired = opened_at
-            .map(|at| at.elapsed() >= open_duration)
+            .map(|at| clock::now().duration_since(at) >= open_duration)
             .unwrap_or(false);
         if !expired {
             return HalfOpenTransition::NotExpired;
@@ -350,7 +351,7 @@ where
                         tracing::warn!(
                             "Circuit breaker transitioning from HalfOpen to Open (probe failed)"
                         );
-                        *opened_at = Some(Instant::now());
+                        *opened_at = Some(clock::now());
                         let _ = state.state.compare_exchange(
                             s,
                             STATE_OPEN,
@@ -377,7 +378,7 @@ where
                                 let prev =
                                     state.consecutive_failures.fetch_add(1, Ordering::AcqRel);
                                 if prev + 1 >= config.failure_threshold {
-                                    *opened_at = Some(Instant::now());
+                                    *opened_at = Some(clock::now());
                                     if state
                                         .state
                                         .compare_exchange(
@@ -609,7 +610,7 @@ impl CircuitBreakerGate {
                         return false;
                     }
                     tracing::warn!("Circuit breaker gate: HalfOpen → Open (probe failed)");
-                    *opened_at = Some(Instant::now());
+                    *opened_at = Some(clock::now());
                     let _ = self.state.state.compare_exchange(
                         s,
                         STATE_OPEN,
@@ -635,7 +636,7 @@ impl CircuitBreakerGate {
                         .consecutive_failures
                         .fetch_add(1, Ordering::AcqRel);
                     if prev + 1 >= self.config.failure_threshold {
-                        *opened_at = Some(Instant::now());
+                        *opened_at = Some(clock::now());
                         if self
                             .state
                             .state

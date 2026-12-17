@@ -4,8 +4,6 @@
 //! `y`, `M`, `d`, `H`, `m`, `s`, `S`, `X` and `'literal'`. All formatting is
 //! against the UTC wall clock; `X`/`XX`/`XXX` render `Z` for the zero offset.
 
-use std::time::UNIX_EPOCH;
-
 use camel_language_api::LanguageError;
 use chrono::Datelike;
 use chrono::Timelike;
@@ -219,7 +217,7 @@ pub(crate) fn format_epoch_ms(ms: i64, pattern: &DatePattern) -> Result<String, 
 /// the system clock is before the UNIX epoch (documented fallback); never
 /// panics.
 pub(crate) fn now_epoch_ms() -> i64 {
-    match std::time::SystemTime::now().duration_since(UNIX_EPOCH) {
+    match camel_api::wall_now().duration_since(camel_api::clock::UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
         Err(_) => 0,
     }

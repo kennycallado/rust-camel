@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::task::JoinSet;
 
+use camel_api::clock;
 use camel_api::{Exchange, Value};
 
 // ── Metadata property keys ─────────────────────────────────────────────
@@ -216,7 +217,7 @@ async fn parallel_multicast(
             // panic arm for the same contract.
             let outcome = AssertUnwindSafe(outcome).catch_unwind();
             let outcome = if let Some(dur) = timeout {
-                match tokio::time::timeout(dur, outcome).await {
+                match clock::timeout(dur, outcome).await {
                     Ok(Ok(o)) => o,
                     Ok(Err(panic_payload)) => {
                         let failure = camel_api::PipelineOutcome::Failed(

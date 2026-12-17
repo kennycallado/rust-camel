@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use camel_api::clock;
 use camel_api::exchange::Exchange;
 use camel_api::resequencer::BatchCompletion;
 use camel_api::value::cmp_values;
@@ -299,7 +300,7 @@ impl BatchPolicy {
             let timeout = Duration::from_millis(timeout_ms);
 
             tokio::select! {
-                _ = tokio::time::sleep(timeout) => {
+                _ = clock::sleep(timeout) => {
                     if cancel_clone.is_cancelled() {
                         return;
                     }

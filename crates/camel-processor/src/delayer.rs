@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tower::Service;
 
+use camel_api::clock;
 use camel_api::{CamelError, DelayConfig, Exchange, Value};
 
 #[derive(Clone)]
@@ -48,7 +49,7 @@ impl Service<Exchange> for DelayerService {
         let delay_ms = self.effective_delay_ms(&exchange);
         Box::pin(async move {
             if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                clock::sleep(Duration::from_millis(delay_ms)).await;
             }
             Ok(exchange)
         })
@@ -232,5 +233,33 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "small value should be unaffected, got {elapsed:?}"
         );
+    }
+
+    /// Determinism proof (rc-ydjug): the delay gates on the seam's timer. On native
+    /// `clock::now()` is std `Instant`, which tokio pause does NOT freeze — so virtual
+    /// elapsed is measured with `tokio::time::Instant`, never with `clock::now()`.
+    #[tokio::test(start_paused = true)]
+    async fn delayer_gates_on_the_seam_timer_without_wall_sleep() {
+        use std::task::Poll;
+        // Q3: the outer timeout bounds the WHOLE proof body, not just the gated await.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut svc = DelayerService::new(DelayConfig::new(500));
+            let ex = Exchange::new(Message::new("test"));
+            let mut fut = svc.ready().await.expect("ready").call(ex);
+            assert!(
+                matches!(futures::poll!(fut.as_mut()), Poll::Pending),
+                "first poll must be Pending: the 500 ms timer is armed, not spun"
+            );
+            let virtual_start = tokio::time::Instant::now();
+            let result = fut.await;
+            assert!(result.is_ok(), "delayed call must succeed");
+            assert!(
+                virtual_start.elapsed() >= Duration::from_millis(500),
+                "virtual clock must reach the configured delay, got {:?}",
+                virtual_start.elapsed()
+            );
+        })
+        .await
+        .expect("paused auto-advance must complete the proof within 30 virtual seconds");
     }
 }

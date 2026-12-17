@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::{Service, ServiceExt};
 
+use camel_api::clock;
 use camel_api::{CamelError, Exchange, StepLifecycle, StepShutdownReason};
 
 /// Configuration for [`WireTapService`].
@@ -236,7 +237,7 @@ impl StepLifecycle for WireTapLifecycle {
         // (c) DRAIN FIRST: await in-flight taps that complete naturally
         //     within the grace period.
         if !grace.is_zero() {
-            let _ = tokio::time::timeout(grace, tracker.wait()).await;
+            let _ = clock::timeout(grace, tracker.wait()).await;
         }
 
         // (d) CANCEL: abort any stragglers that did not drain within grace.

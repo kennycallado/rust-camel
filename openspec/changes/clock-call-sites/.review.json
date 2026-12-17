@@ -1,0 +1,14 @@
+{
+  "kind": "holistic-review",
+  "change": "clock-call-sites",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "impl_head": "d9cb322ea",
+  "impl_hash": "sha256:1902e1f29b97261417beb228856300a919e26e88d9cf5612f5ff374a5a2056f0",
+  "base": "8c1bf87fb",
+  "findings": [
+    "minor — worktree target/ deletion pending at review time; bound to park time (satisfied: deleted before parking)"
+  ],
+  "resolved": "the single minor (target deletion) is a park-time condition, executed at park; no code findings",
+  "date": "2026-12-17"
+}

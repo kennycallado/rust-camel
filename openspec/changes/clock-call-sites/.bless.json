@@ -1,0 +1,21 @@
+{
+  "kind": "plan",
+  "change": "clock-call-sites",
+  "verdict": "APPROVED-BY-RULING",
+  "hash": "sha256:40250d81e0757cd862fa2513229df1c2a156587d4d665bc09bc5bf26850d8beb",
+  "expert": "@experts/e_opus",
+  "note": "cap-exception: e_opus (ruled at cf6f7135; Task 1.7 simplified per ruling-eopus-730-plan-2026-12-16)",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-730-plan-2026-12-16.md",
+  "rounds": [
+    "BLESS-WITH-FIXES (4 important + 1 minor)",
+    "BLESS-WITH-FIXES (2 important + 1 minor)",
+    "BLESS-WITH-FIXES (3 important + 1 minor)",
+    "BLESS-WITH-FIXES (1 important + 1 minor) — cap reached, parked",
+    "APPROVED-BY-RULING (e_opus 2026-12-16, ruled at cf6f7135, Q2 condition: Task 1.7 classifier machinery deleted, simple grep-verdict wording applied)"
+  ],
+  "reviewer_loop": [
+    "APPROVE-WITH-FINDINGS r1 (1 important: 1.7 classifier unreachable expectation; 3 minor — all fixed)",
+    "APPROVE-WITH-FINDINGS r2 (1 minor: record lib.rs region-fusion transparency — folded into worker dispatch; superseded by Q2 simplification)"
+  ],
+  "date": "2026-12-16"
+}

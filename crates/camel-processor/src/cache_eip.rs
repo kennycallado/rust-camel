@@ -893,6 +893,7 @@ impl OutcomePipeline for CachePeekStaleService {
                     // Staleness read before body reconstruction; reconstruct_body borrows the entry, so ordering is stylistic.
                     let stale = entry
                         .expires_at
+                        // clock-seam exemption: CacheEntry::expires_at is std SystemTime
                         .map(|t| t <= SystemTime::now())
                         .unwrap_or(false);
                     match reconstruct_body(&entry) {
