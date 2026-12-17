@@ -1,6 +1,6 @@
 //! Caching wrapper for [`PermissionEvaluator`] with separate positive/negative TTLs.
 //!
-//! Mirrors [`CachingTokenIntrospector`](crate::introspection::CachingTokenIntrospector):
+//! Mirrors `CachingTokenIntrospector` (crate::introspection::CachingTokenIntrospector):
 //! `RwLock<HashMap>` for reads, `Mutex<()>` to prevent thundering-herd stampedes,
 //! and lazy eviction when the cache exceeds capacity.
 

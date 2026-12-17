@@ -9,7 +9,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-camel-component-api.workspace = true
+camel-component-api = { workspace = true, features = ["tls"] }
 tonic = { workspace = true, features = ["tls-aws-lc"] }
 tonic-prost.workspace = true
 prost.workspace = true

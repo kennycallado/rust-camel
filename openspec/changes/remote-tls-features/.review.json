@@ -1,0 +1,28 @@
+{
+  "kind": "holistic-review",
+  "change": "remote-tls-features",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "impl_head": "a9cd3909",
+  "impl_hash": "sha256:eef62af6b825acc6d1b826936f7a2e4387e6c266858f0f0accaa12ca3a21acdd",
+  "impl_hash_note": "impl_hash is the plan-round-4 hash the e_opus plan ruling was issued at; the ruling's Q2 edits (bands cut, renumber, normalization fix) plus the rounding fixes landed after it — see .bless.json for the blessed plan provenance chain (ruled eef62af6 → blessed 1d38dd77 → final a9cd3909).",
+  "date": "2026-12-17",
+  "findings": {
+    "fixed_before_archive": [
+      "minor: tasks.md Task 1.6 step numbering broken (duplicate 7, dangling step-8 test reference) — renumbered to 6/7, test refs corrected (commit a9cd3909)"
+    ],
+    "park_notes": [
+      "optional polish (in-scope, not debt): crates/services/camel-auth/CONTEXT.md and crates/components/camel-component-api/CONTEXT.md describe the now-gated surfaces without naming the new default-on remote/tls features; prose stays true, published defaults ON",
+      "golden-test evidence is transitive: default_closure_matches_golden ran inside lane-cli-rerun exit=0 at the final code state rather than as a separately recorded one-line exit; fixture md5 + numstat recorded standalone",
+      "tasks.md Files lists for 1.1/1.2 predicted http_client.rs/tls_provider.rs 'declaration only' edits that were unnecessary (cfg at pub mod) — strictly fewer files touched"
+    ],
+    "discardable": []
+  },
+  "refusal_criteria": {
+    "shipped_closure_moved": "NO — four fresh flavor trees differ from archived baselines by exactly the two swap lines; slim and flavor-full re-proven end-to-end by the reviewer",
+    "golden_fixture_regenerated": "NO — 2/2 numstat, two single-line hunks at L222/L232, stale version rows preserved",
+    "auth_tls_behaviour_change": "NO — diff is pure cfg attributes, import splits, doc de-links, test-module splits, manifests, fixture; jwt.rs 353-line change verified verbatim",
+    "no_default_build_compiles": "YES — camel-auth and camel-component-api --no-default-features --all-targets exit 0"
+  },
+  "coherence": "design audit table ↔ landed manifests 1:1 (every row); cli promotion composes per OD-1; delta MODIFIED requirement replaces canon cleanly; all four scenarios evidenced; kernel closure 7/7 zeroes; published defaults kept; consumer-checks one-for-one 69/69; evidence honest incl. two recorded first-run flakes and the rc-cx0dc all-features exemption"
+}

@@ -1,12 +1,16 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "remote")]
 use std::time::{Duration, Instant};
+#[cfg(feature = "remote")]
 use tokio::sync::{Mutex, RwLock};
 
-use camel_api::SsrfPolicy;
-
+#[cfg(feature = "remote")]
 use crate::http_client::{SsrfClientOptions, build_ssrf_pinned_client};
 use crate::types::AuthError;
+#[cfg(feature = "remote")]
+use camel_api::SsrfPolicy;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Jwk {
@@ -25,12 +29,14 @@ pub trait JwksProvider: Send + Sync {
     async fn refresh(&self) -> Result<(), AuthError>;
 }
 
+#[cfg(feature = "remote")]
 struct CachedKeys {
     keys: Vec<Jwk>,
     fetched_at: Instant,
     ttl: Duration,
 }
 
+#[cfg(feature = "remote")]
 pub struct RemoteJwksProvider {
     jwks_uri: String,
     http: reqwest::Client,
@@ -46,8 +52,11 @@ pub struct RemoteJwksProvider {
     forced_refresh: std::sync::Mutex<Option<Instant>>,
 }
 
+#[cfg(feature = "remote")]
 const MAX_JWKS_BODY_BYTES: u64 = 1024 * 1024; // 1 MiB
+#[cfg(feature = "remote")]
 const MIN_JWKS_TTL_SECS: u64 = 60;
+#[cfg(feature = "remote")]
 const MAX_JWKS_TTL_SECS: u64 = 3600;
 
 /// Bound on forced (unknown-kid-triggered) JWKS refreshes: at most one
@@ -56,8 +65,10 @@ const MAX_JWKS_TTL_SECS: u64 = 3600;
 /// interval elapses the next unknown-kid request is refresh-ELIGIBLE
 /// (total rotation recovery also depends on request arrival and fetch
 /// latency).
+#[cfg(feature = "remote")]
 pub(crate) const FORCED_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
+#[cfg(feature = "remote")]
 impl RemoteJwksProvider {
     /// Creates a production provider with HTTPS enforcement, DNS-rebinding
     /// protection, SSRF guard, and hardened timeouts.
@@ -189,6 +200,7 @@ impl RemoteJwksProvider {
     }
 }
 
+#[cfg(feature = "remote")]
 #[async_trait]
 impl JwksProvider for RemoteJwksProvider {
     async fn get_signing_keys(&self) -> Result<Vec<Jwk>, AuthError> {
@@ -277,6 +289,11 @@ mod tests {
         assert_eq!(jwk.kid, "key-1");
         assert_eq!(jwk.e, "AQAB");
     }
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod remote_tests {
+    use super::*;
 
     #[tokio::test]
     async fn https_enforcement_rejects_http() {

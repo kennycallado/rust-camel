@@ -63,7 +63,9 @@ camel-dsl.workspace = true
 camel-core.workspace = true
 camel-matchers.workspace = true
 camel-config = { workspace = true, features = ["otel"] }
-camel-component-api.workspace = true
+camel-component-api = { workspace = true, features = ["tls"] }
+# non-optional so flavor-slim (no security) keeps the auth reqwest edge
+camel-auth = { workspace = true, features = ["remote"] }
 camel-component-container = { workspace = true, optional = true }
 camel-component-controlbus.workspace = true
 camel-component-direct.workspace = true
@@ -130,12 +132,9 @@ testcontainers.workspace = true
 testcontainers-modules.workspace = true
 socket2 = "0.6"
 redis = { workspace = true, features = ["tokio-comp", "aio"] }
-# camel-auth is test-only here (run_tests.rs / test/scenario.rs mod
-# tests exercise the shared security builder's provider registry).
 # camel-processor is test-only here (bench_instrument tests construct
 # BuilderStep::Log fixtures, whose level field is camel_processor::LogLevel).
 camel-processor.workspace = true
-camel-auth.workspace = true
 # test-support is test-only here (startup_retry_classification_tests
 # assembles a started SEDA consumer via NoopRuntimeObservability —
 # same shape as camel-component-seda's own dev-dependency).

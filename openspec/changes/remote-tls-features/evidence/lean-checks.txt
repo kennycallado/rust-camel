@@ -1,0 +1,113 @@
+date: 2026-12-17T12:54:43Z
+commit: a48d59f1e
+branch: feature/remote-tls-features
+env: CARGO_TARGET_DIR=/home/shared/tmp/remote-tls-features/target TMPDIR=/home/shared/tmp
+
+== check-auth-nodefault ==
+cmd: cargo check -p camel-auth --no-default-features --all-targets
+exit=0
+== check-component-api-nodefault ==
+cmd: cargo check -p camel-component-api --no-default-features --all-targets
+exit=0
+== check-bundles-default ==
+cmd: cargo check -p camel-bundles --all-targets
+exit=0
+== check-bundles-security ==
+cmd: cargo check -p camel-bundles --features security --all-targets
+exit=0
+== clippy-workspace ==
+cmd: cargo clippy --workspace --all-features --exclude camel-cli --exclude camel-component-kafka --exclude security-keycloak --exclude security-wasm-policy --all-targets -- -D warnings
+exit=0
+== clippy-kafka ==
+cmd: cargo clippy -p camel-component-kafka --all-targets -- -D warnings
+exit=0
+== clippy-cli ==
+cmd: cargo clippy -p camel-cli -- -D warnings
+exit=0
+== clippy-cli-regular-exec ==
+cmd: cargo clippy -p camel-cli --no-default-features --features flavor-regular,exec --all-targets -- -D warnings
+exit=0
+== build-release-cli ==
+cmd: cargo build --release -p camel-cli
+exit=0
+== lane-auth ==
+cmd: cargo test -p camel-auth
+exit=0
+== lane-component-api ==
+cmd: cargo test -p camel-component-api
+exit=0
+== lane-bundles ==
+cmd: cargo test -p camel-bundles
+exit=0
+== lane-bundles-security ==
+cmd: cargo test -p camel-bundles --features security
+exit=0
+== lane-xtask ==
+cmd: cargo test -p xtask
+exit=0
+== lane-cli ==
+cmd: cargo test -p camel-cli --no-default-features --features flavor-regular,exec --no-fail-fast
+exit=101
+== lane-cli-rerun ==
+cmd: cargo test -p camel-cli --no-default-features --features flavor-regular,exec --no-fail-fast
+exit=0
+== registry-sweep ==
+cmd: env -u GATES_ONLY -u GATES_SKIP GATES_LANES=1 bash scripts/gates-local.sh
+exit=1
+== registry-sweep-rerun ==
+cmd: env -u GATES_ONLY -u GATES_SKIP GATES_LANES=1 bash scripts/gates-local.sh
+exit=0
+
+== flake note: registry sweep first run ==
+First registry sweep run exited 1 on lane `cargo test -p camel-component-api` because the pre-existing parallel-run test `network_retry::tests::labeled_policy_preserves_structured_fields` panicked at crates/components/camel-component-api/src/network_retry_tests.rs:897 (`assertion failed: !captured.is_empty()`). The test is untouched by this change (the camel-component-api diff is cfg-gating in src/lib.rs, src/tls_source.rs, and Cargo.toml only); it passed standalone 3/3 and the same lane passed earlier in this run; the full sweep re-run (`registry-sweep-rerun`) exited 0. Classified as a load-induced tracing-capture flake under full-sweep parallel load, not a regression from remote-tls-features.
+
+== diff-scope guard ==
+cmd: git diff main --stat
+ Cargo.toml                                         |   4 +-
+ crates/camel-bench/Cargo.toml                      |   2 +-
+ crates/camel-bundles/Cargo.toml                    |   2 +-
+ crates/camel-cli/Cargo.toml                        |   7 +-
+ .../camel-cli/tests/fixtures/default-deptree.txt   |   4 +-
+ crates/camel-fake-bridge/Cargo.toml                |   2 +-
+ crates/camel-test/Cargo.toml                       |   4 +-
+ crates/components/camel-component-api/Cargo.toml   |  10 +-
+ crates/components/camel-component-api/src/lib.rs   |   1 +
+ .../camel-component-api/src/tls_source.rs          |   8 +-
+ crates/components/camel-component-grpc/Cargo.toml  |   2 +-
+ .../components/camel-component-keycloak/Cargo.toml |   2 +-
+ crates/components/camel-component-mcp/Cargo.toml   |   2 +-
+ crates/components/camel-http/Cargo.toml            |   2 +-
+ crates/components/camel-mail/Cargo.toml            |   2 +-
+ crates/components/camel-rabbitmq/Cargo.toml        |   2 +-
+ crates/components/camel-ws/Cargo.toml              |   2 +-
+ crates/services/camel-auth/Cargo.toml              |   8 +-
+ crates/services/camel-auth/src/authn_cache.rs      |   2 +-
+ crates/services/camel-auth/src/introspection.rs    |  32 +-
+ crates/services/camel-auth/src/jwks.rs             |  21 +-
+ crates/services/camel-auth/src/jwt.rs              | 353 +++++++--------
+ crates/services/camel-auth/src/lib.rs              |  16 +-
+ crates/services/camel-auth/src/oauth2.rs           |  21 +-
+ crates/services/camel-auth/src/permission_cache.rs |   2 +-
+ openspec/changes/remote-tls-features/.bless.json   |  17 +
+ .../changes/remote-tls-features/.openspec.yaml     |   2 +
+ openspec/changes/remote-tls-features/design.md     | 191 ++++++++
+ .../evidence/consumer-checks.txt                   |  73 +++
+ .../evidence/consumer-packages.txt                 |  69 +++
+ .../evidence/fresh-tree-diffs.txt                  |  20 +
+ .../evidence/golden-md5-after.txt                  |   1 +
+ openspec/changes/remote-tls-features/proposal.md   |  59 +++
+ .../specs/cli-feature-profiles/spec.md             |  76 ++++
+ openspec/changes/remote-tls-features/tasks.md      | 495 +++++++++++++++++++++
+ scripts/xtask/Cargo.toml                           |   2 +-
+ 36 files changed, 1300 insertions(+), 218 deletions(-)
+
+assertion: no paths under docs/adr, **/ADR-*, .github/, flake.nix, .opencode/ in git diff main --stat
+diff-scope-paths: OK (0 forbidden paths)
+
+cmd: git diff main -- Cargo.lock | grep -cE '^[+-]version'
+Cargo.lock version-row changes = 0 (expect 0)
+diff-scope-lock: OK
+
+flake note (lane-cli first run exit=101): failing test route_server_drains_inflight_request in crates/camel-cli/tests/compiled_artifact_test.rs — a file absent from git diff main; drain-gate timing flake under parallel load (got Some((200, "")) instead of the drained body). Isolated rerun passed; full lane rerun exit=0. Test untouched by this change.
+
+gate exemption (mission gate list): cargo check --workspace --all-features FAILS on this host — sasl2-sys v0.1.22 build script error, cause: system libsasl2 absent (pkg-config probe exit 1). Environmental/pre-existing: 0 jms/sasl files in git diff main (38 files total), dependency chain identical at base 65afca4e9, CI runners provision libsasl2 and own --all-features. bd follow-up: rc-cx0dc.

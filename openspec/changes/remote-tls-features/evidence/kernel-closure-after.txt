@@ -1,0 +1,44 @@
+date: 2026-12-17T12:54:33Z
+commit: a48d59f1e
+branch: feature/remote-tls-features
+method: capture each tree to scratch, require tree exit 0 BEFORE any grep (fail-closed)
+
+== Before/After table ==
+crate                  | mode          | before reqwest | before rustls | before rustls-pemfile | before tokio-net | after reqwest|rustls | after rustls-pemfile | after tokio-net
+camel-auth             | nodefault     | 14             | 60            | 0                     | 3                | 0                    | 0                    | 0
+camel-component-api    | nodefault     | 14             | 78            | 4                     | 4                | 0                    | 0                    | 0
+camel-core             | nodefault     | 14             | 78            | 4                     | 4                | 0                    | 0                    | 0
+camel-api              | nodefault     | 0              | 0             | 0                     | 0                | 0                    | 0                    | 0
+camel-processor        | default       | 14             | 78            | n/a                   | n/a              | 0                    | n/a                  | n/a
+camel-dsl              | default       | 14             | 78            | n/a                   | n/a              | 0                    | n/a                  | n/a
+camel-builder          | default       | 14             | 78            | n/a                   | n/a              | 0                    | n/a                  | n/a
+
+tree exit=0: cargo tree -p camel-auth -e features,no-dev --locked --prefix none --no-default-features
+-- camel-auth --no-default-features --
+grep -cE 'reqwest|rustls' = 0 (expect 0)
+grep -c 'tokio feature "net"' = 0 (expect 0)
+tree exit=0: cargo tree -p camel-component-api -e features,no-dev --locked --prefix none --no-default-features
+-- camel-component-api --no-default-features --
+grep -cE 'rustls|rustls-pemfile|reqwest' = 0 (expect 0)
+tree exit=0: cargo tree -p camel-core -e features,no-dev --locked --prefix none --no-default-features
+-- camel-core --no-default-features --
+grep -cE 'reqwest|rustls' = 0 (expect 0)
+tree exit=0: cargo tree -p camel-api -e features,no-dev --locked --prefix none --no-default-features
+-- camel-api --no-default-features --
+grep -cE 'reqwest|rustls' = 0 (expect 0)
+tree exit=0: cargo tree -p camel-processor -e features,no-dev --locked --prefix none 
+-- camel-processor default resolution --
+grep -cE 'reqwest|rustls' = 0 (expect 0)
+tree exit=0: cargo tree -p camel-dsl -e features,no-dev --locked --prefix none 
+-- camel-dsl default resolution --
+grep -cE 'reqwest|rustls' = 0 (expect 0)
+tree exit=0: cargo tree -p camel-builder -e features,no-dev --locked --prefix none 
+-- camel-builder default resolution --
+grep -cE 'reqwest|rustls' = 0 (expect 0)
+
+== Published-default checks ==
+tree exit=0: cargo tree -p camel-auth -e features,no-dev --locked --prefix none 
+camel-auth default: grep -c reqwest = 14 (expect non-zero)
+tree exit=0: cargo tree -p camel-component-api -e features,no-dev --locked --prefix none 
+camel-component-api default: grep -c rustls = 42 (expect non-zero)
+ALL CHECKS PASSED

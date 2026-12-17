@@ -50,7 +50,7 @@ lapin.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 # `RecordingRuntimeObservability` (publish-outcome mapping) lives behind the
 # component-api `test-support` feature and must never reach production.
-camel-component-api = { workspace = true, features = ["test-support"] }
+camel-component-api = { workspace = true, features = ["test-support", "tls"] }
 # Lifecycle-context tests implement `ComponentContext`, whose `resolve_language`
 # return type names `camel_language_api::Language`. Test-only, never production.
 camel-language-api.workspace = true

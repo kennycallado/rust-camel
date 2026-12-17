@@ -15,6 +15,7 @@ pub mod bind_gate;
 pub mod built_in;
 pub mod claims;
 pub mod credential_source;
+#[cfg(feature = "remote")]
 pub mod http_client;
 pub mod introspection;
 pub mod introspection_auth;
@@ -37,18 +38,23 @@ pub use bind_gate::{BindExposureAcks, enforce_bind_exposure_gate};
 pub use built_in::{RolePolicy, ScopePolicy};
 pub use claims::{ClaimPaths, ClaimsMapper, JsonPointerClaimsMapper, escape_json_pointer};
 pub use credential_source::{CredentialSource, extract_token_multi, redact_query_params};
+#[cfg(feature = "remote")]
 pub use http_client::{SsrfClientOptions, validate_uri};
-pub use introspection::{
-    CachingTokenIntrospector, IntrospectionCacheOptions, IntrospectionResult, TokenIntrospector,
-};
+#[cfg(feature = "remote")]
+pub use introspection::CachingTokenIntrospector;
+pub use introspection::{IntrospectionCacheOptions, IntrospectionResult, TokenIntrospector};
 pub use introspection_auth::IntrospectionAuthenticator;
-pub use jwks::{Jwk, JwksProvider, RemoteJwksProvider};
+#[cfg(feature = "remote")]
+pub use jwks::RemoteJwksProvider;
+pub use jwks::{Jwk, JwksProvider};
 pub use jwt::{JwtValidator, LocalJwtValidator};
 pub use kernel::{
     AuthenticatedPrincipal, KERNEL_PRINCIPAL_KEY, enforce_dispatch, install_carrier,
     kernel_authenticate, read_carrier,
 };
-pub use oauth2::{ClientCredentialsProvider, TokenProvider};
+#[cfg(feature = "remote")]
+pub use oauth2::ClientCredentialsProvider;
+pub use oauth2::TokenProvider;
 pub use registry::PermissionEvaluatorRegistry;
 pub use registry::ProviderEntry;
 pub use registry::ProviderRegistry;

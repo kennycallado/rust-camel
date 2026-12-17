@@ -1,4 +1,4 @@
-//! Shared [`ServerTlsSource`] — builds a validated [`rustls::ServerConfig`] from
+//! Shared `ServerTlsSource` — builds a validated `rustls::ServerConfig` from
 //! PEM cert/key files, optionally with mTLS client CA verification.
 //!
 //! This deduplicates ~40 lines of PEM parsing that each of gRPC, HTTP, and WS
@@ -6,17 +6,20 @@
 //! configuration — `build_server_config` intentionally leaves ALPN empty so the
 //! caller can set it after construction.
 
+#[cfg(feature = "tls")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use camel_api::CamelError;
+#[cfg(feature = "tls")]
 use rustls::ServerConfig;
 
 /// File-based TLS source for rustls server-side configuration.
 ///
 /// Reads PEM-encoded cert+key from the filesystem. When `client_ca_path` is
 /// set, the server requires (and verifies) a client certificate (mTLS).
+#[cfg(feature = "tls")]
 #[derive(Debug, Clone)]
 pub struct ServerTlsSource {
     /// Path to the PEM-encoded server certificate chain.
@@ -28,6 +31,7 @@ pub struct ServerTlsSource {
     pub client_ca_path: Option<PathBuf>,
 }
 
+#[cfg(feature = "tls")]
 impl ServerTlsSource {
     /// Build a [`rustls::ServerConfig`] from the PEM files.
     ///
@@ -207,7 +211,7 @@ impl TlsReloadRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 mod tests {
     use super::*;
 

@@ -84,7 +84,7 @@ impl fmt::Debug for AuthnCacheKey {
 }
 
 /// SHA-256 hex digest of a token (same utility as
-/// [`CachingTokenIntrospector::token_hash`](crate::introspection::CachingTokenIntrospector)).
+/// `CachingTokenIntrospector::token_hash` (crate::introspection::CachingTokenIntrospector)).
 fn token_hash(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());

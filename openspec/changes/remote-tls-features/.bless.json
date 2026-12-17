@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "change": "remote-tls-features",
+  "verdict": "BLESSED",
+  "hash": "sha256:1d38dd77cbe7bd6e93f7c3d6ee940574d38ca87fa90623d19e99e63fdb8acd19",
+  "expert": "@experts/e_opus",
+  "date": "2026-12-17",
+  "note": "cap-exception: e_opus (plan ruled at eef62af6; spec scenario amended in same bless commit per ruling-eopus-732-plan-2026-12-17)",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-732-plan-2026-12-17.md",
+  "ruling_application": {
+    "Q1_finding1_critical": "Task 1.5 (renumbered) step 5 normalization rewritten per ruling: before-side = archived baseline/cli-<flavor>.txt; live cargo tree to after.raw with exit-0 required; both normalization pipelines under set -o pipefail with exit-0 required; signed-only line-format diff, exit-1 requirement, four exact signed-line asserts kept",
+    "Q1_finding2": "left open per ruling — moot once bands machinery cut (Q2)",
+    "Q2": "Task 1.1 (bands baseline) deleted; tasks renumbered 1.1-1.6; entry-HEAD/status-clean provenance checks moved into Task 1.1 step 1; delta spec scenario replaced with 'default binary closure is unchanged' (THEN: four fresh flavor trees differ from baseline only by the two swap lines and cargo build --release -p camel-cli exits 0); design.md Closure-proof method and proposal acceptance contained no bands text to remove; Task 1.6 retitled 'Kernel closure proof + lean checks + park-prep', step 5 = release build exit 0 recorded, bands step/test/file/acceptance clause deleted, test count corrected to six"
+  },
+  "supersedes": "spec bless (kind=spec, e_opus, sha256:b056b31f..., commit 2e2ca8ca2) — preserved in git history",
+  "strict_validation": "openspec validate --strict passed"
+}

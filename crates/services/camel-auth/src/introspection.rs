@@ -1,16 +1,28 @@
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "remote")]
+use std::collections::HashMap;
+#[cfg(feature = "remote")]
+use std::fmt;
+#[cfg(feature = "remote")]
+use std::sync::Arc;
+#[cfg(feature = "remote")]
+use std::time::Instant;
+
+#[cfg(feature = "remote")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "remote")]
 use tokio::sync::{Mutex, RwLock};
 
+#[cfg(feature = "remote")]
 use crate::http_client::{SsrfClientOptions, build_ssrf_pinned_client};
 use crate::types::AuthError;
+#[cfg(feature = "remote")]
 use camel_api::SsrfPolicy;
+#[cfg(feature = "remote")]
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,12 +72,14 @@ pub trait TokenIntrospector: Send + Sync {
     async fn introspect(&self, token: &str) -> Result<IntrospectionResult, AuthError>;
 }
 
+#[cfg(feature = "remote")]
 pub(crate) struct CachedEntry {
     result: IntrospectionResult,
     expires_at: Instant,
 }
 
 /// ADR-0051 credential boundary: manual-redaction
+#[cfg(feature = "remote")]
 pub struct CachingTokenIntrospector {
     endpoint: String,
     client_id: String,
@@ -78,6 +92,7 @@ pub struct CachingTokenIntrospector {
     negative_ttl: Duration,
 }
 
+#[cfg(feature = "remote")]
 impl CachingTokenIntrospector {
     pub async fn new(
         endpoint: String,
@@ -192,6 +207,7 @@ impl CachingTokenIntrospector {
     }
 }
 
+#[cfg(feature = "remote")]
 impl fmt::Debug for CachingTokenIntrospector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CachingTokenIntrospector")
@@ -205,6 +221,7 @@ impl fmt::Debug for CachingTokenIntrospector {
     }
 }
 
+#[cfg(feature = "remote")]
 #[async_trait]
 impl TokenIntrospector for CachingTokenIntrospector {
     async fn introspect(&self, token: &str) -> Result<IntrospectionResult, AuthError> {
@@ -328,8 +345,6 @@ impl TokenIntrospector for CachingTokenIntrospector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_string_contains, method};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn deserialize_minimal_active() {
@@ -392,6 +407,13 @@ mod tests {
         assert_eq!(opts.default_ttl, Duration::from_secs(60));
         assert_eq!(opts.negative_ttl, Duration::from_secs(5));
     }
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod remote_tests {
+    use super::*;
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_cache_opts() -> IntrospectionCacheOptions {
         IntrospectionCacheOptions {

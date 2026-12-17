@@ -22,7 +22,7 @@ tokio-util.workspace = true
 camel-language-simple.workspace = true
 camel-language-api.workspace = true
 camel-component-direct.workspace = true
-camel-component-api = { workspace = true, features = ["test-support"] }
+camel-component-api = { workspace = true, features = ["test-support", "tls"] }
 camel-bridge.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true

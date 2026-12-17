@@ -77,7 +77,7 @@ categories = ["network-programming", "asynchronous", "development-tools"]
 # Exact pinning (=) ensures cargo publish verifies against the exact version
 # being released, not an older one already on crates.io.
 camel-api = { path = "crates/camel-api", version = "=0.73.0" }
-camel-auth = { path = "crates/services/camel-auth", version = "=0.73.0" }
+camel-auth = { path = "crates/services/camel-auth", version = "=0.73.0", default-features = false }
 camel-component-keycloak = { path = "crates/components/camel-component-keycloak", version = "=0.73.0" }
 camel-bean = { path = "crates/camel-bean", version = "=0.73.0" }
 camel-bean-macros = { path = "crates/camel-bean-macros", version = "=0.73.0" }
@@ -95,7 +95,7 @@ camel-bundles = { path = "crates/camel-bundles", version = "=0.73.0", default-fe
 camel-lint = { path = "crates/camel-lint", version = "=0.73.0" }
 camel-json-schema = { path = "crates/camel-json-schema", version = "=0.73.0" }
 camel-lsp = { path = "crates/camel-lsp", version = "=0.73.0" }
-camel-component-api = { path = "crates/components/camel-component-api", version = "=0.73.0" }
+camel-component-api = { path = "crates/components/camel-component-api", version = "=0.73.0", default-features = false }
 camel-endpoint = { path = "crates/camel-endpoint", version = "=0.73.0" }
 camel-endpoint-macros = { path = "crates/camel-endpoint-macros", version = "=0.73.0" }
 camel-test = { path = "crates/camel-test", version = "=0.73.0" }
