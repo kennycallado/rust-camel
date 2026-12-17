@@ -1,0 +1,8 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:66f17e149e401ae45b3ecc0f7f95e9506c8147b6010d82111ed1b1259d218227",
+  "expert": "e_gpt (codex/gpt-6.3-astra)",
+  "kind": "plan",
+  "timestamp": "2026-12-17T20:08:12Z",
+  "notes": "Plan blessed on R3 after resolving benchmarks/.cache working-dir exclusion and discover_scenarios serialization."
+}

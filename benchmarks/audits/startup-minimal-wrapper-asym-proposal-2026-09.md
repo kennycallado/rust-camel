@@ -1,6 +1,6 @@
 # Ruling Proposal — startup-minimal WRAPPER-ASYM (e_opus ruling item 4)
 
-> **STATUS: PROPOSAL — needs an oracle/owner ruling before era-3.**
+> **STATUS: RESOLVED — RULE-A-MODIFIED (e_opus, 2026-09-16); see `benchmarks/audits/era3-rerun-manifest-2026-09.md` (WRAPPER-ASYM RULING).**
 > Produced by mission 98 phase 2 per the e_opus ruling's item 4:
 > "WRAPPER-ASYM (startup-minimal node early-exit vs idle) needs its own
 > ruling before era-3: M1 RSS sample-point semantics (both idle to the

@@ -1,3 +1,4 @@
+use std::hint::black_box;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
@@ -29,34 +30,76 @@ fn new_config() -> CircuitBreakerConfig {
         .open_duration(Duration::from_secs(60))
 }
 
-fn fast_cycle_config() -> CircuitBreakerConfig {
+fn zero_open_config() -> CircuitBreakerConfig {
     CircuitBreakerConfig::new()
         .failure_threshold(3)
-        .open_duration(Duration::from_millis(2))
+        .open_duration(Duration::ZERO)
 }
 
 fn ex() -> Exchange {
     Exchange::new(Message::new("msg"))
 }
 
+fn verify_circuit_breaker_transitions(rt: &tokio::runtime::Runtime) {
+    rt.block_on(async {
+        let open_cfg = new_config();
+        let open_svc = CircuitBreakerLayer::new(open_cfg.clone(), Arc::from("bench"), None)
+            .layer(failing_service());
+        for _ in 0..open_cfg.failure_threshold {
+            let _ = open_svc.clone().oneshot(ex()).await;
+        }
+        let open_res = open_svc.clone().oneshot(ex()).await;
+        assert!(
+            matches!(open_res, Err(CamelError::CircuitOpen(_))),
+            "breaker must reject calls with CircuitOpen after reaching failure_threshold"
+        );
+
+        let zero_cfg = zero_open_config();
+        let threshold = zero_cfg.failure_threshold;
+        let failures = Arc::new(AtomicU32::new(0));
+        let fail_then_recover = BoxProcessor::from_fn(move |ex: Exchange| {
+            let failures = Arc::clone(&failures);
+            Box::pin(async move {
+                let seen = failures.fetch_add(1, Ordering::Relaxed);
+                if seen < threshold {
+                    Err(CamelError::ProcessorError("fail".into()))
+                } else {
+                    Ok(ex)
+                }
+            })
+        });
+        let zero_svc =
+            CircuitBreakerLayer::new(zero_cfg, Arc::from("bench"), None).layer(fail_then_recover);
+        for _ in 0..threshold {
+            let _ = zero_svc.clone().oneshot(ex()).await;
+        }
+        let recovered = zero_svc.clone().oneshot(ex()).await;
+        assert!(
+            recovered.is_ok(),
+            "Duration::ZERO open_duration must allow immediate HalfOpen -> Closed recovery"
+        );
+    });
+}
+
 fn bench_circuit_breaker_states(c: &mut Criterion) {
     let mut group = c.benchmark_group("circuit_breaker");
-    // The breaker measures open-state expiry with `std::time::Instant`
-    // (real monotonic time), so these benches must sleep for real instead
-    // of advancing a paused tokio clock.
+    // Using `Duration::ZERO` exercises the real
+    // `clock::now().duration_since(at) >= open_duration` Open -> HalfOpen
+    // transition without multi-millisecond sleeps inside `iter`.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
+    verify_circuit_breaker_transitions(&rt);
+
+    let closed_config = new_config();
+    let closed_layer = CircuitBreakerLayer::new(closed_config, Arc::from("bench"), None);
+    let closed_svc = closed_layer.layer(pass_through());
     group.bench_function("closed_passthrough", |b| {
         b.to_async(&rt).iter(|| {
-            let config = new_config();
-            let layer = CircuitBreakerLayer::new(config, Arc::from("bench"), None);
-            let svc = layer.layer(pass_through());
-            async move {
-                svc.oneshot(ex()).await.unwrap();
-            }
+            let svc = closed_svc.clone();
+            async move { black_box(svc.oneshot(ex()).await.unwrap()) }
         })
     });
 
@@ -76,7 +119,7 @@ fn bench_circuit_breaker_states(c: &mut Criterion) {
 
     group.bench_function("half_open_recovery", |b| {
         b.to_async(&rt).iter(|| {
-            let config = fast_cycle_config();
+            let config = zero_open_config();
             let threshold = config.failure_threshold;
             let failures = Arc::new(AtomicU32::new(0));
             let fail_then_recover = BoxProcessor::from_fn(move |ex: Exchange| {
@@ -90,21 +133,20 @@ fn bench_circuit_breaker_states(c: &mut Criterion) {
                     }
                 })
             });
-            let layer = CircuitBreakerLayer::new(config.clone(), Arc::from("bench"), None);
+            let layer = CircuitBreakerLayer::new(config, Arc::from("bench"), None);
             let svc = layer.layer(fail_then_recover);
             async move {
                 for _ in 0..threshold {
                     let _ = svc.clone().oneshot(ex()).await;
                 }
-                tokio::time::sleep(config.open_duration + Duration::from_millis(10)).await;
-                svc.clone().oneshot(ex()).await.unwrap();
+                black_box(svc.clone().oneshot(ex()).await.unwrap())
             }
         })
     });
 
     group.bench_function("repeated_cycles", |b| {
         b.to_async(&rt).iter(|| {
-            let config = fast_cycle_config();
+            let config = zero_open_config();
             let threshold = config.failure_threshold;
             let cycle_calls = threshold + 1;
             let calls = Arc::new(AtomicU32::new(0));
@@ -119,15 +161,14 @@ fn bench_circuit_breaker_states(c: &mut Criterion) {
                     }
                 })
             });
-            let layer = CircuitBreakerLayer::new(config.clone(), Arc::from("bench"), None);
+            let layer = CircuitBreakerLayer::new(config, Arc::from("bench"), None);
             let svc = layer.layer(cycling_service);
             async move {
                 for _ in 0..3 {
                     for _ in 0..threshold {
                         let _ = svc.clone().oneshot(ex()).await;
                     }
-                    tokio::time::sleep(config.open_duration + Duration::from_millis(10)).await;
-                    svc.clone().oneshot(ex()).await.unwrap();
+                    black_box(svc.clone().oneshot(ex()).await.unwrap());
                 }
             }
         })

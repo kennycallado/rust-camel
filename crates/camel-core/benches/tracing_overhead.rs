@@ -1,3 +1,12 @@
+//! Measures local `tracing` span instrumentation plus `tracing_subscriber::fmt`
+//! formatting/sink overhead (`FmtSpan::CLOSE` at `TRACE` level; distinct from
+//! OpenTelemetry OTLP export overhead in `tracer.rs`, and not directly comparable
+//! with pre-fix subscriber-less runs).
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use camel_api::SpanKindHint;
 use camel_api::{BoxProcessor, BoxProcessorExt, Exchange, Message};
 use camel_core::DetailLevel;
@@ -6,6 +15,20 @@ use camel_core::route::{
 };
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use tower::Service;
+use tracing_subscriber::fmt::format::FmtSpan;
+
+struct CountingWriter(Arc<AtomicUsize>);
+
+impl io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.fetch_add(buf.len(), Ordering::Relaxed);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn pass_through() -> CompiledStep {
     CompiledStep::Process {
@@ -19,7 +42,19 @@ fn pass_through() -> CompiledStep {
 }
 
 fn bench_tracing_overhead(c: &mut Criterion) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let writer_counter = Arc::clone(&counter);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_span_events(FmtSpan::CLOSE)
+        .with_writer(move || CountingWriter(Arc::clone(&writer_counter)))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
     let mut group = c.benchmark_group("pipeline/tracing_overhead");
     group.throughput(Throughput::Elements(1));
 
@@ -33,6 +68,13 @@ fn bench_tracing_overhead(c: &mut Criterion) {
         None,
         None,
         PipelineRuntimeCtx::compile_time(),
+    );
+
+    rt.block_on(traced.call(Exchange::new(Message::new("hello"))))
+        .unwrap();
+    assert!(
+        counter.load(Ordering::Relaxed) > 0,
+        "tracing subscriber must record span events for traced pipeline"
     );
 
     group.bench_function("plain_10_steps", |b| {

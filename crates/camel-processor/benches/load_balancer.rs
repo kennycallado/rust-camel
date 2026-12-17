@@ -5,7 +5,7 @@ use camel_api::{
     Exchange, LoadBalanceStrategy, Message, OutcomePipeline, OutcomeSegment, PipelineOutcome,
 };
 use camel_processor::LoadBalanceSegment;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 /// OutcomePipeline body that passes the exchange through unchanged.
 #[derive(Clone)]
@@ -37,24 +37,27 @@ fn bench_load_balancer_destinations(c: &mut Criterion) {
             strategy: LoadBalanceStrategy::RoundRobin,
             round_robin_index: Arc::new(AtomicUsize::new(0)),
         };
-        let payloads: Vec<String> = (0..100).map(|i| format!("msg-{i}")).collect();
         group.throughput(Throughput::Elements(100));
 
         group.bench_with_input(BenchmarkId::new("round_robin", count), &count, |b, _| {
-            b.to_async(&rt).iter(|| {
-                let seg = seg.clone();
-                let payloads = payloads.clone();
-                async move {
-                    for payload in payloads {
-                        let mut seg = seg.clone();
-                        let ex = Exchange::new(Message::new(payload));
+            b.to_async(&rt).iter_batched(
+                || {
+                    let exchanges: Vec<Exchange> = (0..100)
+                        .map(|i| Exchange::new(Message::new(format!("msg-{i}"))))
+                        .collect();
+                    (seg.clone(), exchanges)
+                },
+                |(mut seg, exchanges)| async move {
+                    for ex in exchanges {
                         match OutcomePipeline::run(&mut seg, ex).await {
                             PipelineOutcome::Completed(_) => {}
                             other => panic!("load balance segment did not complete: {other:?}"),
                         }
                     }
-                }
-            })
+                    seg
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
     group.finish();

@@ -53,13 +53,22 @@ class MetricDefaultSourceOfTruthTest(unittest.TestCase):
         )
 
     def test_docs_mention_full_set_default(self):
-        """run-all.sh, RUNBOOK.md, README.md all name the full set."""
-        for path in (RUN_ALL_SH, RUNBOOK_MD, README_MD):
+        """run-all.sh and RUNBOOK.md name the literal full set."""
+        for path in (RUN_ALL_SH, RUNBOOK_MD):
             text = path.read_text()
             self.assertIn(
                 FULL_SET, text,
                 f"{path.name} must mention the full metric set",
             )
+
+    def test_readme_mentions_full_metric_set_in_public_vocab(self):
+        """README.md states the full metric set default in public vocabulary."""
+        text = README_MD.read_text().lower()
+        self.assertIn(
+            "full metric set",
+            text,
+            "README.md must mention the full metric set in public vocabulary",
+        )
 
     def test_no_doc_claims_m1_m2_default(self):
         """No doc still claims the default metric set is m1+m2."""

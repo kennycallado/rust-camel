@@ -1,5 +1,7 @@
+use std::hint::black_box;
+
 use camel_api::{Body, Exchange, Message, Value};
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use serde_json::json;
 
 fn bench_exchange_creation(c: &mut Criterion) {
@@ -38,23 +40,31 @@ fn bench_exchange_headers(c: &mut Criterion) {
             ex.input
                 .set_header(format!("key-{i}"), Value::String(format!("val-{i}")));
         }
+        let last_key = format!("key-{}", size - 1);
         group.bench_with_input(BenchmarkId::new("get_header", size), &size, |b, _| {
             b.iter(|| {
-                let _ = ex.input.header("key-0");
-                let _ = ex.input.header(&format!("key-{}", size - 1));
+                black_box(ex.input.header(black_box("key-0")));
+                black_box(ex.input.header(black_box(&last_key)));
             })
         });
     }
 
     for size in [10, 100, 1000] {
+        let entries: Vec<(String, Value)> = (0..size)
+            .map(|i| (format!("k-{i}"), Value::String(format!("v-{i}"))))
+            .collect();
         group.bench_with_input(BenchmarkId::new("set_header", size), &size, |b, _| {
-            b.iter(|| {
-                let mut ex = Exchange::new(Message::default());
-                for i in 0..size {
-                    ex.input
-                        .set_header(format!("k-{i}"), Value::String(format!("v-{i}")));
-                }
-            })
+            b.iter_batched(
+                || entries.clone(),
+                |pairs| {
+                    let mut ex = Exchange::new(Message::default());
+                    for (k, v) in pairs {
+                        ex.input.set_header(k, v);
+                    }
+                    black_box(ex)
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
     group.finish();
@@ -68,17 +78,25 @@ fn bench_exchange_properties(c: &mut Criterion) {
     }
     group.bench_function("get_property", |b| {
         b.iter(|| {
-            let _ = ex.property("prop-0");
-            let _ = ex.property("prop-99");
+            black_box(ex.property(black_box("prop-0")));
+            black_box(ex.property(black_box("prop-99")));
         })
     });
+    let prop_entries: Vec<(String, Value)> = (0..100)
+        .map(|i| (format!("p-{i}"), Value::String(format!("v-{i}"))))
+        .collect();
     group.bench_function("set_property", |b| {
-        b.iter(|| {
-            let mut ex = Exchange::default();
-            for i in 0..100 {
-                ex.set_property(format!("p-{i}"), Value::String(format!("v-{i}")));
-            }
-        })
+        b.iter_batched(
+            || prop_entries.clone(),
+            |pairs| {
+                let mut ex = Exchange::default();
+                for (k, v) in pairs {
+                    ex.set_property(k, v);
+                }
+                black_box(ex)
+            },
+            BatchSize::SmallInput,
+        )
     });
     group.finish();
 }

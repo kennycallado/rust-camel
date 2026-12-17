@@ -8,8 +8,8 @@ publish = false
 [dependencies]
 # Workspace axum 0.8 carries no extra features (default features only).
 axum.workspace = true
-# DIRECT tokio dep, NOT tokio.workspace: the root workspace tokio carries
-# `features = ["full"]`, which would inflate this fixture's dep graph. The
+# DIRECT tokio dep, NOT tokio.workspace: pin explicit minimal features so this
+# fixture's dependency graph stays independent of workspace tokio settings. The
 # bare server needs only the multi-thread runtime, the attribute macro, and
 # TcpListener (net).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

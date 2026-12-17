@@ -1,10 +1,12 @@
+use std::hint::black_box;
+
 use camel_api::{
     BoxProcessor, Exchange, FilterPredicate, Message, OutcomePipeline, OutcomeSegment,
     PipelineOutcome, PredicateSource, SpanKindHint,
 };
 use camel_core::route::{CompiledStep, PipelineRuntimeCtx, compose_pipeline};
 use camel_processor::{ChoiceSegment, FilterSegment, LogLevel, LogProcessor, WhenClauseSegment};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use tower::ServiceExt;
 
 #[derive(Clone)]
@@ -70,6 +72,18 @@ fn build_throughput_pipeline() -> BoxProcessor {
     )
 }
 
+fn build_exchanges(msg_count: usize) -> Vec<Exchange> {
+    (0..msg_count)
+        .map(|i| Exchange::new(Message::new(format!("msg-{i}"))))
+        .collect()
+}
+
+async fn run_batch(pipeline: BoxProcessor, exchanges: Vec<Exchange>) {
+    for ex in exchanges {
+        pipeline.clone().oneshot(ex).await.unwrap();
+    }
+}
+
 /// Benchmarks sustained throughput of a simple pipeline (filter → choice → log)
 /// at two message counts (100, 1000) to measure messages-per-second.
 fn bench_throughput(c: &mut Criterion) {
@@ -78,22 +92,22 @@ fn bench_throughput(c: &mut Criterion) {
     let pipeline = build_throughput_pipeline();
 
     for msg_count in [100usize, 1000usize] {
-        let payloads: Vec<String> = (0..msg_count).map(|i| format!("msg-{i}")).collect();
         group.throughput(Throughput::Elements(msg_count as u64));
         group.bench_with_input(
             BenchmarkId::from_parameter(msg_count),
             &msg_count,
-            |b, &count| {
-                b.to_async(&rt).iter(|| {
-                    let pipeline = pipeline.clone();
-                    let payloads = payloads.clone();
-                    async move {
-                        for payload in payloads.into_iter().take(count) {
-                            let ex = Exchange::new(Message::new(payload));
-                            pipeline.clone().oneshot(ex).await.unwrap();
+            |b, _| {
+                b.to_async(&rt).iter_batched(
+                    || build_exchanges(msg_count),
+                    |exchanges| {
+                        let pipeline = pipeline.clone();
+                        async move {
+                            run_batch(pipeline, exchanges).await;
+                            black_box(())
                         }
-                    }
-                })
+                    },
+                    BatchSize::SmallInput,
+                )
             },
         );
     }

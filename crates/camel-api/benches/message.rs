@@ -2,7 +2,7 @@ use std::hint::black_box;
 
 use bytes::Bytes;
 use camel_api::{Body, Message};
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 
 fn bench_message_creation(c: &mut Criterion) {
     let mut group = c.benchmark_group("message/creation");
@@ -10,15 +10,27 @@ fn bench_message_creation(c: &mut Criterion) {
     group.bench_function("new_text", |b| b.iter(|| Message::new(black_box("hello"))));
     group.bench_function("new_bytes_1kb", |b| {
         let data = vec![0u8; 1024];
-        b.iter(|| Message::new(Bytes::from(black_box(data.clone()))))
+        b.iter_batched(
+            || data.clone(),
+            |buf| Message::new(Bytes::from(black_box(buf))),
+            BatchSize::SmallInput,
+        )
     });
     group.bench_function("new_bytes_10kb", |b| {
         let data = vec![0u8; 10 * 1024];
-        b.iter(|| Message::new(Bytes::from(black_box(data.clone()))))
+        b.iter_batched(
+            || data.clone(),
+            |buf| Message::new(Bytes::from(black_box(buf))),
+            BatchSize::SmallInput,
+        )
     });
     group.bench_function("new_bytes_100kb", |b| {
         let data = vec![0u8; 100 * 1024];
-        b.iter(|| Message::new(Bytes::from(black_box(data.clone()))))
+        b.iter_batched(
+            || data.clone(),
+            |buf| Message::new(Bytes::from(black_box(buf))),
+            BatchSize::SmallInput,
+        )
     });
     group.finish();
 }

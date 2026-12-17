@@ -231,6 +231,8 @@ camel-lint | local | cargo test -p camel-lint
 camel-bean | local | cargo test -p camel-bean
 # WITH the security feature: the bundle boot-rejection fixture cfg's out without it
 camel-bundles | local | cargo test -p camel-bundles --features security
+# --- bench-zone-hygiene (rc-ry6fw.1 / rc-6nqyt): own tests/ suite (integration.rs)
+axum-bare-fixture | local | cargo test -p axum-bare-fixture
 
 # --- integration-ollama-smoke.yml:64 (docker)
 camel-component-llm | docker | cargo test -p camel-component-llm --test ollama_live --features ollama -- --ignored ollama_embed

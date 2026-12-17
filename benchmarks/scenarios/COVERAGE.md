@@ -88,13 +88,13 @@ is a YAML or programmatic route, identical logically across the 4 artifacts.
 
 | ID | Scenario | Bridge? | Status |
 |---|---|---|---|
-| **T1** | `timer -> log` (trivial) | no | fixture exists (v1) |
-| **T2** | `timer -> set_body -> set_header -> filter -> choice -> log` (5 EIPs) | no | fixture exists (v2) |
-| **T2j** | `t2-json`: T2-family route over the canonical JSON payload (`set_body` → unmarshal → filter → transform → marshal; payload classes 1/32/256/1024 KiB) | no | registered in `bench-missing-cells`; local smoke passed; awaiting first container run |
-| **T2s** | `split-aggregate`: timer → canonical 100-item array → split (sequential) → `direct:agg-in` → aggregate (`completion_size=100`) → marker | no | registered in `bench-missing-cells`; local smoke passed; awaiting first container run |
-| **T3** | HTTP server: `http POST /bench -> log -> respond 200` | no | proposed v3 |
-| **T4a** | `timer -> set_body(XML) -> xslt(transform) -> log` | **YES** (xml bridge) | proposed v3 |
-| **T4b** | `timer -> set_body(XML) -> validator(XSD) -> log` | **YES** (xml bridge) | proposed v3 |
+| **T1** | `timer -> log` (trivial) | no | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
+| **T2** | `timer -> set_body -> set_header -> filter -> choice -> log` (5 EIPs) | no | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
+| **T2j** | `t2-json`: T2-family route over the canonical JSON payload (`set_body` → unmarshal → filter → transform → marshal; payload classes 1/32/256/1024 KiB) | no | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
+| **T2s** | `split-aggregate`: timer → canonical 100-item array → split (sequential) → `direct:agg-in` → aggregate (`completion_size=100`) → marker | no | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
+| **T3** | HTTP server: `http POST /bench -> log -> respond 200` | no | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
+| **T4a** | `timer -> set_body(XML) -> xslt(transform) -> log` | **YES** (xml bridge) | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
+| **T4b** | `timer -> set_body(XML) -> validator(XSD) -> log` | **YES** (xml bridge) | registered; measured in Era-2 container records ([20260903T084658Z](../records/20260903T084658Z/summary.md), [20260915T093128Z](../records/20260915T093128Z/summary.md)) |
 | **T4c** | `timer -> jms:queue:bench -> log` | **YES** (jms bridge) | open-if: T4a/T4b tax curve justifies more bridge characterization |
 | **T4d** | `timer -> cxf:bean -> log` | **YES** (cxf bridge) | open-if: SOAP user demand |
 | **T5** | Kafka consumer: `kafka:bench-topic -> filter -> log` | no | open-if: streaming ICP emerges |
@@ -122,20 +122,20 @@ Note: the docs/benchmarks/ reports referenced below are untracked (ef337c0f, bd 
 
 | | M1 cold-start + RSS | M2 warm p99 | M3 sustained throughput | M4 memory growth |
 |---|---|---|---|---|
-| **T1** timer+log | ✓ v1+v2 — [v1 report](../../docs/benchmarks/history/2026-07-18-startup-minimal-benchmark.md), [v2 report](../../docs/benchmarks/history/2026-07-18-benchmark-v2.md) | ✓ [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) — baseline warm | ✗ won't-measure: timer-driven, fixed throughput (100 msgs/sec at 10ms period) | ✗ won't-measure: same |
-| **T2** 5 EIPs (no-bridge) | ✓ v2 — [v2 report](../../docs/benchmarks/history/2026-07-18-benchmark-v2.md) | ✓ [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) | ✗ won't-measure: timer-driven, fixed throughput | ✗ won't-measure: same |
-| **T2j** t2-json (canonical JSON body) | ? open-if: first published container-hosted run; fixtures + harness registered, local smoke passed | ? open-if: same | ? open-if: same | ? open-if: same |
-| **T2s** split-aggregate (split → aggregate, 100 items) | ? open-if: first published container-hosted run; fixtures + harness registered, local smoke passed | ? open-if: same | ? open-if: same | ? open-if: same |
-| **T3** HTTP server (no-bridge) | ✓ [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) — listener spin-up cost | ✓ [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) — request-serving viability | ✓ v4 (platform-http) — 78,628 req/s (rust-camel-lib), 37,713 (Quarkus native), 66,808 (Camel JVM); 1.18× rust-camel vs JVM, 2.08× rust-camel vs Quarkus native, 1.77× JVM vs Quarkus native | ✓ v4 (platform-http) — RSS delta (median, 5 rounds): rust-camel-lib +52 KiB, rust-camel-cli +44 KiB, camel-standalone-dsl +540 KiB, camel-standalone-yaml +448 KiB, camel-quarkus-dsl-native −1,672 KiB (RSS shrinks — GC releasing), camel-quarkus-yaml-native −284 KiB |
-| **T4a** XSLT bridge (~10ms Java work) | ? v3 — bridge process spawn cost | ✓ v3 — [v3 report](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) (2 pairs: standalone + Quarkus native, both Saxon-HE) | ✗ won't-measure: throughput dominated by XSLT engine, not bridge overhead | ✗ won't-measure: same as M3 |
-| **T4b** XSD validation bridge (<1ms Java work) | ? v3 — bridge process spawn cost | ✓ v3 — [v3 report](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) (2 pairs) | ✗ won't-measure: same rationale as T4a | ✗ won't-measure: same |
+| **T1** timer+log | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v1](../../docs/benchmarks/history/2026-07-18-startup-minimal-benchmark.md), [v2](../../docs/benchmarks/history/2026-07-18-benchmark-v2.md)) | ✓ [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md) — Era-1 baseline warm (N/A in Era-2 startup-minimal) | ✗ won't-measure: timer-driven, fixed throughput (100 msgs/sec at 10ms period) | ✗ won't-measure: same |
+| **T2** 5 EIPs (no-bridge) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v2](../../docs/benchmarks/history/2026-07-18-benchmark-v2.md)) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md)) | ✗ won't-measure: timer-driven, fixed throughput | ✗ won't-measure: same |
+| **T2j** t2-json (canonical JSON body) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✗ won't-measure: timer-driven, fixed throughput | ✗ won't-measure: same |
+| **T2s** split-aggregate (split → aggregate, 100 items) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✗ won't-measure: timer-driven, fixed throughput | ✗ won't-measure: same |
+| **T3** HTTP server (no-bridge) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md)) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md)) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1 v4: 78,628 req/s rust-camel-lib vs 66,808 Camel JVM vs 37,713 Quarkus native) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1 v4 RSS delta medians preserved in history) |
+| **T4a** XSLT bridge (~10ms Java work) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) — bridge process spawn cost | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md)) | ✗ won't-measure: throughput dominated by XSLT engine, not bridge overhead | ✗ won't-measure: same as M3 |
+| **T4b** XSD validation bridge (<1ms Java work) | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) — bridge process spawn cost | ✓ Era-2 — [20260915T093128Z](../records/20260915T093128Z/summary.md) (Era-1: [v3](../../docs/benchmarks/history/2026-07-21-benchmark-v3.md)) | ✗ won't-measure: same rationale as T4a | ✗ won't-measure: same |
 | **T4c** JMS bridge | ? v4-if: T4a/T4b tax curve motivates more bridge coverage | ? v4-if: same | ✗ won't-measure: JMS broker dominates | ✗ won't-measure: same |
 | **T4d** CXF bridge (SOAP) | ? v5-if: SOAP user demand emerges | ? v5-if: same | ✗ won't-measure | ✗ won't-measure |
 | **T5** Kafka consumer | ? v4 — Kafka is widely used; bootstrap cost matters | ? v4 — broker round-trip vs in-process comparison | ? v5-if: streaming ICP emerges | ? v5-if |
 | **T6** SQL polling | ? v4-if: SQL users emerge as audience | ? v4-if: same | ✗ won't-measure: DB dominates | ✗ won't-measure |
 | **T7** Composite multi-hop | ? v5-if: composite-route realism becomes decision input | ? v5-if: bridge tax composition matters | ? v5-if | ? v5-if |
 
-**Cumulative measured cells**: 10 — T1×M1/M2, T2×M1/M2, T3×M1/M2/M3/M4, T4a×M2, T4b×M2. v4 added T3×M3+M4 (sustained throughput + memory growth, 6 http-server artifacts).
+**Cumulative measured cells**: 16 — 15 active Era-2 cells in [20260915T093128Z](../records/20260915T093128Z/summary.md) (T1×M1, T2×M1/M2, T2j×M1/M2, T2s×M1/M2, T3×M1/M2/M3/M4, T4a×M1/M2, T4b×M1/M2) plus T1×M2 from Era-1 v3.
 
 **Payload axis (T3)**: the harness carries a transport payload axis with
 classes 1 KiB, 32 KiB, 256 KiB, and 1 MiB (task 1.1 of
@@ -151,20 +151,22 @@ unresolved from zero; the re-run protocol lives there.
 ## Node contender axis
 
 The node family (`node-native`, `node-fastify`; OpenSpec change
-`bench-node`) declares completeness: both contenders are registered in
-every active scenario, so the axis below spans all seven. No node cell
-is measured yet — every cell stays unmeasured until first container
-run (bd rc-f4po).
+`bench-node`) declares completeness: both contenders are registered and
+measured across all seven active scenarios in the published Era-2
+container records ([20260903T084658Z](../records/20260903T084658Z/summary.md)
+and [20260915T093128Z](../records/20260915T093128Z/summary.md)).
+Note: `http-server` M3/M4 for both Node contenders carries the Era-3 D5
+exclusion caveat (see [era3-rerun-manifest-2026-09.md](../audits/era3-rerun-manifest-2026-09.md)).
 
 | Scenario | node-native | node-fastify |
 |---|---|---|
-| **T1** startup-minimal | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
-| **T2** t2-realistic-eip | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
-| **T2j** t2-json | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
-| **T2s** split-aggregate | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
-| **T3** http-server | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
-| **T4a** xslt-bridge | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
-| **T4b** xsd-validation-bridge | ? open-if: first published container-hosted run | ? open-if: first published container-hosted run |
+| **T1** startup-minimal | ✓ Era-2 (M1) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
+| **T2** t2-realistic-eip | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
+| **T2j** t2-json | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
+| **T2s** split-aggregate | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
+| **T3** http-server | ✓ Era-2 (M1/M2/M3/M4; Era-3 D5 M3/M4 exclusion caveat) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1/M2/M3/M4; Era-3 D5 M3/M4 exclusion caveat) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
+| **T4a** xslt-bridge | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
+| **T4b** xsd-validation-bridge | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) | ✓ Era-2 (M1/M2) — [20260915T093128Z](../records/20260915T093128Z/summary.md) |
 
 ## ICP layer (derived, not asserted)
 

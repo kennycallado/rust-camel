@@ -1,3 +1,4 @@
+use std::hint::black_box;
 use std::sync::{Arc, Mutex};
 
 use camel_component_timer::TimerComponent;
@@ -31,12 +32,17 @@ fn bench_lock_contention(c: &mut Criterion) {
                 b.to_async(&rt).iter(|| {
                     let shared_handle = Arc::clone(&shared_handle);
                     async move {
+                        let barrier = Arc::new(tokio::sync::Barrier::new(workers as usize));
                         let mut tasks = Vec::with_capacity(workers as usize);
                         for _ in 0..workers {
                             let handle = Arc::clone(&shared_handle);
+                            let barrier = Arc::clone(&barrier);
                             tasks.push(tokio::spawn(async move {
+                                barrier.wait().await;
                                 for _ in 0..100 {
-                                    let _ = handle.route_ids().await;
+                                    black_box(
+                                        handle.route_ids().await.expect("route_ids succeeds"),
+                                    );
                                 }
                             }));
                         }

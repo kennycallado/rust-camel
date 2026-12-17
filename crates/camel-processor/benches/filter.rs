@@ -5,7 +5,7 @@ use camel_api::{
     PredicateSource, Value,
 };
 use camel_processor::FilterSegment;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 #[derive(Clone)]
 struct Passthrough;
@@ -53,25 +53,30 @@ fn bench_filter_hit_rates(c: &mut Criterion) {
         let mut idx = 0usize;
 
         group.bench_with_input(BenchmarkId::new("hit_rate", hit_rate), &hit_rate, |b, _| {
-            b.to_async(&rt).iter(|| {
-                let mut segment = segment.clone();
-                let current = idx;
-                idx = idx.wrapping_add(1);
-                let body = match hit_rate {
-                    0 => format!("miss-{current}"),
-                    50 => {
-                        if black_box(current.is_multiple_of(2)) {
-                            format!("target-match-{current}")
-                        } else {
-                            format!("miss-{current}")
+            b.to_async(&rt).iter_batched(
+                || {
+                    let current = idx;
+                    idx = idx.wrapping_add(1);
+                    let body = match hit_rate {
+                        0 => format!("miss-{current}"),
+                        50 => {
+                            if current.is_multiple_of(2) {
+                                format!("target-match-{current}")
+                            } else {
+                                format!("miss-{current}")
+                            }
                         }
-                    }
-                    100 => format!("target-match-{current}"),
-                    _ => unreachable!(),
-                };
-                let ex = Exchange::new(Message::new(black_box(body)));
-                async move { black_box(segment.run(ex).await) }
-            })
+                        100 => format!("target-match-{current}"),
+                        _ => unreachable!(),
+                    };
+                    (segment.clone(), Exchange::new(Message::new(body)))
+                },
+                |(mut segment, ex)| async move {
+                    let out = black_box(segment.run(black_box(ex)).await);
+                    (segment, out)
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
     group.finish();
@@ -85,19 +90,25 @@ fn bench_filter_throughput(c: &mut Criterion) {
     let segment = filter_segment_header();
 
     group.bench_function("100_messages", |b| {
-        let payloads: Vec<String> = (0..100).map(|i| format!("msg-{i}")).collect();
-        b.to_async(&rt).iter(|| {
-            let segment = segment.clone();
-            let payloads = payloads.clone();
-            async move {
-                for payload in payloads {
-                    let mut segment = segment.clone();
-                    let mut ex = Exchange::new(Message::new(payload));
-                    ex.input.set_header("pass", Value::String("yes".into()));
+        b.to_async(&rt).iter_batched(
+            || {
+                let exchanges: Vec<Exchange> = (0..100)
+                    .map(|i| {
+                        let mut ex = Exchange::new(Message::new(format!("msg-{i}")));
+                        ex.input.set_header("pass", Value::String("yes".into()));
+                        ex
+                    })
+                    .collect();
+                (segment.clone(), exchanges)
+            },
+            |(mut segment, exchanges)| async move {
+                for ex in exchanges {
                     black_box(segment.run(ex).await);
                 }
-            }
-        })
+                segment
+            },
+            BatchSize::SmallInput,
+        )
     });
     group.finish();
 }

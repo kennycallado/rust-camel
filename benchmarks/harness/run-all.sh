@@ -126,12 +126,61 @@ KERNEL="$(uname -r)"
 # ~3h wall-clock estimate recorded at launch (override if known).
 PROTOCOL_DURATION="${BENCH_PROTOCOL_DURATION_SECS:-10800}"
 
-# Scenario vocabulary for meta: the auto-discovery set run.sh
-# resolves (scenario dirs minus spike-*). meta records `scenarios`
+# Scenario vocabulary for meta: the active auto-discovery set run.sh
+# resolves (immediate scenario dirs excluding spike-*, intersected with
+# SCENARIO_MARKER registrations in run.sh). meta records `scenarios`
 # (what the run covers); the old `subset` field is retired
 # (2026-08-31 owner ruling — no named subsets).
-META_SCENARIOS="$(find benchmarks/scenarios -mindepth 1 -maxdepth 1 -type d \
-    ! -name 'spike-*' -printf '%f\n' | LC_ALL=C sort | paste -sd, -)"
+resolve_meta_scenarios() {
+    local run_sh="${1:-benchmarks/harness/run.sh}"
+    local scenarios_dir="${2:-benchmarks/scenarios}"
+    local -A registered=()
+    local key
+    while IFS= read -r key; do
+        [[ -n "$key" ]] && registered["$key"]=1
+    done < <(
+        awk '
+            /^declare -A SCENARIO_MARKER=\(/ { in_block = 1; next }
+            in_block && /^\)/ { in_block = 0; next }
+            in_block {
+                line = $0
+                sub(/^[[:space:]]*/, "", line)
+                if (substr(line, 1, 2) == "[\"") {
+                    rest = substr(line, 3)
+                    q = index(rest, "\"]=")
+                    if (q > 1) print substr(rest, 1, q - 1)
+                }
+                next
+            }
+            /^SCENARIO_MARKER\["/ {
+                rest = substr($0, 18)
+                q = index(rest, "\"]=")
+                if (q > 1) print substr(rest, 1, q - 1)
+            }
+        ' "$run_sh"
+    )
+    local -a found=()
+    local path name
+    for path in "$scenarios_dir"/*/; do
+        [[ -d "$path" ]] || continue
+        name="$(basename "$path")"
+        if [[ "$name" == spike-* ]]; then continue; fi
+        if [[ -n "${registered[$name]+x}" ]]; then
+            found+=("$name")
+        fi
+    done
+    if (( ${#found[@]} == 0 )); then
+        echo "error: no active scenarios found under $scenarios_dir" >&2
+        return 1
+    fi
+    local -a active=()
+    while IFS= read -r name; do
+        [[ -n "$name" ]] && active+=("$name")
+    done < <(printf '%s\n' "${found[@]}" | LC_ALL=C sort)
+    (IFS=,; printf '%s\n' "${active[*]}")
+}
+
+META_SCENARIOS="$(resolve_meta_scenarios)"
 
 # Record identity (2026-08-31 owner ruling): run_id is the launch
 # timestamp — plain, chronological, no sequence numbering. The old

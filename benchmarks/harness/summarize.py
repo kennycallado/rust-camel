@@ -94,6 +94,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 2
 INDEX_SCHEMA_VERSION = 1
+ALLOWED_RECORDS_FILES = frozenset({"index.json", "SCHEMA.md"})
 
 # benchmarks/harness/summarize.py -> benchmarks/records
 DEFAULT_RECORDS_DIR = Path(__file__).resolve().parent.parent / "records"
@@ -1736,10 +1737,22 @@ Guards, all exit 1 naming the offender on failure:
     if not records_dir.is_dir():
         print(f"error: records dir not found: {records_dir}", file=sys.stderr)
         return 1
-    run_dirs = sorted(
-        p for p in records_dir.iterdir()
-        if p.is_dir() and (p / "run.json").is_file()
-    )
+    run_dirs = []
+    for entry in sorted(records_dir.iterdir()):
+        if entry.is_dir():
+            if not (entry / "run.json").is_file():
+                print(
+                    f"error: unexpected directory without run.json in records/: {entry.name}/",
+                    file=sys.stderr,
+                )
+                return 1
+            run_dirs.append(entry)
+        elif entry.name not in ALLOWED_RECORDS_FILES:
+            print(
+                f"error: unexpected top-level file in records/: {entry.name}",
+                file=sys.stderr,
+            )
+            return 1
     index = load_index(records_dir)
     orphans = _index_dir_orphans(records_dir, run_dirs, index)
     if orphans:

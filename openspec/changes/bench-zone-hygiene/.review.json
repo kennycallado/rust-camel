@@ -1,0 +1,33 @@
+{
+  "kind": "holistic-review",
+  "change": "bench-zone-hygiene",
+  "verdict": "APPROVE-WITH-MINOR",
+  "reviewer": "reviewers/r_opus (claudeAgent/claude-opus-5-5, effort=high)",
+  "date": "2026-12-17",
+  "reviewed_commit": "e0d7cb87858bf4a766de43425783b7a16bb0d5f1",
+  "final_impl_commit": "ee57da9c700dc48c77b99dcb2a88d821db639804",
+  "final_impl_diff_sha256": "sha256:ac3d11c07f1a64e3d86b42920c08dacf6fa7d5e448c8e04e35d7d84d9fdd12d7",
+  "post_review_commits": [
+    "32f547094fd49b1c392786623a36839f43b13656 (chore(gates): declare local component lane for axum-bare-fixture)",
+    "ee57da9c700dc48c77b99dcb2a88d821db639804 (docs(bench): address holistic review minors)"
+  ],
+  "phase_reviews": {
+    "phase_1": "APPROVE-WITH-MINOR (codex/gpt-6.3-astra) \u2014 both minors resolved in d0599d0df",
+    "phase_2": "REQUEST-CHANGES (codex/gpt-6.3-astra) \u2014 all 5 findings resolved in e0d7cb878 and re-verified by r_opus holistic review"
+  },
+  "findings": [
+    {
+      "severity": "minor",
+      "file": "benchmarks/README.md",
+      "status": "resolved",
+      "summary": "Restored deferred-issue release-evidence caveat (rc-0jkf2, rc-087hq) under Where records live without forbidden zone-contract terms."
+    },
+    {
+      "severity": "minor",
+      "file": "crates/camel-core/benches/tracing_overhead.rs",
+      "status": "resolved",
+      "summary": "Clarified module doc comment that benchmark measures span instrumentation plus tracing_subscriber::fmt formatting/sink overhead and is not directly comparable with pre-fix subscriber-less runs."
+    }
+  ],
+  "notes": "All 8 tasks (1.1-1.4, 2.1-2.4) verified complete against blessed OpenSpec artifacts; all hard boundaries hold (zero crates/**/src/** diff, multi-step and docs-investigation-strategy.md preserved, 126 snapshot files R100 moved)."
+}

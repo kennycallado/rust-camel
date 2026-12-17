@@ -9,7 +9,7 @@ use camel_language_api::{EvalMeta, Language, LanguagePredicateEval};
 use camel_language_rhai::RhaiLanguage;
 use camel_language_simple::SimpleLanguage;
 use camel_processor::{ChoiceGroupSegment, ChoiceSegment, WhenClauseSegment};
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 
 #[derive(Clone)]
 struct AppendBody {
@@ -41,11 +41,14 @@ fn append_body(suffix: &str) -> OutcomeSegment {
 
 fn choice_segment(count: usize) -> ChoiceSegment {
     let clauses = (0..count)
-        .map(|i| WhenClauseSegment {
-            predicate: PredicateSource::Sync(FilterPredicate::new(move |ex: &Exchange| {
-                ex.input.header(&format!("match-{i}")).is_some()
-            })),
-            body: append_body(&format!("-matched-{i}")),
+        .map(|i| {
+            let key = format!("match-{i}");
+            WhenClauseSegment {
+                predicate: PredicateSource::Sync(FilterPredicate::new(move |ex: &Exchange| {
+                    ex.input.header(&key).is_some()
+                })),
+                body: append_body(&format!("-matched-{i}")),
+            }
         })
         .collect();
 
@@ -61,33 +64,48 @@ fn bench_choice_predicates(c: &mut Criterion) {
 
     for count in [3, 10, 50] {
         let segment = choice_segment(count);
+        let last_header = format!("match-{}", count - 1);
 
         group.bench_with_input(BenchmarkId::new("no_match", count), &count, |b, _| {
-            b.to_async(&rt).iter(|| {
-                let mut segment = segment.clone();
-                let ex = Exchange::new(Message::new("input"));
-                async move { black_box(segment.run(ex).await) }
-            })
+            b.to_async(&rt).iter_batched(
+                || (segment.clone(), Exchange::new(Message::new("input"))),
+                |(mut segment, ex)| async move {
+                    let out = black_box(segment.run(ex).await);
+                    (segment, out)
+                },
+                BatchSize::SmallInput,
+            )
         });
 
         group.bench_with_input(BenchmarkId::new("first_match", count), &count, |b, _| {
-            b.to_async(&rt).iter(|| {
-                let mut segment = segment.clone();
-                let mut ex = Exchange::new(Message::new("input"));
-                ex.input.set_header("match-0", Value::String("yes".into()));
-                async move { black_box(segment.run(ex).await) }
-            })
+            b.to_async(&rt).iter_batched(
+                || {
+                    let mut ex = Exchange::new(Message::new("input"));
+                    ex.input.set_header("match-0", Value::String("yes".into()));
+                    (segment.clone(), ex)
+                },
+                |(mut segment, ex)| async move {
+                    let out = black_box(segment.run(ex).await);
+                    (segment, out)
+                },
+                BatchSize::SmallInput,
+            )
         });
 
         group.bench_with_input(BenchmarkId::new("last_match", count), &count, |b, _| {
-            b.to_async(&rt).iter(|| {
-                let mut segment = segment.clone();
-                let mut ex = Exchange::new(Message::new("input"));
-                let last = count - 1;
-                ex.input
-                    .set_header(format!("match-{last}"), Value::String("yes".into()));
-                async move { black_box(segment.run(ex).await) }
-            })
+            b.to_async(&rt).iter_batched(
+                || {
+                    let mut ex = Exchange::new(Message::new("input"));
+                    ex.input
+                        .set_header(last_header.clone(), Value::String("yes".into()));
+                    (segment.clone(), ex)
+                },
+                |(mut segment, ex)| async move {
+                    let out = black_box(segment.run(ex).await);
+                    (segment, out)
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
     group.finish();
@@ -216,11 +234,14 @@ fn bench_choice_language_predicates(c: &mut Criterion) {
 
     for (name, segment, matched) in shapes {
         group.bench_function(name, |b| {
-            b.to_async(&rt).iter(|| {
-                let mut segment = segment.clone();
-                let ex = lang_exchange(matched);
-                async move { black_box(segment.run(ex).await) }
-            })
+            b.to_async(&rt).iter_batched(
+                || (segment.clone(), lang_exchange(matched)),
+                |(mut segment, ex)| async move {
+                    let out = black_box(segment.run(ex).await);
+                    (segment, out)
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
 
@@ -234,11 +255,14 @@ fn bench_choice_language_predicates(c: &mut Criterion) {
 
     for (name, segment, matched) in grouped_shapes {
         group.bench_function(name, |b| {
-            b.to_async(&rt).iter(|| {
-                let mut segment = segment.clone();
-                let ex = lang_exchange(matched);
-                async move { black_box(segment.run(ex).await) }
-            })
+            b.to_async(&rt).iter_batched(
+                || (segment.clone(), lang_exchange(matched)),
+                |(mut segment, ex)| async move {
+                    let out = black_box(segment.run(ex).await);
+                    (segment, out)
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
     group.finish();

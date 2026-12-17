@@ -2656,8 +2656,6 @@ class DigestGuardCheckTest(unittest.TestCase):
         self.assertIn("container_digest must be a string or null", err)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PreFieldShapeRenderingTest(unittest.TestCase):
@@ -2730,3 +2728,56 @@ class PreFieldShapeRenderingTest(unittest.TestCase):
         self.assertIn("| true |", text)  # median_isolated computed
         self.assertIn("true", text.split("## Ratios")[1])  # degenerate
         self.assertIn("`median_isolated: true`", text)  # footnote fired
+
+
+class RecordsAllowlistCheckTest(unittest.TestCase):
+    """check_records() fails closed on stray directories or top-level files."""
+
+    def _run_check(self, records_dir):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = summarize.check_records(records_dir)
+        return rc, buf.getvalue()
+
+    def test_subdir_without_run_json_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            records_dir = Path(tmp) / "records"
+            records_dir.mkdir()
+            (records_dir / "index.json").write_text(
+                json.dumps({"index_schema_version": 1, "runs": []}),
+                encoding="utf-8",
+            )
+            stray = records_dir / "20261030T195324Z"
+            stray.mkdir()
+            (stray / "summary.md").write_text("# ad-hoc\n", encoding="utf-8")
+            rc, err = self._run_check(records_dir)
+        self.assertEqual(rc, 1)
+        self.assertIn("20261030T195324Z", err)
+
+    def test_unexpected_top_level_file_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            records_dir = Path(tmp) / "records"
+            records_dir.mkdir()
+            (records_dir / "index.json").write_text(
+                json.dumps({"index_schema_version": 1, "runs": []}),
+                encoding="utf-8",
+            )
+            (records_dir / "notes.md").write_text("stray\n", encoding="utf-8")
+            rc, err = self._run_check(records_dir)
+        self.assertEqual(rc, 1)
+        self.assertIn("notes.md", err)
+
+    def test_empty_index_without_schema_md_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            records_dir = Path(tmp) / "records"
+            records_dir.mkdir()
+            (records_dir / "index.json").write_text(
+                json.dumps({"index_schema_version": 1, "runs": []}),
+                encoding="utf-8",
+            )
+            rc, err = self._run_check(records_dir)
+        self.assertEqual(rc, 0, err)
+
+
+if __name__ == "__main__":
+    unittest.main()

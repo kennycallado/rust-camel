@@ -544,8 +544,8 @@ jobs:
     # (toolchain bump) compiles the criterion targets from scratch on a
     # 4-vCPU runner, which brushes the old 10 min pin (rc-p2vm). Warm
     # runs stay ~3 min; the wider budget only absorbs cold-start noise.
-    # +5 min also covers the new camel-language-rhai guard bench target
-    # compile (rc-m01r9).
+    # +5 min also covers the active language evaluation guard bench target
+    # compiles (eval_overhead, expression_eval).
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -573,10 +573,6 @@ jobs:
         run: python3 benchmarks/harness/summarize.py --check benchmarks/records
       - name: Bench smoke (quick mode)
         run: cargo bench -p camel-bench --bench pipeline --bench body_coercion -- --quick
-      - name: Rhai property-scaling guard (expected-fail)
-        env:
-          RHAI_GUARD_EXPECT_FAIL: "1"
-        run: cargo bench -p camel-language-rhai --bench property_scaling
       # Absolute gates are runner-class smoke ceilings (shared 4-vCPU runner,
       # ~2.5x the local 100/250 us gates). The baseline env wires the
       # matched-p95 check: it SKIPS with a printed cpu/host mismatch reason on

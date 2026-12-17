@@ -1,14 +1,13 @@
-//! Perf guard bench: Rhai property conversion scaling (mission 416 / bd rc-m01r9).
+//! Manual diagnostic scaling guard: Rhai property conversion scaling (mission 416 / bd rc-m01r9).
 //!
-//! This bench reproduces the current O(K) property-conversion cost as a
-//! machine-readable guard. It is guard-first: on master the gated ratios are
-//! expected to FAIL (read R ~ 8, mutating R ~ 24). The phase-2 fix is expected
-//! to flip them to passing without changing this bench.
+//! This bench measures O(K) property-conversion scaling across wide (`W`) and
+//! deep (`D`) shapes. `rc-m01r9` closed `wontfix` under
+//! `docs/adr/0104-rhai-size-limits-lazy-views.md` (rhai 1.27 custom-type sizing),
+//! so this binary is retained as a manual diagnostic guard rather than a CI
+//! `bench-smoke` gate (no expected-fail exit-code inversion).
 //!
-//! Envelopes come from bd rc-m01r9 / mission 416. The mutating envelope
-//! (R <= 3.0) requires removing the serde clone and the full write-back diff.
-//! TODO(rc-m01r9): if the phase-2 e_gpt ruling rules out nested laziness, the
-//! D-mutating gate becomes a slope/constant-factor check instead of a ratio.
+//! Envelopes come from bd rc-m01r9 / mission 416: read `R <= 2.0`,
+//! mutating `R <= 3.0`.
 //!
 //! Measurement protocol:
 //! - K = number of map entries, each `"k{i}" -> "v{i}"`.
@@ -28,10 +27,10 @@
 //!   printed-only and never gated; its R is relative to the same case's K=100
 //!   median.
 //!
-//! Exit-code contract (mission-approved env-flag form):
-//! - Default: exit 0 iff ALL gated cases pass, exit 1 otherwise.
-//! - `RHAI_GUARD_EXPECT_FAIL=1` (CI on master): exit 0 iff ALL gated cases
-//!   FAIL. Any passing case is unexpected -> exit 1 naming that case.
+//! Exit-code contract:
+//! - Default (full run): exit 0 iff ALL gated cases pass, exit 1 otherwise.
+//! - `--test`: run a fast single-pass `K=100` smoke evaluation across all four
+//!   cases plus `CONTROL_SCRIPT` and exit 0.
 //!
 //! Runs on a current-thread Tokio runtime, no tracing init, no file I/O.
 
@@ -97,9 +96,6 @@ impl Mode {
     fn envelope(self) -> f64 {
         match self {
             Mode::Read => 2.0,
-            // TODO(rc-m01r9): if the phase-2 e_gpt ruling rules out nested
-            // laziness, replace the D-mutating ratio gate with a
-            // slope/constant-factor check at this constant.
             Mode::Mutating => 3.0,
         }
     }
@@ -292,11 +288,36 @@ fn measure_mutating_at(
     }
 }
 
-struct CaseReport {
-    shape: Shape,
-    mode: Mode,
-    ratio: f64,
-    pass: bool,
+fn run_smoke_test(rt: &Runtime, lang: &RhaiLanguage) {
+    for (shape, mode) in [
+        (Shape::Wide, Mode::Read),
+        (Shape::Deep, Mode::Read),
+        (Shape::Wide, Mode::Mutating),
+        (Shape::Deep, Mode::Mutating),
+    ] {
+        match mode {
+            Mode::Read => {
+                let expr = lang
+                    .create_expression(shape.read_script())
+                    .expect("read script must compile");
+                let ex = exchange(shape, K_LO);
+                time_read_batch(rt, expr.as_ref(), &ex, 1);
+            }
+            Mode::Mutating => {
+                let expr = lang
+                    .create_mutating_expression(shape.mutating_script())
+                    .expect("mutating script must compile");
+                let mut ex = exchange(shape, K_LO);
+                time_mutating_batch(rt, expr.as_ref(), &mut ex, 1);
+            }
+        }
+    }
+    let control_expr = lang
+        .create_expression(CONTROL_SCRIPT)
+        .expect("control script must compile");
+    let control_ex = exchange(Shape::Deep, K_LO);
+    time_read_batch(rt, control_expr.as_ref(), &control_ex, 1);
+    println!("property_scaling: --test smoke ok");
 }
 
 fn main() {
@@ -309,6 +330,11 @@ fn main() {
         ..Default::default()
     });
 
+    if std::env::args().any(|a| a == "--test") {
+        run_smoke_test(&rt, &lang);
+        return;
+    }
+
     let cases = [
         (Shape::Wide, Mode::Read),
         (Shape::Deep, Mode::Read),
@@ -316,7 +342,7 @@ fn main() {
         (Shape::Deep, Mode::Mutating),
     ];
 
-    let mut reports = Vec::with_capacity(cases.len());
+    let mut passes = Vec::with_capacity(cases.len());
     for (shape, mode) in cases {
         let envelope = mode.envelope();
         let mut best: Option<Round> = None;
@@ -401,12 +427,7 @@ fn main() {
             envelope,
             pass
         );
-        reports.push(CaseReport {
-            shape,
-            mode,
-            ratio: best.ratio,
-            pass,
-        });
+        passes.push(pass);
     }
 
     let control_ex = exchange(Shape::Deep, K_PRINT_ONLY);
@@ -420,29 +441,6 @@ fn main() {
         K_PRINT_ONLY, control.p95_us
     );
 
-    let expect_fail = matches!(
-        std::env::var("RHAI_GUARD_EXPECT_FAIL"),
-        Ok(v) if v == "1"
-    );
-    let all_pass = reports.iter().all(|r| r.pass);
-    let all_fail = reports.iter().all(|r| !r.pass);
-
-    if expect_fail {
-        if all_fail {
-            println!("GUARD-EXPECT-FAIL ok: all gated cases failed as expected");
-            std::process::exit(0);
-        }
-        let unexpectedly_passing: Vec<String> = reports
-            .iter()
-            .filter(|r| r.pass)
-            .map(|r| format!("{} {} R={:.2}", r.shape.label(), r.mode.label(), r.ratio))
-            .collect();
-        eprintln!(
-            "GUARD-EXPECT-FAIL violated: case unexpectedly passed: {}",
-            unexpectedly_passing.join(", ")
-        );
-        std::process::exit(1);
-    }
-
+    let all_pass = passes.into_iter().all(|p| p);
     std::process::exit(if all_pass { 0 } else { 1 });
 }
