@@ -1,6 +1,12 @@
-## MODIFIED Requirements
+## REMOVED Requirements
 
 ### Requirement: Default feature closure is unchanged
+
+**Reason**: rewritten by the e_opus plan-cap ruling 2026-12-17 (release-binary bands cut; closure-only scenarios). The requirement is re-added below under an explicit gated name; the archive preserves scenarios of a MODIFIED requirement, so a same-name replace is expressed as remove + add.
+
+## ADDED Requirements
+
+### Requirement: Default feature closure is unchanged under remote/TLS gating
 
 camel-cli's default build SHALL reproduce, feature-for-feature, the dependency
 closure pinned by the committed golden snapshot. The snapshot baseline is the
