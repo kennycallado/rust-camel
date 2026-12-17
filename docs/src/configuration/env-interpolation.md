@@ -141,6 +141,14 @@ Two subtrees never contribute candidates:
   `${env:}` token in a template body keeps its materialization limitation: it
   substitutes to a string and does not coerce there.
 
+A templated env name — `${env:NAME{{param}}` — inside a template body is
+rejected at load time: discovery fails with a `MaterializationFailures` error
+naming the template id and the file. Even-run escapes (`$${env:…}`) and plain
+`${env:X}` tokens keep the documented behavior. In documents carrying a custom
+YAML tag, escape parity is not evaluated: any `${env:NAME{{` token in a
+template body is rejected ("tagged scalar: escape parity not evaluated; remove
+the tag or the token").
+
 For a numeric template input, use the typed-parameter machinery: declare a
 `number` or `boolean` parameter. The materializer then substitutes the whole
 node as a typed value.

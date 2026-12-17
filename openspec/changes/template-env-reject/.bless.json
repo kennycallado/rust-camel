@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED-WITH-FIXES",
+  "hash": "694c301abf0975249b5f733ca350c5f8ff2fdbebc95bb977949c97b1f7bff74c",
+  "expert": "e_gpt",
+  "session": "ses_d7aa8c9c4ffe1kapYEpkupQipk",
+  "round": "plan gate, 1 initial dispatch (0 re-blesses consumed)",
+  "notes": "Verdict APPROVE-WITH-FIXES, mechanical only ('No redesign required... Hold implementation until the corrected plan is rehashed'). Fixes applied and hash recomputed: (1) single JSON stop-emission site (scanner only; discovery helper does not log; miss-class unit test asserts exactly one emission via tracing capture); (2) any-parity requires >=1 dollar (run 0 is not a token); odd-run unit test exercises runs 0-5; (3) JSON skips at every unquoted structural position incl. between key and colon; skip grammar mirrors ENV_RE lexically incl. ${arg:NAME:-default}; (4) minijinja fixture uses the recognized script: step shape; numeric port in a rest block before templates; p: svc declared on every instantiating instance; clippy -D warnings checkpoint moved to Task 2.1 (crate-private scanner is dead code until wired). Plan review r_glm: APPROVE (ses_d7aac5786ffenMiP6gDkTVXASZ), its three minors applied. Spec bless: BLESSED-WITH-FIXES round 3, hash dc0d2318…59d9 (ses_d7ac006ceffeqbE7Q9yqtP0ITA).",
+  "blessed_at": "2026-12-17"
+}

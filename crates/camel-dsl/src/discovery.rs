@@ -18,6 +18,7 @@ use crate::env_interpolation::{
 use crate::json::parse_json_with_threshold_and_security_with_script_ctx;
 use crate::model::SecurityCompileContext;
 use crate::script_watch::ScriptWatchRegistry;
+use crate::template::env_scan;
 use crate::template::materializer::materialize_and_compile_with_script_ctx;
 use crate::virtual_config::build_virtual_config;
 use crate::yaml::parse_yaml_with_threshold_and_security_with_script_ctx;
@@ -806,6 +807,65 @@ fn attach_document_routes(
     }
 }
 
+/// Read-only pre-pass-1 rejection of raw template bodies carrying an
+/// unsupported `${env:NAME{{` token (template-env-reject). YAML scans the
+/// decoded tree (skipped when the raw tree does not parse); JSON scans raw
+/// wire bytes, keeping offenses collected before a non-spliceable stop with
+/// no log here (the scanner's stop event is the only emission).
+fn reject_offending_template_bodies(
+    raw_content: &str,
+    path_str: &str,
+    ext: Option<&str>,
+) -> Result<(), DiscoveryError> {
+    let offenses = match ext {
+        Some("yaml") | Some("yml") => {
+            let outcome = env_scan::scan_raw_yaml(raw_content);
+            if !outcome.parse_ok {
+                return Ok(());
+            }
+            outcome.offenses
+        }
+        Some("json") => {
+            let outcome = env_scan::scan_raw_json(raw_content);
+            // A stopped scan still contributes the offenses collected before
+            // the stop; the scanner owns the only stop debug event, so this
+            // seam logs nothing.
+            // keeps the field alive for non-test builds
+            let _scan_complete = outcome.scan_complete;
+            outcome.offenses
+        }
+        _ => return Ok(()),
+    };
+    if offenses.is_empty() {
+        return Ok(());
+    }
+    let failures = offenses
+        .into_iter()
+        .map(|offense| {
+            // keeps the field alive for non-test builds
+            let _offset = offense.offset;
+            let message = if offense.tagged_band {
+                format!(
+                    "template '{}' {}: tagged scalar: escape parity not evaluated; remove the tag or the token (token '{}')", // allow-secret
+                    offense.template_id, offense.location, offense.token
+                )
+            } else {
+                format!(
+                    "template '{}' {}: unsupported unescaped env token '{}' with a templated name — resolving templated env names is not supported at load time", // allow-secret
+                    offense.template_id, offense.location, offense.token
+                )
+            };
+            MaterializationFailure {
+                path: path_str.to_string(),
+                template_ref: offense.template_id,
+                route_id: None,
+                error: TemplateError::InvalidBody(message),
+            }
+        })
+        .collect();
+    Err(DiscoveryError::MaterializationFailures { failures })
+}
+
 /// Shared per-document parse pass (filesystem discovery and the embedded
 /// text seam): interpolate `${env:NAME}` through
 /// `lookup` (with YAML provenance for the typed probe), then parse routes,
@@ -829,6 +889,10 @@ fn parse_document_routes(
     // Script `source_file` references resolve against the document's
     // directory; the embedded seams pass `None` for CWD semantics.
     let script_ctx = crate::yaml::ScriptLoadContext::new(base_dir.map(Path::to_path_buf));
+
+    // Raw template-body scan runs before pass 1: a rejection preempts env
+    // resolution for the same document.
+    reject_offending_template_bodies(raw_content, path_str, ext)?;
 
     // Env interpolation happens before parsing for both YAML and JSON.
     let (content, provenance) =
@@ -3593,5 +3657,574 @@ templated_routes:
             first, second,
             "a script-only edit must change the instance source hash"
         );
+    }
+
+    // ── template-env-reject rejection tests ──────────────────────────
+
+    fn write_route_doc(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
+        let path = dir.path().join(name);
+        fs::write(&path, body).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn expect_materialization_failures(pattern: &str) -> Vec<MaterializationFailure> {
+        match discover_routes(std::slice::from_ref(&pattern.to_string())) {
+            Ok(_) => panic!("expected MaterializationFailures for {pattern}"),
+            Err(DiscoveryError::MaterializationFailures { failures }) => failures,
+            Err(other) => panic!("expected MaterializationFailures, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn yaml_template_unescaped_templated_env_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "tpl.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-a
+    parameters:
+      - name: p
+    routes:
+      - id: "route-a"
+        from: "timer:${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-a
+    parameters:
+      p: svc
+"#,
+        );
+        let failures = expect_materialization_failures(&pattern);
+        assert_eq!(failures.len(), 1, "exactly one failure");
+        let failure = &failures[0];
+        assert_eq!(failure.template_ref, "tpl-a");
+        assert_eq!(failure.path, pattern);
+        assert!(failure.route_id.is_none());
+        match &failure.error {
+            TemplateError::InvalidBody(message) => {
+                assert!(message.contains("routes[0]"), "message: {message}");
+                assert!(message.contains("${env:X_{{"), "message: {message}");
+            }
+            other => panic!("expected InvalidBody, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_template_unescaped_templated_env_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "tpl.json",
+            r#"{
+  "routes": [],
+  "templates": [
+    {"id": "tpl-j", "parameters": [{"name": "p"}], "routes": [{"id": "route-j", "from": "timer:${env:X_{{p}}}"}]}
+  ],
+  "templated_routes": [
+    {"route_template_ref": "tpl-j", "parameters": {"p": "svc"}}
+  ]
+}"#,
+        );
+        let failures = expect_materialization_failures(&pattern);
+        assert_eq!(failures.len(), 1, "exactly one failure");
+        let failure = &failures[0];
+        assert_eq!(failure.template_ref, "tpl-j");
+        assert_eq!(failure.path, pattern);
+        assert!(failure.route_id.is_none());
+        match &failure.error {
+            TemplateError::InvalidBody(message) => {
+                assert!(message.contains("routes[0]"), "message: {message}");
+                assert!(message.contains("${env:X_{{"), "message: {message}");
+            }
+            other => panic!("expected InvalidBody, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_dollar_parity_is_source_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rejected = write_route_doc(
+            &dir,
+            "parity-reject.json",
+            r#"{
+  "routes": [],
+  "templates": [
+    {"id": "tpl-p", "parameters": [{"name": "p"}], "routes": [{"id": "route-p", "from": "timer:\u0024${env:X_{{p}}}"}]}
+  ],
+  "templated_routes": [
+    {"route_template_ref": "tpl-p", "parameters": {"p": "svc"}}
+  ]
+}"#,
+        );
+        let failures = expect_materialization_failures(&rejected);
+        assert_eq!(failures.len(), 1, "escaped u0024 plus wire $ offends");
+        assert_eq!(failures[0].template_ref, "tpl-p");
+
+        let accepted = write_route_doc(
+            &dir,
+            "parity-accept.json",
+            r#"{
+  "routes": [],
+  "templates": [
+    {"id": "tpl-p2", "parameters": [{"name": "p"}], "routes": [{"id": "route-p2", "from": "timer:\u0024{env:X_{{p}}}"}]}
+  ],
+  "templated_routes": [
+    {"route_template_ref": "tpl-p2", "parameters": {"p": "svc"}}
+  ]
+}"#,
+        );
+        match discover_routes(std::slice::from_ref(&accepted)) {
+            Ok(routes) => assert_eq!(routes.len(), 1),
+            Err(other) => panic!("expected Ok for wire-dollar-free body, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn even_dollar_runs_pass_unchanged() {
+        for (body, expected_uri) in [
+            ("timer:$${env:X_{{p}}}", "timer:${env:X_svc}"),
+            ("timer:$$$${env:X_{{p}}}", "timer:$${env:X_svc}"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let yaml = format!(
+                r#"
+routes: []
+templates:
+  - id: tpl-even
+    parameters:
+      - name: p
+    routes:
+      - id: "route-even"
+        from: "{body}"
+templated_routes:
+  - route_template_ref: tpl-even
+    parameters:
+      p: svc
+"#
+            );
+            let pattern = write_route_doc(&dir, "even.yaml", &yaml);
+            let routes = match discover_routes(std::slice::from_ref(&pattern)) {
+                Ok(routes) => routes,
+                Err(other) => panic!("expected Ok for {body}, got: {other:?}"),
+            };
+            assert_eq!(routes.len(), 1, "one route for {body}");
+            assert_eq!(routes[0].from_uri(), expected_uri, "URI for {body}");
+        }
+    }
+
+    #[test]
+    fn plain_env_token_without_mustache_keeps_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "plain.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-env
+    routes:
+      - id: "route-env"
+        from: "timer:${env:OK}"
+templated_routes:
+  - route_template_ref: tpl-env
+    parameters: {}
+"#,
+        );
+        let lookup = |name: &str| (name == "OK").then(|| "svc".to_string());
+        let routes = discover_routes_with_threshold_security_and_env(
+            std::slice::from_ref(&pattern),
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            SecurityCompileContext::default(),
+            &lookup,
+        )
+        .expect("plain env token resolves through pass 1");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].from_uri(), "timer:svc");
+    }
+
+    #[test]
+    fn minijinja_source_exempt_sibling_in_same_mapping_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let rejected = write_route_doc(
+            &dir,
+            "minijinja-bad.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-mj
+    parameters:
+      - name: p
+    routes:
+      - id: "mj-route"
+        from: "direct:start"
+        steps:
+          - script:
+              language: minijinja
+              source: "clean {{p}} ok"
+              note: "${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-mj
+    parameters:
+      p: svc
+"#,
+        );
+        let failures = expect_materialization_failures(&rejected);
+        assert_eq!(failures.len(), 1, "one failure for the note sibling");
+        match &failures[0].error {
+            TemplateError::InvalidBody(message) => {
+                assert!(message.contains("note"), "message: {message}");
+            }
+            other => panic!("expected InvalidBody, got: {other:?}"),
+        }
+
+        let dir_ok = tempfile::tempdir().unwrap();
+        let accepted = write_route_doc(
+            &dir_ok,
+            "minijinja.ok.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-mj2
+    parameters:
+      - name: p
+    routes:
+      - id: "mj-route2"
+        from: "direct:start"
+        steps:
+          - script:
+              language: minijinja
+              source: "${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-mj2
+    parameters:
+      p: svc
+"#,
+        );
+        match discover_routes(std::slice::from_ref(&accepted)) {
+            Ok(routes) => assert_eq!(routes.len(), 1),
+            Err(other) => panic!("minijinja source must be exempt, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejection_is_aggregate_not_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "aggregate.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-r
+    parameters:
+      - name: p
+    routes:
+      - id: "route-r"
+        from: "timer:${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-r
+    parameters:
+      p: svc
+"#,
+        );
+        let err = match discover_routes(std::slice::from_ref(&pattern)) {
+            Ok(_) => panic!("expected rejection"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            &err,
+            DiscoveryError::MaterializationFailures { .. }
+        ));
+        assert_eq!(err.class(), "materialization_failures");
+        match &err {
+            DiscoveryError::MaterializationFailures { failures } => match &failures[0].error {
+                TemplateError::InvalidBody(_) => {}
+                other => panic!("expected InvalidBody, got: {other:?}"),
+            },
+            other => panic!("expected MaterializationFailures, got: {other:?}"),
+        }
+        assert!(!matches!(&err, DiscoveryError::Env { .. }));
+    }
+
+    #[test]
+    fn plain_route_document_not_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = write_route_doc(
+            &dir,
+            "plain-route.yaml",
+            r#"
+routes:
+  - id: plain-yaml
+    from: "timer:${env:X_{{p}}}"
+"#,
+        );
+        match discover_routes(std::slice::from_ref(&yaml)) {
+            Ok(_) => {}
+            Err(other) => panic!("plain YAML route must not be rejected: {other:?}"),
+        }
+        let json = write_route_doc(
+            &dir,
+            "plain-route.json",
+            r#"{"routes":[{"id":"plain-json","from":"timer:${env:X_{{p}}}"}]}"#,
+        );
+        match discover_routes(std::slice::from_ref(&json)) {
+            Ok(_) => {}
+            Err(other) => panic!("plain JSON route must not be rejected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_failure_per_offending_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = write_route_doc(
+            &dir,
+            "one.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-one
+    parameters:
+      - name: p
+    routes:
+      - id: "route-one"
+        from: "timer:${env:X_{{p}}}-${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-one
+    parameters:
+      p: svc
+"#,
+        );
+        let failures = expect_materialization_failures(&one);
+        assert_eq!(
+            failures.len(),
+            1,
+            "one failure for one string with two tokens"
+        );
+
+        let dir_two = tempfile::tempdir().unwrap();
+        let two = write_route_doc(
+            &dir_two,
+            "two.yaml",
+            r#"
+routes: []
+templates:
+  - id: tpl-two
+    parameters:
+      - name: p
+    routes:
+      - id: "route-two-a"
+        from: "timer:${env:X_{{p}}}-${env:X_{{p}}}"
+      - id: "route-two-b"
+        from: "timer:${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-two
+    parameters:
+      p: svc
+"#,
+        );
+        let failures = expect_materialization_failures(&two);
+        assert_eq!(
+            failures.len(),
+            2,
+            "two offending strings yield two failures"
+        );
+        for failure in &failures {
+            assert!(matches!(failure.error, TemplateError::InvalidBody(_)));
+        }
+        let messages: Vec<String> = failures
+            .iter()
+            .map(|failure| failure.error.to_string())
+            .collect();
+        assert!(
+            messages.iter().any(|m| m.contains("routes[0]")),
+            "messages: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("routes[1]")),
+            "messages: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn splice_compatible_json_mixed_document_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "mixed.json",
+            r#"{
+  "routes": [],
+  "rest": [
+    { "host": "0.0.0.0", "port": ${env:PORT:-8084} }
+  ],
+  "templates": [
+    { "id": "tpl-mix", "parameters": [ { "name": "p" } ], "routes": [ { "id": "route-mix", "from": "${env:X_{{p}}}" } ] }
+  ],
+  "templated_routes": [
+    { "route_template_ref": "tpl-mix", "parameters": { "p": "svc" } }
+  ]
+}"#,
+        );
+        let failures = expect_materialization_failures(&pattern);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].template_ref, "tpl-mix");
+        assert_eq!(failures[0].path, pattern);
+    }
+
+    #[test]
+    fn json_spliceable_member_position_fragment_still_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "member.json",
+            r#"{ ${env:EMPTY:-} "templates": [ { "id": "tpl-e", "parameters": [ { "name": "p" } ], "routes": [ { "id": "route-e", "from": "timer:${env:X_{{p}}}" } ] } ], "templated_routes": [ { "route_template_ref": "tpl-e", "parameters": { "p": "svc" } } ] }"#,
+        );
+        let failures = match discover_routes_with_threshold_security_and_env(
+            std::slice::from_ref(&pattern),
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            SecurityCompileContext::default(),
+            &|_| None,
+        ) {
+            Ok(_) => panic!("expected MaterializationFailures"),
+            Err(DiscoveryError::MaterializationFailures { failures }) => failures,
+            Err(other) => panic!("expected MaterializationFailures, got: {other:?}"),
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].template_ref, "tpl-e");
+    }
+
+    #[test]
+    fn yaml_escaped_env_spelling_rejected_marker_independent() {
+        let base = r#"routes: []
+templates:
+  - id: tpl-esc
+    parameters:
+      - name: p
+    routes:
+      - id: "route-esc"
+        from: "timer:${\u0065nv:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-esc
+    parameters:
+      p: svc
+"#;
+        let with_comment = format!("# unrelated comment mentioning {{env: token\n{base}"); // allow-secret
+
+        let mut messages = Vec::new();
+        for (name, body) in [
+            ("esc.yaml", base.to_string()),
+            ("esc-comment.yaml", with_comment),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = write_route_doc(&dir, name, &body);
+            let failures = expect_materialization_failures(&pattern);
+            assert_eq!(failures.len(), 1, "single failure for {name}");
+            match &failures[0].error {
+                TemplateError::InvalidBody(message) => {
+                    assert!(
+                        message.contains("${env:X_{{"),
+                        "message for {name}: {message}"
+                    );
+                    messages.push(message.clone());
+                }
+                other => panic!("expected InvalidBody for {name}, got: {other:?}"),
+            }
+        }
+        assert_eq!(
+            messages[0], messages[1],
+            "same rejection with or without marker"
+        );
+    }
+
+    #[test]
+    fn yaml_tagged_scalar_rejects_any_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = write_route_doc(
+            &dir,
+            "tagged.yaml",
+            r#"routes: []
+templates:
+  - id: tpl-tag
+    parameters:
+      - name: p
+    routes:
+      - id: "route-tag"
+        from: !custom "timer:\u0024${env:X_{{p}}}"
+templated_routes:
+  - route_template_ref: tpl-tag
+    parameters:
+      p: svc
+"#,
+        );
+        let failures = expect_materialization_failures(&pattern);
+        assert_eq!(failures.len(), 1, "single failure in tagged band");
+        match &failures[0].error {
+            TemplateError::InvalidBody(message) => {
+                assert!(
+                    message.contains("tagged scalar: escape parity not evaluated"),
+                    "message: {message}"
+                );
+                assert!(message.contains("${env:X_{{"), "message: {message}");
+            }
+            other => panic!("expected InvalidBody, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_miss_class_after_first_non_spliceable_fragment() {
+        let lookup = |name: &str| (name == "Q").then(|| "\"".to_string());
+        let dir_a = tempfile::tempdir().unwrap();
+        let order_a = write_route_doc(
+            &dir_a,
+            "order-a.json",
+            r#"{
+  "$schema": ${env:Q}$x${env:Q},
+  "routes": [],
+  "templates": [
+    {"id": "tpl-m", "parameters": [{"name": "p"}], "routes": [{"id": "route-m", "from": "timer:${env:X_{{p}}}"}]}
+  ],
+  "templated_routes": [
+    {"route_template_ref": "tpl-m", "parameters": {"p": "svc"}}
+  ]
+}"#,
+        );
+        let routes = discover_routes_with_threshold_security_and_env(
+            &[order_a],
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            SecurityCompileContext::default(),
+            &lookup,
+        )
+        .expect("order A is the accepted miss class");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].from_uri(), "timer:${env:X_svc}");
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let order_b = write_route_doc(
+            &dir_b,
+            "order-b.json",
+            r#"{
+  "routes": [],
+  "templates": [
+    {"id": "tpl-m", "parameters": [{"name": "p"}], "routes": [{"id": "route-m", "from": "timer:${env:X_{{p}}}"}]}
+  ],
+  "templated_routes": [
+    {"route_template_ref": "tpl-m", "parameters": {"p": "svc"}}
+  ],
+  "$schema": ${env:Q}$x${env:Q}
+}"#,
+        );
+        let failures = match discover_routes_with_threshold_security_and_env(
+            &[order_b],
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            SecurityCompileContext::default(),
+            &lookup,
+        ) {
+            Ok(_) => panic!("order B template precedes stop and must reject"),
+            Err(DiscoveryError::MaterializationFailures { failures }) => failures,
+            Err(other) => panic!("expected MaterializationFailures, got: {other:?}"),
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].template_ref, "tpl-m");
     }
 }

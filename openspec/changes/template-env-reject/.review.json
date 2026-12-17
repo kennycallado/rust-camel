@@ -1,0 +1,14 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE-WITH-FINDINGS (findings FIXED)",
+  "reviewer": "r_glm",
+  "session": "ses_d7a80f28fffe2zg2CmMeZW841O",
+  "impl_hash": "ab208ba7b (feat commit reviewed; fixes committed after)",
+  "findings_and_resolution": [
+    "Important — docs/src/configuration/env-interpolation.md names the template env surface but the rejection was undocumented (mission docs conditional triggered) → FIXED: rejection paragraph added to the Stay-out subtrees section (templated env name rejected at load naming template id and file; even-run escapes and plain tokens keep documented behavior; tagged-band message quoted).",
+    "Minor — env_scan.rs:735 tagged root templates value escaped the scan (fail-open edge inconsistent with the walker's tag descent) → FIXED: untag before the Sequence match (same pattern as id).",
+    "Absurd (discarded) — commit body carried the bd reference twice (prose + trailer)."
+  ],
+  "coverage": "All 15 spec scenarios have named asserting tests (14 discovery + 13 env_scan unit tests incl. depth-stop). Blessing evidence: .bless.json (this dir) + commits b8a32d321 (spec blessed-with-fixes round 3) and 222339bc6 (plan blessed-with-fixes). Gate evidence: gates-template-env-reject.service (scripts/gates-local.sh, transient user unit, polled in-turn) + the task-level table recorded in the park JSON.",
+  "reviewed_at": "2026-12-17"
+}
