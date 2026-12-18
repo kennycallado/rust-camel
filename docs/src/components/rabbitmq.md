@@ -180,7 +180,7 @@ When the shared body converter cannot materialize an OUT body, reply preparation
 
 ## Headers and properties
 
-Reserved basic-property names (`contentType`, `contentEncoding`, `priority`, `messageId`, `correlationId`, `replyTo`, `expiration`, `timestamp`) map onto AMQP basic properties in both directions. Every other header travels as a free-form AMQP header, written as a long string. Inbound deliveries also carry `rabbitmq.redelivered`. AMQP timestamps cross the wire as Unix seconds and surface as epoch milliseconds.
+Reserved basic-property names (`contentType`, `contentEncoding`, `priority`, `messageId`, `correlationId`, `replyTo`, `expiration`, `timestamp`) map onto AMQP basic properties in both directions. Every other header travels as a free-form AMQP header, written as a long string. Inbound deliveries also carry the delivery envelope: `rabbitmq.redelivered`, `rabbitmq.exchange` (empty for the default exchange) and `rabbitmq.routingKey` (the publish routing key, not the binding pattern). The envelope is written after the free-form headers, so a publisher cannot spoof it. `rabbitmq.exchange` and `rabbitmq.routingKey` are delivery fields, not basic properties: a producer never republishes them (they are dropped when headers are serialized outbound) and takes its target from the URI. AMQP timestamps cross the wire as Unix seconds and surface as epoch milliseconds.
 
 ## TLS (amqps://)
 

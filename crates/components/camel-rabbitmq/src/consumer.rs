@@ -104,13 +104,18 @@ const RECONNECT_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// One inbound delivery decoupled from lapin, so the consume engine is
 /// unit-testable over a fake stream.
 ///
-/// The header/property mapping is task 2.4's [`crate::headers::inbound`];
+/// The header/property mapping is task 2.4's [`crate::headers::inbound`] and
+/// [`crate::headers::inbound_delivery`] (the delivery envelope);
 /// `acker` carries the task 2.2 disposition.
 pub(crate) struct InboundDelivery {
     pub payload: Vec<u8>,
     pub props: lapin::BasicProperties,
     pub headers: FieldTable,
     pub redelivered: bool,
+    /// `basic.deliver` exchange (empty for the default exchange).
+    pub exchange: String,
+    /// `basic.deliver` routing key, as published.
+    pub routing_key: String,
     pub acker: Box<dyn DeliveryAcker>,
 }
 
@@ -269,6 +274,8 @@ fn to_inbound(delivery: lapin::message::Delivery) -> InboundDelivery {
         props,
         headers,
         redelivered: delivery.redelivered,
+        exchange: delivery.exchange.as_str().to_string(),
+        routing_key: delivery.routing_key.as_str().to_string(),
         acker: Box::new(delivery.acker),
     }
 }
@@ -281,6 +288,8 @@ fn build_exchange(delivery: InboundDelivery) -> (Exchange, Box<dyn DeliveryAcker
         props,
         headers,
         redelivered,
+        exchange,
+        routing_key,
         acker,
     } = delivery;
     let body = if payload.is_empty() {
@@ -289,7 +298,8 @@ fn build_exchange(delivery: InboundDelivery) -> (Exchange, Box<dyn DeliveryAcker
         Body::Bytes(bytes::Bytes::from(payload))
     };
     let mut message = Message::new(body);
-    message.headers = crate::headers::inbound(&headers, &props, redelivered);
+    message.headers =
+        crate::headers::inbound_delivery(&headers, &props, redelivered, &exchange, &routing_key);
     (Exchange::new(message), acker)
 }
 

@@ -83,8 +83,30 @@ fn inbound_with_acker(payload: &[u8], acker: Box<dyn DeliveryAcker>) -> InboundD
         props: lapin::BasicProperties::default(),
         headers: FieldTable::default(),
         redelivered: false,
+        exchange: "amq.topic".to_string(),
+        routing_key: "dev.t-01.evento".to_string(),
         acker,
     }
+}
+
+/// The routed exchange carries the delivery envelope (`rabbitmq.exchange`,
+/// `rabbitmq.routingKey`) next to `rabbitmq.redelivered`.
+#[test]
+fn build_exchange_carries_delivery_envelope() {
+    let (exchange, _acker) = build_exchange(inbound(b"{}"));
+    let headers = &exchange.input.headers;
+    assert_eq!(
+        headers.get(crate::headers::EXCHANGE_HEADER),
+        Some(&serde_json::json!("amq.topic"))
+    );
+    assert_eq!(
+        headers.get(crate::headers::ROUTING_KEY_HEADER),
+        Some(&serde_json::json!("dev.t-01.evento"))
+    );
+    assert_eq!(
+        headers.get(crate::headers::REDELIVERED_HEADER),
+        Some(&serde_json::json!(false))
+    );
 }
 
 fn inbound(payload: &[u8]) -> InboundDelivery {

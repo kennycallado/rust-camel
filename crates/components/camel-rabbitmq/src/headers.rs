@@ -37,6 +37,24 @@ pub(crate) const RESERVED_HEADERS: &[&str] = &[
 /// Header carrying the broker's redelivery flag.
 pub(crate) const REDELIVERED_HEADER: &str = "rabbitmq.redelivered";
 
+/// Header carrying the exchange a delivery was published to (`basic.deliver`
+/// `exchange`). The default exchange surfaces as the empty string.
+pub(crate) const EXCHANGE_HEADER: &str = "rabbitmq.exchange";
+
+/// Header carrying the routing key a delivery was published with
+/// (`basic.deliver` `routing-key`). For a topic exchange it is the original
+/// publish key, not the binding pattern (for example `dev.t-01.evento`, the
+/// key RabbitMQ's MQTT plugin derives from the topic `dev/t-01/evento`).
+pub(crate) const ROUTING_KEY_HEADER: &str = "rabbitmq.routingKey";
+
+/// Delivery-envelope headers that only make sense on the consumed exchange.
+///
+/// They describe how the broker routed an inbound delivery (`basic.deliver`
+/// fields, not basic properties, so they are not [`RESERVED_HEADERS`]).
+/// [`outbound`] drops them so a consumed exchange forwarded to a producer does
+/// not republish them as free-form AMQP headers.
+pub(crate) const DELIVERY_ENVELOPE_HEADERS: &[&str] = &[EXCHANGE_HEADER, ROUTING_KEY_HEADER];
+
 /// Convert one free-form AMQP value into a camel JSON value.
 ///
 /// Free-form headers are written as `LongString` (plain text), so the inbound
@@ -125,6 +143,28 @@ pub(crate) fn inbound(headers: &FieldTable, props: &BasicProperties, redelivered
     out
 }
 
+/// Map a consumed delivery onto camel headers: [`inbound`] plus the delivery
+/// envelope (`rabbitmq.exchange`, `rabbitmq.routingKey`).
+///
+/// Like `rabbitmq.redelivered`, the envelope headers are written LAST, so a
+/// free-form AMQP header with the same name (set by any publisher) can never
+/// spoof the broker-provided values. They are envelope fields, not basic
+/// properties, so they are not [`RESERVED_HEADERS`]; [`outbound`] filters
+/// them out ([`DELIVERY_ENVELOPE_HEADERS`]) and the producer target still
+/// comes only from the endpoint URI.
+pub(crate) fn inbound_delivery(
+    headers: &FieldTable,
+    props: &BasicProperties,
+    redelivered: bool,
+    exchange: &str,
+    routing_key: &str,
+) -> Headers {
+    let mut out = inbound(headers, props, redelivered);
+    out.insert(EXCHANGE_HEADER.to_string(), json!(exchange));
+    out.insert(ROUTING_KEY_HEADER.to_string(), json!(routing_key));
+    out
+}
+
 /// Map camel headers onto `(BasicProperties, free-form FieldTable)`.
 ///
 /// The properties carry the reserved names; the table carries everything else
@@ -132,12 +172,17 @@ pub(crate) fn inbound(headers: &FieldTable, props: &BasicProperties, redelivered
 /// route also set it, so the free-form path cannot bypass the property
 /// mapping. Malformed reserved values (non-string, out-of-range `priority`,
 /// negative `timestamp`, or a >255-byte `ShortString`) are dropped without
-/// panicking.
+/// panicking. The consumer's delivery-envelope headers
+/// ([`DELIVERY_ENVELOPE_HEADERS`]) are dropped as well: they describe the
+/// inbound routing and must not be republished.
 pub(crate) fn outbound(headers: &Headers) -> (BasicProperties, FieldTable) {
     let mut props = BasicProperties::default();
     let mut table = FieldTable::default();
 
     for (name, value) in headers {
+        if DELIVERY_ENVELOPE_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
         match name.as_str() {
             "contentType" => {
                 if let Some(value) = short_string(value) {
@@ -240,6 +285,70 @@ mod tests {
     }
 
     #[test]
+    fn inbound_delivery_maps_exchange_and_routing_key() {
+        let headers = inbound_delivery(
+            &FieldTable::default(),
+            &BasicProperties::default(),
+            true,
+            "amq.topic",
+            "dev.t-01.evento",
+        );
+        assert_eq!(headers.get(EXCHANGE_HEADER), Some(&json!("amq.topic")));
+        assert_eq!(
+            headers.get(ROUTING_KEY_HEADER),
+            Some(&json!("dev.t-01.evento")),
+            "the publish routing key must surface verbatim"
+        );
+        assert_eq!(
+            headers.get(REDELIVERED_HEADER),
+            Some(&json!(true)),
+            "the envelope keeps the redelivered flag"
+        );
+
+        // The default exchange is the empty string, not a missing header.
+        let default = inbound_delivery(
+            &FieldTable::default(),
+            &BasicProperties::default(),
+            false,
+            "",
+            "orders",
+        );
+        assert_eq!(default.get(EXCHANGE_HEADER), Some(&json!("")));
+        assert_eq!(default.get(ROUTING_KEY_HEADER), Some(&json!("orders")));
+    }
+
+    #[test]
+    fn inbound_delivery_envelope_wins_over_free_form() {
+        // A publisher-set free-form header must not spoof the envelope.
+        let mut table = FieldTable::default();
+        table.insert(
+            ShortString::from(ROUTING_KEY_HEADER),
+            AMQPValue::LongString(LongString::from("spoofed")),
+        );
+        table.insert(
+            ShortString::from(EXCHANGE_HEADER),
+            AMQPValue::LongString(LongString::from("spoofed")),
+        );
+        let headers = inbound_delivery(
+            &table,
+            &BasicProperties::default(),
+            false,
+            "amq.topic",
+            "dev.t-02.evento",
+        );
+        assert_eq!(headers.get(EXCHANGE_HEADER), Some(&json!("amq.topic")));
+        assert_eq!(
+            headers.get(ROUTING_KEY_HEADER),
+            Some(&json!("dev.t-02.evento"))
+        );
+
+        // Plain `inbound` (the reply path) keeps its old shape.
+        let plain = inbound(&FieldTable::default(), &BasicProperties::default(), false);
+        assert_eq!(plain.get(EXCHANGE_HEADER), None);
+        assert_eq!(plain.get(ROUTING_KEY_HEADER), None);
+    }
+
+    #[test]
     fn inbound_maps_reserved_properties() {
         let headers = inbound(&FieldTable::default(), &fully_populated_props(), false);
 
@@ -331,6 +440,85 @@ mod tests {
             restored.get("contentType"),
             Some(&json!("text/plain")),
             "inbound must restore the reserved property"
+        );
+    }
+
+    #[test]
+    fn envelope_headers_are_not_reserved() {
+        for name in DELIVERY_ENVELOPE_HEADERS {
+            assert!(
+                !RESERVED_HEADERS.contains(name),
+                "{name} is a delivery field, not a basic property"
+            );
+        }
+    }
+
+    #[test]
+    fn outbound_drops_delivery_envelope() {
+        // A consumed exchange forwarded to a producer: the envelope headers the
+        // consumer wrote must not be republished as free-form AMQP headers.
+        let consumed = inbound_delivery(
+            &FieldTable::default(),
+            &BasicProperties::default(),
+            false,
+            "amq.topic",
+            "dev.t-01.evento",
+        );
+        let (_props, table) = outbound(&consumed);
+        assert!(
+            !table.contains_key(EXCHANGE_HEADER),
+            "rabbitmq.exchange must not ride the free-form table"
+        );
+        assert!(
+            !table.contains_key(ROUTING_KEY_HEADER),
+            "rabbitmq.routingKey must not ride the free-form table"
+        );
+
+        // The same names set by a route are dropped too (outbound cannot tell
+        // them apart from the consumer's), and nothing leaks into properties.
+        let mut headers = Headers::new();
+        headers.insert(EXCHANGE_HEADER.to_string(), json!("x"));
+        headers.insert(ROUTING_KEY_HEADER.to_string(), json!("y"));
+        headers.insert("x-custom".to_string(), json!("abc"));
+        let (props, table) = outbound(&headers);
+        assert_eq!(table.inner().len(), 1, "only x-custom survives");
+        assert!(table.contains_key("x-custom"));
+        assert_eq!(props, BasicProperties::default());
+    }
+
+    #[test]
+    fn delivery_round_trip_keeps_redelivered_unchanged() {
+        // inbound_delivery -> outbound -> inbound_delivery: the envelope is
+        // rebuilt from the NEW delivery (not carried over), while
+        // rabbitmq.redelivered keeps today's behaviour (it still rides the
+        // free-form table and is then overwritten by the broker flag).
+        let mut table = FieldTable::default();
+        table.insert(
+            ShortString::from("x-custom"),
+            AMQPValue::LongString(LongString::from("abc")),
+        );
+        let first = inbound_delivery(
+            &table,
+            &BasicProperties::default(),
+            true,
+            "amq.topic",
+            "dev.t-01.evento",
+        );
+        let (props, forwarded) = outbound(&first);
+        assert!(
+            forwarded.contains_key(REDELIVERED_HEADER),
+            "rabbitmq.redelivered handling is unchanged by this patch"
+        );
+        assert!(!forwarded.contains_key(EXCHANGE_HEADER));
+        assert!(!forwarded.contains_key(ROUTING_KEY_HEADER));
+
+        let second = inbound_delivery(&forwarded, &props, false, "", "central.q.sosfy");
+        assert_eq!(second.get("x-custom"), Some(&json!("abc")));
+        assert_eq!(second.get(REDELIVERED_HEADER), Some(&json!(false)));
+        assert_eq!(second.get(EXCHANGE_HEADER), Some(&json!("")));
+        assert_eq!(
+            second.get(ROUTING_KEY_HEADER),
+            Some(&json!("central.q.sosfy"))
         );
     }
 }
