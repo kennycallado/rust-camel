@@ -23,8 +23,9 @@ A unit-tier document MAY contain optional `inputs` (each input MAY declare an op
 `expectReply` block, see Reply capture and assertion) and SHALL contain a
 mandatory non-empty `expects` map keyed by mock endpoint name — except that
 a unit-tier document MAY omit `expects` (or leave it empty) when at least one input
-declares `expectReply`; a unit-tier document with neither endpoint expectations nor any
-`expectReply` SHALL be rejected. A unit-tier document MAY contain an
+declares `expectReply`, or when the document declares `expectFailure` (per the failure
+expectation requirement); a unit-tier document with none of endpoint expectations, any
+`expectReply`, or `expectFailure` SHALL be rejected. A unit-tier document MAY contain an
 optional `intercepts` map keyed by real endpoint URI (any scheme except `mock:`),
 where each key is used verbatim (no trimming or normalization; query
 parameters are significant and participate in exact matching) and each value
@@ -122,9 +123,9 @@ rejected (exit 2); any other JSON object is a literal `equals` value
 
 #### Scenario: empty expects rejected
 
-- **Given** a test document with `expects: {}` or no `expects` key and no input declaring `expectReply`
+- **Given** a test document with `expects: {}` or no `expects` key, no input declaring `expectReply`, and no `expectFailure` key
 - **When** `camel test` parses the document
-- **Then** parsing fails with exit code 2 stating that `expects` is mandatory unless an input declares `expectReply`
+- **Then** parsing fails with exit code 2 stating that `expects` is mandatory unless an input declares `expectReply` or the document declares `expectFailure`
 
 #### Scenario: both routeFiles and routes rejected
 
@@ -620,12 +621,18 @@ document-level error (unreadable file, parse error, boot failure, or input
 delivery failure such as a processor error propagating out of the route)
 SHALL be reported and execution SHALL continue with the next document; a
 document whose input delivery failed SHALL skip settling, endpoint
-evaluation, and reply evaluation for that document. Exit codes: 0 when every
+evaluation, and reply evaluation for that document. An input delivery failure
+of a document declaring `expectFailure` that surfaces an eligible route
+failure (per the failure expectation requirement) SHALL NOT be a document
+error: the document produces its `<failure>` verdict row(s) instead. Exit codes: 0 when every
 expectation of every document passes; 1 when any expectation (endpoint or
 reply) fails, a settle timeout occurs, or a scenario verdict fails
 (`receive-timeout`, `validation-mismatch`);
 2 for misuse, unreadable files, document/route parse errors, input delivery
-failures, and apparatus failures (runtime `scenario-var-unresolved` — an
+failures (other than an eligible route failure under `expectFailure`, which
+is a verdict per the failure expectation requirement — an ineligible
+delivery failure under `expectFailure` stays in this exit-2 class), and
+apparatus failures (runtime `scenario-var-unresolved` — an
 unset variable is an authoring bug — `doc-validation`, `tier-filter-collision`,
 `partner-bind-failure`, `partner-startup-failure`, `action-transport-failure`,
 `infra-unavailable`, `full-boot-failure`, `shutdown-failure`). When classes
@@ -649,7 +656,8 @@ verdict.
 
 When one or more entries fail with a parse-class error (expansion errors,
 unreadable files, document/route parse errors, boot failures, tier-filter
-collisions on explicitly named documents, and input delivery failures), the
+collisions on explicitly named documents, and input delivery failures other
+than an eligible route failure under `expectFailure`), the
 summary line SHALL carry the passed and failed counts plus an additive
 segment `, N parse-error docs (skipped)` (`doc` singular when N is 1).
 Parse-class failures SHALL NOT count toward the passed or failed counts, and
@@ -661,8 +669,9 @@ read exactly `N passed, M failed` and stderr SHALL carry no naming line.
 
 The run SHALL count the cases each attempted document declares, using the
 row labels a successful run prints: for a unit document the `expects:` keys,
-the `reply[i] <to>` label per input that declares a reply expectation, and
-`<sequence>` when a sequence is declared; for a scenario document the
+the `reply[i] <to>` label per input that declares a reply expectation,
+`<sequence>` when a sequence is declared, and `<failure>` when `expectFailure`
+is declared; for a scenario document the
 `scenario[i] <kind>` label per declared action. A document that fails to
 read or parse SHALL declare no cases. The run SHALL count a case as
 `not run` when its document parsed but the case produced no verdict row:
@@ -709,7 +718,7 @@ above with no trailer. The exit-code rules SHALL apply unchanged, and a
 - **Then** the error is printed to stderr and the exit code is 2
 
 #### Scenario: input delivery failure exits 2 and skips evaluation
-- **Given** a document whose route input delivery fails (for example a bean processor returning an error with no error handler configured)
+- **Given** a document that declares no `expectFailure` and whose route input delivery fails (for example a bean processor returning an error with no error handler configured)
 - **When** `camel test <doc>` runs
 - **Then** the failure is reported, no endpoint lines are printed for that document, and the exit code is 2
 
@@ -1277,11 +1286,14 @@ error paths. Coverage of those surfaces belongs to the integration tier.
 the run. The report SHALL contain one `testsuite` per attempted document
 (named by the document path as displayed in stdout) and one `testcase` per
 assertion row, using the same row labels as the `PASS`/`FAIL` lines
-(endpoint name, `reply[i] <to>` reply label, `<settle>`). A failing row
-SHALL carry a `<failure>` element; a document-level error (unreadable
-file, parse error, boot failure, route load failure, input delivery
-failure) SHALL appear as one `<error>` testcase named `<document>` in
-that document's suite. `failure` and `error` elements SHALL carry a
+(endpoint name, `reply[i] <to>` reply label, `<settle>`, `<failure>`). A failing
+row
+SHALL carry a `<failure>` element; a document-level error (unreadable file, parse error, boot failure, route load
+failure, input delivery failure other than an eligible route failure under
+`expectFailure`; an eligible route failure under `expectFailure` is an
+assertion row per the failure expectation requirement) SHALL appear as one
+`<error>` testcase named
+`<document>` in that document's suite. `failure` and `error` elements SHALL carry a
 `message` attribute holding the first line of the detail text and element
 text holding the full detail. An expansion-level error (unreadable
 directory entry, zero-document directory) SHALL appear as one synthetic
@@ -2002,4 +2014,165 @@ existing named no-ancestor rejection.
 - **THEN** the boot fails with the same named rejection `camel run`
   produces for the same input, surfaced as a `full-boot-failure` document
   error
+
+### Requirement: Failure expectation assertion
+
+A unit-tier test document SHALL support an optional top-level
+`expectFailure` key that asserts the run ends in an eligible route failure
+surfaced through `direct:` input delivery. The key SHALL be either an empty
+mapping (match any eligible failure) or a mapping whose sole optional field
+is `message`. `message` SHALL use the strict body-entry grammar (the
+`expects.bodies` grammar): a bare string is exact `equals`; a mapping with
+exactly one recognized body-matcher key selects that matcher; a mapping
+with zero, multiple, or unrecognized keys, a bare array or non-string
+scalar, and an explicit null are document errors. A `regex` payload SHALL
+compile at parse time. `expectFailure` set to null, or to any non-mapping
+value, SHALL be a document error.
+
+The assertion target SHALL be the rendered route-failure error: the
+`Display` of the surfaced `CamelError` — the text the document-error line
+carries after `input to <to> failed: `. `equals` SHALL match the full
+rendered text: a declarative `fail` bean with message `M` renders
+`Processor error: M`; without a configured message it renders
+`Processor error: fail bean <name>`.
+
+Eligibility SHALL be decided by error class, not message content: a
+delivery error qualifies as an eligible route failure unless it is a
+harness or authoring fault — endpoint creation failure (including a
+missing `direct:` consumer), producer creation failure, unregistered
+component, invalid URI, configuration error, or shutdown/stop signaling.
+Harness and authoring faults SHALL remain document errors even under
+`expectFailure`; the assertion SHALL NOT turn them into passing verdicts.
+
+`expectFailure` SHALL be mutually exclusive at parse time with a non-empty
+`expects` map, with `sequence`, and with any input-level `expectReply`;
+each conflict SHALL be a document error naming both keys. A document
+declaring `expectFailure` SHALL declare at least one input; with no inputs
+the document SHALL be a document error. `beans`, `repositories`,
+`intercepts`, `env`, `settle`, and plain `inputs` SHALL remain declarable.
+
+The verdict SHALL be decided at delivery time, and a document declaring
+`expectFailure` SHALL NOT emit a `<settle>` row. The first eligible route
+failure decides: a matching error produces one `PASS` row labeled
+`<failure>` whose stdout line carries the actual rendered error (keeping
+the typed diagnostic visible per the typed evaluation error requirement),
+the remaining inputs are not delivered, and settling and endpoint
+evaluation are skipped; a non-matching eligible failure produces one `FAIL`
+row labeled `<failure>` naming the expected matcher and the actual rendered
+error; when every input delivers cleanly, the run produces one `FAIL` row
+labeled `<failure>` stating the route did not fail, decided before
+settling. The `<failure>` label SHALL participate in declared-case
+accounting like `<settle>` and `<sequence>`.
+
+A scenario-tier document (the `scenario:` vocabulary) declaring
+`expectFailure` SHALL be rejected as `doc-validation` by the scenario
+parser's unknown-field rule, exit 2.
+
+#### Scenario: Matching failure passes
+
+- **GIVEN** a unit-tier document whose route invokes a declarative `fail`
+  bean with message `boom`, one `direct:` input, and
+  `expectFailure: {message: {contains: "boom"}}`
+- **WHEN** the runner delivers the input and the route fails
+- **THEN** the run prints one `PASS` row labeled `<failure>` whose line
+  carries the actual rendered error `Processor error: boom`, counts the row
+  into `passed`, and exits 0
+
+#### Scenario: equals matches the full rendered error
+
+- **GIVEN** the same route and
+  `expectFailure: {message: {equals: "Processor error: boom"}}`
+- **WHEN** the delivery fails with that error
+- **THEN** the run prints one `PASS` row labeled `<failure>` and exits 0
+
+#### Scenario: Regex matcher on the rendered error
+
+- **GIVEN** a unit-tier document whose route invokes a declarative `fail`
+  bean named `gate` with no configured message and
+  `expectFailure: {message: {regex: "fail bean [a-z]+"}}`
+- **WHEN** the delivery fails with the rendered error
+  `Processor error: fail bean gate`
+- **THEN** the run prints one `PASS` row labeled `<failure>` and exits 0
+
+#### Scenario: Route succeeds but failure expected
+
+- **GIVEN** a unit-tier document with `expectFailure: {}` whose route
+  delivers to a `mock:` endpoint without failing, one `direct:` input
+- **WHEN** every input delivers cleanly
+- **THEN** the run prints exactly one `FAIL` row labeled `<failure>`
+  stating the route did not fail, emits no `<settle>` row, counts the row
+  into `failed`, and exits 1
+
+#### Scenario: Mismatched failure message
+
+- **GIVEN** a unit-tier document whose route fails with message `boom` and
+  `expectFailure: {message: {equals: "other"}}`
+- **WHEN** the delivery fails with the non-matching error
+- **THEN** the run prints one `FAIL` row labeled `<failure>` naming the
+  expected matcher and the actual rendered error, and exits 1
+
+#### Scenario: Harness faults stay document errors
+
+- **GIVEN** a unit-tier document declaring `expectFailure: {}` whose input
+  targets `direct:` (empty endpoint name, rejected with the invalid-URI
+  class) and a second document whose input targets `direct:missing` (no
+  consumer registered, rejected with the endpoint-creation class)
+- **WHEN** each delivery fails with its harness error class
+- **THEN** both failures remain document errors, no `<failure>` row is
+  produced for either, and the process exits 2
+
+#### Scenario: Parse-time conflict and grammar rejections
+
+- **GIVEN** documents declaring `expectFailure` together with a non-empty
+  `expects` map, with `sequence`, with an input-level `expectReply`, or
+  with no `inputs`; `expectFailure: null`; a non-mapping `expectFailure`;
+  an unknown key inside the mapping; a `message` with an unknown matcher
+  key, multiple keys, or a non-compiling `regex`; or `message: null`
+- **WHEN** the document is parsed
+- **THEN** each rejection is a document error with a clear message naming
+  the offending keys, reported through the existing parse-error protocol,
+  and `camel test` exits 2
+
+#### Scenario: Multi-input first eligible failure decides
+
+- **GIVEN** a unit-tier document with `expectFailure: {message: {contains: "boom"}}`
+  whose first input targets a route failing with `boom` and whose second
+  input targets a route failing with a different message
+- **WHEN** the first delivery fails and matches
+- **THEN** the run prints one `PASS` row labeled `<failure>`, the second
+  input is not delivered, and the process exits 0
+
+#### Scenario: Clean delivery decides before settling
+
+- **GIVEN** a unit-tier document with `expectFailure: {}` whose route
+  delivers to a `mock:` endpoint cleanly
+- **WHEN** all inputs deliver
+- **THEN** the `<failure>` row is produced without entering the settle
+  phase, and no `<settle>` row can appear for the document
+
+#### Scenario: Scenario-tier document rejected
+
+- **GIVEN** a document with a `scenario:` section that also declares
+  `expectFailure`
+- **WHEN** `camel test` parses the document
+- **THEN** the scenario parser rejects the unknown field as
+  `doc-validation` and the process exits 2
+
+#### Scenario: Documents without expectFailure keep today's behavior
+
+- **GIVEN** a unit-tier document without `expectFailure` whose route fails
+  during input delivery
+- **WHEN** the run executes
+- **THEN** the failure remains a document error reported on stderr with no
+  verdict rows, the JUnit report carries an `<error>` testcase, and the
+  process exits 2
+
+#### Scenario: Typed diagnostic stays visible on pass
+
+- **GIVEN** a unit-tier document with `expectFailure` whose route fails
+  with a typed evaluation error
+- **WHEN** the error matches and the row passes
+- **THEN** the `PASS <failure>` line carries the rendered error text
+  (class and step identification), so the typed diagnostic remains in the
+  output
 
