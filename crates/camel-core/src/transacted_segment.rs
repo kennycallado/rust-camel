@@ -535,7 +535,9 @@ mod tests {
     use std::time::Duration;
 
     use camel_api::Message;
+    use camel_api::branch_concurrency::{self, BranchConcurrency};
     use camel_api::transaction::join::current_block_session;
+    use camel_processor::MulticastSegment;
     use tokio::sync::watch;
 
     use super::*;
@@ -1987,6 +1989,151 @@ mod tests {
             shared.leases.load(Ordering::SeqCst),
             0,
             "the checkout lease must not leak"
+        );
+    }
+
+    // ── Runtime join-safety under branch modes (host-branch-mode Task 2.5) ──
+
+    /// Observation recorded by the branch-body probe: the visible
+    /// `BLOCK_SESSION` identity (`datasource`, `scope` id) and the baked join
+    /// scope currently installed for the step.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BranchProbeRecord {
+        block_session: Option<(String, u64)>,
+        baked_scope: Option<JoinScope>,
+    }
+
+    /// Branch body standing in for a step inside a parallel branch: reads the
+    /// two join task-locals and records what it saw, then completes the
+    /// branch exchange unchanged.
+    #[derive(Clone)]
+    struct BranchProbe {
+        seen: Arc<Mutex<Option<BranchProbeRecord>>>,
+    }
+
+    impl OutcomePipeline for BranchProbe {
+        fn clone_box(&self) -> Box<dyn OutcomePipeline> {
+            Box::new(self.clone())
+        }
+
+        fn run<'a>(
+            &'a mut self,
+            exchange: Exchange,
+        ) -> Pin<Box<dyn Future<Output = PipelineOutcome> + Send + 'a>> {
+            let seen = Arc::clone(&self.seen);
+            Box::pin(async move {
+                let record = BranchProbeRecord {
+                    block_session: current_block_session()
+                        .map(|block| (block.datasource().to_owned(), block.scope().get())),
+                    baked_scope: JoinScope::current(),
+                };
+                *seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+                PipelineOutcome::Completed(exchange)
+            })
+        }
+    }
+
+    /// Body pipeline for the branch-mode join-safety fixtures: one parallel
+    /// multicast branch whose body is the [`BranchProbe`]. The EIP's
+    /// `BranchSet` decides how the branch runs (cooperative poll on the
+    /// calling task versus a spawned Tasks task).
+    fn probe_multicast_body(seen: Arc<Mutex<Option<BranchProbeRecord>>>) -> OutcomeSegment {
+        OutcomeSegment::new(Box::new(MulticastSegment {
+            branches: vec![OutcomeSegment::new(Box::new(BranchProbe { seen }))],
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: false,
+            timeout: None,
+            aggregator: Arc::new(|mut outputs: Vec<Exchange>| outputs.pop().unwrap_or_default()),
+        }))
+    }
+
+    /// Cooperative branches are polled on the calling task, so they inherit
+    /// `BLOCK_SESSION`: the branch sees the block's datasource and scope id.
+    /// A branch step with NO baked join scope consults no joinable scope
+    /// (`JoinScope::current()` is `None`) and leaves the block transaction
+    /// unaffected — the block completes and commits normally.
+    #[tokio::test]
+    async fn cooperative_branch_sees_block_session_and_join_stays_scoped() {
+        let session = FakeSession::new(TransactionState::Active, committed(), rolled_back());
+        let seen = Arc::new(Mutex::new(None));
+        let mut seg = TransactedSegment::new(
+            DS,
+            Arc::new(session_manager(session.clone())),
+            probe_multicast_body(Arc::clone(&seen)),
+        )
+        .with_block_timeout(Duration::from_secs(1))
+        .with_baked_scope(JoinScope::new(41));
+
+        let outcome = branch_concurrency::scope(
+            BranchConcurrency::Cooperative,
+            seg.run(Exchange::new(Message::new("m"))),
+        )
+        .await;
+
+        assert_completed_text(outcome, "m");
+        let record = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the cooperative branch probe must record");
+        assert_eq!(
+            record.block_session,
+            Some((DS.to_string(), 41)),
+            "a cooperative branch polled on the calling task must see the block session and its scope"
+        );
+        assert_eq!(
+            record.baked_scope, None,
+            "a branch step with no baked join scope consults no joinable scope and never joins"
+        );
+        assert_eq!(
+            session.calls(),
+            vec!["commit"],
+            "the no-scope branch must leave the block transaction unaffected (normal commit)"
+        );
+    }
+
+    /// Spawned Tasks branches do not inherit task-locals: the branch body
+    /// reads `current_block_session()` as `None` (the documented invisibility),
+    /// while the block transaction itself still commits normally.
+    #[tokio::test]
+    async fn tasks_branch_block_session_invisible() {
+        let session = FakeSession::new(TransactionState::Active, committed(), rolled_back());
+        let seen = Arc::new(Mutex::new(None));
+        let mut seg = TransactedSegment::new(
+            DS,
+            Arc::new(session_manager(session.clone())),
+            probe_multicast_body(Arc::clone(&seen)),
+        )
+        .with_block_timeout(Duration::from_secs(1))
+        .with_baked_scope(JoinScope::new(42));
+
+        let outcome = branch_concurrency::scope(
+            BranchConcurrency::Tasks,
+            seg.run(Exchange::new(Message::new("m"))),
+        )
+        .await;
+
+        assert_completed_text(outcome, "m");
+        let record = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the spawned Tasks branch probe must record");
+        assert_eq!(
+            record.block_session, None,
+            "a spawned Tasks branch must not inherit BLOCK_SESSION"
+        );
+        assert_eq!(
+            record.baked_scope, None,
+            "the spawned branch carries no baked join scope of its own"
+        );
+        assert_eq!(
+            session.calls(),
+            vec!["commit"],
+            "the block transaction is unaffected by the branch's missing session"
         );
     }
 }

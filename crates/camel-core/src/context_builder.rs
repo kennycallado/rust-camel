@@ -3,8 +3,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use camel_api::{
-    CamelError, FunctionInvoker, InFlightGauge, Lifecycle, MetricsCollector, MetricsHandle,
-    NoopPlatformService, PlatformService, SupervisionConfig,
+    BranchConcurrency, CamelError, FunctionInvoker, InFlightGauge, Lifecycle, MetricsCollector,
+    MetricsHandle, NoopPlatformService, PlatformService, SupervisionConfig,
 };
 use camel_language_api::Language;
 use camel_processor::aggregator::{EngineLanguageKind, LanguageEntry};
@@ -51,6 +51,7 @@ pub struct CamelContextBuilder {
     template_registry: Option<Arc<TemplateRegistry>>,
     intercept_rules: Option<InterceptRules>,
     host_profile: HostProfile,
+    branch_concurrency: BranchConcurrency,
 }
 
 /// Push `camel_uptime_seconds` onto the collector every 60s.
@@ -100,6 +101,7 @@ impl CamelContextBuilder {
             template_registry: None,
             intercept_rules: None,
             host_profile: HostProfile::default(),
+            branch_concurrency: BranchConcurrency::Tasks,
         }
     }
 
@@ -121,6 +123,17 @@ impl CamelContextBuilder {
     /// at admission time.
     pub fn host_profile(mut self, profile: HostProfile) -> Self {
         self.host_profile = profile;
+        self
+    }
+
+    /// Set the host-selected branch execution mode for parallel EIPs.
+    ///
+    /// An independent setting, never inferred from the ambient runtime.
+    /// Defaults to [`BranchConcurrency::Tasks`], which keeps native
+    /// behaviour; [`BranchConcurrency::Cooperative`] polls branches
+    /// cooperatively on the calling task.
+    pub fn branch_concurrency(mut self, mode: BranchConcurrency) -> Self {
+        self.branch_concurrency = mode;
         self
     }
 
@@ -364,6 +377,7 @@ impl CamelContextBuilder {
             Arc::new(crate::TransactionManagerRegistry::new());
 
         let host_profile = self.host_profile;
+        let mode = self.branch_concurrency;
 
         // ONE shared bean registry (3b.2): the SAME handle backs the route
         // compiler's `bean:` resolution AND the context's named-extension
@@ -390,6 +404,7 @@ impl CamelContextBuilder {
                     controller_impl = controller_impl.with_intercept_rules(rules);
                 }
                 controller_impl.set_host_profile(host_profile.clone());
+                controller_impl.set_branch_concurrency(mode);
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
@@ -421,6 +436,7 @@ impl CamelContextBuilder {
                     controller_impl = controller_impl.with_intercept_rules(rules);
                 }
                 controller_impl.set_host_profile(host_profile.clone());
+                controller_impl.set_branch_concurrency(mode);
                 controller_impl.set_idempotent_repositories(Arc::clone(&idempotent_repositories));
                 controller_impl.set_claim_check_repositories(Arc::clone(&claim_check_repositories));
                 controller_impl.set_cache_repositories(Arc::clone(&cache_repositories));
@@ -593,6 +609,14 @@ mod tests {
             "default 'memory' cache repository should be registered"
         );
         assert_eq!(repo.unwrap().name(), "memory");
+    }
+
+    #[test]
+    fn builder_branch_concurrency_defaults_to_tasks() {
+        let builder = CamelContextBuilder::new();
+        assert_eq!(builder.branch_concurrency, BranchConcurrency::Tasks);
+        let builder = builder.branch_concurrency(BranchConcurrency::Cooperative);
+        assert_eq!(builder.branch_concurrency, BranchConcurrency::Cooperative);
     }
 
     #[tokio::test]

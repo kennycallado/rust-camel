@@ -3,6 +3,7 @@
 //! This segment implements `OutcomePipeline` and propagates `PipelineOutcome::Stopped(ex)`
 //! with the exchange state intact. See ADR-0025 §3.
 
+use crate::branch_set::BranchSet;
 use futures::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -10,7 +11,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::task::JoinSet;
 
 use camel_api::clock;
 use camel_api::{Exchange, Value};
@@ -141,7 +141,10 @@ async fn parallel_multicast(
     let stop_on_exception = seg.stop_on_exception;
     let total = seg.branches.len();
 
-    let mut set: JoinSet<(usize, Option<camel_api::PipelineOutcome>)> = JoinSet::new();
+    let mut set = match BranchSet::new() {
+        Ok(set) => set,
+        Err(err) => return camel_api::PipelineOutcome::Failed(err),
+    };
 
     for (idx, mut branch) in seg.branches.clone().into_iter().enumerate() {
         let stopped_seen = Arc::clone(&stopped_seen);
@@ -151,106 +154,120 @@ async fn parallel_multicast(
         let mut ex = exchange.branch_clone();
         ex.set_property(CAMEL_MULTICAST_INDEX, Value::from(idx as i64));
         ex.set_property(CAMEL_MULTICAST_COMPLETE, Value::Bool(idx == total - 1));
-        set.spawn(async move {
-            // Pre-start gate: a lower-index branch already stopped.
-            if stopped_seen.load(Ordering::SeqCst) {
-                return (idx, None);
-            }
-            // Acquire semaphore permit if parallel_limit is set.
-            let _permit: Option<tokio::sync::OwnedSemaphorePermit> = match &sem {
-                Some(s) => match Arc::clone(s).acquire_owned().await {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        return (
-                            idx,
-                            Some(camel_api::PipelineOutcome::Failed(
-                                camel_api::CamelError::ProcessorError("semaphore closed".into()),
-                            )),
-                        );
-                    }
-                },
-                None => None,
-            };
-            // Re-check pre-start gate after permit acquisition.
-            if stopped_seen.load(Ordering::SeqCst) {
-                return (idx, None);
-            }
-
-            // Run body (Stop CAS stays inside the caught future so a Stopped
-            // branch is still observed before any unwind mapping).
-            let outcome = async {
-                let outcome = branch.run(ex).await;
-                if let camel_api::PipelineOutcome::Stopped(_) = &outcome {
-                    // Lower-the-value CAS.
-                    loop {
-                        let cur = stopped_idx.load(Ordering::SeqCst);
-                        if idx >= cur {
-                            break;
+        set.spawn(
+            async move {
+                // Pre-start gate: a lower-index branch already stopped.
+                if stopped_seen.load(Ordering::SeqCst) {
+                    return (idx, None);
+                }
+                // Acquire semaphore permit if parallel_limit is set.
+                let _permit: Option<tokio::sync::OwnedSemaphorePermit> = match &sem {
+                    Some(s) => match Arc::clone(s).acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            return (
+                                idx,
+                                Some(camel_api::PipelineOutcome::Failed(
+                                    camel_api::CamelError::ProcessorError(
+                                        "semaphore closed".into(),
+                                    ),
+                                )),
+                            );
                         }
-                        match stopped_idx.compare_exchange_weak(
-                            cur,
-                            idx,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        ) {
-                            Ok(_) => break,
-                            Err(actual) => {
-                                if actual <= idx {
-                                    break;
+                    },
+                    None => None,
+                };
+                // Re-check pre-start gate after permit acquisition.
+                if stopped_seen.load(Ordering::SeqCst) {
+                    return (idx, None);
+                }
+
+                // Run body (Stop CAS stays inside the caught future so a Stopped
+                // branch is still observed before any unwind mapping).
+                let outcome = async {
+                    let outcome = branch.run(ex).await;
+                    if let camel_api::PipelineOutcome::Stopped(_) = &outcome {
+                        // Lower-the-value CAS.
+                        loop {
+                            let cur = stopped_idx.load(Ordering::SeqCst);
+                            if idx >= cur {
+                                break;
+                            }
+                            match stopped_idx.compare_exchange_weak(
+                                cur,
+                                idx,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => {
+                                    if actual <= idx {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        stopped_seen.store(true, Ordering::SeqCst);
                     }
-                    stopped_seen.store(true, Ordering::SeqCst);
-                }
-                outcome
-            };
+                    outcome
+                };
 
-            // Catch unwinds inside the task so the branch index survives (a
-            // dropped JoinError loses it). Segment-outcome-composition spec's
-            // panicked-branch classification clause (bd rc-f88o): a panicking
-            // parallel branch is zero-success attempted work under ADR-0058 and
-            // maps to a representative Failed(ProcessorError) instead of being
-            // silently dropped from outcome/accounting/last_error. mem::forget
-            // avoids a second panic (payload Drop) outside catch_unwind, which
-            // would recreate the dropped-JoinError defect; see recipient_list.rs
-            // panic arm for the same contract.
-            let outcome = AssertUnwindSafe(outcome).catch_unwind();
-            let outcome = if let Some(dur) = timeout {
-                match clock::timeout(dur, outcome).await {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(panic_payload)) => {
-                        let failure = camel_api::PipelineOutcome::Failed(
+                // Catch unwinds inside the task so the branch index survives (a
+                // dropped JoinError loses it). Segment-outcome-composition spec's
+                // panicked-branch classification clause (bd rc-f88o): a panicking
+                // parallel branch is zero-success attempted work under ADR-0058 and
+                // maps to a representative Failed(ProcessorError) instead of being
+                // silently dropped from outcome/accounting/last_error. mem::forget
+                // avoids a second panic (payload Drop) outside catch_unwind, which
+                // would recreate the dropped-JoinError defect; see recipient_list.rs
+                // panic arm for the same contract.
+                let outcome = AssertUnwindSafe(outcome).catch_unwind();
+                let outcome = if let Some(dur) = timeout {
+                    match clock::timeout(dur, outcome).await {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(panic_payload)) => {
+                            let failure = camel_api::PipelineOutcome::Failed(
+                                camel_api::CamelError::ProcessorError(format!(
+                                    "multicast branch {idx} panicked"
+                                )),
+                            );
+                            std::mem::forget(panic_payload);
+                            failure
+                        }
+                        Err(_elapsed) => camel_api::PipelineOutcome::Failed(
                             camel_api::CamelError::ProcessorError(format!(
-                                "multicast branch {idx} panicked"
+                                "multicast branch {idx} timed out after {dur:?}"
                             )),
-                        );
-                        std::mem::forget(panic_payload);
-                        failure
+                        ),
                     }
-                    Err(_elapsed) => {
-                        camel_api::PipelineOutcome::Failed(camel_api::CamelError::ProcessorError(
-                            format!("multicast branch {idx} timed out after {dur:?}"),
-                        ))
+                } else {
+                    match outcome.await {
+                        Ok(outcome) => outcome,
+                        Err(panic_payload) => {
+                            let failure = camel_api::PipelineOutcome::Failed(
+                                camel_api::CamelError::ProcessorError(format!(
+                                    "multicast branch {idx} panicked"
+                                )),
+                            );
+                            std::mem::forget(panic_payload);
+                            failure
+                        }
                     }
-                }
-            } else {
-                match outcome.await {
-                    Ok(outcome) => outcome,
-                    Err(panic_payload) => {
-                        let failure = camel_api::PipelineOutcome::Failed(
-                            camel_api::CamelError::ProcessorError(format!(
-                                "multicast branch {idx} panicked"
-                            )),
-                        );
-                        std::mem::forget(panic_payload);
-                        failure
-                    }
-                }
-            };
+                };
 
-            (idx, Some(outcome))
-        });
+                (idx, Some(outcome))
+            },
+            move |_raw| {
+                (
+                    idx,
+                    Some(camel_api::PipelineOutcome::Failed(
+                        camel_api::CamelError::ProcessorError(format!(
+                            "multicast branch {idx} panicked"
+                        )),
+                    )),
+                )
+            },
+        );
     }
 
     // Wait for ALL in-flight branches to finish.

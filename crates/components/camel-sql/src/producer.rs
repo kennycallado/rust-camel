@@ -2464,6 +2464,11 @@ mod tests {
     use crate::session::TxIo;
     use crate::session::TxIoFailure;
     use crate::session::TxTimer;
+    use camel_api::branch_concurrency;
+    use camel_api::branch_concurrency::BranchConcurrency;
+    use camel_api::datasource::DatasourceConfig;
+    use camel_api::datasource::DatasourceHandle;
+    use camel_api::datasource::GetPoolFuture;
     use camel_api::transaction::TransactionSession;
     use camel_api::transaction::join::BlockSession;
     use tower::ServiceExt;
@@ -2530,6 +2535,419 @@ mod tests {
             Duration::from_secs(5),
             4,
         ))
+    }
+
+    /// Managed joined-step producer on a chosen datasource (no db_url: the
+    /// admission failures must return before any pool resolution).
+    fn joined_step_producer_on(datasource: &str, route: &str) -> SqlProducer {
+        let uri = format!("sql:insert into t (v) values (1)?datasource={datasource}");
+        let mut config = SqlEndpointConfig::from_uri(&uri).expect("joined step URI parses");
+        config.resolve_defaults();
+        assert_eq!(config.datasource_name.as_deref(), Some(datasource));
+        config.transaction_mode = TransactionMode::Managed;
+        SqlProducer::new(config, Arc::new(OnceCell::new()), None, test_rt(), route)
+    }
+
+    // ── host-branch-mode Task 2.5: join-admission matrix in both branch modes ──
+
+    /// Recording `DatasourceCatalog::get_pool` stub for the Auto bullet: it
+    /// records the datasource it was asked for and returns a sentinel handle
+    /// WITHOUT opening a database. The producer's `AnyPool` downcast rejects
+    /// the sentinel, proving the autonomous path ran (no join attempted).
+    struct RecordingCatalog {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl RecordingCatalog {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("catalog calls").clone()
+        }
+    }
+
+    /// Distinct sentinel pool payload: not an `AnyPool`, so no DB is touched.
+    struct SentinelPoolHandle;
+
+    impl DatasourceCatalog for RecordingCatalog {
+        fn get_config(&self, _name: &str) -> Option<DatasourceConfig> {
+            None
+        }
+
+        fn get_pool<'a>(&'a self, name: &'a str) -> GetPoolFuture<'a> {
+            self.calls
+                .lock()
+                .expect("catalog calls")
+                .push(name.to_owned());
+            let handle = DatasourceHandle::new(
+                "sentinel-datasource".to_owned(),
+                "sentinel".to_owned(),
+                Arc::new(SentinelPoolHandle),
+            );
+            Box::pin(async move { Ok(handle) })
+        }
+
+        fn register_factory(
+            &self,
+            _kind: &str,
+            _factory: Arc<dyn camel_api::datasource::PoolFactory>,
+        ) -> Result<(), CamelError> {
+            Ok(())
+        }
+    }
+
+    /// Recording backend for the Auto bullet's block session: every session
+    /// operation is logged so the test can prove the block session was never
+    /// lent, begun, or executed against.
+    struct RecordingJoinIo {
+        ops: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl TxIo for RecordingJoinIo {
+        fn exec(&mut self, _sql: &'static str) -> ExecFuture<'_> {
+            let ops = Arc::clone(&self.ops);
+            Box::pin(async move {
+                ops.lock().expect("recording ops").push("exec");
+                Err(TxIoFailure::Lost)
+            })
+        }
+
+        fn lend(&mut self) -> Option<&mut AnyConnection> {
+            self.ops.lock().expect("recording ops").push("lend");
+            None
+        }
+
+        fn detach(&mut self) {}
+
+        fn release(self: Box<Self>) {}
+    }
+
+    fn recording_block_session() -> (Arc<dyn TransactionSession>, Arc<Mutex<Vec<&'static str>>>) {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let session = Arc::new(SqlTxSession::with_io(
+            "pg",
+            Box::new(RecordingJoinIo {
+                ops: Arc::clone(&ops),
+            }),
+            Arc::new(NoopJoinTimer),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            4,
+        ));
+        (session, ops)
+    }
+
+    /// Auto-mode producer whose only pool source is the recording catalog
+    /// stub: stepping it must take the autonomous path, never the join path.
+    fn auto_step_producer_with_catalog(
+        route: &str,
+        catalog: Arc<dyn DatasourceCatalog>,
+    ) -> SqlProducer {
+        let mut config =
+            SqlEndpointConfig::from_uri("sql:insert into t (v) values (1)?datasource=pg")
+                .expect("auto step URI parses");
+        config.resolve_defaults();
+        assert_eq!(config.datasource_name.as_deref(), Some("pg"));
+        config.transaction_mode = TransactionMode::Auto;
+        SqlProducer::new(
+            config,
+            Arc::new(OnceCell::new()),
+            Some(catalog),
+            test_rt(),
+            route,
+        )
+    }
+
+    /// Cooperative branch shape: polled on the calling task under the
+    /// `Cooperative` scope, so it inherits the block session installed around
+    /// the returned future.
+    async fn run_cooperative_branch(
+        block: BlockSession,
+        baked_scope: Option<JoinScope>,
+        exchange: Exchange,
+        producer: &mut SqlProducer,
+    ) -> Result<Exchange, CamelError> {
+        let call = async {
+            match baked_scope {
+                Some(scope) => scope.set(producer.call(exchange)).await,
+                None => producer.call(exchange).await,
+            }
+        };
+        branch_concurrency::scope(BranchConcurrency::Cooperative, block.enter(call)).await
+    }
+
+    /// Tasks branch shape: a spawned Tokio task (inside the test runtime).
+    /// The baked scope is installed INSIDE the spawned future because
+    /// task-locals do not cross `tokio::spawn`.
+    async fn run_tasks_spawned_branch(
+        block: BlockSession,
+        baked_scope: Option<JoinScope>,
+        exchange: Exchange,
+        mut producer: SqlProducer,
+    ) -> Result<Exchange, CamelError> {
+        branch_concurrency::scope(
+            BranchConcurrency::Tasks,
+            block.enter(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::spawn(async move {
+                        match baked_scope {
+                            Some(scope) => scope.set(producer.call(exchange)).await,
+                            None => producer.call(exchange).await,
+                        }
+                    }),
+                )
+                .await
+                .expect("spawned branch task completes within 5s")
+                .expect("spawned branch task completes")
+            }),
+        )
+        .await
+    }
+
+    /// Extract the typed `TransactionError` from the result and compare it
+    /// DIRECTLY (structural equality) against the expected variant.
+    fn assert_join_rejection(
+        result: Result<Exchange, CamelError>,
+        expected: TransactionError,
+        what: &str,
+    ) {
+        let error = match result {
+            Err(CamelError::Transaction(error)) => error,
+            Err(other) => panic!("{what}: expected CamelError::Transaction, got {other:?}"),
+            Ok(_) => panic!("{what}: expected a typed join admission failure, got Ok"),
+        };
+        assert_eq!(error, expected, "{what}: typed error mismatch");
+    }
+
+    /// Auto-bullet sentinel assertion, separate from the TransactionError
+    /// matrix: the recording catalog stub WAS called (the autonomous path
+    /// ran) and the block session performed NO lend/join I/O.
+    fn assert_autonomous_sentinel_run(
+        result: Result<Exchange, CamelError>,
+        catalog: &RecordingCatalog,
+        ops: &Mutex<Vec<&'static str>>,
+        what: &str,
+    ) {
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("{what}: the sentinel pool handle must fail the downcast, not join"),
+        };
+        assert!(
+            matches!(
+                &error,
+                CamelError::ProcessorError(message) if message.contains("failed to downcast handle")
+            ),
+            "{what}: the Auto step must run the autonomous catalog path, got {error:?}"
+        );
+        assert_eq!(
+            catalog.calls(),
+            vec!["pg".to_owned()],
+            "{what}: the recording catalog's get_pool stub must be called"
+        );
+        assert!(
+            ops.lock().expect("recording ops").is_empty(),
+            "{what}: the Auto step must not lend or execute on the block session"
+        );
+    }
+
+    /// Runtime producer-level join-admission matrix in both branch shapes
+    /// (host-branch-mode Task 2.5). Every cooperative run executes under
+    /// `BranchConcurrency::Cooperative`; Tasks runs are spawned tasks that
+    /// install their baked scope inside the spawned future. No database is
+    /// opened: every admission failure returns before any lend or pool path,
+    /// and the Auto sentinel assertion uses a recording catalog stub.
+    #[tokio::test]
+    async fn sql_producer_join_admission_both_modes() {
+        // ── COOPERATIVE branch + Managed baked scope DIFFERENT from the block
+        // session's scope: session visible, scope mismatch hard-typed.
+        let mut producer = joined_step_producer("join-both-coop-scope-mismatch");
+        let pool = Arc::clone(&producer.pool);
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let result = run_cooperative_branch(
+            block,
+            Some(JoinScope::new(2)),
+            Exchange::new(Message::default()),
+            &mut producer,
+        )
+        .await;
+        assert_join_rejection(
+            result,
+            TransactionError::JoinScopeMismatch {
+                datasource: "pg".to_string(),
+                expected_scope: 2,
+                found_scope: 1,
+            },
+            "cooperative branch scope mismatch",
+        );
+        assert!(
+            pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+
+        // ── TASKS (spawned) branch + the same step: the block session is
+        // absent in the spawned task; the baked scope inside the spawned
+        // future reaches the fail-closed admission.
+        let producer = joined_step_producer("join-both-tasks-missing-session");
+        let pool = Arc::clone(&producer.pool);
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let result = run_tasks_spawned_branch(
+            block,
+            Some(JoinScope::new(2)),
+            Exchange::new(Message::default()),
+            producer,
+        )
+        .await;
+        assert_join_rejection(
+            result,
+            TransactionError::JoinSessionMissing {
+                datasource: "pg".to_string(),
+            },
+            "tasks spawned branch has no block session",
+        );
+        assert!(
+            pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+
+        // ── Present session, FOREIGN datasource: the step targets 'audit'
+        // while the block session is on 'pg' — JoinSessionMissing in both
+        // modes (cooperative session visible, tasks session absent).
+        let mut producer = joined_step_producer_on("audit", "join-both-coop-foreign-ds");
+        let pool = Arc::clone(&producer.pool);
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let result = run_cooperative_branch(
+            block,
+            Some(JoinScope::new(1)),
+            Exchange::new(Message::default()),
+            &mut producer,
+        )
+        .await;
+        assert_join_rejection(
+            result,
+            TransactionError::JoinSessionMissing {
+                datasource: "audit".to_string(),
+            },
+            "cooperative branch foreign datasource",
+        );
+        assert!(
+            pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+
+        let producer = joined_step_producer_on("audit", "join-both-tasks-foreign-ds");
+        let pool = Arc::clone(&producer.pool);
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let result = run_tasks_spawned_branch(
+            block,
+            Some(JoinScope::new(1)),
+            Exchange::new(Message::default()),
+            producer,
+        )
+        .await;
+        assert_join_rejection(
+            result,
+            TransactionError::JoinSessionMissing {
+                datasource: "audit".to_string(),
+            },
+            "tasks branch foreign datasource",
+        );
+        assert!(
+            pool.get().is_none(),
+            "the joined branch must not initialize the pool"
+        );
+
+        // ── Managed with NO baked scope: ManagedOutsideBlock in BOTH modes,
+        // including a cooperative branch whose task CAN see the block session.
+        let endpoint_uri = "sql:insert into t (v) values (1)?datasource=pg";
+        let managed_expected = TransactionError::ManagedOutsideBlock {
+            uri: camel_api::redact::redact_url(endpoint_uri),
+        };
+
+        let mut producer = joined_step_producer("join-both-coop-managed-no-scope");
+        producer.set_endpoint_uri(endpoint_uri);
+        let pool = Arc::clone(&producer.pool);
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let result = run_cooperative_branch(
+            block,
+            None,
+            Exchange::new(Message::default()),
+            &mut producer,
+        )
+        .await;
+        assert_join_rejection(
+            result,
+            managed_expected.clone(),
+            "cooperative Managed with no baked scope",
+        );
+        assert!(
+            pool.get().is_none(),
+            "a Managed step with no baked scope must not initialize the pool"
+        );
+
+        let mut producer = joined_step_producer("join-both-tasks-managed-no-scope");
+        producer.set_endpoint_uri(endpoint_uri);
+        let pool = Arc::clone(&producer.pool);
+        let block = BlockSession::new("pg", JoinScope::new(1), noop_block_session());
+        let result =
+            run_tasks_spawned_branch(block, None, Exchange::new(Message::default()), producer)
+                .await;
+        assert_join_rejection(
+            result,
+            managed_expected,
+            "tasks Managed with no baked scope",
+        );
+        assert!(
+            pool.get().is_none(),
+            "a Managed step with no baked scope must not initialize the pool"
+        );
+
+        // ── Auto (no baked scope): ONLY the autonomous path runs — the
+        // recording catalog stub is called and the block session performs no
+        // lend/join I/O, in BOTH modes. This sentinel assertion is separate
+        // from the TransactionError cases above.
+        let catalog = Arc::new(RecordingCatalog::new());
+        let catalog_dyn: Arc<dyn DatasourceCatalog> = catalog.clone();
+        let mut producer = auto_step_producer_with_catalog("join-both-coop-auto", catalog_dyn);
+        let pool = Arc::clone(&producer.pool);
+        let (session, ops) = recording_block_session();
+        let block = BlockSession::new("pg", JoinScope::new(1), session);
+        let result = run_cooperative_branch(
+            block,
+            None,
+            Exchange::new(Message::default()),
+            &mut producer,
+        )
+        .await;
+        assert_autonomous_sentinel_run(
+            result,
+            catalog.as_ref(),
+            ops.as_ref(),
+            "cooperative Auto step",
+        );
+        assert!(
+            pool.get().is_none(),
+            "the Auto catalog path must not initialize the endpoint pool cell"
+        );
+
+        let catalog = Arc::new(RecordingCatalog::new());
+        let catalog_dyn: Arc<dyn DatasourceCatalog> = catalog.clone();
+        let producer = auto_step_producer_with_catalog("join-both-tasks-auto", catalog_dyn);
+        let pool = Arc::clone(&producer.pool);
+        let (session, ops) = recording_block_session();
+        let block = BlockSession::new("pg", JoinScope::new(1), session);
+        let result =
+            run_tasks_spawned_branch(block, None, Exchange::new(Message::default()), producer)
+                .await;
+        assert_autonomous_sentinel_run(result, catalog.as_ref(), ops.as_ref(), "tasks Auto step");
+        assert!(
+            pool.get().is_none(),
+            "the Auto catalog path must not initialize the endpoint pool cell"
+        );
     }
 
     /// sqltrans-exec 1.4: a baked scope with no `BLOCK_SESSION` in the task

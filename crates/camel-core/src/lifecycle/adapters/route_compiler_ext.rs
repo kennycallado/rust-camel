@@ -14,8 +14,9 @@ use camel_api::error_handler::{ErrorHandlerConfig, ExceptionDisposition, Excepti
 use camel_api::metrics::MetricsCollector;
 use camel_api::security_policy::{SecurityPolicyConfig, TransportId};
 use camel_api::{
-    BoxProcessor, CamelError, FunctionInvoker, HostRequirements, IdentityProcessor, InFlightGauge,
-    NoOpMetrics, PlatformService, ProducerContext, RuntimeHandle, StepLifecycle, UnitOfWorkConfig,
+    BoxProcessor, BranchConcurrency, CamelError, FunctionInvoker, HostRequirements,
+    IdentityProcessor, InFlightGauge, NoOpMetrics, PlatformService, ProducerContext, RuntimeHandle,
+    StepLifecycle, UnitOfWorkConfig,
 };
 use camel_bean::BeanRegistry;
 use camel_component_api::{ComponentContext, RuntimeObservability};
@@ -344,6 +345,8 @@ pub(crate) struct RouteCompilerExt<'a> {
     pub(crate) extensions: &'a Arc<crate::host_profile::RegistryExtensions>,
     /// Host profile admission validates against.
     pub(crate) host_profile: &'a crate::host_profile::HostProfile,
+    /// Host-selected branch execution mode for parallel EIPs.
+    pub(crate) branch_concurrency: &'a BranchConcurrency,
     pub(crate) beans: &'a Arc<std::sync::Mutex<BeanRegistry>>,
     pub(crate) function_invoker: &'a Option<Arc<dyn FunctionInvoker>>,
     pub(crate) tracer_gating: TracerPipelineGating,
@@ -374,6 +377,14 @@ pub(crate) struct RouteCompilerExt<'a> {
 }
 
 impl RouteCompilerExt<'_> {
+    /// Wrap a pipeline so every exchange runs under the host-selected branch
+    /// execution mode. Unconditional: the scope is installed even for the
+    /// default mode so a default pipeline never inherits an enclosing
+    /// cooperative scope (isolation precedence).
+    pub(super) fn scope_branch_mode(&self, pipeline: BoxProcessor) -> BoxProcessor {
+        super::branch_mode::BranchModeScope::wrap(pipeline, *self.branch_concurrency)
+    }
+
     fn health_registry(&self) -> Arc<HealthCheckRegistry> {
         self.health_registry.clone().unwrap_or_else(|| {
             tracing::debug!("health_registry not configured — creating isolated fallback");
@@ -553,10 +564,10 @@ impl RouteCompilerExt<'_> {
                 Some(route_id),
                 staging_mode,
             )?;
-            let pre_pipeline = super::pipeline_runtime::new_shared_pipeline(compose_pipeline(
-                pre_pairs,
-                build_pipeline_ctx(self.tracer_metrics, route_id),
-            ));
+            let pre_pipeline =
+                super::pipeline_runtime::new_shared_pipeline(self.scope_branch_mode(
+                    compose_pipeline(pre_pairs, build_pipeline_ctx(self.tracer_metrics, route_id)),
+                ));
 
             let post_pairs = self.resolve_steps(
                 post_steps,
@@ -565,10 +576,12 @@ impl RouteCompilerExt<'_> {
                 Some(route_id),
                 staging_mode,
             )?;
-            let post_pipeline = super::pipeline_runtime::new_shared_pipeline(compose_pipeline(
-                post_pairs,
-                build_pipeline_ctx(self.tracer_metrics, route_id),
-            ));
+            let post_pipeline = super::pipeline_runtime::new_shared_pipeline(
+                self.scope_branch_mode(compose_pipeline(
+                    post_pairs,
+                    build_pipeline_ctx(self.tracer_metrics, route_id),
+                )),
+            );
 
             return Ok((
                 Some(AggregateSplitInfo {
@@ -617,11 +630,11 @@ impl RouteCompilerExt<'_> {
                 ));
             }
 
-            let post_continuation = compose_pipeline_with_contracts(
+            let post_continuation = self.scope_branch_mode(compose_pipeline_with_contracts(
                 post_compiled,
                 None,
                 build_pipeline_ctx(self.tracer_metrics, route_id),
-            );
+            ));
 
             // Create the resequencer policy from the config
             let policy: Arc<dyn ResequencePolicy> = match &reseq_info.policy_config.mode {
@@ -864,7 +877,7 @@ impl RouteCompilerExt<'_> {
         }
 
         Ok(crate::lifecycle::domain::CompiledPipeline {
-            processor: pipeline,
+            processor: self.scope_branch_mode(pipeline),
             lifecycle,
         })
     }

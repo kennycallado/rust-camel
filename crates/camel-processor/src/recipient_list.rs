@@ -2,7 +2,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::task::JoinSet;
 use tower::Service;
 use tower::ServiceExt;
 
@@ -10,6 +9,7 @@ use camel_api::endpoint_pipeline::{CAMEL_SLIP_ENDPOINT, EndpointPipelineConfig};
 use camel_api::recipient_list::RecipientListConfig;
 use camel_api::{Body, CamelError, Exchange, Value};
 
+use crate::branch_set::BranchSet;
 use crate::endpoint_pipeline::EndpointPipelineService;
 
 #[derive(Clone)]
@@ -80,7 +80,7 @@ impl Service<Exchange> for RecipientListService {
                 }
 
                 let mut results: Vec<Exchange> = Vec::with_capacity(endpoints_to_call.len());
-                let mut join_set = JoinSet::new();
+                let mut join_set = BranchSet::new()?;
                 let mut iter = endpoints_to_call.into_iter();
                 let raw_limit = config.parallel_limit.unwrap_or(results.capacity());
                 let limit = raw_limit.max(1).min(results.capacity().max(1));
@@ -90,7 +90,14 @@ impl Service<Exchange> for RecipientListService {
                     if let Some((uri, mut endpoint)) = iter.next() {
                         let mut cloned = original_for_aggregate.branch_clone();
                         cloned.set_property(CAMEL_SLIP_ENDPOINT, Value::String(uri));
-                        join_set.spawn(async move { endpoint.ready().await?.call(cloned).await });
+                        join_set.spawn(
+                            async move { endpoint.ready().await?.call(cloned).await },
+                            |raw| {
+                                Err(CamelError::ProcessorError(format!(
+                                    "recipient task panicked: {raw}"
+                                )))
+                            },
+                        );
                     }
                 }
 
@@ -135,7 +142,14 @@ impl Service<Exchange> for RecipientListService {
                     if let Some((uri, mut endpoint)) = iter.next() {
                         let mut cloned = original_for_aggregate.branch_clone();
                         cloned.set_property(CAMEL_SLIP_ENDPOINT, Value::String(uri));
-                        join_set.spawn(async move { endpoint.ready().await?.call(cloned).await });
+                        join_set.spawn(
+                            async move { endpoint.ready().await?.call(cloned).await },
+                            |raw| {
+                                Err(CamelError::ProcessorError(format!(
+                                    "recipient task panicked: {raw}"
+                                )))
+                            },
+                        );
                     }
                 }
 
@@ -1451,5 +1465,367 @@ mod tests {
             ])),
             "collect-all parallel results must follow completion order"
         );
+    }
+
+    // ── Tests: host-selected branch concurrency mode ────────────────────
+
+    #[test]
+    fn recipient_list_parallel_cooperative_without_runtime_works() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        fn parallel_service(invocations: &Arc<AtomicUsize>) -> RecipientListService {
+            let invocations_for_resolver = Arc::clone(invocations);
+            let resolver: camel_api::EndpointResolver = Arc::new(move |uri: &str| {
+                if uri.starts_with("mock:") {
+                    let invocations = Arc::clone(&invocations_for_resolver);
+                    Some(BoxProcessor::from_fn(move |ex| {
+                        let invocations = invocations.clone();
+                        Box::pin(async move {
+                            invocations.fetch_add(1, Ordering::SeqCst);
+                            Ok(ex)
+                        })
+                    }))
+                } else {
+                    None
+                }
+            });
+            let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+                |_ex: &Exchange| "mock:a,mock:b,mock:c".to_string(),
+            )))
+            .parallel(true)
+            .strategy(MulticastStrategy::LastWins);
+            RecipientListService::new(config, resolver).unwrap()
+        }
+
+        let cooperative_invocations = Arc::new(AtomicUsize::new(0));
+        let mut cooperative_svc = parallel_service(&cooperative_invocations);
+        let cooperative = block_on(scope(BranchConcurrency::Cooperative, async {
+            cooperative_svc
+                .ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("test")))
+                .await
+        }));
+
+        let tasks_invocations = Arc::new(AtomicUsize::new(0));
+        let mut tasks_svc = parallel_service(&tasks_invocations);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime for the Tasks comparison");
+        let tasks = runtime.block_on(scope(BranchConcurrency::Tasks, async {
+            tasks_svc
+                .ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("test")))
+                .await
+        }));
+
+        assert_eq!(
+            cooperative_invocations.load(Ordering::SeqCst),
+            3,
+            "cooperative mode must run every recipient"
+        );
+        assert_eq!(
+            tasks_invocations.load(Ordering::SeqCst),
+            3,
+            "Tasks mode must run every recipient"
+        );
+        let coop_ex = cooperative.expect("cooperative mode must succeed without a runtime");
+        let tasks_ex = tasks.expect("Tasks mode must succeed under a runtime");
+        assert_eq!(
+            coop_ex.input.body,
+            Body::Text("test".to_string()),
+            "cooperative result must carry the aggregated body"
+        );
+        assert_eq!(
+            coop_ex.input.body, tasks_ex.input.body,
+            "cooperative result must match the Tasks path"
+        );
+    }
+
+    #[test]
+    fn recipient_list_cooperative_panicking_recipient_contained_both_stop_flags() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        // stop_on_exception = true: the contained panic fails fast and cancels
+        // the still-pending slow recipient.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let started_rx = Arc::new(Mutex::new(Some(started_rx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let completed = Arc::new(AtomicBool::new(false));
+        let dropped_incomplete = Arc::new(AtomicBool::new(false));
+        let resolver: camel_api::EndpointResolver = {
+            let started_tx = started_tx.clone();
+            let started_rx = started_rx.clone();
+            let release_rx = release_rx.clone();
+            let completed = completed.clone();
+            let dropped_incomplete = dropped_incomplete.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:panic" {
+                    let started_rx = started_rx.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let started_rx = started_rx.clone();
+                        Box::pin(async move {
+                            // Gate the panic on the slow recipient starting so
+                            // the slow future is live before fail-fast aborts it.
+                            if let Some(rx) = started_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            panic!("recipient panicked");
+                        })
+                    }))
+                } else if uri == "mock:slow" {
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    let completed = completed.clone();
+                    let dropped_incomplete = dropped_incomplete.clone();
+                    Some(BoxProcessor::from_fn(move |ex| {
+                        let started_tx = started_tx.clone();
+                        let release_rx = release_rx.clone();
+                        let completed = completed.clone();
+                        let dropped_incomplete = dropped_incomplete.clone();
+                        Box::pin(async move {
+                            let guard = DropGuard {
+                                completed: completed.clone(),
+                                dropped_incomplete,
+                            };
+                            if let Some(tx) = started_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            let _keep = guard;
+                            completed.store(true, Ordering::SeqCst);
+                            Ok(ex)
+                        })
+                    }))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:slow,mock:panic".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(true);
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let result = block_on(scope(BranchConcurrency::Cooperative, async {
+            svc.ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("inbound")))
+                .await
+        }));
+        assert!(
+            matches!(
+                &result,
+                Err(CamelError::ProcessorError(msg))
+                    if msg.contains("recipient task panicked")
+                        && msg.contains("recipient panicked")
+            ),
+            "a cooperative panicking recipient under stop_on_exception must fail fast with the panic error; got: {result:?}"
+        );
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "the pending slow recipient must be cancelled, not completed"
+        );
+        assert!(
+            dropped_incomplete.load(Ordering::SeqCst),
+            "the cancelled slow recipient must be dropped before completing"
+        );
+        // Keep the never-sent release sender bound (not dropped): the test
+        // must observe the cancellation path, not a released sender.
+        let _ = release_tx;
+
+        // stop_on_exception = false: the panic is recorded as the
+        // representative error, the remaining recipient completes.
+        let resolver: camel_api::EndpointResolver = Arc::new(|uri: &str| {
+            if uri == "mock:panic" {
+                Some(BoxProcessor::from_fn(|_ex| {
+                    Box::pin(async move {
+                        panic!("recipient panicked");
+                    })
+                }))
+            } else if uri == "mock:slow-ok" {
+                Some(BoxProcessor::from_fn(|mut ex| {
+                    Box::pin(async move {
+                        ex.input.body = Body::Text("ok-body".to_string());
+                        Ok(ex)
+                    })
+                }))
+            } else {
+                None
+            }
+        });
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:panic,mock:slow-ok".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(false)
+        .strategy(MulticastStrategy::LastWins);
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let result = block_on(scope(BranchConcurrency::Cooperative, async {
+            svc.ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("inbound")))
+                .await
+        }));
+        let ex = result.expect(
+            "stop_on_exception=false must let the remaining cooperative recipient complete",
+        );
+        assert_eq!(
+            ex.input.body,
+            Body::Text("ok-body".to_string()),
+            "the successful recipient's body must be aggregated via LastWins"
+        );
+
+        // stop_on_exception = false with zero successful recipients: the
+        // recorded panic still fails the step (ADR-0058 zero-success guard).
+        let resolver: camel_api::EndpointResolver = Arc::new(|uri: &str| {
+            if uri == "mock:panic" {
+                Some(BoxProcessor::from_fn(|_ex| {
+                    Box::pin(async move {
+                        panic!("recipient panicked");
+                    })
+                }))
+            } else {
+                None
+            }
+        });
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:panic".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(false);
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let result = block_on(scope(BranchConcurrency::Cooperative, async {
+            svc.ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("inbound")))
+                .await
+        }));
+        assert!(
+            matches!(
+                &result,
+                Err(CamelError::ProcessorError(msg)) if msg.contains("recipient task panicked")
+            ),
+            "zero-success cooperative recipients must return the panic representative error; got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn recipient_list_cooperative_disposal_panic_preserves_primary_error() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let started_rx = Arc::new(Mutex::new(Some(started_rx)));
+        let detonated = Arc::new(AtomicBool::new(false));
+        let resolver: camel_api::EndpointResolver = {
+            let started_tx = started_tx.clone();
+            let started_rx = started_rx.clone();
+            let detonated = detonated.clone();
+            Arc::new(move |uri: &str| {
+                if uri == "mock:pending" {
+                    let started_tx = started_tx.clone();
+                    let detonated = detonated.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let started_tx = started_tx.clone();
+                        let detonated = detonated.clone();
+                        Box::pin(async move {
+                            let bomb = DropBomb::armed(detonated);
+                            if let Some(tx) = started_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            let _keep = bomb;
+                            std::future::pending::<Result<Exchange, CamelError>>().await
+                        })
+                    }))
+                } else if uri == "mock:err" {
+                    let started_rx = started_rx.clone();
+                    Some(BoxProcessor::from_fn(move |_ex| {
+                        let started_rx = started_rx.clone();
+                        Box::pin(async move {
+                            // Gate the primary error on the bomb branch running
+                            // so the pending future is live when abort_all runs.
+                            if let Some(rx) = started_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            Err(CamelError::ProcessorError("primary".to_string()))
+                        })
+                    }))
+                } else {
+                    None
+                }
+            })
+        };
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:err,mock:pending".to_string(),
+        )))
+        .parallel(true)
+        .stop_on_exception(true);
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let result = block_on(scope(BranchConcurrency::Cooperative, async {
+            svc.ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("inbound")))
+                .await
+        }));
+        assert!(
+            matches!(result, Err(CamelError::ProcessorError(ref m)) if m == "primary"),
+            "the primary failure must survive disposal of the pending branch; got: {result:?}"
+        );
+        assert!(
+            detonated.load(Ordering::SeqCst),
+            "the pending branch's DropBomb must have detonated and been contained"
+        );
+    }
+
+    #[test]
+    fn recipient_list_tasks_without_runtime_fails_typed() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        let resolver: camel_api::EndpointResolver = Arc::new(|uri: &str| {
+            if uri.starts_with("mock:") {
+                Some(BoxProcessor::from_fn(|ex| Box::pin(async move { Ok(ex) })))
+            } else {
+                None
+            }
+        });
+        let config = RecipientListConfig::new(camel_api::RecipientSource::Sync(Arc::new(
+            |_ex: &Exchange| "mock:a,mock:b".to_string(),
+        )))
+        .parallel(true);
+        let mut svc = RecipientListService::new(config, resolver).unwrap();
+        let result = block_on(scope(BranchConcurrency::Tasks, async {
+            svc.ready()
+                .await
+                .unwrap()
+                .call(Exchange::new(Message::new("test")))
+                .await
+        }));
+        match result {
+            Err(CamelError::ProcessorError(msg)) => assert!(
+                msg.contains("BranchConcurrency::Tasks"),
+                "Tasks without a runtime must name BranchConcurrency::Tasks, got: {msg}"
+            ),
+            other => {
+                panic!("Tasks without a runtime must fail with the typed error, got {other:?}")
+            }
+        }
     }
 }

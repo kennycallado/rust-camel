@@ -4,6 +4,7 @@ use crate::lifecycle::adapters::route_helpers::{runtime_failure_command, send_re
 use crate::lifecycle::application::route_definition::{BuilderStep, RouteDefinition};
 use crate::shared::components::domain::Registry;
 use arc_swap::ArcSwap;
+use camel_api::BranchConcurrency;
 use camel_api::SpanKindHint;
 use camel_api::function::PrepareToken;
 use camel_api::security_policy::{
@@ -1456,6 +1457,25 @@ async fn start_all_routes_reports_failures_and_stop_all_routes_succeeds() {
 
     controller.start_all_routes().await.unwrap();
     controller.stop_all_routes().await.unwrap();
+}
+
+#[test]
+fn controller_branch_concurrency_set_and_get() {
+    let registry = Arc::new(std::sync::Mutex::new(Registry::new()));
+    let langs: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let beans = Arc::new(std::sync::Mutex::new(camel_bean::BeanRegistry::new()));
+    let mut controller = DefaultRouteController::with_languages_and_beans(
+        registry,
+        langs,
+        Arc::new(camel_api::NoopPlatformService::default()),
+        beans,
+    );
+    assert_eq!(controller.branch_concurrency(), &BranchConcurrency::Tasks);
+    controller.set_branch_concurrency(BranchConcurrency::Cooperative);
+    assert_eq!(
+        controller.branch_concurrency(),
+        &BranchConcurrency::Cooperative
+    );
 }
 
 #[test]

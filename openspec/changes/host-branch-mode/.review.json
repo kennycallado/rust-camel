@@ -1,0 +1,17 @@
+{
+  "change": "host-branch-mode",
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm (session ses_d7654d29cffeIIF5u1k0TPhiE6)",
+  "reviewed_diff": "9f2d63d22...f539584b4 (13 implementation commits)",
+  "impl_hash": "sha256:4120b622ad2dc08626b3f86c2655f5fc2efbb98a23ef927809cc979bd203411a (blessed plan artifact set; implementation HEAD 394f7bfab after post-review hardening)",
+  "date": "2026-12-18",
+  "spec_scenario_walk": "all delta scenarios landed with named tests (see reviewer report: cooperative_inside_runtime_stays_cooperative, tasks_without_runtime typed errors, rendezvous + sequential counterfactual, per-EIP poll exclusivity, MARK matrix per EIP, disposal/primary-failure, guard sibling/ancestor/depth trio, sql producer join matrix 5c/5d/5e, loader 9-construct structural 5a, legal-parallel-EIP 5b, 7 removal tests + nested + default isolation + builder arms, bench table)",
+  "acceptance_criteria_1_to_8": "all satisfied (bd rc-41p3f.2)",
+  "findings_and_disposition": [
+    {"finding": "Tasks-leg runtime builder without .enable_all() (cooperative_branches.rs:79)", "severity": "minor", "disposition": "FIXED — .enable_all() added, 23-test suite re-green"},
+    {"finding": "Task 2.4 mutation pairs not in durable evidence", "severity": "minor", "disposition": "CARRIED in the mission park JSON (host-branch-mode-parked.json) as required — 8 pairs, removed-exit 101 / restored-exit 0"},
+    {"finding": "current_chain() miss path allocates per call (hot on every direct: hop)", "severity": "minor", "disposition": "FIXED — shared LazyLock ROOT_CHAIN, clone on miss, behavior-identical"}
+  ],
+  "residual_risk": "cooperative hosts panic at tokio::spawn inside detached tasks (wire-tap, aggregator maintenance, seda forwarders) when no runtime exists — explicitly out of scope per the spec (DetachedTasks, deferred to D), documented in the module tables"
+}

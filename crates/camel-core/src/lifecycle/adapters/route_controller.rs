@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 use super::route_controller_trait::{
     BindExposureAcks, bind_key_from_uri, enforce_bind_exposure_gate,
 };
+use camel_api::BranchConcurrency;
 use camel_api::error_handler::ErrorHandlerConfig;
 use camel_api::metrics::MetricsCollector;
 #[allow(unused_imports)]
@@ -75,6 +76,9 @@ pub struct DefaultRouteController {
     /// The host profile admission validates against (installed by the
     /// `CamelContextBuilder`; native by default).
     pub(super) host_profile: HostProfile,
+    /// The host-selected branch execution mode for parallel EIPs (installed by
+    /// the `CamelContextBuilder`; native `Tasks` by default).
+    pub(super) branch_concurrency: BranchConcurrency,
     /// Bean registry for bean method invocation.
     pub(super) beans: Arc<std::sync::Mutex<BeanRegistry>>,
     /// Runtime handle injected into ProducerContext for command/query operations.
@@ -193,6 +197,7 @@ impl DefaultRouteController {
             languages: Arc::clone(&languages),
             extensions: Arc::new(RegistryExtensions::new(languages, Arc::clone(&beans))),
             host_profile: HostProfile::default(),
+            branch_concurrency: BranchConcurrency::Tasks,
             beans,
             runtime: None,
             global_error_handler: None,
@@ -235,6 +240,7 @@ impl DefaultRouteController {
             languages,
             extensions,
             host_profile: HostProfile::default(),
+            branch_concurrency: BranchConcurrency::Tasks,
             beans,
             runtime: None,
             global_error_handler: None,
@@ -276,6 +282,7 @@ impl DefaultRouteController {
             languages,
             extensions,
             host_profile: HostProfile::default(),
+            branch_concurrency: BranchConcurrency::Tasks,
             beans,
             runtime: None,
             global_error_handler: None,
@@ -309,6 +316,16 @@ impl DefaultRouteController {
     /// Install the host profile admission validates against.
     pub(crate) fn set_host_profile(&mut self, profile: HostProfile) {
         self.host_profile = profile;
+    }
+
+    /// Install the host-selected branch execution mode for parallel EIPs.
+    pub(crate) fn set_branch_concurrency(&mut self, mode: BranchConcurrency) {
+        self.branch_concurrency = mode;
+    }
+
+    /// Return the host-selected branch execution mode for parallel EIPs.
+    pub(crate) fn branch_concurrency(&self) -> &BranchConcurrency {
+        &self.branch_concurrency
     }
 
     pub(crate) fn set_idempotent_repositories(
@@ -543,6 +560,7 @@ impl DefaultRouteController {
             languages: &self.languages,
             extensions: &self.extensions,
             host_profile: &self.host_profile,
+            branch_concurrency: self.branch_concurrency(),
             beans: &self.beans,
             function_invoker: &self.function_invoker,
             tracer_gating: self.tracer_gating.clone(),
@@ -809,6 +827,10 @@ impl DefaultRouteController {
         } else {
             None
         };
+
+        // Install the host-selected branch mode outermost on the registered
+        // pipeline (one wrap for this pipeline object).
+        let pipeline = self.route_compiler_ext().scope_branch_mode(pipeline);
 
         Ok(ManagedRoute {
             definition: definition_info,

@@ -1,5 +1,6 @@
 pub mod aggregator;
 mod archive_splitter;
+mod branch_set;
 pub mod cache_eip;
 pub mod choice;
 pub mod circuit_breaker;

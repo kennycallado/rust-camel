@@ -1446,6 +1446,146 @@ async fn multicast_segment_parallel_basic() {
     }
 }
 
+// ── Tests: host-selected branch concurrency mode ────────────────────
+
+#[test]
+fn multicast_parallel_cooperative_without_runtime_works() {
+    use camel_api::branch_concurrency::{BranchConcurrency, scope};
+    use futures::executor::block_on;
+
+    fn parallel_segment(counter: &Arc<AtomicUsize>) -> MulticastSegment {
+        MulticastSegment {
+            branches: vec![
+                counting_uppercase_body(Arc::clone(counter)),
+                counting_uppercase_body(Arc::clone(counter)),
+            ],
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: true,
+            timeout: None,
+            aggregator: collect_all_aggregator(),
+        }
+    }
+
+    let cooperative_invocations = Arc::new(AtomicUsize::new(0));
+    let mut cooperative_seg = parallel_segment(&cooperative_invocations);
+    let cooperative = block_on(scope(
+        BranchConcurrency::Cooperative,
+        OutcomePipeline::run(&mut cooperative_seg, Exchange::new(Message::new("test"))),
+    ));
+
+    let tasks_invocations = Arc::new(AtomicUsize::new(0));
+    let mut tasks_seg = parallel_segment(&tasks_invocations);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime for the Tasks comparison");
+    let tasks = runtime.block_on(scope(
+        BranchConcurrency::Tasks,
+        OutcomePipeline::run(&mut tasks_seg, Exchange::new(Message::new("test"))),
+    ));
+
+    assert_eq!(
+        cooperative_invocations.load(Ordering::SeqCst),
+        2,
+        "cooperative mode must run every branch"
+    );
+    assert_eq!(
+        tasks_invocations.load(Ordering::SeqCst),
+        2,
+        "Tasks mode must run every branch"
+    );
+    match (cooperative, tasks) {
+        (PipelineOutcome::Completed(coop_out), PipelineOutcome::Completed(tasks_out)) => {
+            assert_eq!(
+                coop_out.input.body,
+                camel_api::Body::Json(serde_json::json!(["TEST", "TEST"])),
+                "cooperative aggregate must collect every branch output"
+            );
+            assert_eq!(
+                coop_out.input.body, tasks_out.input.body,
+                "cooperative aggregate must match the Tasks path"
+            );
+        }
+        (coop, tasks) => {
+            panic!("expected both modes to complete; cooperative={coop:?}, tasks={tasks:?}")
+        }
+    }
+}
+
+#[test]
+fn multicast_parallel_cooperative_panicking_branch_failed_not_dropped() {
+    use camel_api::branch_concurrency::{BranchConcurrency, scope};
+    use futures::executor::block_on;
+
+    let mut seg = MulticastSegment {
+        branches: vec![always_completed_body(), panicking_body("boom")],
+        parallel: true,
+        parallel_limit: None,
+        stop_on_exception: true,
+        timeout: None,
+        aggregator: last_wins_aggregator(),
+    };
+
+    let ex = Exchange::new(Message::new("inbound"));
+    let result = block_on(scope(
+        BranchConcurrency::Cooperative,
+        OutcomePipeline::run(&mut seg, ex),
+    ));
+
+    match result {
+        PipelineOutcome::Failed(err) => assert!(
+            err.to_string().contains("multicast branch 1 panicked"),
+            "expected the cooperative branch-1 panic to map to Failed, got error: {err}"
+        ),
+        PipelineOutcome::Completed(out) => panic!(
+            "cooperative panicking branch was silently dropped into Completed with body {:?}",
+            out.input.body
+        ),
+        other => panic!("expected Failed from the panicking branch, got {other:?}"),
+    }
+}
+
+#[test]
+fn multicast_parallel_tasks_without_runtime_fails_typed() {
+    use camel_api::branch_concurrency::{BranchConcurrency, scope};
+    use futures::executor::block_on;
+
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let mut seg = MulticastSegment {
+        branches: vec![
+            counting_passing_body(Arc::clone(&invocations)),
+            counting_passing_body(Arc::clone(&invocations)),
+        ],
+        parallel: true,
+        parallel_limit: None,
+        stop_on_exception: true,
+        timeout: None,
+        aggregator: collect_all_aggregator(),
+    };
+
+    let ex = Exchange::new(Message::new("test"));
+    let result = block_on(scope(
+        BranchConcurrency::Tasks,
+        OutcomePipeline::run(&mut seg, ex),
+    ));
+
+    match result {
+        PipelineOutcome::Failed(err) => assert!(
+            err.to_string().contains("BranchConcurrency::Tasks"),
+            "Tasks without a runtime must name BranchConcurrency::Tasks, got: {err}"
+        ),
+        other => {
+            panic!("Tasks without a runtime must fail with the typed error, got {other:?}")
+        }
+    }
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        0,
+        "no branch may run when Tasks lacks a runtime"
+    );
+}
+
 fn stream_body_segment(origin: Option<String>) -> OutcomeSegment {
     use bytes::Bytes;
     use camel_api::{StreamBody, StreamMetadata};

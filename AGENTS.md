@@ -193,6 +193,7 @@ camel-language-simple | local | cargo test -p camel-language-simple
 camel-component-rabbitmq | local | cargo test -p camel-component-rabbitmq --lib
 # --- camel-component-file: own tests/ + src cfg(test)
 camel-component-file | local | cargo test -p camel-component-file
+camel-component-direct | local | cargo test -p camel-component-direct
 # --- camel-cli: declared deliberately (mission 601) — the lane sweep
 #     fail-safe asked for this declaration; matches ci.yml:288
 #     compile-spawning suites (compile_command, compile_asset, config_compile_parity,

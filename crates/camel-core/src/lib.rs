@@ -99,6 +99,15 @@ pub mod route {
     pub use crate::lifecycle::adapters::step_compilers::CompiledStep;
     pub use crate::lifecycle::application::route_definition::*;
     pub use crate::lifecycle::domain::route::RouteSpec;
+
+    /// Install the branch mode scope around an ad-hoc pipeline — the same
+    /// wrapper every pipeline entry uses.
+    pub fn scoped_pipeline(
+        pipeline: camel_api::BoxProcessor,
+        mode: camel_api::BranchConcurrency,
+    ) -> camel_api::BoxProcessor {
+        crate::lifecycle::adapters::branch_mode::BranchModeScope::wrap(pipeline, mode)
+    }
 }
 
 #[cfg(feature = "export-internal-adapters")]

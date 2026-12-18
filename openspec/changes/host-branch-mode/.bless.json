@@ -1,0 +1,20 @@
+{
+  "change": "host-branch-mode",
+  "kind": "plan",
+  "verdict": "BLESSED-WITH-FIXES",
+  "hash_at_dispatch": "sha256:be6169fe2ba949e374ca32bda452aa52e8d4f9eaa5bd26ab839d4650db1501e7",
+  "hash_after_mechanical_fixes": "sha256:4120b622ad2dc08626b3f86c2655f5fc2efbb98a23ef927809cc979bd203411a",
+  "expert": "experts/e_gpt (session ses_d7acd33eaffeq5m1xfdOPlZ2i6)",
+  "authorization": "e_opus ruling 2026-12-17 (Q1: final budgeted dispatch; Q2: a mechanical-only 4th BLESS-WITH-FIXES closes the gate, no 5th dispatch)",
+  "rounds": 4,
+  "mechanical_fixes_applied": [
+    "lineage: child.covers(&outer) direction corrected; exact slice+length asserted in 1.1's local test (private field); 1.2 asserts via covers/equality only",
+    "BranchSet: GuardedBranch::new signature pinned; concrete u32 test output; panic message owned before payload forget; spawn statement terminated with ';' (AbortHandle discard)",
+    "call sites: explicit Err(e) => return PipelineOutcome::Failed(e) match in split/multicast (no '?' on PipelineOutcome-returning fns); multicast failure fixture stop_on_exception=true; hop.name.as_ref() == name and name.into() in the guard",
+    "core: 2.2 deferral list includes the RouteCompilerExt.branch_concurrency field; scope_branch_mode declared pub(super); scoped_pipeline placed in crates/camel-core/src/route.rs, tests use crate::route::scoped_pipeline",
+    "propagation: the two builder-flow probes restored in Task 2.4 (both build() arms); probe construction BuilderStep::Processor(OpaqueProcessor(BoxProcessor::new(ProcessorFn::new(..)))); dry-run calls the dry result's .processor; hot-reload via execute_reload_actions(&ctx.runtime_execution_handle(), ReloadAction::Swap{..}), awaited, no-reload-errors asserted",
+    "sql: recording DatasourceCatalog::get_pool stub uses GetPoolFuture<'a>; sentinel asserted separately from TransactionError cases; baked JoinScope installed inside the spawned future; clippy package camel-component-sql",
+    "bench 2.6: single bench invocation (two measured series + historical context); no separate --quick run"
+  ],
+  "note": "All fixes verified mechanical per e_opus Q2 (rename/type/visibility/assertion/test-move). No design choice or new structure involved. The ruling's Q3 cuts (1.7 mutation proofs -> exact-content assertions; bench baseline informational; clippy choreography flagged for the next plan) were applied BEFORE this dispatch, in hash be6169fe."
+}

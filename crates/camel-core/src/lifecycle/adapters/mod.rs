@@ -1,4 +1,7 @@
 pub(crate) mod body_coercing;
+pub(crate) mod branch_mode;
+#[cfg(test)]
+mod branch_mode_tests;
 pub(crate) mod composite_step_lifecycle;
 pub(crate) mod consumer_management;
 pub(crate) mod controller_actor;

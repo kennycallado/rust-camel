@@ -6,8 +6,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::task::JoinSet;
 
+use crate::branch_set::BranchSet;
 use camel_api::{
     AggregationStrategy, Body, CamelError, Exchange, OutcomeSegment, PipelineOutcome, SplitSource,
     Value,
@@ -247,97 +247,110 @@ async fn parallel_split(
         .filter(|&limit| limit > 0)
         .map(|limit| Arc::new(Semaphore::new(limit)));
 
-    let mut set: JoinSet<(usize, Option<PipelineOutcome>)> = JoinSet::new();
+    let mut set = match BranchSet::new() {
+        Ok(set) => set,
+        Err(err) => return PipelineOutcome::Failed(err),
+    };
 
     for (idx, frag) in fragments.into_iter().enumerate() {
         let mut body = body.clone();
         let stopped_seen = Arc::clone(&stopped_seen);
         let stopped_idx = Arc::clone(&stopped_idx);
         let sem = semaphore.clone();
-        set.spawn(async move {
-            // Pre-start gate: a lower-index branch already stopped.
-            // This is the ONLY cancellation check — once a body starts
-            // running, it runs to completion (spec §5.6: "in-flight futures
-            // MUST NOT be abruptly aborted").
-            if stopped_seen.load(Ordering::SeqCst) {
-                return (idx, None);
-            }
-            // Acquire semaphore permit if parallel_limit is set.
-            let _permit: Option<tokio::sync::OwnedSemaphorePermit> = match &sem {
-                Some(s) => match std::sync::Arc::clone(s).acquire_owned().await {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        return (
-                            idx,
-                            Some(PipelineOutcome::Failed(CamelError::ProcessorError(
-                                "semaphore closed".into(),
-                            ))),
-                        );
-                    }
-                },
-                None => None,
-            };
-            // Re-check pre-start gate after permit acquisition
-            // (another branch may have stopped while we were waiting).
-            if stopped_seen.load(Ordering::SeqCst) {
-                return (idx, None);
-            }
-            // Run body; the Stop CAS stays inside the caught future so a
-            // Stopped branch is observed before any unwind mapping.
-            //
-            // bd rc-f88o / rc-u1cak.1: a panicking parallel branch is
-            // zero-success attempted work under ADR-0058 and maps to a
-            // representative Failed(ProcessorError) instead of being dropped
-            // from outcome/accounting/last_error (an uncaught panic surfaces
-            // as a JoinError, which the drain loop below discards, losing the
-            // branch index). mem::forget avoids a second panic from the
-            // payload's Drop outside catch_unwind — that would recreate the
-            // dropped-JoinError defect; multicast_segment.rs carries the same
-            // discipline.
-            let outcome = async {
-                let outcome = body.run(frag).await;
-                if let PipelineOutcome::Stopped(_) = &outcome {
-                    // Lower-the-value CAS: ensures lowest-branch-index wins
-                    // even under simultaneous Stop (spec §5.2.2 line 497).
-                    // Loop until our idx is recorded or a lower idx has already
-                    // claimed it.
-                    loop {
-                        let cur = stopped_idx.load(Ordering::SeqCst);
-                        if idx >= cur {
-                            break; // a lower index already won
+        set.spawn(
+            async move {
+                // Pre-start gate: a lower-index branch already stopped.
+                // This is the ONLY cancellation check — once a body starts
+                // running, it runs to completion (spec §5.6: "in-flight futures
+                // MUST NOT be abruptly aborted").
+                if stopped_seen.load(Ordering::SeqCst) {
+                    return (idx, None);
+                }
+                // Acquire semaphore permit if parallel_limit is set.
+                let _permit: Option<tokio::sync::OwnedSemaphorePermit> = match &sem {
+                    Some(s) => match std::sync::Arc::clone(s).acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            return (
+                                idx,
+                                Some(PipelineOutcome::Failed(CamelError::ProcessorError(
+                                    "semaphore closed".into(),
+                                ))),
+                            );
                         }
-                        match stopped_idx.compare_exchange_weak(
-                            cur,
-                            idx,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        ) {
-                            Ok(_) => break,
-                            Err(actual) => {
-                                // CAS failed — `actual` is the new cur; loop and
-                                // retry with updated value.
-                                if actual <= idx {
-                                    break;
+                    },
+                    None => None,
+                };
+                // Re-check pre-start gate after permit acquisition
+                // (another branch may have stopped while we were waiting).
+                if stopped_seen.load(Ordering::SeqCst) {
+                    return (idx, None);
+                }
+                // Run body; the Stop CAS stays inside the caught future so a
+                // Stopped branch is observed before any unwind mapping.
+                //
+                // bd rc-f88o / rc-u1cak.1: a panicking parallel branch is
+                // zero-success attempted work under ADR-0058 and maps to a
+                // representative Failed(ProcessorError) instead of being dropped
+                // from outcome/accounting/last_error (an uncaught panic surfaces
+                // as a JoinError, which the drain loop below discards, losing the
+                // branch index). mem::forget avoids a second panic from the
+                // payload's Drop outside catch_unwind — that would recreate the
+                // dropped-JoinError defect; multicast_segment.rs carries the same
+                // discipline.
+                let outcome = async {
+                    let outcome = body.run(frag).await;
+                    if let PipelineOutcome::Stopped(_) = &outcome {
+                        // Lower-the-value CAS: ensures lowest-branch-index wins
+                        // even under simultaneous Stop (spec §5.2.2 line 497).
+                        // Loop until our idx is recorded or a lower idx has already
+                        // claimed it.
+                        loop {
+                            let cur = stopped_idx.load(Ordering::SeqCst);
+                            if idx >= cur {
+                                break; // a lower index already won
+                            }
+                            match stopped_idx.compare_exchange_weak(
+                                cur,
+                                idx,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => {
+                                    // CAS failed — `actual` is the new cur; loop and
+                                    // retry with updated value.
+                                    if actual <= idx {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        stopped_seen.store(true, Ordering::SeqCst);
                     }
-                    stopped_seen.store(true, Ordering::SeqCst);
-                }
-                outcome
-            };
-            let outcome = match AssertUnwindSafe(outcome).catch_unwind().await {
-                Ok(outcome) => outcome,
-                Err(panic_payload) => {
-                    let failure = PipelineOutcome::Failed(CamelError::ProcessorError(format!(
-                        "split branch {idx} panicked"
-                    )));
-                    std::mem::forget(panic_payload);
-                    failure
-                }
-            };
-            (idx, Some(outcome))
-        });
+                    outcome
+                };
+                let outcome = match AssertUnwindSafe(outcome).catch_unwind().await {
+                    Ok(outcome) => outcome,
+                    Err(panic_payload) => {
+                        let failure = PipelineOutcome::Failed(CamelError::ProcessorError(format!(
+                            "split branch {idx} panicked"
+                        )));
+                        std::mem::forget(panic_payload);
+                        failure
+                    }
+                };
+                (idx, Some(outcome))
+            },
+            move |_raw| {
+                (
+                    idx,
+                    Some(PipelineOutcome::Failed(CamelError::ProcessorError(
+                        format!("split branch {idx} panicked"),
+                    ))),
+                )
+            },
+        );
     }
 
     // Wait for ALL in-flight branches to finish (spec §5.6: no abrupt
@@ -1012,6 +1025,156 @@ mod tests {
                     "the normal branch-1 failure must lose to the branch-0 panic, got: {message}"
                 );
             }
+            other => panic!("expected Failed from the panicking branch, got {other:?}"),
+        }
+    }
+
+    // ── Tests: host-selected branch concurrency mode ────────────────────
+
+    #[test]
+    fn split_parallel_cooperative_without_runtime_works() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        fn parallel_lines_segment(invocations: &Arc<AtomicUsize>) -> SplitSegment {
+            SplitSegment {
+                splitter: SplitSource::Sync(camel_api::split_body_lines()),
+                body: counting_body(invocations),
+                parallel: true,
+                parallel_limit: None,
+                stop_on_exception: true,
+                max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+                aggregation: AggregationStrategy::CollectAll,
+            }
+        }
+
+        let cooperative_invocations = Arc::new(AtomicUsize::new(0));
+        let mut cooperative_seg = parallel_lines_segment(&cooperative_invocations);
+        let cooperative = block_on(scope(
+            BranchConcurrency::Cooperative,
+            camel_api::OutcomePipeline::run(
+                &mut cooperative_seg,
+                Exchange::new(Message::new("a\nb\nc")),
+            ),
+        ));
+
+        let tasks_invocations = Arc::new(AtomicUsize::new(0));
+        let mut tasks_seg = parallel_lines_segment(&tasks_invocations);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime for the Tasks comparison");
+        let tasks = runtime.block_on(scope(
+            BranchConcurrency::Tasks,
+            camel_api::OutcomePipeline::run(&mut tasks_seg, Exchange::new(Message::new("a\nb\nc"))),
+        ));
+
+        assert_eq!(
+            cooperative_invocations.load(Ordering::SeqCst),
+            3,
+            "cooperative mode must run every fragment"
+        );
+        assert_eq!(
+            tasks_invocations.load(Ordering::SeqCst),
+            3,
+            "Tasks mode must run every fragment"
+        );
+        match (cooperative, tasks) {
+            (PipelineOutcome::Completed(coop_out), PipelineOutcome::Completed(tasks_out)) => {
+                assert_eq!(
+                    coop_out.input.body,
+                    Body::Json(serde_json::json!(["a", "b", "c"])),
+                    "cooperative aggregate must collect every line fragment"
+                );
+                assert_eq!(
+                    coop_out.input.body, tasks_out.input.body,
+                    "cooperative aggregate must match the Tasks path"
+                );
+            }
+            (coop, tasks) => {
+                panic!("expected both modes to complete; cooperative={coop:?}, tasks={tasks:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn split_parallel_tasks_without_runtime_fails_typed() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut seg = SplitSegment {
+            splitter: SplitSource::Sync(camel_api::split_body_lines()),
+            body: counting_body(&invocations),
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: true,
+            max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+            aggregation: AggregationStrategy::CollectAll,
+        };
+
+        let ex = Exchange::new(Message::new("a\nb\nc"));
+        let result = block_on(scope(
+            BranchConcurrency::Tasks,
+            camel_api::OutcomePipeline::run(&mut seg, ex),
+        ));
+
+        match result {
+            PipelineOutcome::Failed(err) => assert!(
+                err.to_string().contains("BranchConcurrency::Tasks"),
+                "Tasks without a runtime must name BranchConcurrency::Tasks, got: {err}"
+            ),
+            other => {
+                panic!("Tasks without a runtime must fail with the typed error, got {other:?}")
+            }
+        }
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "no fragment may run when Tasks lacks a runtime"
+        );
+    }
+
+    #[test]
+    fn split_parallel_cooperative_panicking_branch_failed_not_dropped() {
+        use camel_api::branch_concurrency::{BranchConcurrency, scope};
+        use futures::executor::block_on;
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let body = PanickingBody {
+            panic_on: vec!["frag-1".to_string()],
+            ran: Arc::clone(&ran),
+            ..Default::default()
+        };
+        let mut seg = SplitSegment {
+            splitter: n_fragment_splitter(3),
+            body: OutcomeSegment::new(Box::new(body)),
+            parallel: true,
+            parallel_limit: None,
+            stop_on_exception: false,
+            max_fragments: camel_api::splitter::DEFAULT_MAX_FRAGMENTS,
+            aggregation: AggregationStrategy::LastWins,
+        };
+
+        let ex = Exchange::new(Message::new("test"));
+        let result = block_on(scope(
+            BranchConcurrency::Cooperative,
+            camel_api::OutcomePipeline::run(&mut seg, ex),
+        ));
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "the panicking fragment must have run (non-vacuous reproduction)"
+        );
+        match result {
+            PipelineOutcome::Failed(err) => assert!(
+                err.to_string().contains("split branch 1 panicked"),
+                "expected the cooperative branch-1 panic to map to Failed, got error: {err}"
+            ),
+            PipelineOutcome::Completed(out) => panic!(
+                "cooperative panicking branch was silently dropped into Completed with body {:?}",
+                out.input.body
+            ),
             other => panic!("expected Failed from the panicking branch, got {other:?}"),
         }
     }

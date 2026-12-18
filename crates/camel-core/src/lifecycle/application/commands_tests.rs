@@ -1737,6 +1737,357 @@ fn canonical_block_rejects_nested_and_unnamed() {
     );
 }
 
+// ── host-branch-mode Task 2.5: ADR-0101 load surface in both host modes ──
+
+/// Datasource catalog supplying the PostgreSQL URL the load walk's dialect
+/// stage needs for successful transacted-block registrations. It serves no
+/// pool; the walk never opens a session or connection.
+struct PostgresUrlCatalog;
+
+impl camel_api::datasource::DatasourceCatalog for PostgresUrlCatalog {
+    fn get_config(&self, name: &str) -> Option<camel_api::datasource::DatasourceConfig> {
+        (name == "pg").then(|| camel_api::datasource::DatasourceConfig {
+            db_url: "postgres://localhost/pg".to_string(),
+            provider: Some("sqlx".to_string()),
+            max_connections: Some(5),
+            min_connections: Some(1),
+            idle_timeout_secs: None,
+            max_lifetime_secs: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
+            ssl_cert: None,
+            ssl_key: None,
+            extra: std::collections::HashMap::new(),
+        })
+    }
+
+    fn get_pool<'a>(&'a self, _name: &'a str) -> camel_api::datasource::GetPoolFuture<'a> {
+        Box::pin(async { Err(CamelError::Config("test catalog serves no pool".into())) })
+    }
+
+    fn register_factory(
+        &self,
+        _kind: &str,
+        _factory: Arc<dyn camel_api::datasource::PoolFactory>,
+    ) -> Result<(), CamelError> {
+        Ok(())
+    }
+}
+
+/// Build the real registration-seam load surface (`CamelContext`) whose
+/// controller carries the chosen branch concurrency. `None` leaves the
+/// builder's default (`Tasks`) untouched; `Some(mode)` selects explicitly.
+/// A `pg` manager (walk seam, never opens a session) and PostgreSQL URL
+/// catalog are installed so structural rejections are proven to win over
+/// resolution tails and a clean block loads.
+async fn loader_context_with_branch_mode(
+    mode: Option<camel_api::branch_concurrency::BranchConcurrency>,
+) -> crate::CamelContext {
+    let builder = crate::CamelContext::builder();
+    let builder = match mode {
+        Some(mode) => builder.branch_concurrency(mode),
+        None => builder,
+    };
+    let ctx = builder.build().await.expect("build loader context");
+    let manager: Arc<dyn camel_api::transaction::TransactionManager> =
+        Arc::new(WalkSeamManager { datasource: "pg" });
+    ctx.register_transaction_manager("pg", manager)
+        .expect("register pg transaction manager");
+    ctx.install_datasource_catalog(Arc::new(PostgresUrlCatalog))
+        .expect("install postgres datasource catalog");
+    ctx
+}
+
+/// Extract the typed transaction error from a failed registration-seam load.
+fn expect_loader_transaction_error(error: CamelError) -> camel_api::transaction::TransactionError {
+    match error {
+        CamelError::Transaction(error) => error,
+        other => panic!("expected CamelError::Transaction, got {other:?}"),
+    }
+}
+
+/// Structural load outcome: `Ok(())` or the extracted typed transaction error.
+/// Any non-transaction failure panics so an unexpected error cannot hide.
+fn load_transaction_outcome(
+    result: Result<(), CamelError>,
+) -> Result<(), camel_api::transaction::TransactionError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(CamelError::Transaction(error)) => Err(error),
+        Err(other) => {
+            panic!("expected a successful load or typed transaction outcome, got {other:?}")
+        }
+    }
+}
+
+/// Load one ADR-0101 rejection construct on the default host and on the
+/// cooperative host, extract the typed `TransactionError` from BOTH runs, and
+/// compare the extracted values directly (variant + fields).
+async fn assert_loader_rejection_identical(
+    default_ctx: &crate::CamelContext,
+    cooperative_ctx: &crate::CamelContext,
+    name: &str,
+    steps: Vec<BuilderStep>,
+    expected: camel_api::transaction::TransactionError,
+) {
+    let route_id = format!("loader-rejection-{name}");
+    let make = || {
+        RouteDefinition::new(
+            "direct:start",
+            vec![BuilderStep::Transacted {
+                datasource: "pg".to_string(),
+                steps: steps.clone(),
+            }],
+        )
+        .with_route_id(route_id.clone())
+    };
+    let default_error = expect_loader_transaction_error(
+        default_ctx
+            .add_route_definition(make())
+            .await
+            .expect_err("the default host must reject the construct"),
+    );
+    let cooperative_error = expect_loader_transaction_error(
+        cooperative_ctx
+            .add_route_definition(make())
+            .await
+            .expect_err("the cooperative host must reject the construct"),
+    );
+    assert_eq!(
+        default_error, expected,
+        "{name}: default host must produce the ADR-0101 typed error"
+    );
+    assert_eq!(
+        cooperative_error, expected,
+        "{name}: cooperative host must produce the ADR-0101 typed error"
+    );
+    assert_eq!(
+        cooperative_error, default_error,
+        "{name}: cooperative and default hosts must agree structurally"
+    );
+}
+
+/// ADR-0101 load rejections are unchanged under a cooperative host: every
+/// construct the ADR rejects today produces the SAME typed `TransactionError`
+/// (extracted from the `CamelError` and compared structurally) on a context
+/// built with `BranchConcurrency::Cooperative` and on the default host.
+#[tokio::test]
+async fn loader_rejections_identical_under_cooperative_host() {
+    use camel_api::MulticastConfig;
+    use camel_api::branch_concurrency::BranchConcurrency;
+    use camel_api::splitter::{SplitterConfig, split_body_lines};
+    use camel_api::transaction::TransactionError;
+
+    let mut default_ctx = loader_context_with_branch_mode(None).await;
+    let mut cooperative_ctx =
+        loader_context_with_branch_mode(Some(BranchConcurrency::Cooperative)).await;
+
+    let joined_sql =
+        || BuilderStep::To("sql:select 1?datasource=pg&transactionMode=Managed".to_string());
+
+    // 1. Parallel split reaching a joined SQL step.
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "parallel-split",
+        vec![BuilderStep::Split {
+            config: SplitterConfig::new(split_body_lines()).parallel(true),
+            steps: vec![joined_sql()],
+        }],
+        TransactionError::ParallelInBlock {
+            step: "split".to_string(),
+            datasource: "pg".to_string(),
+        },
+    )
+    .await;
+
+    // 2. Multicast reaching a joined SQL step.
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "multicast",
+        vec![BuilderStep::Multicast {
+            steps: vec![joined_sql()],
+            config: MulticastConfig::new(),
+        }],
+        TransactionError::MulticastInBlock {
+            step: "multicast".to_string(),
+            datasource: "pg".to_string(),
+        },
+    )
+    .await;
+
+    // 3. WireTap reaching a joined SQL step.
+    let wiretap_uri = "sql:insert into audit values (1)?datasource=pg&transactionMode=Managed";
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "wiretap",
+        vec![BuilderStep::WireTap {
+            uri: wiretap_uri.to_string(),
+        }],
+        TransactionError::WireTapInBlock {
+            step: wiretap_uri.to_string(),
+            datasource: "pg".to_string(),
+        },
+    )
+    .await;
+
+    // 4. StreamList reaching a joined SQL step.
+    let stream_list_uri = "sql:select 1?datasource=pg&outputType=StreamList";
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "stream-list",
+        vec![BuilderStep::To(stream_list_uri.to_string())],
+        TransactionError::StreamListInBlock {
+            step: stream_list_uri.to_string(),
+            datasource: "pg".to_string(),
+        },
+    )
+    .await;
+
+    // 5. seda: escape reaching a joined SQL step.
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "seda-escape",
+        vec![joined_sql(), BuilderStep::To("seda:orders".to_string())],
+        TransactionError::SedaInBlock {
+            step: "seda:orders".to_string(),
+            datasource: "pg".to_string(),
+        },
+    )
+    .await;
+
+    // 6. Asynchronous broker handoff reaching a joined SQL step (the
+    // Kafka-style async producer construct).
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "async-broker-handoff",
+        vec![joined_sql(), BuilderStep::To("kafka:orders".to_string())],
+        TransactionError::AsyncInBlock {
+            step: "kafka:orders".to_string(),
+            datasource: "pg".to_string(),
+        },
+    )
+    .await;
+
+    // 7. SQL step on a foreign datasource.
+    let foreign_uri = "sql:select 1?datasource=audit";
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "foreign-datasource",
+        vec![BuilderStep::To(foreign_uri.to_string())],
+        TransactionError::ForeignDatasource {
+            step: foreign_uri.to_string(),
+            block_datasource: "pg".to_string(),
+            step_datasource: "audit".to_string(),
+        },
+    )
+    .await;
+
+    // 8. SQL step on an unnamed datasource.
+    let unnamed_uri = "sql:select 1";
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "unnamed-datasource",
+        vec![BuilderStep::To(unnamed_uri.to_string())],
+        TransactionError::UnnamedDatasource {
+            step: unnamed_uri.to_string(),
+        },
+    )
+    .await;
+
+    // 9. Nested transacted block.
+    assert_loader_rejection_identical(
+        &default_ctx,
+        &cooperative_ctx,
+        "nested-block",
+        vec![BuilderStep::Transacted {
+            datasource: "inner".to_string(),
+            steps: Vec::new(),
+        }],
+        TransactionError::NestedBlock {
+            inner: "inner".to_string(),
+        },
+    )
+    .await;
+
+    default_ctx
+        .stop()
+        .await
+        .expect("stop default loader context");
+    cooperative_ctx
+        .stop()
+        .await
+        .expect("stop cooperative loader context");
+}
+
+/// A transacted block whose parallel split reaches NO joined SQL step is
+/// legal under BOTH host selections: the load succeeds with the same typed
+/// outcome under `Cooperative` and under `Tasks`, with no new rejection.
+#[tokio::test]
+async fn parallel_eip_in_non_joining_transacted_block_legal_both_modes() {
+    use camel_api::branch_concurrency::BranchConcurrency;
+    use camel_api::splitter::{SplitterConfig, split_body_lines};
+
+    let mut tasks_ctx = loader_context_with_branch_mode(Some(BranchConcurrency::Tasks)).await;
+    let mut cooperative_ctx =
+        loader_context_with_branch_mode(Some(BranchConcurrency::Cooperative)).await;
+    let make = |route_id: &str| {
+        RouteDefinition::new(
+            "timer:tick?period=60000",
+            vec![BuilderStep::Transacted {
+                datasource: "pg".to_string(),
+                steps: vec![BuilderStep::Split {
+                    config: SplitterConfig::new(split_body_lines()).parallel(true),
+                    steps: vec![BuilderStep::Log {
+                        level: LogLevel::Info,
+                        message: "fragment".to_string(),
+                    }],
+                }],
+            }],
+        )
+        .with_route_id(route_id)
+    };
+
+    let tasks_outcome = load_transaction_outcome(
+        tasks_ctx
+            .add_route_definition(make("legal-parallel-tasks"))
+            .await,
+    );
+    let cooperative_outcome = load_transaction_outcome(
+        cooperative_ctx
+            .add_route_definition(make("legal-parallel-cooperative"))
+            .await,
+    );
+
+    assert_eq!(
+        tasks_outcome,
+        Ok(()),
+        "a non-joining parallel split must load under Tasks"
+    );
+    assert_eq!(
+        cooperative_outcome,
+        Ok(()),
+        "a non-joining parallel split must load under Cooperative"
+    );
+    assert_eq!(
+        cooperative_outcome, tasks_outcome,
+        "both host selections must yield the same typed load outcome"
+    );
+
+    tasks_ctx.stop().await.expect("stop tasks loader context");
+    cooperative_ctx
+        .stop()
+        .await
+        .expect("stop cooperative loader context");
+}
+
 /// sql-managed-join task 3.1: a `transactionMode=Managed` sql endpoint with
 /// NO enclosing transacted block fails the registration-seam walk with the
 /// named error, the rendered text carrying the REDACTED uri (the db_url
