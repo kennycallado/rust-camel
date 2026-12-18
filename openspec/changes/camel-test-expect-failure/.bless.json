@@ -1,0 +1,56 @@
+{
+  "kind": "plan",
+  "change": "camel-test-expect-failure",
+  "expert": "e_gpt",
+  "session": "ses_d74fecc14ffewNAHLJLqmKl25V",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:15327d8d28aee7bbc7f737e81cac913c7364a6219f0fcb81ffae29ccf889a863",
+      "note": "3 groups: design denylist count vs ConfigValidation, ExpectsEmpty display names both escapes, scenario-test file+import mechanics, driver path + let _ = + Box::new, new evidence tests (typed-eval, scenario-tier exit 2, junit error, fail-bean junit mismatch, in-flight claim, mock:audit non-delivery), acceptance lane row + docs wording"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:444c9c7602470de7e8f7d6a735350f76908ba674f789f154430cf41a43084a4f",
+      "note": "design.md main denylist enumerates all 8 incl. ConfigValidation; typed-eval test pinned to type-mismatch + filter#0; junit tests via run_tests_full; docs junit <error> scoping excludes only eligible failures under the key"
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:a2545b8a9965312f96382c0d4c3fa34141cf532dee9df485bd3be3535378344c",
+      "note": "typed fixture pinned to simple: \"${int(header.n) + 1}\" with header n: \"5\"; junit configs carry files: vec![path]; test-specific before/after expectations (compatibility tests pass throughout)"
+    },
+    {
+      "round": 4,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:b970da5eb9caf1f2d4bfe8c270149b2c4691a579a85c4814c9f84da21899716a",
+      "post_fix_hash": "sha256:cc79023221c0a8b74d5cefb9f81080ffacc0f975a074c6d3b0ae40f0c582929d",
+      "note": "BLESSING CAP REACHED (first pass + 3 re-blesses = 4 dispatches). Final 2 findings are mechanical and were applied post-verdict: (1) filter step shape is `filter: {simple: ...}` — PredicateBlock rejects an `expression` field (verified against camel-dsl route_ast.rs PredicateBlock); (2) harness-fault tests must require the real diagnostics (\"failed to create endpoint\" / \"no consumer registered for direct:missing\"), not bare exit 2, so they cannot pass vacuously on an unknown-field parse error; scenario-tier rejection test marked passing-before-and-after. Gate CLOSED by e_opus ruling 743 (Q1 b): fixes verified mechanical, no further dispatch."
+    }
+  ],
+  "verdict": "BLESS-WITH-FIXES",
+  "verdict_note": "Gate CLOSED by e_opus ruling 743 (Q1 option b): the round-4 BLESS-WITH-FIXES with its mechanical fixes applied closes the plan gate; no further dispatch. Condition verified: both round-4 fixes are exact copies of the expert's prescriptions (filter step shape `filter: {simple: \"${int(header.n) + 1}\"}` — PredicateBlock rejects `expression`, confirmed at camel-dsl route_ast.rs:953-963; harness-fault tests require the real diagnostics \"failed to create endpoint\" / \"no consumer registered for direct:missing\"; scenario-tier rejection test marked passing-before-and-after). No new structure, no design choice. Never recorded as a plain BLESS.",
+  "closed_by": "e_opus ruling 743",
+  "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-743-2026-12-18.md",
+  "spec_gate_history": {
+    "rounds": 3,
+    "final": "BLESS",
+    "expert": "e_gpt",
+    "session": "ses_d7510bb2bffeB3qP2BA03y3ibm",
+    "blessed_hash": "sha256:497580a05b1f1580c8f82e8d8d209754f4dcec55f8b36794159e4ccb4b62d7d5"
+  },
+  "plan_review": {
+    "reviewer": "r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "session": "ses_d750d18b4ffe7QCte2B93OPrSy",
+    "note": "2 important + 4 minor + 1 informational, all applied before round-0 plan bless"
+  },
+  "budget": {
+    "spec_gate_dispatches": 3,
+    "plan_gate_dispatches": 4,
+    "escalations": 0,
+    "consecutive_task_rejections": 0
+  }
+}

@@ -255,6 +255,7 @@ mod tests {
             rows: vec![EndpointResult {
                 endpoint: "out".to_string(),
                 outcome: Ok(()),
+                detail: None,
             }],
             doc_error: None,
             tier: Some("lean"),
@@ -279,6 +280,7 @@ mod tests {
             rows: vec![EndpointResult {
                 endpoint: "<settle>".to_string(),
                 outcome: Err("mismatch: line1\nline2".to_string()),
+                detail: None,
             }],
             doc_error: None,
             tier: Some("lean"),
@@ -322,6 +324,7 @@ mod tests {
             rows: vec![EndpointResult {
                 endpoint: "<settle>".to_string(),
                 outcome: Err("deadline exceeded".to_string()),
+                detail: None,
             }],
             doc_error: None,
             tier: Some("lean"),
@@ -392,14 +395,17 @@ mod tests {
                 EndpointResult {
                     endpoint: "scenario[0] send".to_string(),
                     outcome: Ok(()),
+                    detail: None,
                 },
                 EndpointResult {
                     endpoint: "scenario[1] receive".to_string(),
                     outcome: Ok(()),
+                    detail: None,
                 },
                 EndpointResult {
                     endpoint: "scenario[2] validate".to_string(),
                     outcome: Err("boom".to_string()),
+                    detail: None,
                 },
             ],
             doc_error: None,
@@ -454,6 +460,7 @@ mod tests {
             rows: vec![EndpointResult {
                 endpoint: "out".to_string(),
                 outcome: Ok(()),
+                detail: None,
             }],
             doc_error: None,
             tier: Some("full"),

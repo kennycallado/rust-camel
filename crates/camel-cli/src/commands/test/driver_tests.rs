@@ -95,6 +95,90 @@ expects:
     path
 }
 
+/// Route fixture selector for [`write_expect_failure_doc`].
+enum FailureRoute<'a> {
+    /// `direct:start` invokes a declarative `fail` stub bean `name`; the
+    /// `config.message` key is emitted only when `message` is `Some`.
+    FailBean {
+        name: &'a str,
+        message: Option<&'a str>,
+    },
+    /// `direct:start` → `mock:out`; delivery succeeds.
+    Clean,
+    /// No route serves the input target (a clean `direct:start` route still
+    /// declares the document's route source).
+    MissingConsumer { target: &'a str },
+}
+
+/// Write a unit-tier document for `expectFailure` driver tests: `expect_failure`
+/// is inserted verbatim at the document root (an `expectFailure` block, or an
+/// `expects` block for the no-key compatibility fixture). No `expectReply`
+/// appears in any fixture.
+fn write_expect_failure_doc(
+    dir: &Path,
+    name: &str,
+    expect_failure: &str,
+    route: FailureRoute<'_>,
+) -> PathBuf {
+    let (routes, beans, input_to) = match route {
+        FailureRoute::FailBean { name, message } => {
+            let config = match message {
+                Some(message) => format!("    config:\n      message: {message}\n"),
+                None => String::new(),
+            };
+            (
+                format!(
+                    "routes:
+  - id: r1
+    from: \"direct:start\"
+    steps:
+      - bean:
+          name: {name}
+          method: check
+"
+                ),
+                format!("beans:\n  {name}:\n    kind: fail\n{config}"),
+                "direct:start",
+            )
+        }
+        FailureRoute::Clean => (
+            "routes:
+  - id: r1
+    from: \"direct:start\"
+    steps:
+      - to: \"mock:out\"
+"
+            .to_string(),
+            String::new(),
+            "direct:start",
+        ),
+        FailureRoute::MissingConsumer { target } => (
+            "routes:
+  - id: r1
+    from: \"direct:start\"
+    steps:
+      - to: \"mock:out\"
+"
+            .to_string(),
+            String::new(),
+            target,
+        ),
+    };
+    let path = dir.join(name);
+    fs::write(
+        &path,
+        format!(
+            "{routes}{beans}inputs:
+  - to: \"{input_to}\"
+    body: \"x\"
+{expect_failure}
+"
+        ),
+    )
+    .expect("write expectFailure doc"); // allow-unwrap
+    path
+}
+
 /// Remove paths on drop (files first, then dirs) — panic-safe cleanup
 /// for tests that create corpus files under the crate CWD.
 struct CleanupPaths(Vec<PathBuf>);
@@ -3248,4 +3332,577 @@ async fn reply_json_subset_unchanged() {
     );
     let fail = reply_outcome(&fail_dir, &fail_doc).await;
     assert!(fail.is_err(), "non-matching jsonSubset reply must fail");
+}
+
+// --- camel-test-expect-failure: driver end-to-end coverage --------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_matching_exits_zero() {
+    let dir = temp_dir("ef-matching");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {message: {contains: boom}}",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1, "the <failure> row must count as passed");
+    assert_eq!(summary.failed, 0);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let pass_line = out
+        .lines()
+        .find(|line| line.starts_with("PASS") && line.contains("#<failure>"))
+        .expect("PASS <failure> line"); // allow-unwrap
+    assert!(
+        pass_line.contains("Processor error: boom"),
+        "the full PASS line must carry the actual rendered error: {pass_line}"
+    );
+    assert!(
+        out.contains("1 passed, 0 failed"),
+        "summary must read 1 passed, 0 failed: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_equals_full_render_exits_zero() {
+    let dir = temp_dir("ef-equals");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {message: {equals: \"Processor error: boom\"}}",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("PASS") && line.contains("#<failure>")),
+        "equals on the full rendered error must pass: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_regex_exits_zero() {
+    let dir = temp_dir("ef-regex");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {message: {regex: \"fail bean [a-z]+\"}}",
+        FailureRoute::FailBean {
+            name: "gate",
+            message: None,
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let pass_line = out
+        .lines()
+        .find(|line| line.starts_with("PASS") && line.contains("#<failure>"))
+        .expect("PASS <failure> line"); // allow-unwrap
+    assert!(
+        pass_line.contains("Processor error: fail bean gate"),
+        "unconfigured fail bean render must appear on the PASS line: {pass_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_route_succeeds_exits_one() {
+    let dir = temp_dir("ef-route-succeeds");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {}",
+        FailureRoute::Clean,
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    assert_eq!(summary.failed, 1, "clean delivery must fail the document");
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(out.contains("FAIL"), "out: {out}");
+    assert!(out.contains("<failure>"), "out: {out}");
+    assert!(
+        out.contains("expected the route to fail"),
+        "the row must state the route did not fail: {out}"
+    );
+    assert!(
+        !out.contains("<settle>"),
+        "no <settle> row may appear: {out}"
+    );
+    assert!(
+        !out.contains("parse-error"),
+        "no parse-error segment: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_mismatch_exits_one() {
+    let dir = temp_dir("ef-mismatch");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {message: {equals: other}}",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    assert_eq!(summary.failed, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let fail_line = out
+        .lines()
+        .find(|line| line.starts_with("FAIL") && line.contains("#<failure>"))
+        .expect("FAIL <failure> line"); // allow-unwrap
+    assert!(
+        fail_line.contains("expected failure mismatch"),
+        "mismatch line: {fail_line}"
+    );
+    assert!(fail_line.contains("equals"), "matcher name: {fail_line}");
+    assert!(
+        fail_line.contains("Processor error: boom"),
+        "actual render: {fail_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_empty_target_exits_two() {
+    let dir = temp_dir("ef-empty-target");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {}",
+        FailureRoute::MissingConsumer { target: "direct:" },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2);
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert!(
+        err.contains("failed to create endpoint"),
+        "the invalid-URI harness fault must surface at endpoint creation: {err}"
+    );
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(
+        !out.contains("#<failure>"),
+        "no <failure> row for a harness fault: {out}"
+    );
+    assert!(
+        !out.lines()
+            .any(|line| line.starts_with("PASS") || line.starts_with("FAIL")),
+        "no verdict rows for a document error: {out}"
+    );
+    assert!(
+        out.contains("parse-error doc"),
+        "summary must carry the parse-error segment: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_missing_consumer_exits_two() {
+    let dir = temp_dir("ef-missing-consumer");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expectFailure: {}",
+        FailureRoute::MissingConsumer {
+            target: "direct:missing",
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2);
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert!(
+        err.contains("input to direct:missing failed")
+            && err.contains("Endpoint creation failed")
+            && err.contains("direct endpoint 'missing' not registered"),
+        "the endpoint-creation class must surface: {err}"
+    );
+    assert!(
+        !err.contains("unknown field"),
+        "must not be a bare unknown-field parse error: {err}"
+    );
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(
+        !out.contains("#<failure>"),
+        "no <failure> row for a missing consumer: {out}"
+    );
+    assert!(
+        out.contains("parse-error doc"),
+        "summary must carry the parse-error segment: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_multi_input_stops_at_first_match_exits_zero() {
+    let dir = temp_dir("ef-multi-input");
+    let path = dir.join("a.test.yaml");
+    fs::write(
+        &path,
+        r#"
+routes:
+  - id: a
+    from: "direct:a"
+    steps:
+      - bean:
+          name: boomA
+          method: check
+  - id: b
+    from: "direct:b"
+    steps:
+      - bean:
+          name: boomB
+          method: check
+beans:
+  boomA:
+    kind: fail
+    config:
+      message: boom
+  boomB:
+    kind: fail
+    config:
+      message: other
+inputs:
+  - to: "direct:a"
+    body: "x"
+  - to: "direct:b"
+    body: "y"
+expectFailure: {message: {contains: boom}}
+"#,
+    )
+    .expect("write multi-input doc"); // allow-unwrap
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1);
+    assert_eq!(summary.failed, 0);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let pass_rows: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("PASS") && line.contains("#<failure>"))
+        .collect();
+    assert_eq!(pass_rows.len(), 1, "exactly one PASS <failure> row: {out}");
+    assert!(
+        !out.lines().any(|line| line.starts_with("FAIL")),
+        "the second input must not be delivered or fail the run: {out}"
+    );
+    assert!(
+        out.contains("1 passed, 0 failed"),
+        "summary must read 1 passed, 0 failed: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_conflict_exits_two() {
+    let dir = temp_dir("ef-conflict");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expects:\n  mock:out:\n    count: 1\nexpectFailure: {}",
+        FailureRoute::Clean,
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(
+        out.contains("parse-error doc"),
+        "summary must carry the parse-error segment: {out}"
+    );
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert!(
+        err.contains("mutually exclusive"),
+        "the conflict message must name mutual exclusion: {err}"
+    );
+    assert!(
+        err.contains("expectFailure"),
+        "the conflict message must name expectFailure: {err}"
+    );
+    assert!(
+        err.contains("expects"),
+        "the conflict message must name expects: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn route_failure_without_expect_failure_exits_two() {
+    let dir = temp_dir("ef-no-key");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expects:\n  mock:out:\n    count: 1",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2);
+    assert_eq!(summary.passed, 0);
+    assert_eq!(summary.failed, 0);
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert!(
+        err.contains("input to direct:start failed: Processor error: boom"),
+        "the unchanged document-error text must surface: {err}"
+    );
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(
+        out.contains("parse-error doc"),
+        "summary must carry the parse-error segment: {out}"
+    );
+    assert!(
+        !out.contains("#<failure>"),
+        "no verdict rows without expectFailure: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn route_failure_without_expect_failure_junit_error() {
+    let dir = temp_dir("ef-no-key-junit");
+    let path = write_expect_failure_doc(
+        &dir,
+        "a.test.yaml",
+        "expects:\n  mock:out:\n    count: 1",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let report = dir.join("r.xml");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let config = TestRunConfig {
+        files: vec![path.clone()],
+        junit: Some(report.clone()),
+        ..Default::default()
+    };
+    let summary = run_tests_full(&config, &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2);
+    let text = fs::read_to_string(&report).expect("report must exist"); // allow-unwrap
+    assert!(
+        text.contains("errors=\"1\""),
+        "the document-error suite must count one error: {text}"
+    );
+    assert_eq!(
+        text.matches("<error").count(),
+        1,
+        "exactly one <error> element: {text}"
+    );
+    assert!(
+        text.contains("<testcase name=\"&lt;document&gt;\""),
+        "the error testcase must be named <document>: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_scenario_tier_exits_two() {
+    let dir = temp_dir("ef-scenario-tier");
+    let path = dir.join("s.test.yaml");
+    fs::write(
+        &path,
+        r#"
+routeFiles: [routes.yaml]
+scenario:
+  - sleep:
+      duration: 1ms
+expectFailure: {}
+"#,
+    )
+    .expect("write scenario-tier doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![path.clone(), dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2);
+    assert_eq!(summary.passed, 0);
+    assert_eq!(summary.failed, 0);
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert!(
+        err.contains("s.test.yaml"),
+        "stderr must name the scenario document: {err}"
+    );
+    assert!(
+        err.contains("expectFailure"),
+        "the scenario parser's unknown-field rejection must name the key: {err}"
+    );
+    assert!(
+        err.contains("unknown field"),
+        "the rejection must be the unknown-field rule: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_typed_evaluation_diagnostic_visible() {
+    let dir = temp_dir("ef-typed-eval");
+    let path = dir.join("a.test.yaml");
+    fs::write(
+        &path,
+        r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - filter:
+          simple: "${int(header.n) + 1}"
+          steps:
+            - to: "mock:out"
+inputs:
+  - to: "direct:start"
+    body: "x"
+    headers:
+      n: "5"
+expectFailure: {message: {regex: "expression failed"}}
+"#,
+    )
+    .expect("write typed-eval doc"); // allow-unwrap
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let pass_line = out
+        .lines()
+        .find(|line| line.starts_with("PASS") && line.contains("#<failure>"))
+        .expect("PASS <failure> line"); // allow-unwrap
+    assert!(
+        pass_line.contains("type-mismatch"),
+        "typed diagnostic class must stay visible on PASS: {pass_line}"
+    );
+    assert!(
+        pass_line.contains("filter#0"),
+        "typed diagnostic step id must stay visible on PASS: {pass_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_junit_report_rows() {
+    let dir = temp_dir("ef-junit");
+    let mismatch_doc = write_expect_failure_doc(
+        &dir,
+        "mismatch.test.yaml",
+        "expectFailure: {message: {equals: other}}",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let mismatch_report = dir.join("mismatch.xml");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let config = TestRunConfig {
+        files: vec![mismatch_doc.clone()],
+        junit: Some(mismatch_report.clone()),
+        ..Default::default()
+    };
+    let summary = run_tests_full(&config, &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    let text = fs::read_to_string(&mismatch_report).expect("mismatch report must exist"); // allow-unwrap
+    assert_eq!(
+        text.matches("<testcase ").count(),
+        1,
+        "exactly one testcase: {text}"
+    );
+    assert!(
+        text.contains("<testcase name=\"&lt;failure&gt;\""),
+        "the testcase must be named <failure> XML-escaped: {text}"
+    );
+    assert!(
+        text.contains("<failure message="),
+        "a mismatch row carries a <failure> element: {text}"
+    );
+    assert!(
+        text.contains("failures=\"1\""),
+        "the mismatch suite must count one failure: {text}"
+    );
+    assert!(
+        text.contains("errors=\"0\""),
+        "the mismatch suite must count zero errors: {text}"
+    );
+
+    let matching_doc = write_expect_failure_doc(
+        &dir,
+        "matching.test.yaml",
+        "expectFailure: {message: {contains: boom}}",
+        FailureRoute::FailBean {
+            name: "boom",
+            message: Some("boom"),
+        },
+    );
+    let matching_report = dir.join("matching.xml");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let config = TestRunConfig {
+        files: vec![matching_doc.clone()],
+        junit: Some(matching_report.clone()),
+        ..Default::default()
+    };
+    let summary = run_tests_full(&config, &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 0);
+    let text = fs::read_to_string(&matching_report).expect("matching report must exist"); // allow-unwrap
+    assert!(
+        text.contains("<testcase name=\"&lt;failure&gt;\""),
+        "the matching testcase must be named <failure> XML-escaped: {text}"
+    );
+    assert!(
+        !text.contains("<failure"),
+        "a matching run has no <failure> element: {text}"
+    );
+    assert!(
+        text.contains("failures=\"0\""),
+        "the matching suite must count zero failures: {text}"
+    );
 }

@@ -16,6 +16,9 @@ pub(crate) fn declared_labels(doc: &ParsedDocument) -> Vec<String> {
             if unit.sequence.is_some() {
                 labels.push("<sequence>".to_string());
             }
+            if unit.expect_failure.is_some() {
+                labels.push("<failure>".to_string());
+            }
             labels
         }
         ParsedDocument::Scenario(scenario) => scenario

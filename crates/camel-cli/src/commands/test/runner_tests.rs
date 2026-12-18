@@ -296,6 +296,314 @@ fn has_self_firing_consumer_classifies_from_uris() {
     );
 }
 
+// --- camel-test-expect-failure: failure expectation verdict ----------
+
+/// Run an inline-route YAML document through [`run_test_doc`]. The temp
+/// directory only anchors the document path; inline routes never read it.
+async fn run_yaml_doc(yaml: &str) -> (TestDocResult, MockComponent) {
+    let doc = crate::commands::test::document::parse_test_document(yaml).expect("valid doc"); // allow-unwrap
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    run_test_doc(&doc, dir.path()).await
+}
+
+/// Fail-bean document: one `direct:start` route invoking the `fail` stub
+/// bean `boom` (message `boom`), one input, and `extra` (either empty or
+/// an `expects:`/`expectFailure:` tail).
+fn fail_bean_doc(extra: &str) -> String {
+    format!(
+        r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - bean:
+          name: boom
+          method: check
+beans:
+  boom:
+    kind: fail
+    config:
+      message: boom
+inputs:
+  - to: "direct:start"
+    body: "x"
+{extra}
+"#
+    )
+}
+
+#[test]
+fn eligible_route_failure_predicate() {
+    let with_cleanup = |primary: CamelError| {
+        primary.with_cleanup(
+            camel_api::TransactionError::RollbackUncertain {
+                datasource: "pg".to_string(),
+            },
+            camel_api::TransactionOutcome::Detached,
+        )
+    };
+    let opaquer = || Arc::new(std::io::Error::other("source"));
+
+    // Eligible route failures: not harness faults.
+    let eligible = [
+        CamelError::ProcessorError("boom".to_string()),
+        with_cleanup(CamelError::ProcessorError("boom".to_string())),
+        CamelError::RouteError("route broke".to_string()),
+    ];
+    for err in &eligible {
+        assert!(
+            !is_harness_fault(err),
+            "must be an eligible route failure: {err:?}"
+        );
+    }
+
+    // Ineligible harness/authoring faults: every one of the eight classes.
+    let ineligible = [
+        CamelError::EndpointCreationFailed("no consumer".to_string()),
+        CamelError::EndpointCreationFailedWithSource(
+            "no consumer".to_string(),
+            camel_api::OpaqueErrorSource::new(opaquer()),
+        ),
+        CamelError::ComponentNotFound("wasm".to_string()),
+        CamelError::InvalidUri("direct:".to_string()),
+        CamelError::Config("bad config".to_string()),
+        CamelError::ConfigValidation(camel_api::ConfigValidationError::ThrottlerMaxRequestsZero),
+        CamelError::ConsumerStopping,
+        CamelError::ChannelClosed,
+    ];
+    for err in &ineligible {
+        assert!(is_harness_fault(err), "must be a harness fault: {err:?}");
+    }
+
+    // WithCleanup carries: primary decides both ways.
+    assert!(!is_harness_fault(&with_cleanup(
+        CamelError::ProcessorError("boom".to_string())
+    )));
+    assert!(is_harness_fault(&with_cleanup(
+        CamelError::ConsumerStopping
+    )));
+}
+
+#[tokio::test]
+async fn expect_failure_matching_route_passes() {
+    let yaml = fail_bean_doc("expectFailure: {message: {contains: boom}}");
+    let (result, _mock) = run_yaml_doc(&yaml).await;
+    assert!(
+        result.doc_error.is_none(),
+        "matching failure must not be a doc error: {:?}",
+        result.doc_error
+    );
+    assert_eq!(result.endpoint_results.len(), 1);
+    let row = &result.endpoint_results[0];
+    assert_eq!(row.endpoint, "<failure>");
+    assert!(row.outcome.is_ok(), "outcome: {:?}", row.outcome);
+    let detail = row.detail.as_deref().expect("PASS detail present"); // allow-unwrap
+    assert!(
+        detail.contains("matched expected failure: Processor error: boom"),
+        "detail: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn expect_failure_mismatch_fails() {
+    let yaml = fail_bean_doc("expectFailure: {message: {equals: other}}");
+    let (result, _mock) = run_yaml_doc(&yaml).await;
+    assert!(
+        result.doc_error.is_none(),
+        "doc_error: {:?}",
+        result.doc_error
+    );
+    assert_eq!(result.endpoint_results.len(), 1);
+    let row = &result.endpoint_results[0];
+    assert_eq!(row.endpoint, "<failure>");
+    let detail = row.outcome.as_ref().expect_err("mismatch must fail"); // allow-unwrap
+    assert!(
+        detail.contains("expected failure mismatch"),
+        "detail: {detail}"
+    );
+    assert!(detail.contains("equals"), "detail: {detail}");
+    assert!(detail.contains("Processor error: boom"), "detail: {detail}");
+}
+
+#[tokio::test]
+async fn expect_failure_route_succeeds_fails() {
+    let yaml = r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - to: "mock:out"
+inputs:
+  - to: "direct:start"
+    body: "x"
+expectFailure: {}
+"#;
+    let (result, _mock) = run_yaml_doc(yaml).await;
+    assert!(
+        result.doc_error.is_none(),
+        "doc_error: {:?}",
+        result.doc_error
+    );
+    assert_eq!(result.endpoint_results.len(), 1);
+    let row = &result.endpoint_results[0];
+    assert_eq!(row.endpoint, "<failure>");
+    let detail = row.outcome.as_ref().expect_err("clean delivery must fail"); // allow-unwrap
+    assert!(
+        detail.contains("expected the route to fail, but delivery succeeded"),
+        "detail: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn expect_failure_ineligible_stays_doc_error() {
+    let yaml = r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - bean:
+          name: boom
+          method: check
+beans:
+  boom:
+    kind: fail
+    config:
+      message: boom
+inputs:
+  - to: "direct:missing"
+    body: "x"
+expectFailure: {}
+"#;
+    let (result, _mock) = run_yaml_doc(yaml).await;
+    let doc_error = result.doc_error.as_deref().expect("doc error expected"); // allow-unwrap
+    assert!(
+        doc_error.contains("input to direct:missing failed"),
+        "doc_error: {doc_error}"
+    );
+    assert!(result.endpoint_results.is_empty());
+}
+
+#[tokio::test]
+async fn expect_failure_stops_at_first_match() {
+    let yaml = r#"
+routes:
+  - id: a
+    from: "direct:a"
+    steps:
+      - bean:
+          name: boomA
+          method: check
+  - id: b
+    from: "direct:b"
+    steps:
+      - to: "mock:audit"
+      - bean:
+          name: boomB
+          method: check
+beans:
+  boomA:
+    kind: fail
+    config:
+      message: boom
+  boomB:
+    kind: fail
+    config:
+      message: other
+inputs:
+  - to: "direct:a"
+    body: "x"
+  - to: "direct:b"
+    body: "y"
+expectFailure: {message: {contains: boom}}
+"#;
+    let (result, mock) = run_yaml_doc(yaml).await;
+    assert!(
+        result.doc_error.is_none(),
+        "doc_error: {:?}",
+        result.doc_error
+    );
+    assert_eq!(result.endpoint_results.len(), 1);
+    let row = &result.endpoint_results[0];
+    assert_eq!(row.endpoint, "<failure>");
+    assert!(row.outcome.is_ok(), "outcome: {:?}", row.outcome);
+    let audit_count = match mock.get_endpoint("audit") {
+        Some(inner) => inner.received_count().await,
+        None => 0,
+    };
+    assert_eq!(
+        audit_count, 0,
+        "second input must not be delivered (mock:audit must stay empty)"
+    );
+}
+
+#[tokio::test]
+async fn expect_failure_no_settle_row_on_clean_delivery() {
+    let yaml = r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - to: "mock:out"
+inputs:
+  - to: "direct:start"
+    body: "x"
+expectFailure: {}
+"#;
+    let (result, _mock) = run_yaml_doc(yaml).await;
+    assert!(
+        result.doc_error.is_none(),
+        "doc_error: {:?}",
+        result.doc_error
+    );
+    assert_eq!(result.endpoint_results.len(), 1);
+    assert_eq!(result.endpoint_results[0].endpoint, "<failure>");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expect_failure_no_settle_while_claim_held() {
+    let yaml = r#"
+routes:
+  - id: enqueue
+    from: "direct:start"
+    steps:
+      - to: "seda:slow"
+  - id: slow
+    from: "seda:slow"
+    steps:
+      - delay: 30000
+      - to: "mock:out"
+inputs:
+  - to: "direct:start"
+    body: "x"
+expectFailure: {}
+"#;
+    let (result, _mock) = run_yaml_doc(yaml).await;
+    assert!(
+        result.doc_error.is_none(),
+        "doc_error: {:?}",
+        result.doc_error
+    );
+    assert_eq!(result.endpoint_results.len(), 1);
+    let row = &result.endpoint_results[0];
+    assert_eq!(row.endpoint, "<failure>", "no <settle> row may appear");
+    let detail = row.outcome.as_ref().expect_err("clean delivery must fail"); // allow-unwrap
+    assert!(
+        detail.contains("expected the route to fail, but delivery succeeded"),
+        "detail: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn route_failure_without_expect_failure_stays_doc_error() {
+    let yaml = fail_bean_doc("expects:\n  mock:out: {count: 1}");
+    let (result, _mock) = run_yaml_doc(&yaml).await;
+    assert_eq!(
+        result.doc_error.as_deref(),
+        Some("input to direct:start failed: Processor error: boom")
+    );
+    assert!(result.endpoint_results.is_empty());
+}
+
 /// An arrival inside the first quiet window restarts it: Ok can only
 /// arrive once the RESTARTED window has elapsed (arrival ~50ms in, so
 /// elapsed >= arrival + quiet, bounded at 235ms — a no-reset impl

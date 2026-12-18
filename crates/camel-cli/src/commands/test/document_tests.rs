@@ -9,6 +9,7 @@ fn err_of(yaml: &str) -> TestDocError {
 }
 
 mod beans;
+mod expect_failure;
 mod intercepts;
 mod parsing;
 mod reply;

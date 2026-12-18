@@ -1114,6 +1114,7 @@ fn both_final_failures_render_teardown_first() {
     rows.push(EndpointResult {
         endpoint: "shutdown".to_string(),
         outcome: Err(shutdown.to_string()),
+        detail: None,
     });
 
     assert_eq!(rows.len(), 2, "teardown and shutdown render exactly once");

@@ -4,7 +4,9 @@ use camel_integration_test::ScenarioDocument;
 use noyalib::compat::serde_yaml;
 
 use super::parse_test_document_at;
-use super::{BODY_SCALAR_SENTINEL, MATCHER_SENTINEL, TestDocError, TestDocument};
+use super::{
+    BODY_SCALAR_SENTINEL, EXPECT_FAILURE_SENTINEL, MATCHER_SENTINEL, TestDocError, TestDocument,
+};
 
 /// One parsed test document in whichever vocabulary it declares: the
 /// unit-tier mock vocabulary or the integration-tier `scenario:`
@@ -77,6 +79,10 @@ pub(super) fn classify_yaml_error(raw: &str) -> TestDocError {
     if let Some((_, after)) = raw.split_once(BODY_SCALAR_SENTINEL) {
         let scalar = after.split_whitespace().next().unwrap_or_default();
         return TestDocError::UnsupportedBodyScalar(scalar.to_string());
+    }
+    if let Some((_, after)) = raw.split_once(EXPECT_FAILURE_SENTINEL) {
+        let msg = after.split_once(" at line ").map_or(after, |(msg, _)| msg);
+        return TestDocError::InvalidExpectFailure(msg.to_string());
     }
     if let Some((_, after)) = raw.split_once(MATCHER_SENTINEL) {
         let msg = after.split_once(" at line ").map_or(after, |(msg, _)| msg);

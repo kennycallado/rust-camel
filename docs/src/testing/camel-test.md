@@ -52,7 +52,7 @@ Each declaration has a `kind` and an optional `methods` list and `config` map. T
 
 The `methods` list is an allowlist. When omitted, the stub accepts every method the routes invoke on it. When present, the runner cross-validates it against the methods the routes call before boot. A route that calls a method outside the list is a document error and exits with code 2.
 
-A `fail` stub surfaces as a document error. The runner reports it on stderr and exits with code 2. Settling and evaluation are skipped. The default message `fail bean <name>` uses the declared bean name.
+For documents without `expectFailure`, a `fail` stub surfaces as a document error. The runner reports it on stderr and exits with code 2. Settling and evaluation are skipped. The default message `fail bean <name>` uses the declared bean name. A document that declares `expectFailure` asserts the rendered failure instead; see [Failure expectation](#failure-expectation).
 
 The stub beans mirror the `bean:` step. The step looks up a bean by name and calls a method on it. The stub supplies that lookup in the test. See [Bean](../steps/bean.md) for the step contract. The example pair lives in [`examples/yaml-dsl/config/beans-demo.yaml`](https://github.com/kennycallado/rust-camel/blob/main/examples/yaml-dsl/config/beans-demo.yaml) and [`beans-demo.test.yaml`](https://github.com/kennycallado/rust-camel/blob/main/examples/yaml-dsl/config/beans-demo.test.yaml).
 
@@ -156,11 +156,51 @@ inputs:
 
 The reply message is the route output when the route set one. Otherwise it is the final input message. Nothing in the lean `camel test` component set sets the output today. The reply pairs with the input by delivery order. Inputs deliver strictly sequentially, so `reply[i]` matches the `i`-th input.
 
-Each asserted input produces one result row labeled `reply[i] <input.to>`. A mismatch is an assertion failure. It surfaces as a `FAIL` line and counts toward `failed`. The document exits with code 1. A delivery error is a document error. It exits with code 2 and skips reply evaluation.
+Each asserted input produces one result row labeled `reply[i] <input.to>`. A mismatch is an assertion failure. It surfaces as a `FAIL` line and counts toward `failed`. The document exits with code 1. For documents without `expectFailure`, a delivery error is a document error. It exits with code 2 and skips reply evaluation.
 
 A document may omit `expects` when at least one input declares `expectReply`. The reply assertions then drive the outcome. A document with neither endpoint expectations nor any `expectReply` still fails to parse.
 
 The example pair lives in [`examples/yaml-dsl/config/reply-demo.yaml`](https://github.com/kennycallado/rust-camel/blob/main/examples/yaml-dsl/config/reply-demo.yaml) and [`reply-demo.test.yaml`](https://github.com/kennycallado/rust-camel/blob/main/examples/yaml-dsl/config/reply-demo.test.yaml).
+
+## Failure expectation
+A unit document may declare top-level `expectFailure` to assert that a `direct:` input delivery ends in an eligible route failure. The key replaces the positive expectations. The value is a mapping: `expectFailure: {}` matches any eligible failure, and `expectFailure: {message: <matcher>}` matches the rendered error text. `expectFailure` set to `null` or to any non-mapping value is a document error. `message` is the only accepted field; any other key is a document error naming the offending key and `message`.
+
+`message` uses the strict body-entry grammar. A bare string is exact `equals`. A mapping with exactly one recognized body-matcher key selects that matcher. A mapping with zero, multiple, or unrecognized keys, a bare array or non-string scalar, and an explicit `null` are document errors. A `regex` pattern compiles at parse time; an invalid pattern is a document error. These rejections exit with code 2.
+
+The assertion target is the rendered route-failure error: the text the document-error line carries after `input to <to> failed: `. `equals` matches the full rendered text. A declarative `fail` bean with message `M` renders `Processor error: M`. Without a configured message it renders `Processor error: fail bean <name>`. Use `contains` or `regex` for message-only matching.
+
+```yaml
+inputs:
+  - to: "direct:start"
+    body: "x"
+
+routes:
+  - id: failing-route
+    from: "direct:start"
+    steps:
+      - bean:
+          name: boom
+          method: check
+
+beans:
+  boom:
+    kind: fail
+    config:
+      message: boom
+
+expectFailure:
+  message: {contains: "boom"}
+```
+
+For example `expectFailure: {message: {regex: "fail bean [a-z]+"}}` matches the default fail-bean render, and `expectFailure: {message: {equals: "Processor error: boom"}}` matches the full render.
+
+Eligibility is decided by error class. Harness and authoring faults stay document errors and exit with code 2 even when the document declares `expectFailure`: an invalid target URI, an unregistered `direct:` consumer, a producer creation failure, an unregistered component, a configuration error, or shutdown signaling. The assertion never turns those faults into a passing verdict.
+
+`expectFailure` is mutually exclusive with a non-empty `expects` map, with `sequence`, and with an input-level `expectReply`. Each conflict is a document error naming both keys. A document declaring `expectFailure` declares at least one input; with no inputs it is a document error. `expects: {}` is admitted. `beans`, `repositories`, `intercepts`, `env`, `settle`, and plain `inputs` stay declarable.
+
+The verdict is decided at delivery. The first eligible failure decides; later inputs are not delivered, and settling and endpoint evaluation are skipped. A document declaring `expectFailure` never emits a `<settle>` row. A clean delivery fails the document before settling. The assertion sees only failures that reach delivery synchronously: a failure after an async hop, such as a `seda` consumer or a wire tap, surfaces as a clean delivery and produces the clean-delivery `FAIL` row. There is no settle-and-wait path.
+
+The run reports one `PASS` or `FAIL` row labeled `<failure>`. A `PASS` line carries the matched error text. A match exits with code 0. A mismatch exits with code 1 and names the expected matcher and the actual rendered error. A clean delivery exits with code 1 with `expected the route to fail, but delivery succeeded`. Ineligible delivery failures and all document errors exit with code 2. A `scenario:` document declaring `expectFailure` is rejected as document validation and exits with code 2.
 
 ## Repository stubs
 A `repositories:` block declares in-memory stubs for the named repositories that `cache:`, `idempotent:`, and `claimCheck:` steps resolve against. The block maps a registry kind to a map of repository name to stub target. The only valid target in v1 is the literal `memory`.
@@ -231,7 +271,7 @@ Rendered output is redacted. It never contains exchange data: no body, header, p
 ## CI output and filters
 `camel test` accepts five flags for CI use: `--junit`, `--filter-file`, `--filter-endpoint`, `--unit`, and `--integration`.
 
-`--junit <FILE>` writes a JUnit XML report after the run. The report holds one `testsuite` per attempted document, named by the document path as displayed in stdout. Each suite carries a `<property name="tier">` row with the derived tier (`lean` or `full`) when the tier is known. Each assertion row becomes one `testcase` with the same label as its `PASS`/`FAIL` line (endpoint name, `reply[i] <to>` reply label, `<settle>`). A failing row carries a `<failure>` element. A document-level error (unreadable file, parse error, boot failure, route load failure, input delivery failure) becomes one `<error>` testcase named `<document>` in that document's suite. An expansion-level error (unreadable directory entry, zero-document directory) becomes one synthetic suite named by the path in the error, with a single `<error>` testcase named `<expansion>`. Each declared case that produced no verdict row appears as one `<testcase>` carrying a `<skipped message="not run: …"/>` element; the reason names the document error, the settle timeout, or the first failing scenario action. The `skipped` attribute appears on `testsuite` and `testsuites` only when skipped testcases exist, and `tests = passed + failed + errors + skipped`. The report is written on exit-0, exit-1, and exit-2 runs alike. It is not written when a filter flag fails validation (see below). A report write failure prints to stderr and exits 2.
+`--junit <FILE>` writes a JUnit XML report after the run. The report holds one `testsuite` per attempted document, named by the document path as displayed in stdout. Each suite carries a `<property name="tier">` row with the derived tier (`lean` or `full`) when the tier is known. Each assertion row becomes one `testcase` with the same label as its `PASS`/`FAIL` line (endpoint name, `reply[i] <to>` reply label, `<settle>`, `<failure>`). A failing row carries a `<failure>` element. A document-level error (unreadable file, parse error, boot failure, route load failure, input delivery failure) becomes one `<error>` testcase named `<document>` in that document's suite. Ineligible delivery failures stay `<error>` whether or not the document declares `expectFailure`; only an eligible route failure under `expectFailure` becomes an assertion row instead. An expansion-level error (unreadable directory entry, zero-document directory) becomes one synthetic suite named by the path in the error, with a single `<error>` testcase named `<expansion>`. Each declared case that produced no verdict row appears as one `<testcase>` carrying a `<skipped message="not run: …"/>` element; the reason names the document error, the settle timeout, or the first failing scenario action. The `skipped` attribute appears on `testsuite` and `testsuites` only when skipped testcases exist, and `tests = passed + failed + errors + skipped`. The report is written on exit-0, exit-1, and exit-2 runs alike. It is not written when a filter flag fails validation (see below). A report write failure prints to stderr and exits 2.
 
 `--filter-file <GLOB>` narrows the expanded document set to documents whose entire displayed-path string matches the glob. The glob follows `glob`-crate semantics: `*` does not cross `/`, and `**` does. The match happens before reading, so filtered-out documents are never read or parsed. Directory arguments display the paths as collected: a `.` argument yields `./`-prefixed paths, and an absolute argument yields absolute paths. Patterns must account for the prefix. For example, `--filter-file './sub/**'` matches the `./sub/`-prefixed paths a `.` argument produces.
 
@@ -241,7 +281,7 @@ Rendered output is redacted. It never contains exchange data: no body, header, p
 
 Every executed document prints one tier annotation line before its `PASS`/`FAIL` rows: `[lean]` for the unit tier, `[full]` for the integration tier. CI parsers that consume stdout must account for these lines.
 
-Exit codes follow a fixed contract. Verdict failures exit 1: expectation mismatch, settle timeout, reply assertion failure, scenario `receive-timeout`, and `validation-mismatch`. Apparatus failures exit 2: runtime `scenario-var-unresolved` (an unset variable is an authoring bug, not a product failure), `action-transport-failure`, `partner-startup-failure`, `partner-bind-failure`, `log-capture-unavailable`, `shutdown-failure`, and `infra-unavailable`. Document validation failures exit 2: unreadable file, parse error, boot failure, and harness wiring errors. Precedence is 2 over 1 over 0.
+Exit codes follow a fixed contract. Verdict failures exit 1: expectation mismatch, settle timeout, reply assertion failure, scenario `receive-timeout`, `validation-mismatch`, and failure expectation mismatch or clean delivery under `expectFailure` (a matching failure exits 0). Apparatus failures exit 2: runtime `scenario-var-unresolved` (an unset variable is an authoring bug, not a product failure), `action-transport-failure`, `partner-startup-failure`, `partner-bind-failure`, `log-capture-unavailable`, `shutdown-failure`, and `infra-unavailable`. Document validation failures exit 2: unreadable file, parse error, boot failure, harness wiring errors, and ineligible delivery failures under `expectFailure`. Precedence is 2 over 1 over 0.
 
 Filters combine as AND across kinds and OR within repeats of one kind. The tier filter counts as a kind. When at least one filter is given and no document survives, `camel test` prints a misuse error naming the filters and exits 2. An invalid glob pattern prints to stderr and exits 2 before any document runs.
 

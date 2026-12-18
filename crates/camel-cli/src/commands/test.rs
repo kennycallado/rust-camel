@@ -725,7 +725,20 @@ pub async fn run_tests_full(
                     match &er.outcome {
                         Ok(()) => {
                             passed += 1;
-                            let _ = writeln!(out, "PASS {}#{}", path.display(), er.endpoint);
+                            match &er.detail {
+                                Some(d) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "PASS {}#{} — {d}",
+                                        path.display(),
+                                        er.endpoint
+                                    );
+                                }
+                                None => {
+                                    let _ =
+                                        writeln!(out, "PASS {}#{}", path.display(), er.endpoint);
+                                }
+                            }
                         }
                         Err(detail) => {
                             failed += 1;

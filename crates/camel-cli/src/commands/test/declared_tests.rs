@@ -16,6 +16,7 @@ fn ok_row(endpoint: &str) -> EndpointResult {
     EndpointResult {
         endpoint: endpoint.to_string(),
         outcome: Ok(()),
+        detail: None,
     }
 }
 
@@ -24,6 +25,7 @@ fn err_row(endpoint: &str) -> EndpointResult {
     EndpointResult {
         endpoint: endpoint.to_string(),
         outcome: Err("failed".to_string()),
+        detail: None,
     }
 }
 
@@ -78,6 +80,35 @@ sequence: ["mock:a", "mock:b"]
     assert_eq!(
         declared_labels(&doc),
         ["a", "b", "reply[1] direct:x", "<sequence>"]
+    );
+}
+
+#[test]
+fn declared_labels_includes_failure_row() {
+    let yaml = r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - bean:
+          name: boom
+          method: check
+beans:
+  boom:
+    kind: fail
+    config:
+      message: boom
+inputs:
+  - to: "direct:start"
+    body: "x"
+expectFailure: {}
+"#;
+    let doc = ParsedDocument::Unit(Box::new(parse_test_document(yaml).expect("parse unit doc"))); // allow-unwrap
+    let labels = declared_labels(&doc);
+    assert_eq!(
+        labels.iter().filter(|label| *label == "<failure>").count(),
+        1,
+        "exactly one <failure> declared label: {labels:?}"
     );
 }
 

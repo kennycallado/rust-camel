@@ -66,6 +66,9 @@ pub enum TestDocError {
     /// A matcher entry failed grammar validation; the message carries the
     /// precise reason verbatim.
     InvalidMatcher(String),
+    /// An `expectFailure` declaration failed validation; the message carries
+    /// the precise reason verbatim.
+    InvalidExpectFailure(String),
     /// A `${env:NAME}` placeholder in an identifier field resolved to
     /// nothing (default-only lookup, ambient env never consulted).
     EnvUnresolved { var: String, field: String },
@@ -103,7 +106,8 @@ impl fmt::Display for TestDocError {
             ),
             Self::ExpectsEmpty => write!(
                 f,
-                "expects must declare at least one mock: endpoint unless an input declares expectReply"
+                "expects must declare at least one mock: endpoint unless an input declares \
+                 expectReply or the document declares expectFailure"
             ),
             Self::ExpectKeyMissingScheme { key } => {
                 write!(f, "expects key `{key}` must start with `mock:`")
@@ -159,6 +163,7 @@ impl fmt::Display for TestDocError {
             Self::InvalidRepositories(msg) => write!(f, "{msg}"),
             Self::InvalidReply(msg) => write!(f, "{msg}"),
             Self::InvalidMatcher(msg) => write!(f, "{msg}"),
+            Self::InvalidExpectFailure(msg) => write!(f, "{msg}"),
             Self::EnvUnresolved { var, field } => {
                 write!(
                     f,

@@ -5,7 +5,8 @@
 //! exactly one), optional `direct:` inputs (each optionally carrying an
 //! `expectReply` block that asserts against the producer's reply
 //! exchange), non-empty `expects` keyed by `mock:` URIs (relaxed to
-//! optional when at least one input declares `expectReply`), an optional
+//! optional when at least one input declares `expectReply` or the document
+//! declares an optional `expectFailure` failure expectation), an optional
 //! `settle` (`0 < settle <= 5s`; settle timeout in completion mode,
 //! quiet-window override in stability mode), an optional `intercepts`
 //! block (real endpoint URIs mapped to mock endpoints), and an optional
@@ -41,6 +42,11 @@ const BODY_SCALAR_SENTINEL: &str = "unsupported body scalar: ";
 /// after it is the rendered [`TestDocError::InvalidMatcher`] message (any
 /// trailing serde location suffix is stripped during classification).
 const MATCHER_SENTINEL: &str = "invalid matcher: ";
+/// Sentinel prefix the `expectFailure` deserializer embeds for structural
+/// errors (non-mapping payload, unknown keys, null `message`); the text after
+/// it is the rendered [`TestDocError::InvalidExpectFailure`] message (any
+/// trailing serde location suffix is stripped during classification).
+const EXPECT_FAILURE_SENTINEL: &str = "invalid expectFailure: ";
 /// Upper bound for `settle` (timeout in completion mode, quiet-window override in stability mode).
 const SETTLE_MAX: Duration = Duration::from_secs(5);
 /// Registry kinds `repositories:` accepts; displayed order in error messages.
@@ -68,6 +74,14 @@ pub struct TestDocument {
     /// arrival order, normalized to bare endpoint names during
     /// [`parse_test_document`] validation (duplicates allowed).
     pub sequence: Option<Vec<String>>,
+    /// Optional failure expectation assertion: the run must end in an
+    /// eligible route failure surfaced through `direct:` input delivery.
+    /// Declared as an empty mapping (match any eligible failure) or a
+    /// mapping with an optional `message` matcher. Mutually exclusive with
+    /// `expects`, `sequence`, and input `expectReply`; the verdict is
+    /// decided at delivery time.
+    #[serde(default, deserialize_with = "deserialize_expect_failure")]
+    pub expect_failure: Option<ExpectFailureDoc>,
     /// Raw `settle` string (humantime format, e.g. `"500ms"`).
     pub settle: Option<String>,
     /// Parsed settle window, populated during validation.
@@ -238,6 +252,18 @@ pub struct ExpectReply {
     pub headers: Option<HashMap<String, HeaderMatcher>>,
 }
 
+/// Failure expectation assertion for one unit-tier document: the run must
+/// end in an eligible route failure surfaced through `direct:` input
+/// delivery. Declared as an empty mapping (match any eligible failure) or a
+/// mapping with an optional `message` matcher under the strict body-entry
+/// grammar; the verdict is decided at delivery time.
+#[derive(Debug)]
+pub struct ExpectFailureDoc {
+    /// Expected rendered route-failure text; absent matches any eligible
+    /// failure.
+    pub message: Option<BodyMatcher>,
+}
+
 /// One input delivery to a `direct:` endpoint.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -298,6 +324,53 @@ fn input_body_from_value(value: serde_json::Value) -> Result<Option<InputBody>, 
         }
         scalar => Err(format!("{BODY_SCALAR_SENTINEL}{scalar}")),
     }
+}
+
+/// Field-level deserializer for `expectFailure`. Deserializes a plain
+/// `serde_json::Value` (NOT `Option<Value>`): a missing field never reaches
+/// this helper (`#[serde(default)]` supplies `None`), while an explicit
+/// `expectFailure: null` arrives as `Value::Null` and is rejected. The
+/// payload must be a mapping whose only accepted key is `message`; `message`
+/// uses the strict body-entry grammar and an explicit null is rejected.
+/// Structural errors carry [`EXPECT_FAILURE_SENTINEL`] so
+/// [`classify_yaml_error`] reconstructs [`TestDocError::InvalidExpectFailure`];
+/// `message` grammar errors carry [`MATCHER_SENTINEL`] and reconstruct
+/// [`TestDocError::InvalidMatcher`].
+fn deserialize_expect_failure<'de, D>(deserializer: D) -> Result<Option<ExpectFailureDoc>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(map) = value else {
+        return Err(D::Error::custom(format!(
+            "{EXPECT_FAILURE_SENTINEL}must be an empty mapping or an object with an optional \
+             `message` field"
+        )));
+    };
+    let unknown = map
+        .keys()
+        .filter(|key| key.as_str() != "message")
+        .map(|key| format!("`{key}`"))
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        return Err(D::Error::custom(format!(
+            "{EXPECT_FAILURE_SENTINEL}unknown key(s) {}; expected `message`",
+            unknown.join(", ")
+        )));
+    }
+    let message = match map.get("message") {
+        None => None,
+        Some(serde_json::Value::Null) => {
+            return Err(D::Error::custom(format!(
+                "{EXPECT_FAILURE_SENTINEL}`message` takes a matcher; null is not a matcher"
+            )));
+        }
+        Some(raw) => Some(
+            parse_body_entry(raw, "expectFailure.message")
+                .map_err(|e| D::Error::custom(format!("{MATCHER_SENTINEL}{e}")))?,
+        ),
+    };
+    Ok(Some(ExpectFailureDoc { message }))
 }
 
 /// Field-level deserializer for the optional `body` field. Deserializes a
@@ -716,7 +789,11 @@ pub fn parse_test_document_at(
 /// `divertCopyTo`); (4) `mock:` references — `expects` map keys and
 /// `sequence` entries; (5) `inputs[].to` values; (a) exactly
 /// one route source (`routeFiles`, `routeFilesFromRoot`, or
-/// `routes`); (b) non-empty `expects`; (c) every `expects` key uses the
+/// `routes`); (b) non-empty `expects` (escaped when at least one input
+/// declares `expectReply` or the document declares `expectFailure`);
+/// (b.5) `expectFailure` conflicts: mutually exclusive with non-empty
+/// `expects`, with `sequence`, and with input `expectReply`, and requires
+/// at least one input; (c) every `expects` key uses the
 /// `mock:` scheme (then the map is rebuilt with bare endpoint names);
 /// (d) `count`/`minCount`/`maxCount` combination rules (`count` excludes
 /// both, a declared range must satisfy `minCount <= maxCount`); (e)
@@ -752,10 +829,43 @@ pub fn parse_test_document(text: &str) -> Result<TestDocument, TestDocError> {
         return Err(TestDocError::RouteSourceConflict { present });
     }
     // (b) `expects` is mandatory and non-empty, unless at least one input
-    // declares `expectReply` (a reply-only document).
+    // declares `expectReply` (a reply-only document) or the document
+    // declares `expectFailure` (the failure expectation owns the verdict).
     let any_expect_reply = doc.inputs.iter().any(|i| i.expect_reply.is_some());
-    if doc.expects.is_empty() && !any_expect_reply {
+    let expect_failure = doc.expect_failure.is_some();
+    if doc.expects.is_empty() && !any_expect_reply && !expect_failure {
         return Err(TestDocError::ExpectsEmpty);
+    }
+    // (b.5) `expectFailure` is a replacement for the positive expectations,
+    // not an addition: it is mutually exclusive with non-empty `expects`,
+    // `sequence`, and input-level `expectReply`, and requires at least one
+    // input (nothing can fail without a delivery).
+    if expect_failure {
+        if !doc.expects.is_empty() {
+            return Err(TestDocError::InvalidExpectFailure(
+                "expectFailure and expects are mutually exclusive; a document declaring \
+                 expectFailure must not declare expects"
+                    .to_string(),
+            ));
+        }
+        if doc.sequence.is_some() {
+            return Err(TestDocError::InvalidExpectFailure(
+                "expectFailure and sequence are mutually exclusive".to_string(),
+            ));
+        }
+        if any_expect_reply {
+            return Err(TestDocError::InvalidExpectFailure(
+                "expectFailure and expectReply are mutually exclusive; remove the input reply \
+                 expectations"
+                    .to_string(),
+            ));
+        }
+        if doc.inputs.is_empty() {
+            return Err(TestDocError::InvalidExpectFailure(
+                "expectFailure requires at least one input; nothing can fail without a delivery"
+                    .to_string(),
+            ));
+        }
     }
     // (c) Every key must be a `mock:` URI.
     for key in doc.expects.keys() {

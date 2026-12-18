@@ -160,12 +160,14 @@ fn outcome_rows(
                 Ok(_) => EndpointResult {
                     endpoint: label,
                     outcome: Ok(()),
+                    detail: None,
                 },
                 Err(failure) => {
                     apparatus = apparatus || is_apparatus(failure);
                     EndpointResult {
                         endpoint: label,
                         outcome: Err(failure.to_string()),
+                        detail: None,
                     }
                 }
             }
@@ -181,6 +183,7 @@ fn outcome_rows(
         action_results.push(EndpointResult {
             endpoint: "logs".to_string(),
             outcome: Err(diagnostic.clone()),
+            detail: None,
         });
     }
     (action_results, apparatus)
@@ -204,6 +207,7 @@ pub(super) fn final_failure_rows(
             Err(failure) => Some(EndpointResult {
                 endpoint: format!("finally[{index}]"),
                 outcome: Err(failure.to_string()),
+                detail: None,
             }),
         })
         .collect()
@@ -854,6 +858,7 @@ async fn run_scenario_full_boot(
         action_results.push(EndpointResult {
             endpoint: "shutdown".to_string(),
             outcome: Err(failure.to_string()),
+            detail: None,
         });
     }
     // A teardown failure is apparatus class: the scenario's answer is

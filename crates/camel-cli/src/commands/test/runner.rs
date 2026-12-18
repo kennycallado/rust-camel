@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use camel_api::{Body, Exchange, InFlightGauge, Message};
+use camel_api::{Body, CamelError, Exchange, InFlightGauge, Message};
 use camel_component_api::NoOpComponentContext;
 use camel_component_direct::DirectComponent;
 use camel_component_log::LogComponent;
@@ -27,7 +27,8 @@ use tower::ServiceExt;
 
 use super::beans::{collect_bean_calls, stub_from_decl};
 use super::document::{
-    ExpectReply, ExpectSet, InputBody, RepositoriesDoc, TestDocError, TestDocument, TestInput,
+    ExpectFailureDoc, ExpectReply, ExpectSet, InputBody, RepositoriesDoc, TestDocError,
+    TestDocument, TestInput,
 };
 
 /// Instability budget: stability-mode traffic must quiesce within this
@@ -56,6 +57,49 @@ pub struct EndpointResult {
     pub endpoint: String,
     /// `Ok(())` when all expectations hold; `Err` carries the failure text.
     pub outcome: Result<(), String>,
+    /// Optional PASS-row detail; the `<failure>` row carries the actual
+    /// rendered error so the typed diagnostic stays visible; all other rows
+    /// `None`.
+    pub detail: Option<String>,
+}
+
+/// Typed failure of one input delivery attempt: harness faults stay document
+/// errors even under `expectFailure`, while pipeline-surfaced errors are
+/// classified by [`is_harness_fault`] at the call site.
+enum DeliveryError {
+    /// Endpoint/producer creation, retry-exhausted startup race,
+    /// direct-component absence — always document errors.
+    Harness(String),
+    /// The pipeline surfaced this error — eligibility decides.
+    Route(CamelError),
+}
+
+/// True when `err` is a harness or authoring fault: endpoint creation
+/// failure (including a missing `direct:` consumer), producer creation
+/// failure, unregistered component, invalid URI, configuration error, or
+/// shutdown/stop signaling. Such faults stay document errors even under
+/// `expectFailure`; eligibility is `!is_harness_fault(err)`.
+///
+/// Eligibility is decided by error class via `primary()`, per the
+/// error-taxonomy canon — `primary()` skips every `WithCleanup` carry. The
+/// failure-expectation `message` matcher applies to the full rendered
+/// `Display` of the surfaced error.
+///
+/// This predicate is a denylist: new infrastructure-class `CamelError`
+/// variants MUST be added to this predicate, or they will be treated as
+/// eligible route failures under `expectFailure`.
+fn is_harness_fault(err: &CamelError) -> bool {
+    matches!(
+        err.primary(),
+        CamelError::EndpointCreationFailed(_)
+            | CamelError::EndpointCreationFailedWithSource(..)
+            | CamelError::ComponentNotFound(_)
+            | CamelError::InvalidUri(_)
+            | CamelError::Config(_)
+            | CamelError::ConfigValidation(_)
+            | CamelError::ConsumerStopping
+            | CamelError::ChannelClosed
+    )
 }
 
 /// Outcome of running one test document.
@@ -230,12 +274,13 @@ pub(super) async fn load_routes(
 }
 
 /// Deliver one input to a `direct:` endpoint, retrying the consumer-startup
-/// race, and return the reply exchange the producer received. A non-race
-/// `Err` is a document error.
+/// race, and return the reply exchange the producer received. Harness faults
+/// surface as [`DeliveryError::Harness`]; pipeline failures as
+/// [`DeliveryError::Route`].
 async fn deliver_input(
     ctx: &Arc<Mutex<CamelContext>>,
     input: &TestInput,
-) -> Result<Exchange, String> {
+) -> Result<Exchange, DeliveryError> {
     let body = match &input.body {
         Some(InputBody::Text(s)) => Body::Text(s.clone()),
         Some(InputBody::Json(v)) => Body::Json(v.clone()),
@@ -255,15 +300,20 @@ async fn deliver_input(
             let ctx = ctx.lock().await;
             let producer_ctx = ctx.producer_context();
             let registry = ctx.registry();
-            let component = registry
-                .get("direct")
-                .ok_or_else(|| "direct component not registered".to_string())?;
-            let endpoint = component
-                .create_endpoint(&input.to, &*ctx)
-                .map_err(|e| format!("failed to create endpoint {}: {e}", input.to))?;
+            let component = registry.get("direct").ok_or_else(|| {
+                DeliveryError::Harness("direct component not registered".to_string())
+            })?;
+            let endpoint = component.create_endpoint(&input.to, &*ctx).map_err(|e| {
+                DeliveryError::Harness(format!("failed to create endpoint {}: {e}", input.to))
+            })?;
             endpoint
                 .create_producer(Arc::new(NoOpComponentContext), &producer_ctx)
-                .map_err(|e| format!("failed to create producer for {}: {e}", input.to))?
+                .map_err(|e| {
+                    DeliveryError::Harness(format!(
+                        "failed to create producer for {}: {e}",
+                        input.to
+                    ))
+                })?
         };
         match producer.oneshot(exchange.clone()).await {
             Ok(reply) => return Ok(reply),
@@ -280,11 +330,17 @@ async fn deliver_input(
                 // (rc-zovuy) — which likewise fail fast instead of
                 // retrying.
                 let is_startup_race = camel_component_seda::is_direct_startup_race(&e);
-                if is_startup_race && tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(STARTUP_RETRY_SLEEP).await;
-                    continue;
+                if is_startup_race {
+                    if tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(STARTUP_RETRY_SLEEP).await;
+                        continue;
+                    }
+                    return Err(DeliveryError::Harness(format!(
+                        "input to {} failed: {e}",
+                        input.to
+                    )));
                 }
-                return Err(format!("input to {} failed: {e}", input.to));
+                return Err(DeliveryError::Route(e));
             }
         }
     }
@@ -458,8 +514,39 @@ fn settle_failure_result(error: String) -> TestDocResult {
         endpoint_results: vec![EndpointResult {
             endpoint: "<settle>".to_string(),
             outcome: Err(error),
+            detail: None,
         }],
         doc_error: None,
+    }
+}
+
+/// Evaluate a completed failure expectation against the rendered route
+/// failure text: one `<failure>` row, PASS carrying the matched error as
+/// its detail (keeping the typed diagnostic visible) or FAIL naming the
+/// expected matcher (via its `Display`) and the actual rendered error.
+fn evaluate_failure_expectation(expect: &ExpectFailureDoc, error_text: &str) -> EndpointResult {
+    let matched = expect
+        .message
+        .as_ref()
+        .is_none_or(|matcher| matcher.matches(&Body::Text(error_text.to_string())));
+    if matched {
+        EndpointResult {
+            endpoint: "<failure>".to_string(),
+            outcome: Ok(()),
+            detail: Some(format!("matched expected failure: {error_text}")),
+        }
+    } else {
+        let expected = expect
+            .message
+            .as_ref()
+            .map_or_else(String::new, |matcher| matcher.to_string());
+        EndpointResult {
+            endpoint: "<failure>".to_string(),
+            outcome: Err(format!(
+                "expected failure mismatch: expected {expected}, actual {error_text}"
+            )),
+            detail: None,
+        }
     }
 }
 
@@ -494,6 +581,7 @@ async fn evaluate_endpoint(mock: &MockComponent, name: &str, set: &ExpectSet) ->
         None => EndpointResult {
             endpoint: name.to_string(),
             outcome: Err(format!("endpoint '{name}' not created by any route")),
+            detail: None,
         },
         Some(inner) => {
             set_expectations(&inner, set);
@@ -501,10 +589,12 @@ async fn evaluate_endpoint(mock: &MockComponent, name: &str, set: &ExpectSet) ->
                 Ok(()) => EndpointResult {
                     endpoint: name.to_string(),
                     outcome: Ok(()),
+                    detail: None,
                 },
                 Err(e) => EndpointResult {
                     endpoint: name.to_string(),
                     outcome: Err(e.to_string()),
+                    detail: None,
                 },
             }
         }
@@ -560,11 +650,13 @@ async fn evaluate_sequence(mock: &MockComponent, declared: &[String]) -> Endpoin
         return EndpointResult {
             endpoint: "<sequence>".to_string(),
             outcome: Err(failure),
+            detail: None,
         };
     }
     EndpointResult {
         endpoint: "<sequence>".to_string(),
         outcome: Ok(()),
+        detail: None,
     }
 }
 
@@ -608,6 +700,7 @@ fn evaluate_reply_expectation(
         return EndpointResult {
             endpoint: label.to_string(),
             outcome: Err(detail),
+            detail: None,
         };
     }
     if let Some(expected_headers) = &expect.headers {
@@ -627,12 +720,14 @@ fn evaluate_reply_expectation(
                 outcome: Err(format!(
                     "reply header mismatch '{key}': expected {matcher}, actual {actual_render}"
                 )),
+                detail: None,
             };
         }
     }
     EndpointResult {
         endpoint: label.to_string(),
         outcome: Ok(()),
+        detail: None,
     }
 }
 
@@ -812,13 +907,42 @@ async fn run_phases(
     for input in &doc.inputs {
         match deliver_input(ctx, input).await {
             Ok(reply) => replies.push(reply),
-            Err(e) => {
+            Err(DeliveryError::Harness(msg)) => {
                 return TestDocResult {
                     endpoint_results: vec![],
-                    doc_error: Some(e),
+                    doc_error: Some(msg),
+                };
+            }
+            Err(DeliveryError::Route(e)) => {
+                if let Some(expect) = &doc.expect_failure
+                    && !is_harness_fault(&e)
+                {
+                    let row = evaluate_failure_expectation(expect, &e.to_string());
+                    return TestDocResult {
+                        endpoint_results: vec![row],
+                        doc_error: None,
+                    };
+                }
+                return TestDocResult {
+                    endpoint_results: vec![],
+                    doc_error: Some(format!("input to {} failed: {e}", input.to)),
                 };
             }
         }
+    }
+
+    // The verdict is decided at delivery time: with all inputs delivered
+    // cleanly and an expectFailure declared, fail before settling so no
+    // `<settle>` row can appear.
+    if doc.expect_failure.is_some() {
+        return TestDocResult {
+            endpoint_results: vec![EndpointResult {
+                endpoint: "<failure>".to_string(),
+                outcome: Err("expected the route to fail, but delivery succeeded".to_string()),
+                detail: None,
+            }],
+            doc_error: None,
+        };
     }
 
     // (e) Settle traffic over the union of `expects` keys and `sequence`
