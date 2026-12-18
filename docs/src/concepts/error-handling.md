@@ -18,6 +18,7 @@ Every failure in the data plane is a `CamelError`. The enum lives in
 | `Io(String)` | An I/O operation failed. |
 | `RouteError(String)` | A route lifecycle error. |
 | `CircuitOpen(String)` | A circuit breaker rejected the exchange. |
+| `Business { .. }` | A route raised a business fault (the `throw` step; see [ADR-0097](../adr/0097-business-error-envelope.md)). |
 | `HttpOperationFailed { .. }` | An HTTP call returned an error status. |
 | `ValidationError(String)` | Exchange validation failed. |
 | `Unauthorized(String)` | Authorization denied the exchange. |
@@ -28,6 +29,15 @@ Every failure in the data plane is a `CamelError`. The enum lives in
 `CamelError` is `#[non_exhaustive]`. New variants can arrive in any release
 without a breaking change. Match with a `_` arm in downstream code. See
 `crates/camel-api/CONTEXT.md`.
+
+HTTP producer failures are typed. With `throwExceptionOnFailure=true` (the
+default) and a status outside `okStatusCodeRange` (default `200-299`), the
+`camel-http` producer raises `CamelError::HttpOperationFailed` carrying
+`method`, `url`, `status_code`, `status_text`, and `response_body`. Recording
+the error sets the `CamelHttpResponseCode` header (numeric) and the
+`CamelHttpResponseText` header (string status text), so error handling reads
+the typed value — never parse the status from the error message. See
+[Exchange and Message](exchange-message.md) for the header contract.
 
 `Stop` is not a `CamelError`. A `stop` step ends the route as successful
 control flow. The pipeline reports it as `PipelineOutcome::Stopped`, never as
@@ -66,6 +76,26 @@ the exchange to the dead-letter channel, it then applies the disposition. See
 
 The default disposition for a route-level `onException` clause is `Propagate`.
 The default for a `do_try` catch clause is `Handled`.
+
+## Business errors
+
+The `throw` step raises `CamelError::Business`. The error handler classifies
+it with `is_business` and never redelivers it. A clause-level or route-level
+`retry` block produces zero redeliveries for a business error: the step runs
+once, and no `CamelRedelivered` header is set. This is intentional, not a
+defect.
+
+The matched disposition still applies. A clause-level `handled_by` still
+delegates. The clause's inline `steps` run for `Handled` and `Continued`
+dispositions and are skipped by `Propagate`. `steps` and `handled_by` are
+mutually exclusive on one clause.
+
+The intent sources are the "business error observability and failure policy"
+requirement in `openspec/specs/error-handler/spec.md` and
+[ADR-0097](../adr/0097-business-error-envelope.md). Simple lookups read the
+payload: `exception.kind` renders `business`, and `exception.code` and
+`exception.business_kind` carry the business payload. See
+[Simple](../languages/simple.md).
 
 ## Divergence from Apache Camel
 
@@ -248,6 +278,39 @@ routes:
       - set_header:
           key: "CamelHttpResponseCode"
           value: "422"
+```
+
+Classify client and server HTTP failures in the `handled_by` delegate. The
+`choice` lives inside the delegate route's `steps`, never beside `handled_by`
+in the same clause. The upper bound keeps 600+ out of the 5xx branch. Read the
+numeric `CamelHttpResponseCode` header, never the rendered error message.
+
+```yaml
+routes:
+  - id: "http-classify"
+    from: "direct:http-classify"
+    error_handler:
+      on_exceptions:
+        - kind: "HttpOperationFailed"
+          handled: true
+          handled_by: "direct:classify"
+    steps:
+      - to: "http://svc/api"
+  - id: "classify"
+    from: "direct:classify"
+    steps:
+      - choice:
+          when:
+            - simple: "${header.CamelHttpResponseCode} >= 400 && ${header.CamelHttpResponseCode} < 500"
+              steps:
+                - set_header:
+                    key: "fault-class"
+                    value: "client-fault"
+            - simple: "${header.CamelHttpResponseCode} >= 500 && ${header.CamelHttpResponseCode} < 600"
+              steps:
+                - set_header:
+                    key: "fault-class"
+                    value: "server-fault"
 ```
 
 The `do_try` catch wildcard (`exception: ["*"]`) is the segment-scoped

@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-12-18
+# skip_specs: docs-only truth batch (bd rc-1cxuw, rc-6et85, rc-zuiv0, rc-6o4ad,
+# rc-s60x6 — user feedback items 2-6). Every edit matches shipped code and
+# existing canon; no requirement, scenario, capability, or production behavior
+# changes; nothing under openspec/specs/** is edited (mission 744 constraint).
+skip_specs: true

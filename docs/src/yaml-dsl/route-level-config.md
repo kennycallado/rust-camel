@@ -13,7 +13,7 @@ where each one goes.
 ## Redelivery policy
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `max_attempts` | integer | yes | — | Max retry attempts |
+| `max_attempts` | integer | yes | — | Max retry attempts (must be greater than 0; a value of 0 fails validation) |
 | `initial_delay_ms` | integer | no | `100` | Initial delay in ms |
 | `multiplier` | float | no | `2.0` | Backoff multiplier |
 | `max_delay_ms` | integer | no | `10000` | Max delay in ms |
@@ -41,8 +41,11 @@ original error propagates.
 | `handled_by` | string | no | Delegate endpoint URI. Runs after retries are exhausted |
 
 `retry` and `handled_by` compose: the failing step is retried first, and
-the delegate runs once retries are exhausted. With no `retry` block, the
-step runs once and then delegates; no `CamelRedelivered` header is set.
+the delegate runs once retries are exhausted. A clause without its own
+`retry` block inherits the route-level `retry` block entirely
+(no field-wise merge). With no `retry` block in the clause and no route-level
+`retry` block, the step runs once and then delegates; no `CamelRedelivered`
+header is set.
 `handled_by` without `handled` or `continued` is a tap: the delegate
 receives the failed exchange, and the original error propagates.
 

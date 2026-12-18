@@ -30,7 +30,7 @@ below. The `security_policy` object is documented in
 | `parameters` | map | no | `{}` | Per-route parameter map merged into endpoint URIs |
 | `auto_startup` | bool | no | `true` | Start the route when the context starts |
 | `startup_order` | integer | no | `1000` | Ascending start order; shutdown reverses it |
-| `sequential` | bool | no | `false` | Process exchanges one at a time |
+| `sequential` | bool | no | `false` | Explicitly serialize exchanges. `false` means not explicitly serialized — the consumer keeps its own default, which for Direct is sequential unless `concurrent` is set |
 | `concurrent` | integer | no | — | Maximum concurrent exchanges |
 | `error_handler` | object | no | — | Per-route error handler |
 | `circuit_breaker` | object | no | — | Route-level circuit breaker with optional fallback sub-pipeline |
@@ -41,8 +41,10 @@ below. The `security_policy` object is documented in
 `auto_startup: false` registers the route but does not start its consumer. Start
 it later through the route controller or control bus. `concurrent` caps how many
 exchanges the pipeline processes in parallel; omit it to let the runtime decide.
-`on_complete` and `on_failure` fire when an exchange exits the pipeline, on
-success or on error respectively.
+`sequential: true` cannot combine with `concurrent` (a load error);
+`sequential: false` with `concurrent: <n>` selects concurrency, and leaving both
+unset keeps the consumer default. `on_complete` and `on_failure` fire when an
+exchange exits the pipeline, on success or on error respectively.
 
 ## Error handling
 

@@ -1,0 +1,16 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:ec73443c05a85907353fb28d99c18c33478d66c11fd53fcececdf858f66a37e4",
+  "spec_hash": "sha256:019019accb8e653fdfac4310625e2ff7e8cbf07b870d5386511db79531f3e3e9",
+  "rounds": 1,
+  "history": [
+    { "round": 1, "kind": "spec", "verdict": "BLESS-WITH-FIXES", "findings": 5 },
+    { "round": 2, "kind": "spec", "verdict": "BLESS-WITH-FIXES", "findings": 4 },
+    { "round": 3, "kind": "spec", "verdict": "BLESSED", "hash": "sha256:019019accb8e653fdfac4310625e2ff7e8cbf07b870d5386511db79531f3e3e9" },
+    { "round": 1, "kind": "plan", "verdict": "BLESS-WITH-FIXES", "findings": 4, "reviewer": "reviewers/r_glm APPROVE-WITH-FINDINGS (2 important + 4 minors, all applied)" },
+    { "round": 2, "kind": "plan", "verdict": "BLESSED", "hash": "sha256:ec73443c05a85907353fb28d99c18c33478d66c11fd53fcececdf858f66a37e4", "note": "tasks.md folded lib.rs:1079-1112 into seda-gauge setup after bless; plan governs dispatch order (1.2 after 1.1), superseding design.md 'no ordering constraints'" }
+  ],
+  "blessed_at": "2026-12-18"
+}
