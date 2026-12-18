@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "seda-config-mismatch-error",
+  "verdict": "APPROVED",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:6e61b8f1820c8183cc4d078270ebacb753ec5dd6eb2517428f88f3b09b1d657b",
+  "rounds": 2,
+  "date": "2026-12-18",
+  "notes": "Round 1 BLESS-WITH-FIXES (origin-replacement proof via distinct compatible URI; batch-fixture timeout contract; startup-stage correction; paired URI+label assertions; full CLI lane in Task 3.1). Round 2 APPROVED. Spec blessing: APPROVED round 4, sha256:f97a3a145c7361bdd67d9b3a844901e7e7e22d2517c8f68804d8848b9694fb11."
+}

@@ -43,12 +43,12 @@ use tower::Service;
 
 use camel_api::{BoxProcessorExt, InFlightGauge, OpaqueErrorSource};
 use camel_component_api::UriConfig;
-use camel_component_api::parse_uri;
 use camel_component_api::{
     BoxProcessor, CamelError, Component, ComponentContext, ComponentMetadata, ConcurrencyModel,
     Consumer, ConsumerContext, ConsumerStartupMode, Endpoint, Exchange, ExchangeEnvelope,
     InFlightClaim, ProducerContext,
 };
+use camel_component_api::{parse_uri, raw_query_pairs};
 use tracing::{info, warn};
 
 /// Queue-depth sampling cadence for the per-endpoint
@@ -101,6 +101,19 @@ pub struct SedaConfig {
     pub wait_for_task_to_complete: WaitForTaskToComplete,
     pub exchange_pattern: ExchangePattern,
 }
+
+/// The parameter names `SedaConfig::from_uri` recognizes; the only pairs
+/// `safe_uri_render` keeps when rendering ENDPOINT URIs for diagnostics.
+const KNOWN_URI_PARAMS: [&str; 8] = [
+    "size",
+    "concurrentConsumers",
+    "multipleConsumers",
+    "blockWhenFull",
+    "discardIfNoConsumers",
+    "timeout",
+    "waitForTaskToComplete",
+    "exchangePattern",
+];
 
 /// Private container for macro-derived `uri_options()` and `metadata()`.
 ///
@@ -173,6 +186,30 @@ struct SedaUriConfig {
         desc = "Exchange pattern"
     )]
     exchange_pattern: String,
+}
+
+/// Render a `seda:` endpoint URI for diagnostics, keeping only recognized
+/// config parameters. Recognized values are parser-validated
+/// numerics/bools/enums so nothing unsafe reaches diagnostics; the
+/// rendering is semantically faithful because unrecognized pairs are
+/// parser-ignored no-ops; URI acceptance is unchanged.
+fn safe_uri_render(uri: &str) -> String {
+    let Some((base, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let Ok(pairs) = raw_query_pairs(query) else {
+        return base.to_string();
+    };
+    let kept: Vec<&str> = pairs
+        .into_iter()
+        .filter(|(key, _)| KNOWN_URI_PARAMS.contains(&key.as_str()))
+        .map(|(_, raw)| raw)
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
 }
 
 impl SedaConfig {
@@ -288,7 +325,7 @@ impl SedaConfig {
         })
     }
 
-    fn is_compatible_with(&self, other: &SedaConfig) -> Result<(), String> {
+    fn is_compatible_with(&self, other: &SedaConfig) -> Vec<String> {
         let mut diffs = Vec::new();
         if self.size != other.size {
             diffs.push(format!("size: {} vs {}", self.size, other.size));
@@ -311,15 +348,7 @@ impl SedaConfig {
                 self.concurrent_consumers, other.concurrent_consumers
             ));
         }
-        if diffs.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "endpoint '{}' already exists with different config: {}",
-                self.name,
-                diffs.join(", ")
-            ))
-        }
+        diffs
     }
 
     /// Component metadata for the seda scheme, derived from `#[uri_param]`
@@ -404,6 +433,9 @@ enum SedaMode {
 
 struct SedaEndpointState {
     config: SedaConfig,
+    /// Rendered origin URI of the endpoint that created this state (safe
+    /// rendering, used in config-conflict diagnostics).
+    origin_uri: String,
     mode: SedaMode,
     /// Lock-free queue-depth counter backing the per-endpoint
     /// `camel_queue_depth{queue="seda:<name>"}` gauge (dashboard-observability
@@ -428,7 +460,7 @@ struct SedaEndpointState {
 }
 
 impl SedaEndpointState {
-    fn new(config: &SedaConfig) -> Self {
+    fn new(config: &SedaConfig, origin_uri: &str) -> Self {
         let (tx, rx) = mpsc::channel(config.size);
         let mode = if config.multiple_consumers {
             SedaMode::Fanout {
@@ -443,6 +475,7 @@ impl SedaEndpointState {
         };
         Self {
             config: config.clone(),
+            origin_uri: safe_uri_render(origin_uri),
             mode,
             depth: Arc::new(AtomicUsize::new(0)),
         }
@@ -661,10 +694,10 @@ fn terminal_config_rejection() -> CamelError {
 
 /// Endpoint config-conflict rejection (`get_or_create_state`): a same-name
 /// endpoint already exists with an incompatible config — deterministic
-/// configuration state, so a retry can never succeed. The `detail` is the
-/// historical `is_compatible_with` wording, passed through BYTE-IDENTICAL;
-/// classification rides the typed [`TerminalConfigError`] marker in the
-/// source chain, not the text (rc-3px7o doctrine; detretry rc-zovuy).
+/// configuration state, so a retry can never succeed. The caller-supplied
+/// `detail` is passed through byte-identical; classification rides the
+/// typed [`TerminalConfigError`] marker in the source chain, not the text
+/// (rc-3px7o doctrine; detretry rc-zovuy).
 fn endpoint_config_conflict_rejection(detail: String) -> CamelError {
     CamelError::EndpointCreationFailedWithSource(
         detail,
@@ -845,16 +878,24 @@ impl SedaComponent {
     fn get_or_create_state(
         &self,
         config: &SedaConfig,
+        uri: &str,
     ) -> Result<Arc<SedaEndpointState>, CamelError> {
         let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = endpoints.get(&config.name) {
-            existing
-                .config
-                .is_compatible_with(config)
-                .map_err(endpoint_config_conflict_rejection)?;
-            Ok(Arc::clone(existing))
+            let diffs = existing.config.is_compatible_with(config);
+            if diffs.is_empty() {
+                return Ok(Arc::clone(existing));
+            }
+            let detail = format!(
+                "endpoint '{}' already exists with different config: '{}' (existing) vs '{}' (requested): {}",
+                config.name,
+                existing.origin_uri,
+                safe_uri_render(uri),
+                diffs.join(", ")
+            );
+            Err(endpoint_config_conflict_rejection(detail))
         } else {
-            let state = Arc::new(SedaEndpointState::new(config));
+            let state = Arc::new(SedaEndpointState::new(config, uri));
             endpoints.insert(config.name.clone(), Arc::clone(&state));
             Ok(state)
         }
@@ -883,7 +924,7 @@ impl Component for SedaComponent {
         _ctx: &dyn ComponentContext,
     ) -> Result<Box<dyn Endpoint>, CamelError> {
         let config = SedaConfig::from_uri(uri)?;
-        let state = self.get_or_create_state(&config)?;
+        let state = self.get_or_create_state(&config, uri)?;
         Ok(Box::new(SedaEndpoint {
             uri: uri.to_string(),
             config,
@@ -1643,6 +1684,62 @@ mod config_tests {
             "SedaUriConfig #[uri_param] count drifted from parser"
         );
     }
+
+    #[test]
+    fn known_uri_params_match_uri_options() {
+        let mut derived: Vec<String> = SedaUriConfig::uri_options()
+            .into_iter()
+            .map(|option| option.name)
+            .collect();
+        let mut known: Vec<String> = KNOWN_URI_PARAMS.into_iter().map(str::to_string).collect();
+        derived.sort();
+        known.sort();
+        assert_eq!(
+            known, derived,
+            "KNOWN_URI_PARAMS must match the #[uri_param] source of truth"
+        );
+    }
+
+    #[test]
+    fn safe_uri_render_plain_is_byte_identical() {
+        assert_eq!(
+            safe_uri_render("seda:q?size=10"),
+            "seda:q?size=10",
+            "recognized-only URI must render byte-identically"
+        );
+    }
+
+    #[test]
+    fn safe_uri_render_drops_unknown_pairs() {
+        assert_eq!(
+            safe_uri_render("seda:q?size=10&password=sentinel"),
+            "seda:q?size=10",
+            "unrecognized secret pair must be dropped"
+        );
+        assert_eq!(
+            safe_uri_render("seda:q?foo=1&size=3"),
+            "seda:q?size=3",
+            "unrecognized leading pair must be dropped"
+        );
+    }
+
+    #[test]
+    fn safe_uri_render_keeps_raw_span_whole() {
+        assert_eq!(
+            safe_uri_render("seda:q?password=RAW(a&size=sentinel&z=b)&size=10"),
+            "seda:q?size=10",
+            "a RAW(...) span must be dropped whole, not split on inner '&'"
+        );
+    }
+
+    #[test]
+    fn safe_uri_render_no_query_is_identity() {
+        assert_eq!(
+            safe_uri_render("seda:q"),
+            "seda:q",
+            "URI without a query must be unchanged"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2219,7 +2316,29 @@ mod consumer_producer_tests {
             Err(e) => e,
             Ok(_) => panic!("expected config mismatch error"),
         };
-        assert!(err.to_string().contains("size"));
+        let CamelError::EndpointCreationFailedWithSource(detail, _) = err else {
+            panic!("config conflict must arrive as EndpointCreationFailedWithSource");
+        };
+        assert!(
+            detail.contains("seda:mm?size=100"),
+            "existing URI missing from detail: {detail}"
+        );
+        assert!(
+            detail.contains("(existing)"),
+            "existing label missing from detail: {detail}"
+        );
+        assert!(
+            detail.contains("seda:mm?size=200"),
+            "requested URI missing from detail: {detail}"
+        );
+        assert!(
+            detail.contains("(requested)"),
+            "requested label missing from detail: {detail}"
+        );
+        assert!(
+            detail.contains("size: 100 vs 200"),
+            "size diff missing from detail: {detail}"
+        );
     }
 
     #[tokio::test]
@@ -3336,8 +3455,10 @@ mod consumer_producer_tests {
         assert!(!is_direct_startup_race(&err));
     }
 
-    /// The endpoint config-conflict detail stays BYTE-IDENTICAL to the
-    /// historical `is_compatible_with` wording (rc-zovuy): exact equality
+    /// The endpoint config-conflict detail is byte-identical to the
+    /// canonical conflict wording naming both endpoint URIs, labeled by
+    /// registration order (`size=10` registered first is the existing
+    /// config, `size=5` is the requested one) (rc-zovuy): exact equality
     /// on the variant's detail field, not a substring of the rendered
     /// Display.
     #[test]
@@ -3355,7 +3476,7 @@ mod consumer_producer_tests {
         };
         assert_eq!(
             detail,
-            "endpoint 'q' already exists with different config: size: 10 vs 5"
+            "endpoint 'q' already exists with different config: 'seda:q?size=10' (existing) vs 'seda:q?size=5' (requested): size: 10 vs 5"
         );
     }
 
@@ -3365,10 +3486,145 @@ mod consumer_producer_tests {
     #[test]
     fn foreign_config_conflict_imitation_stays_retryable() {
         let e = CamelError::EndpointCreationFailed(
-            "endpoint 'q' already exists with different config: size: 10 vs 5".to_string(),
+            "endpoint 'q' already exists with different config: 'seda:q?size=10' (existing) vs 'seda:q?size=5' (requested): size: 10 vs 5".to_string(),
         );
         assert!(!is_seda_terminal_config_error(&e));
         assert!(is_direct_startup_race(&e));
+    }
+
+    /// Every shared field that differs is named in the conflict detail,
+    /// and the rejection classifies as a terminal config error, never a
+    /// retryable startup race.
+    #[test]
+    fn config_conflict_names_every_differing_field() {
+        let comp = create_component();
+        let _ep = comp
+            .create_endpoint("seda:mm2?size=100", &NoOpComponentContext)
+            .unwrap();
+        let err = match comp.create_endpoint(
+            "seda:mm2?size=200&multipleConsumers=true",
+            &NoOpComponentContext,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("incompatible same-name config must be rejected"),
+        };
+        let CamelError::EndpointCreationFailedWithSource(detail, _) = &err else {
+            panic!("config conflict must arrive as EndpointCreationFailedWithSource");
+        };
+        assert!(
+            detail.contains("size: 100 vs 200"),
+            "size diff missing from detail: {detail}"
+        );
+        assert!(
+            detail.contains("multipleConsumers: false vs true"),
+            "multipleConsumers diff missing from detail: {detail}"
+        );
+        assert!(
+            is_seda_terminal_config_error(&err),
+            "config conflict must classify as a terminal config error"
+        );
+        assert!(
+            !is_direct_startup_race(&err),
+            "config conflict must not classify as a startup race"
+        );
+    }
+
+    /// Unrecognized URI pairs (including sensitive material and a RAW(...)
+    /// span carrying nested `&`/`=`) never appear in the conflict detail;
+    /// only recognized parameters render.
+    #[test]
+    fn config_conflict_suppresses_unrecognized_uri_material() {
+        let comp = create_component();
+        let _ep = comp
+            .create_endpoint("seda:q2?size=10&password=sentinel", &NoOpComponentContext)
+            .unwrap();
+        let err = match comp.create_endpoint("seda:q2?size=5", &NoOpComponentContext) {
+            Err(e) => e,
+            Ok(_) => panic!("incompatible same-name config must be rejected"),
+        };
+        let CamelError::EndpointCreationFailedWithSource(detail, _) = err else {
+            panic!("config conflict must arrive as EndpointCreationFailedWithSource");
+        };
+        assert!(
+            detail.contains("seda:q2?size=10"),
+            "recognized existing URI missing from detail: {detail}"
+        );
+        assert!(
+            !detail.contains("password"),
+            "unrecognized key leaked into detail: {detail}"
+        );
+        assert!(
+            !detail.contains("sentinel"),
+            "unrecognized value leaked into detail: {detail}"
+        );
+
+        let comp = create_component();
+        let _ep = comp
+            .create_endpoint(
+                "seda:r2?size=10&password=RAW(a&size=sentinel&z=b)",
+                &NoOpComponentContext,
+            )
+            .unwrap();
+        let err = match comp.create_endpoint("seda:r2?size=5", &NoOpComponentContext) {
+            Err(e) => e,
+            Ok(_) => panic!("incompatible same-name config must be rejected"),
+        };
+        let CamelError::EndpointCreationFailedWithSource(detail, _) = err else {
+            panic!("config conflict must arrive as EndpointCreationFailedWithSource");
+        };
+        assert!(
+            detail.contains("seda:r2?size=10"),
+            "recognized existing URI missing from detail: {detail}"
+        );
+        assert!(
+            !detail.contains("sentinel"),
+            "RAW-span value leaked into detail: {detail}"
+        );
+        assert!(
+            !detail.contains("password"),
+            "unrecognized key leaked into detail: {detail}"
+        );
+        assert!(
+            !detail.contains("RAW("),
+            "RAW wrapper leaked into detail: {detail}"
+        );
+        assert!(
+            !detail.contains("size=sentinel"),
+            "RAW-span pair leaked into detail: {detail}"
+        );
+    }
+
+    /// A second registration whose config differs only in a producer-only
+    /// option shares the same endpoint state, and a later incompatible
+    /// request reports the FIRST registration's URI as the existing config
+    /// (compatible registrations never replace the recorded origin).
+    #[test]
+    fn matching_same_name_config_shares_state() {
+        let comp = create_component();
+        comp.create_endpoint("seda:ok1?size=10", &NoOpComponentContext)
+            .expect("first registration must succeed");
+        comp.create_endpoint("seda:ok1?size=10&timeout=5000", &NoOpComponentContext)
+            .expect("compatible registration differing only in producer-only option must succeed");
+        let endpoint_count = comp
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(
+            endpoint_count, 1,
+            "compatible registrations must share one endpoint state"
+        );
+        let err = match comp.create_endpoint("seda:ok1?size=5", &NoOpComponentContext) {
+            Err(e) => e,
+            Ok(_) => panic!("incompatible same-name config must be rejected"),
+        };
+        let CamelError::EndpointCreationFailedWithSource(detail, _) = err else {
+            panic!("config conflict must arrive as EndpointCreationFailedWithSource");
+        };
+        assert!(
+            detail.contains("seda:ok1?size=10' (existing)"),
+            "conflict must report the first registration's origin URI: {detail}"
+        );
     }
 
     /// The Single-mode site function produces the byte-exact canonical
@@ -3456,6 +3712,7 @@ mod consumer_producer_tests {
     async fn single_consumer_restart_restores_receiver() {
         let state = Arc::new(SedaEndpointState::new(
             &SedaConfig::from_uri("seda:restart1").unwrap(),
+            "seda:restart1",
         ));
 
         // First cycle: A starts, stops; fresh B starts -> Ok, active.
@@ -3522,6 +3779,7 @@ mod consumer_producer_tests {
     async fn single_consumer_restart_preserves_buffered_envelopes() {
         let state = Arc::new(SedaEndpointState::new(
             &SedaConfig::from_uri("seda:restart2").unwrap(),
+            "seda:restart2",
         ));
 
         // Capacity-1 context channel; receiver retained but NOT read (blocked context).
@@ -3624,6 +3882,7 @@ mod consumer_producer_tests {
     async fn single_consumer_concurrent_restart() {
         let state = Arc::new(SedaEndpointState::new(
             &SedaConfig::from_uri("seda:restart3?concurrentConsumers=4").unwrap(),
+            "seda:restart3?concurrentConsumers=4",
         ));
 
         let mut a = SedaConsumer::new(Arc::clone(&state), next_consumer_id(), rt());
@@ -3672,6 +3931,7 @@ mod consumer_producer_tests {
     async fn single_second_start_while_active_still_errors() {
         let state = Arc::new(SedaEndpointState::new(
             &SedaConfig::from_uri("seda:restart4").unwrap(),
+            "seda:restart4",
         ));
 
         let mut a = SedaConsumer::new(Arc::clone(&state), next_consumer_id(), rt());
@@ -3706,6 +3966,7 @@ mod consumer_producer_tests {
     async fn fanout_consumer_restart_cycle() {
         let state = Arc::new(SedaEndpointState::new(
             &SedaConfig::from_uri("seda:fanrestart?multipleConsumers=true").unwrap(),
+            "seda:fanrestart?multipleConsumers=true",
         ));
 
         let mut a = SedaConsumer::new(Arc::clone(&state), next_consumer_id(), rt());
@@ -4014,6 +4275,7 @@ mod queue_depth_tests {
     async fn fanout_stop_with_backlog_returns_depth_counts() {
         let state = Arc::new(SedaEndpointState::new(
             &SedaConfig::from_uri("seda:fqstop?multipleConsumers=true").unwrap(),
+            "seda:fqstop?multipleConsumers=true",
         ));
         let (obs, _recorder) = recording_rt();
         let mut consumer =

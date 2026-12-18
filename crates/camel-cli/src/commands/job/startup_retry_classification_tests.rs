@@ -563,8 +563,20 @@ async fn seda_config_conflict_transport_fails_fast() {
         "the conflict must render through the endpoint-creation stage prefix: {rendered}"
     );
     assert!(
-        rendered.contains("already exists with different config: size: 10 vs 5"),
+        rendered.contains("already exists with different config"),
         "the conflict detail must survive into the transport rendering: {rendered}"
+    );
+    assert!(
+        rendered.contains("seda:q?size=10' (existing)"),
+        "the conflict detail must name the existing pre-created endpoint URI: {rendered}"
+    );
+    assert!(
+        rendered.contains("seda:q?size=5&waitForTaskToComplete=Always' (requested)"),
+        "the conflict detail must name the requested send URI: {rendered}"
+    );
+    assert!(
+        rendered.contains("size: 10 vs 5"),
+        "the conflict detail must pin the diff direction (existing vs requested): {rendered}"
     );
 }
 

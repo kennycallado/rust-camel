@@ -720,12 +720,153 @@ routeFiles:
         "stderr must name the endpoint-creation failure; stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("endpoint 'q' already exists with different config: size: 10 vs 5"),
+        stderr.contains("already exists with different config"),
         "stderr must name the endpoint config conflict; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("seda:q?size=10' (existing)"),
+        "stderr must name the existing route endpoint URI; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("seda:q?size=5&waitForTaskToComplete=Always' (requested)"),
+        "stderr must name the requested send URI with the forced Always; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("size: 10 vs 5"),
+        "stderr must pin the diff direction (existing vs requested); stderr:\n{stderr}"
     );
     assert!(
         elapsed < Duration::from_millis(1500),
         "no retry burn: elapsed must stay under the 1.5 s budget (spawn included); got {elapsed:?}"
+    );
+}
+
+/// Route-boot config conflict: the static route declares `from:
+/// seda:bootq?size=10` with a `to: seda:bootq?size=5` step. `add_route`
+/// compiles the `to:` endpoint first (registering size=5 as existing),
+/// then `ctx.start()` creates the `from:` endpoint whose registration
+/// rejects with the canonical conflict detail naming both endpoints.
+/// The failure lands before the send phase (exit 2, no JSON report).
+#[test]
+fn seda_route_boot_config_conflict_names_both_uris() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_config(dir.path());
+    std::fs::create_dir(dir.path().join("routes")).expect("mkdir routes");
+    std::fs::write(
+        dir.path().join("routes/boot-conflict-route.yaml"),
+        r#"routes:
+  - id: "job-boot-conflict"
+    from: "seda:bootq?size=10"
+    steps:
+      - to: "seda:bootq?size=5"
+"#,
+    )
+    .expect("write route");
+    std::fs::write(
+        dir.path().join("job.job.yaml"),
+        r#"execute:
+  mode: one-shot
+  timeout: 60s
+  send:
+    to: "seda:bootq?size=10"
+routeFiles:
+  - routes/boot-conflict-route.yaml
+"#,
+    )
+    .expect("write job doc");
+
+    let (code, stdout, stderr) = run_job(dir.path(), "job.job.yaml");
+    assert_eq!(
+        code, 2,
+        "expected exit 2 (route-boot apparatus failure);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stdout.trim()).is_err(),
+        "stdout must NOT parse as a JSON report (early exit-2);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("already exists with different config"),
+        "stderr must name the endpoint config conflict; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("seda:bootq?size=5' (existing)"),
+        "stderr must name the to:-compiled existing endpoint URI; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("seda:bootq?size=10' (requested)"),
+        "stderr must name the from:-created requested endpoint URI; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("size: 5 vs 10"),
+        "stderr must pin the diff direction (existing vs requested); stderr:\n{stderr}"
+    );
+}
+
+/// Matching route/send config boots and reaches the batch timeout: the
+/// route self-feeds `seda:okq?size=10` with the identical config, and
+/// the job sends to the same base (the runner's forced
+/// `waitForTaskToComplete=Always` is not a compared config field), so
+/// no conflict fires — the mirrored batch-timeout fixture contract
+/// holds and neither output stream names a config conflict.
+#[test]
+fn seda_route_matching_config_boots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_config(dir.path());
+    std::fs::create_dir(dir.path().join("routes")).expect("mkdir routes");
+    std::fs::write(
+        dir.path().join("routes/okq-loop-route.yaml"),
+        r#"routes:
+  - id: "okq-loop"
+    from: "seda:okq?size=10"
+    steps:
+      - to: "seda:okq?size=10"
+"#,
+    )
+    .expect("write route");
+    std::fs::write(
+        dir.path().join("job.job.yaml"),
+        r#"execute:
+  mode: batch
+  timeout: 2s
+  send:
+    to: "seda:okq?size=10"
+routeFiles:
+  - routes/okq-loop-route.yaml
+"#,
+    )
+    .expect("write job doc");
+
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run_job(dir.path(), "job.job.yaml");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        code, 2,
+        "expected exit 2 (overall timeout);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "timeout run must stay bounded; took {elapsed:?}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout is the JSON report; got:\n{stdout}");
+    assert_eq!(report["outcome"], "Timeout", "report: {report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("timed out")),
+        "report: {report}"
+    );
+    assert!(
+        report.get("shutdown_error").is_none(),
+        "zero-budget teardown artifact must not surface as shutdown_error; report: {report}"
+    );
+    assert!(
+        !stdout.contains("already exists with different config"),
+        "matching configs must not conflict in the report; stdout:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("already exists with different config"),
+        "matching configs must not conflict on stderr; stderr:\n{stderr}"
     );
 }
 

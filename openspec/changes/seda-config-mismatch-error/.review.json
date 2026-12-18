@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "change": "seda-config-mismatch-error",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:6e61b8f1820c8183cc4d078270ebacb753ec5dd6eb2517428f88f3b09b1d657b",
+  "head": "e708af617",
+  "base": "891c16cdd",
+  "date": "2026-12-18",
+  "findings": [
+    {
+      "severity": "minor",
+      "status": "open (cosmetic, non-blocking)",
+      "finding": "Commit 50dd52257 subject is 75 chars (cap 72). Branch-local only; vanishes at squash-merge. Master conductor should keep the squash message within the cap (caveman-commit)."
+    }
+  ],
+  "cross_checks": "Canonical format byte-agree across impl format string / byte-pin test / spec wording / CLI paired fragments; registration-order origin semantics proven (distinct-URI compatible second registration); safe filter = raw_query_pairs + KNOWN_URI_PARAMS with lockstep guard; RAW spans suppressed; typed marker untouched; all 11 delta scenarios have executable proofs; no constraint violations; docs/ has zero hits for the conflict wording.",
+  "fresh_runs": "cargo test -p camel-component-seda: 97 passed / 0 failed (reviewer-executed)."
+}
