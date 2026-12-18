@@ -1,0 +1,12 @@
+{
+  "kind": "plan",
+  "change": "watch-channel-deadlock",
+  "verdict": "APPROVED",
+  "hash": "sha256:214dcd6b80ac52bc3f64746979f1e224275ad49ce61bc38638bf81be0980c711",
+  "expert": "e_gpt",
+  "rounds": 3,
+  "rounds_cap": 3,
+  "date": "2026-12-18",
+  "reviewer_rounds": 3,
+  "notes": "Plan rounds: 1 BLESS-WITH-FIXES (fake has no fs backend -> test-owned emitter; cancel-from-second-watch; vacuous interleavings; gate executability), 2 BLESS-WITH-FIXES (recv_timeout watchdog; with_state constructor + provider filter; paused-clock deadline proof; joined-driver pattern), 3 APPROVED. Spec blessing (fe14ab3a...) superseded by this hash. Expert implementation note for workers: end test 4's driver by canceling or dropping the sender so the join returns."
+}

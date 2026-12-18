@@ -17,12 +17,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use camel_api::{CamelError, RuntimeCommand};
@@ -132,6 +132,12 @@ where
         debounce,
         None,
         None,
+        |handler| {
+            Ok(Box::new(RecommendedWatcher::new(
+                handler,
+                notify::Config::default(),
+            )?))
+        },
     )
     .await
 }
@@ -174,12 +180,61 @@ where
         debounce,
         Some(ready_tx),
         Some(reconciliation_tx),
+        |handler| {
+            Ok(Box::new(RecommendedWatcher::new(
+                handler,
+                notify::Config::default(),
+            )?))
+        },
+    )
+    .await
+}
+
+/// Test-only variant whose factory seam injects saturation scenarios.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn watch_and_reload_with_barriers_and_factory<F, D, P, Fw>(
+    watch_dirs: Vec<PathBuf>,
+    controller: RuntimeExecutionHandle,
+    discover_fn: F,
+    dev_provider: D,
+    publish_script_sources: P,
+    shutdown: Option<CancellationToken>,
+    drain_timeout: Duration,
+    debounce: Duration,
+    ready_tx: watch::Sender<bool>,
+    reconciliation_tx: watch::Sender<u64>,
+    factory: Fw,
+) -> Result<(), CamelError>
+where
+    F: Fn() -> Result<Vec<RouteDefinition>, CamelError> + Send + Sync + 'static,
+    D: Fn() -> Vec<(String, Vec<(PathBuf, DevSourceKind)>)> + Send + Sync + 'static,
+    P: Fn(&[String], &[String]) + Send + Sync + 'static,
+    Fw: Fn(
+            Box<dyn FnMut(notify::Result<Event>) + Send>,
+        ) -> Result<Box<dyn Watcher + Send>, notify::Error>
+        + Send
+        + Sync
+        + 'static,
+{
+    watch_and_reload_inner(
+        watch_dirs,
+        controller,
+        discover_fn,
+        dev_provider,
+        publish_script_sources,
+        shutdown,
+        drain_timeout,
+        debounce,
+        Some(ready_tx),
+        Some(reconciliation_tx),
+        factory,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn watch_and_reload_inner<F, D, P>(
+async fn watch_and_reload_inner<F, D, P, Fw>(
     watch_dirs: Vec<PathBuf>,
     controller: RuntimeExecutionHandle,
     discover_fn: F,
@@ -190,20 +245,28 @@ async fn watch_and_reload_inner<F, D, P>(
     debounce: Duration,
     ready_tx: Option<watch::Sender<bool>>,
     reconciliation_tx: Option<watch::Sender<u64>>,
+    factory: Fw,
 ) -> Result<(), CamelError>
 where
     F: Fn() -> Result<Vec<RouteDefinition>, CamelError> + Send + Sync + 'static,
     D: Fn() -> Vec<(String, Vec<(PathBuf, DevSourceKind)>)> + Send + Sync + 'static,
     P: Fn(&[String], &[String]) + Send + Sync + 'static,
+    Fw: Fn(
+            Box<dyn FnMut(notify::Result<Event>) + Send>,
+        ) -> Result<Box<dyn Watcher + Send>, notify::Error>
+        + Send
+        + Sync
+        + 'static,
 {
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>(64);
+    let overflow_flag = Arc::new(AtomicBool::new(false));
+    let overflow_wake = Arc::new(Notify::new());
 
-    let mut watcher = RecommendedWatcher::new(
-        move |res| {
-            let _ = tx.blocking_send(res);
-        },
-        notify::Config::default(),
-    )
+    let callback_overflow_flag = Arc::clone(&overflow_flag);
+    let callback_overflow_wake = Arc::clone(&overflow_wake);
+    let mut watcher_box = factory(Box::new(move |res| {
+        forward_watch_event(&tx, res, &callback_overflow_flag, &callback_overflow_wake)
+    }))
     .map_err(|e| CamelError::RouteError(format!("Failed to create file watcher: {e}")))?;
 
     if watch_dirs.is_empty() {
@@ -213,9 +276,11 @@ where
     let route_roots: Vec<PathBuf> = watch_dirs.iter().map(|dir| normalize_path(dir)).collect();
 
     for dir in &watch_dirs {
-        watcher.watch(dir, RecursiveMode::Recursive).map_err(|e| {
-            CamelError::RouteError(format!("Failed to watch directory {dir:?}: {e}"))
-        })?;
+        watcher_box
+            .watch(dir, RecursiveMode::Recursive)
+            .map_err(|e| {
+                CamelError::RouteError(format!("Failed to watch directory {dir:?}: {e}"))
+            })?;
         tracing::info!("hot-reload: watching {:?}", dir);
     }
 
@@ -224,7 +289,7 @@ where
     let initial_map = DevTargetMap::from_sources(&dev_provider());
     let mut subscribed: HashSet<PathBuf> = HashSet::new();
     let initial_parents = wanted_dev_parents(&initial_map, &route_roots);
-    reconcile_subscriptions(&mut watcher, &mut subscribed, initial_parents.clone());
+    reconcile_subscriptions(&mut *watcher_box, &mut subscribed, initial_parents.clone());
 
     // Readiness barrier: signal only after the initial subscriptions AND the
     // initial reconciliation are applied. Real-fs tests await this before any
@@ -377,10 +442,12 @@ where
         &dispatch_reload,
         parents_tx,
         shutdown.clone(),
+        Arc::clone(&overflow_flag),
+        Arc::clone(&overflow_wake),
         debounce,
     );
     let reconciliation = run_subscription_reconciliation(
-        watcher,
+        watcher_box,
         subscribed,
         parents_rx,
         reconciliation_tx,
@@ -429,7 +496,7 @@ fn publish_parents(tx: &watch::Sender<Vec<PathBuf>>, map: &DevTargetMap, route_r
 /// failed drop is retried too (the dir stays in the set). Successful operations
 /// are skipped, which keeps repeated reconciliation cheap.
 fn reconcile_subscriptions(
-    watcher: &mut RecommendedWatcher,
+    watcher: &mut dyn Watcher,
     subscribed: &mut HashSet<PathBuf>,
     wanted: Vec<PathBuf>,
 ) {
@@ -470,7 +537,7 @@ fn reconcile_subscriptions(
 
 /// Apply every parent-dir snapshot published by [`run_reload_loop`].
 async fn run_subscription_reconciliation(
-    mut watcher: RecommendedWatcher,
+    mut watcher_box: Box<dyn Watcher + Send>,
     mut subscribed: HashSet<PathBuf>,
     mut parents_rx: watch::Receiver<Vec<PathBuf>>,
     reconciliation_tx: Option<watch::Sender<u64>>,
@@ -492,7 +559,7 @@ async fn run_subscription_reconciliation(
         }
 
         let wanted = parents_rx.borrow_and_update().clone();
-        reconcile_subscriptions(&mut watcher, &mut subscribed, wanted);
+        reconcile_subscriptions(&mut *watcher_box, &mut subscribed, wanted);
         if let Some(tx) = &reconciliation_tx {
             let next = *tx.borrow() + 1;
             let _ = tx.send(next);
@@ -644,7 +711,10 @@ pub(crate) fn derive_removed_route_ids(
 /// `reload_pass` once, template edits dispatch a per-route template reload, and
 /// unrelated events are ignored. A successful, non-aborted pass publishes its
 /// [`PassOutcome`] through `publish_script_sources` so the script watch
-/// registry can promote or drop per-route script dependencies.
+/// registry can promote or drop per-route script dependencies. On a confirmed
+/// overflow (the flag swap at the loop top) the loop instead runs a full rescan
+/// pass and conservatively dispatches every surviving route with a registered
+/// template/proto reload target.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_reload_loop(
     mut event_rx: mpsc::Receiver<notify::Result<Event>>,
@@ -656,6 +726,8 @@ pub(crate) async fn run_reload_loop(
     dispatch_reload: &(dyn Fn(&str) -> BoxFuture<'static, Result<(), CamelError>> + Send + Sync),
     parents_tx: watch::Sender<Vec<PathBuf>>,
     shutdown: Option<CancellationToken>,
+    overflow_flag: Arc<AtomicBool>,
+    overflow_wake: Arc<Notify>,
     debounce: Duration,
 ) -> Result<(), CamelError> {
     let is_cancelled = || shutdown.as_ref().map(|t| t.is_cancelled()).unwrap_or(false);
@@ -667,21 +739,84 @@ pub(crate) async fn run_reload_loop(
             return Ok(());
         }
 
+        // Single recovery trigger: a confirmed overflow (flag swap) runs one
+        // full rescan pass plus a conservative template dispatch.
+        if overflow_flag.swap(false, Ordering::AcqRel) {
+            let mut rebuilt: HashSet<String> = HashSet::new();
+            match reload_pass().await {
+                Ok(outcome) => {
+                    if !outcome.aborted {
+                        publish_script_sources(&outcome.rebuilt, &outcome.removed);
+                    }
+                    rebuilt = outcome.rebuilt.iter().cloned().collect();
+                }
+                Err(err) => {
+                    tracing::warn!("hot-reload: overflow recovery pass failed: {err}")
+                }
+            }
+            dev_map = dev_provider();
+            publish_parents(&parents_tx, &dev_map, &route_roots);
+            let pending: BTreeSet<String> = dev_map
+                .target_route_ids()
+                .into_iter()
+                .filter(|id| !rebuilt.contains(id))
+                .collect();
+            tracing::info!(
+                "hot-reload: event overflow — recovery pass dispatching {} target route(s)",
+                pending.len()
+            );
+            dispatch_pending_routes(
+                pending,
+                &mut dev_map,
+                dev_provider,
+                &parents_tx,
+                &route_roots,
+                dispatch_reload,
+            )
+            .await;
+        }
+
         // Wait for the first classified event. The select only produces the
         // next message; loop control stays outside so `break`/`continue` are
         // never captured by the select macro.
+        let mut overflow_exit: bool;
         let mut batch: Vec<(EventClass, Event)> = loop {
-            let msg = if let Some(token) = shutdown.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        tracing::debug!("hot-reload: shutdown requested — stopping watcher");
-                        return Ok(());
+            overflow_exit = false;
+            let mut overflow_interrupt = false;
+            let mut cancelled = false;
+            let msg = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(token) = shutdown.as_ref() {
+                        token.cancelled().await
+                    } else {
+                        std::future::pending::<()>().await
                     }
-                    msg = event_rx.recv() => msg,
+                } => {
+                    cancelled = true;
+                    None
                 }
-            } else {
-                event_rx.recv().await
+                msg = event_rx.recv() => Some(msg),
+                _ = overflow_wake.notified() => {
+                    overflow_interrupt = overflow_flag.load(Ordering::Acquire);
+                    None
+                }
+            };
+
+            if cancelled {
+                tracing::debug!("hot-reload: shutdown requested — stopping watcher");
+                return Ok(());
+            }
+            if overflow_interrupt {
+                // Flag true: exit batch building with no batch and return to
+                // the outer top; the swap there runs recovery.
+                overflow_exit = true;
+                break Vec::new();
+            }
+            let Some(msg) = msg else {
+                // Flag false: a stale permit from an already-recovered
+                // overflow. Resume waiting for an event.
+                continue;
             };
 
             match msg {
@@ -696,21 +831,52 @@ pub(crate) async fn run_reload_loop(
                 }
             }
         };
+        if overflow_exit {
+            // Overflow interrupt: no batch to classify; let the outer top
+            // observe the flag and run recovery. A genuinely empty batch from
+            // any other path must still reach the outer-top swap.
+            continue;
+        }
 
         // Drain further events within the debounce window.
         let deadline = tokio::time::Instant::now() + debounce;
         loop {
-            let received = if let Some(token) = shutdown.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        tracing::debug!("hot-reload: shutdown requested — stopping watcher");
-                        return Ok(());
+            let mut overflow_pending = false;
+            let mut cancelled = false;
+            let received = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(token) = shutdown.as_ref() {
+                        token.cancelled().await
+                    } else {
+                        std::future::pending::<()>().await
                     }
-                    result = tokio::time::timeout_at(deadline, event_rx.recv()) => result,
+                } => {
+                    cancelled = true;
+                    None
                 }
-            } else {
-                tokio::time::timeout_at(deadline, event_rx.recv()).await
+                result = tokio::time::timeout_at(deadline, event_rx.recv()) => Some(result),
+                _ = overflow_wake.notified() => {
+                    overflow_pending = overflow_flag.load(Ordering::Acquire);
+                    None
+                }
+            };
+
+            if cancelled {
+                tracing::debug!("hot-reload: shutdown requested — stopping watcher");
+                return Ok(());
+            }
+            if overflow_pending {
+                // Flag true: stop draining only. The current batch is
+                // processed with its own semantics and the outer-top swap
+                // then observes the flag and runs recovery.
+                break;
+            }
+            let Some(received) = received else {
+                // Flag false: a stale permit from an already-recovered
+                // overflow. Keep the current batch and its original deadline,
+                // keep draining.
+                continue;
             };
 
             match received {
@@ -768,24 +934,46 @@ pub(crate) async fn run_reload_loop(
         // Dispatch only pending routes that were not successfully rebuilt and
         // still declare a target in the refreshed map.
         pending.retain(|route_id| !rebuilt.contains(route_id) && dev_map.has_targets_for(route_id));
+        dispatch_pending_routes(
+            pending,
+            &mut dev_map,
+            dev_provider,
+            &parents_tx,
+            &route_roots,
+            dispatch_reload,
+        )
+        .await;
+    }
+}
 
-        for route_id in pending {
-            match dispatch_reload(route_id.as_str()).await {
-                Ok(()) => {
-                    // A committed reload may change the route's dependency
-                    // closure (for example a template now includes a file from
-                    // a new directory), so re-derive and let the wrapper
-                    // reconcile subscriptions right away. Publishing per
-                    // commit means a later pending route that stalls can no
-                    // longer delay an earlier route's new parents.
-                    dev_map = dev_provider();
-                    publish_parents(&parents_tx, &dev_map, &route_roots);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "hot-reload: reload dispatch failed for route '{route_id}': {err}"
-                    );
-                }
+/// Dispatch per-route template reloads for an explicit candidate set.
+///
+/// Callers pass their own event-scoped or recovery-derived candidates; the set
+/// is never recomputed from global state. After each committed dispatch the
+/// dev-target map is re-derived and its parent dirs published so the wrapper
+/// can reconcile subscriptions immediately.
+async fn dispatch_pending_routes(
+    pending: BTreeSet<String>,
+    dev_map: &mut DevTargetMap,
+    dev_provider: &(dyn Fn() -> DevTargetMap + Send + Sync),
+    parents_tx: &watch::Sender<Vec<PathBuf>>,
+    route_roots: &[PathBuf],
+    dispatch_reload: &(dyn Fn(&str) -> BoxFuture<'static, Result<(), CamelError>> + Send + Sync),
+) {
+    for route_id in pending {
+        match dispatch_reload(route_id.as_str()).await {
+            Ok(()) => {
+                // A committed reload may change the route's dependency
+                // closure (for example a template now includes a file from
+                // a new directory), so re-derive and let the wrapper
+                // reconcile subscriptions right away. Publishing per
+                // commit means a later pending route that stalls can no
+                // longer delay an earlier route's new parents.
+                *dev_map = dev_provider();
+                publish_parents(parents_tx, dev_map, route_roots);
+            }
+            Err(err) => {
+                tracing::warn!("hot-reload: reload dispatch failed for route '{route_id}': {err}");
             }
         }
     }
@@ -891,6 +1079,18 @@ impl DevTargetMap {
         self.template_path_to_routes
             .values()
             .any(|routes| routes.contains(route_id))
+    }
+
+    /// Every route id that still declares at least one tracked template
+    /// source, in deterministic sorted order.
+    ///
+    /// Template/proto target routes only; script sources are excluded,
+    /// matching [`Self::has_targets_for`].
+    pub(crate) fn target_route_ids(&self) -> BTreeSet<String> {
+        self.template_path_to_routes
+            .values()
+            .flat_map(|routes| routes.iter().cloned())
+            .collect()
     }
 
     /// Unique parent directories of every tracked source, template or script.
@@ -1019,6 +1219,23 @@ fn classify_event(
     None
 }
 
+/// Deliver one watcher event to the reload channel without blocking.
+///
+/// When the bounded channel is full (or closed), coalesce the drop into the
+/// shared pending-rescan flag and store a wake so the consumer observes it
+/// even after draining and parking.
+fn forward_watch_event(
+    tx: &mpsc::Sender<notify::Result<Event>>,
+    res: notify::Result<Event>,
+    overflow_flag: &AtomicBool,
+    overflow_wake: &Notify,
+) {
+    if tx.try_send(res).is_err() {
+        overflow_flag.store(true, Ordering::Release);
+        overflow_wake.notify_one();
+    }
+}
+
 /// Extract unique existing parent directories from glob patterns.
 ///
 /// Given patterns like `"routes/*.yaml"` or `"/abs/**/*.yaml"`, walks up
@@ -1064,7 +1281,8 @@ pub fn resolve_watch_dirs(patterns: &[String]) -> Vec<PathBuf> {
 mod tests {
     use std::any::Any;
     use std::fs;
-    use std::path::PathBuf;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1074,8 +1292,8 @@ mod tests {
         TemplateReloadRegistry, TemplateReloadStaged, TemplateReloadTarget,
     };
     use futures::future::BoxFuture;
-    use notify::{Event, EventKind};
-    use tokio::sync::{mpsc, watch};
+    use notify::{Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
+    use tokio::sync::{Notify, mpsc, watch};
     use tokio_util::sync::CancellationToken;
 
     use crate::CamelContext;
@@ -1087,9 +1305,10 @@ mod tests {
 
     use super::{
         DevSourceKind, DevTargetMap, EventClass, PassOutcome, ReloadWatcher, bounded_dispatch,
-        classify_event, derive_rebuilt_route_ids, derive_removed_route_ids, is_reload_kind,
-        is_route_file_path, normalize_path, publish_parents, reload_dispatch_bound,
+        classify_event, derive_rebuilt_route_ids, derive_removed_route_ids, forward_watch_event,
+        is_reload_kind, is_route_file_path, normalize_path, publish_parents, reload_dispatch_bound,
         resolve_watch_dirs, run_reload_loop, watch_and_reload, watch_and_reload_with_barriers,
+        watch_and_reload_with_barriers_and_factory,
     };
 
     type ReloadPass =
@@ -1117,6 +1336,8 @@ mod tests {
         pending: Mutex<Vec<PathBuf>>,
         generation: AtomicU64,
         commits: Arc<AtomicUsize>,
+        tracked_path: Mutex<PathBuf>,
+        commit_payloads: Mutex<Vec<Vec<u8>>>,
     }
 
     impl FakeReloadTarget {
@@ -1127,7 +1348,13 @@ mod tests {
                 pending: Mutex::new(sources),
                 generation: AtomicU64::new(0),
                 commits: Arc::new(AtomicUsize::new(0)),
+                tracked_path: Mutex::new(PathBuf::new()),
+                commit_payloads: Mutex::new(Vec::new()),
             })
+        }
+
+        fn set_tracked_path(&self, path: PathBuf) {
+            *self.tracked_path.lock().expect("tracked path poisoned") = path;
         }
 
         fn as_dyn(self: &Arc<Self>) -> Arc<dyn TemplateReloadTarget> {
@@ -1166,10 +1393,179 @@ mod tests {
             let pending = self.pending.lock().expect("pending poisoned").clone();
             *self.sources.lock().expect("sources poisoned") = pending;
             self.generation.fetch_add(1, Ordering::SeqCst);
+            let tracked = self
+                .tracked_path
+                .lock()
+                .expect("tracked path poisoned")
+                .clone();
+            let payload = if tracked.as_os_str().is_empty() {
+                Vec::new()
+            } else {
+                fs::read(&tracked).unwrap_or_default()
+            };
+            self.commit_payloads
+                .lock()
+                .expect("commit payload log poisoned")
+                .push(payload);
             self.commits.fetch_add(1, Ordering::SeqCst);
         }
         fn watch_sources(&self) -> Vec<PathBuf> {
             self.sources.lock().expect("sources poisoned").clone()
+        }
+    }
+
+    /// Shared state between a `SaturationWatcher` and the test that owns it.
+    #[derive(Clone)]
+    struct SaturationState {
+        handler_slot: Arc<Mutex<Option<Box<dyn EventHandler>>>>,
+        watch_calls: Arc<AtomicUsize>,
+        cancel_hook: Arc<Mutex<Option<CancellationToken>>>,
+    }
+
+    impl SaturationState {
+        fn new() -> Self {
+            Self {
+                handler_slot: Arc::new(Mutex::new(None)),
+                watch_calls: Arc::new(AtomicUsize::new(0)),
+                cancel_hook: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    /// Test watcher with no filesystem backend: `watch()` saturates the
+    /// production event channel synchronously through the captured callback.
+    struct SaturationWatcher {
+        handler_slot: Arc<Mutex<Option<Box<dyn EventHandler>>>>,
+        watch_calls: Arc<AtomicUsize>,
+        cancel_hook: Arc<Mutex<Option<CancellationToken>>>,
+    }
+
+    impl SaturationWatcher {
+        fn with_state(handler: Box<dyn EventHandler>, state: SaturationState) -> Self {
+            *state.handler_slot.lock().expect("handler slot poisoned") = Some(handler);
+            Self {
+                handler_slot: state.handler_slot,
+                watch_calls: state.watch_calls,
+                cancel_hook: state.cancel_hook,
+            }
+        }
+    }
+
+    impl Watcher for SaturationWatcher {
+        fn new<F: EventHandler>(event_handler: F, _config: notify::Config) -> notify::Result<Self> {
+            Ok(Self::with_state(
+                Box::new(event_handler),
+                SaturationState::new(),
+            ))
+        }
+
+        fn watch(&mut self, path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+            let call = self.watch_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let mut slot = self.handler_slot.lock().expect("handler slot poisoned");
+                let handler = slot.as_mut().expect("watcher handler captured");
+                for i in 0..70 {
+                    let event_path = format!("{}/f{}.txt", path.display(), i);
+                    handler.handle_event(Ok(make_event(
+                        &[event_path.as_str()],
+                        EventKind::Create(notify::event::CreateKind::Any),
+                    )));
+                }
+            }
+            if call >= 2
+                && let Some(token) = self
+                    .cancel_hook
+                    .lock()
+                    .expect("cancel hook poisoned")
+                    .clone()
+            {
+                token.cancel();
+            }
+            Ok(())
+        }
+
+        fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn configure(&mut self, _option: notify::Config) -> notify::Result<bool> {
+            Ok(false)
+        }
+
+        fn kind() -> WatcherKind {
+            WatcherKind::PollWatcher
+        }
+    }
+
+    fn e2e_route_id() -> String {
+        format!(
+            "watch-deadlock-e2e-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before unix epoch")
+                .as_nanos()
+        )
+    }
+
+    struct SaturationWatcherHandle {
+        ready_rx: watch::Receiver<bool>,
+        completion_rx: std::sync::mpsc::Receiver<Result<(), CamelError>>,
+        join: std::thread::JoinHandle<()>,
+    }
+
+    /// Run the barrier watcher with the fake saturation watcher on a dedicated
+    /// thread and current-thread runtime. The provider filters the global
+    /// registry to `route_id` so parallel fixtures never cross-dispatch.
+    fn spawn_saturation_watcher(
+        controller: RuntimeExecutionHandle,
+        watch_dirs: Vec<PathBuf>,
+        route_id: String,
+        state: SaturationState,
+        shutdown: CancellationToken,
+    ) -> SaturationWatcherHandle {
+        let provider_route = route_id.clone();
+        let dev_provider = move || {
+            template_kind_sources(
+                TemplateReloadRegistry::global()
+                    .route_watch_sources()
+                    .into_iter()
+                    .filter(|(route, _)| route.as_str() == provider_route.as_str())
+                    .collect::<Vec<(String, Vec<PathBuf>)>>(),
+            )
+        };
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let (version_tx, version_rx) = watch::channel(0u64);
+        let (completion_tx, completion_rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let _version_rx = version_rx;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current-thread runtime");
+            let result = runtime.block_on(watch_and_reload_with_barriers_and_factory(
+                watch_dirs,
+                controller,
+                || Ok(vec![]),
+                dev_provider,
+                noop_publish,
+                Some(shutdown),
+                Duration::from_millis(50),
+                Duration::from_millis(20),
+                ready_tx,
+                version_tx,
+                move |handler| {
+                    let watcher = SaturationWatcher::with_state(Box::new(handler), state.clone());
+                    Ok(Box::new(watcher) as Box<dyn Watcher + Send>)
+                },
+            ));
+            completion_tx
+                .send(result)
+                .expect("completion receiver dropped");
+        });
+        SaturationWatcherHandle {
+            ready_rx,
+            completion_rx,
+            join,
         }
     }
 
@@ -1358,6 +1754,35 @@ mod tests {
                 bounded_dispatch(
                     async move {
                         calls.lock().expect("dispatch log poisoned").push(route_id);
+                        Ok(())
+                    },
+                    bound,
+                    Some(&shutdown),
+                )
+                .await
+            })
+        })
+    }
+
+    type InstantDispatchLog = Arc<Mutex<Vec<(String, tokio::time::Instant)>>>;
+
+    fn instant_dispatch_logger(
+        calls: InstantDispatchLog,
+        shutdown: CancellationToken,
+    ) -> DispatchReload {
+        Box::new(move |route_id: &str| {
+            let calls = Arc::clone(&calls);
+            let route_id = route_id.to_string();
+            let shutdown = shutdown.clone();
+            Box::pin(async move {
+                let bound = test_dispatch_bound(&route_id);
+                bounded_dispatch(
+                    async move {
+                        let instant = tokio::time::Instant::now();
+                        calls
+                            .lock()
+                            .expect("dispatch log poisoned")
+                            .push((route_id, instant));
                         Ok(())
                     },
                     bound,
@@ -1787,6 +2212,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -1841,6 +2268,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -1893,6 +2322,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -1981,6 +2412,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -2066,6 +2499,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -2150,6 +2585,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -2273,6 +2710,361 @@ mod tests {
         .await;
 
         assert_eq!(dispatched, vec!["A".to_string()]);
+    }
+
+    // ── overflow recovery (Task 1.3) ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn forward_watch_event_does_not_block_when_channel_full() {
+        let (tx, mut rx) = mpsc::channel(64);
+        for i in 0..64 {
+            tx.try_send(Ok(make_event(
+                &[&format!("/unrelated/{i}")],
+                modify_content(),
+            )))
+            .expect("prefilled channel slot must be available");
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let sender_tx = tx.clone();
+        let sender_flag = Arc::clone(&flag);
+        let sender_wake = Arc::clone(&wake);
+        let (completion_tx, completion_rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..5 {
+                forward_watch_event(
+                    &sender_tx,
+                    Ok(make_event(&["/overflow"], modify_content())),
+                    &sender_flag,
+                    &sender_wake,
+                );
+            }
+            completion_tx.send(()).expect("signal completion");
+        });
+
+        completion_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("forward_watch_event must not block when the channel is full");
+        sender.join().expect("sender thread joined");
+
+        assert!(flag.load(Ordering::Acquire), "overflow flag must be raised");
+
+        for i in 0..64 {
+            let received = rx.try_recv().expect("prefilled event must remain readable");
+            let event = received.expect("prefilled event must be Ok");
+            assert_eq!(
+                event.paths,
+                vec![PathBuf::from(format!("/unrelated/{i}"))],
+                "queued events must drain in send order"
+            );
+        }
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "overflowing events must not be queued behind the filled buffer"
+        );
+
+        let mut notified = std::pin::pin!(wake.notified());
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            matches!(
+                std::future::Future::poll(notified.as_mut(), &mut cx),
+                std::task::Poll::Ready(())
+            ),
+            "notify_one permit must survive draining the channel (stored wake)"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_reload_loop_recovers_overflow_without_queued_event() {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+
+        let debounce = Duration::from_millis(20);
+        let dev_map = make_dev_map(&[("r1", &["/tmpl/a.html"])]);
+        let provider = move || dev_map.clone();
+        let pass_calls = Arc::new(AtomicUsize::new(0));
+        let reload_pass = reload_pass_counter(Arc::clone(&pass_calls), Vec::new());
+        let dispatch_calls = Arc::new(Mutex::new(Vec::new()));
+        let token = CancellationToken::new();
+        let dispatch = dispatch_logger(Arc::clone(&dispatch_calls), token.clone());
+        let flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let (tx, rx) = mpsc::channel(8);
+        let (parents_tx, _parents_rx) = watch::channel(Vec::new());
+        let loop_fut = run_reload_loop(
+            rx,
+            vec![PathBuf::from("routes")],
+            ctx.runtime_execution_handle(),
+            &provider,
+            &reload_pass,
+            &noop_publish,
+            &dispatch,
+            parents_tx,
+            Some(token.clone()),
+            Arc::clone(&flag),
+            Arc::clone(&wake),
+            debounce,
+        );
+
+        let driver = async {
+            settle().await;
+            flag.store(true, Ordering::Release);
+            wake.notify_one();
+            wait_for_condition(
+                || pass_calls.load(Ordering::SeqCst) >= 1,
+                Duration::from_secs(2),
+            )
+            .await;
+            drop(tx);
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+        assert_eq!(
+            pass_calls.load(Ordering::SeqCst),
+            1,
+            "overflow alone must run exactly one recovery pass"
+        );
+        let dispatched = dispatch_calls.lock().expect("dispatch log poisoned");
+        assert!(
+            dispatched.iter().any(|route| route == "r1"),
+            "recovery must attempt the registered template target: {dispatched:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_reload_loop_keeps_batch_on_stale_wake() {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+
+        let debounce = Duration::from_millis(20);
+        let dev_map = make_dev_map(&[("r1", &["/tmpl/a.html"])]);
+        let provider = move || dev_map.clone();
+        let pass_calls = Arc::new(AtomicUsize::new(0));
+        let reload_pass = reload_pass_counter(Arc::clone(&pass_calls), vec!["r1".to_string()]);
+        let dispatch_calls: InstantDispatchLog = Arc::new(Mutex::new(Vec::new()));
+        let token = CancellationToken::new();
+        let dispatch = instant_dispatch_logger(Arc::clone(&dispatch_calls), token.clone());
+        let flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let (tx, rx) = mpsc::channel(64);
+        let (parents_tx, _parents_rx) = watch::channel(Vec::new());
+        let loop_fut = run_reload_loop(
+            rx,
+            vec![PathBuf::from("routes")],
+            ctx.runtime_execution_handle(),
+            &provider,
+            &reload_pass,
+            &noop_publish,
+            &dispatch,
+            parents_tx,
+            Some(token.clone()),
+            Arc::clone(&flag),
+            Arc::clone(&wake),
+            debounce,
+        );
+
+        let driver = async {
+            // (a) loop parked at the first-event wait.
+            settle().await;
+            // (b) recovery via the first-event wake; the pass rebuilds r1, so
+            // recovery dispatches nothing.
+            flag.store(true, Ordering::Release);
+            wake.notify_one();
+            settle().await;
+            wait_for_condition(
+                || pass_calls.load(Ordering::SeqCst) >= 1,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(
+                dispatch_calls
+                    .lock()
+                    .expect("dispatch log poisoned")
+                    .is_empty(),
+                "recovery must dispatch nothing when the only target was rebuilt"
+            );
+            // (c) later dev-target edit starts a batch; the frozen clock gives
+            // a deterministic deadline.
+            tx.send(Ok(make_event(&["/tmpl/a.html"], modify_content())))
+                .await
+                .expect("send edit");
+            let t_send = tokio::time::Instant::now();
+            settle().await;
+            // (d) mid-drain.
+            tokio::time::advance(Duration::from_millis(5)).await;
+            // (e) stale wake with the flag false: keep the batch and its
+            // original deadline.
+            wake.notify_one();
+            settle().await;
+            assert!(
+                dispatch_calls
+                    .lock()
+                    .expect("dispatch log poisoned")
+                    .is_empty(),
+                "stale wake must not flush the in-flight batch"
+            );
+            // (f) the original 20 ms deadline elapses.
+            tokio::time::advance(Duration::from_millis(15)).await;
+            settle().await;
+            let dispatched = dispatch_calls
+                .lock()
+                .expect("dispatch log poisoned")
+                .clone();
+            assert_eq!(
+                dispatched.len(),
+                1,
+                "stale wake must keep the batch; expected exactly one dispatch: {dispatched:?}"
+            );
+            let (route_id, instant) = &dispatched[0];
+            assert_eq!(route_id, "r1", "dispatch must target r1");
+            let elapsed = *instant - t_send;
+            assert!(
+                elapsed >= Duration::from_millis(20) && elapsed < Duration::from_millis(25),
+                "dispatch must occur at the original 20 ms deadline, not early or reset to the wake: {elapsed:?}"
+            );
+            assert_eq!(
+                pass_calls.load(Ordering::SeqCst),
+                1,
+                "stale wake must not run another pass"
+            );
+            // (g) a stale wake at the first-event wait neither runs a pass nor
+            // dispatches.
+            wake.notify_one();
+            settle().await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+            settle().await;
+            assert_eq!(
+                pass_calls.load(Ordering::SeqCst),
+                1,
+                "stale first-event wake must not run another pass"
+            );
+            assert_eq!(
+                dispatch_calls.lock().expect("dispatch log poisoned").len(),
+                1,
+                "stale first-event wake must not dispatch"
+            );
+            token.cancel();
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+    }
+
+    #[tokio::test]
+    async fn run_reload_loop_recovers_dropped_dev_target_edit_behind_ignored_events() {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+
+        let debounce = Duration::from_millis(20);
+        let dev_map = make_dev_map(&[("r1", &["/tmpl/a.html"]), ("r2", &["/tmpl/b.html"])]);
+        let provider = move || dev_map.clone();
+        let pass_calls = Arc::new(AtomicUsize::new(0));
+        let reload_pass = reload_pass_counter(Arc::clone(&pass_calls), vec!["r2".to_string()]);
+        let dispatch_calls = Arc::new(Mutex::new(Vec::new()));
+        let token = CancellationToken::new();
+        let dispatch = dispatch_logger(Arc::clone(&dispatch_calls), token.clone());
+        let flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let (tx, rx) = mpsc::channel(64);
+        for _ in 0..64 {
+            tx.try_send(Ok(make_event(&["/noise/n"], modify_content())))
+                .expect("prefilled channel slot must be available");
+        }
+        for _ in 0..5 {
+            forward_watch_event(
+                &tx,
+                Ok(make_event(&["/noise/n"], modify_content())),
+                &flag,
+                &wake,
+            );
+        }
+        // The r1 dev-target edit is dropped after the queue filled: its path
+        // identity is lost, so only recovery can cover r1.
+        forward_watch_event(
+            &tx,
+            Ok(make_event(&["/tmpl/a.html"], modify_content())),
+            &flag,
+            &wake,
+        );
+
+        let (parents_tx, _parents_rx) = watch::channel(Vec::new());
+        let loop_fut = run_reload_loop(
+            rx,
+            vec![PathBuf::from("routes")],
+            ctx.runtime_execution_handle(),
+            &provider,
+            &reload_pass,
+            &noop_publish,
+            &dispatch,
+            parents_tx,
+            Some(token.clone()),
+            flag,
+            wake,
+            debounce,
+        );
+
+        let driver = async {
+            wait_for_condition(
+                || {
+                    dispatch_calls
+                        .lock()
+                        .expect("dispatch log poisoned")
+                        .iter()
+                        .any(|route| route == "r1")
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+            tx.send(Ok(make_event(&["/tmpl/b.html"], modify_content())))
+                .await
+                .expect("send later r2 edit");
+            wait_for_condition(
+                || {
+                    dispatch_calls
+                        .lock()
+                        .expect("dispatch log poisoned")
+                        .iter()
+                        .any(|route| route == "r2")
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+            drop(tx);
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+        let dispatched = dispatch_calls
+            .lock()
+            .expect("dispatch log poisoned")
+            .clone();
+        let r1_dispatches = dispatched.iter().filter(|route| *route == "r1").count();
+        let r2_dispatches = dispatched.iter().filter(|route| *route == "r2").count();
+        assert_eq!(
+            r1_dispatches, 1,
+            "recovery must dispatch r1 exactly once: {dispatched:?}"
+        );
+        assert_eq!(
+            r2_dispatches, 1,
+            "the later r2 edit must dispatch r2 exactly once: {dispatched:?}"
+        );
+        assert_eq!(
+            pass_calls.load(Ordering::SeqCst),
+            1,
+            "only recovery may run a pass"
+        );
     }
 
     // ── script sources (Task 3.1) ───────────────────────────────────────────
@@ -2585,6 +3377,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -2739,6 +3533,8 @@ mod tests {
                 &dispatch,
                 parents_tx,
                 Some(shutdown),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Notify::new()),
                 Duration::from_millis(20),
             )
             .await
@@ -2848,6 +3644,8 @@ mod tests {
             &dispatch,
             parents_tx,
             Some(token.clone()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             debounce,
         );
 
@@ -3215,5 +4013,228 @@ mod tests {
             !captured.contains("URI '"),
             "capture must not carry document URI text: {captured}"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_overflow_before_remaining_registration_stays_responsive() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        fs::create_dir_all(&root_a).expect("create root_a");
+        fs::create_dir_all(&root_b).expect("create root_b");
+        fs::write(root_a.join("route.yaml"), "routes: []").expect("seed route file");
+        let tracked_path = root_a.join("tracked.jinja");
+        fs::write(&tracked_path, "v1").expect("seed tracked template");
+
+        let route_id = e2e_route_id();
+        let target = FakeReloadTarget::new(&route_id, vec![tracked_path.clone()]);
+        let commits = Arc::clone(&target.commits);
+        let _guard = TemplateReloadRegistry::global().register(target.as_dyn());
+
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+        let state = SaturationState::new();
+        let handler_slot = Arc::clone(&state.handler_slot);
+        let shutdown = CancellationToken::new();
+        let SaturationWatcherHandle {
+            ready_rx,
+            completion_rx,
+            join,
+        } = spawn_saturation_watcher(
+            ctx.runtime_execution_handle(),
+            vec![root_a, root_b],
+            route_id,
+            state,
+            shutdown.clone(),
+        );
+
+        await_ready(ready_rx).await;
+
+        // Recovery after the registration overflow dispatches the registered
+        // target, proving service was restored.
+        wait_for_condition(
+            || commits.load(Ordering::SeqCst) >= 1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let base = commits.load(Ordering::SeqCst);
+
+        {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&tracked_path)
+                .expect("open tracked template");
+            file.write_all(b"<!-- marker -->")
+                .expect("append marker to tracked template");
+        }
+        {
+            let mut slot = handler_slot.lock().expect("handler slot poisoned");
+            let handler = slot.as_mut().expect("watcher handler captured");
+            handler.handle_event(Ok(modify_event(
+                tracked_path.to_str().expect("utf-8 test path"),
+            )));
+        }
+
+        // The emitted edit is the only commit source after `base`.
+        wait_for_condition(
+            || commits.load(Ordering::SeqCst) > base,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        shutdown.cancel();
+        let result = completion_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher did not terminate after shutdown");
+        assert!(result.is_ok(), "watcher returned an error: {result:?}");
+        join.join().expect("watcher thread panicked");
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_full_channel_completes_bounded() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        fs::create_dir_all(&root_a).expect("create root_a");
+        fs::create_dir_all(&root_b).expect("create root_b");
+        fs::write(root_a.join("route.yaml"), "routes: []").expect("seed route file");
+        let tracked_path = root_a.join("tracked.jinja");
+        fs::write(&tracked_path, "v1").expect("seed tracked template");
+
+        let route_id = e2e_route_id();
+        let target = FakeReloadTarget::new(&route_id, vec![tracked_path.clone()]);
+        let commits = Arc::clone(&target.commits);
+        let _guard = TemplateReloadRegistry::global().register(target.as_dyn());
+
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+        let shutdown = CancellationToken::new();
+        let state = SaturationState::new();
+        let watch_calls = Arc::clone(&state.watch_calls);
+        *state.cancel_hook.lock().expect("cancel hook poisoned") = Some(shutdown.clone());
+        let SaturationWatcherHandle {
+            completion_rx,
+            join,
+            ..
+        } = spawn_saturation_watcher(
+            ctx.runtime_execution_handle(),
+            vec![root_a, root_b],
+            route_id,
+            state,
+            shutdown,
+        );
+
+        // The cancel hook fires from the second watch() after the first call
+        // left the channel saturated.
+        let result = completion_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher did not terminate after shutdown");
+        assert!(result.is_ok(), "watcher returned an error: {result:?}");
+        assert_eq!(
+            watch_calls.load(Ordering::SeqCst),
+            2,
+            "both watch calls must complete so the cancel hook fires on a saturated channel"
+        );
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            0,
+            "cancellation must precede recovery and dispatch; nothing may commit"
+        );
+        join.join().expect("watcher thread panicked");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_fs_burst_over_64_folders_stays_responsive() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().to_path_buf();
+        let mut dirs = Vec::with_capacity(70);
+        for i in 0..70 {
+            let dir = root.join(format!("d{i:02}"));
+            fs::create_dir_all(&dir).expect("create burst subdir");
+            dirs.push(dir);
+        }
+        fs::write(root.join("route.yaml"), "routes: []").expect("seed route file");
+        let tracked_path = root.join("tracked.jinja");
+        fs::write(&tracked_path, "v1").expect("seed tracked template");
+
+        let route_id = format!("burst-{}", e2e_route_id());
+        let target = FakeReloadTarget::new(&route_id, vec![tracked_path.clone()]);
+        target.set_tracked_path(tracked_path.clone());
+        let _guard = TemplateReloadRegistry::global().register(target.as_dyn());
+
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+        let (shutdown, ready_rx, _version_rx, handle) = spawn_watcher(
+            ctx.runtime_execution_handle(),
+            vec![root.clone()],
+            route_id,
+            || Ok(vec![]),
+        );
+        await_ready(ready_rx).await;
+
+        // (a) Real-fs burst: one `.txt` create per subdir (>64 ignored events).
+        for (i, dir) in dirs.iter().enumerate() {
+            fs::write(dir.join(format!("blip-{i:02}.txt")), "x").expect("write burst file");
+        }
+
+        // (c) Append a unique marker to the tracked template (DevTarget event).
+        let marker = format!(
+            "burst-edit-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before unix epoch")
+                .as_nanos()
+        );
+        {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&tracked_path)
+                .expect("open tracked template");
+            file.write_all(marker.as_bytes())
+                .expect("append marker to tracked template");
+        }
+
+        // (d) Content-attributed delivery: only a commit whose snapshot carries
+        // the post-burst marker proves the watcher stayed responsive.
+        let marker_bytes = marker.as_bytes();
+        wait_for_condition(
+            || {
+                target
+                    .commit_payloads
+                    .lock()
+                    .expect("commit payload log poisoned")
+                    .iter()
+                    .any(|payload| {
+                        payload
+                            .windows(marker_bytes.len())
+                            .any(|window| window == marker_bytes)
+                    })
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        {
+            let payloads = target
+                .commit_payloads
+                .lock()
+                .expect("commit payload log poisoned");
+            assert!(
+                payloads.iter().any(|payload| {
+                    payload
+                        .windows(marker_bytes.len())
+                        .any(|window| window == marker_bytes)
+                }),
+                "no committed payload carried the post-burst marker {marker}; recorded {} commit(s)",
+                payloads.len()
+            );
+        }
+
+        stop_watcher(shutdown, handle).await;
     }
 }

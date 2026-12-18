@@ -1,0 +1,12 @@
+{
+  "kind": "holistic-review",
+  "change": "watch-channel-deadlock",
+  "verdict": "APPROVE",
+  "reviewer": "r_glm",
+  "impl_head": "afa097497",
+  "spec_bless": "sha256:fe14ab3aadbb838d54328509fe7b7fd7643ce03f12d2012fdd6346335d3c59f0",
+  "plan_bless": "sha256:214dcd6b80ac52bc3f64746979f1e224275ad49ce61bc38638bf81be0980c711",
+  "date": "2026-12-18",
+  "findings": "0 critical / 0 important / 0 minor / 2 absurd-minor (discarded: cfg gating asymmetry between sibling test wrappers, plan-conformant; file growth 3219->4240 lines, house pattern)",
+  "notes": "All 6 delta scenarios owned by named tests; no spec drift; no public API change; docs deliverable (none) verified accurate against docs/src/configuration/hot-reload.md."
+}
