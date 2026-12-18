@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "dsl-explicit-null-value",
+  "verdict": "BLESS",
+  "rounds": 2,
+  "expert": "@experts/e_gpt",
+  "sessionID": "ses_d75a0967effeOVmZPz0p5vS63T",
+  "hash_blessed": "sha256:38eeef7dcdfa6465a32986cde6dd93ab4f362d7dcad44fe1f0379311d88c3333",
+  "reviewer": "@reviewers/r_glm (ses_d75ab023fffeXJ7067UIP20e3Y APPROVE-WITH-FINDINGS 1 important + 3 minors, all fixed; ses_d75a5da1fffeCJ0X5EQ1u0MS24 round-2 APPROVE)",
+  "history": [
+    "round 0 plan (ses_d75a48a41ffeKEhVdAs0auuAb3): BLESS-WITH-FIXES — stash RED-observation unsound (no-op push can pop unrelated stash; errexit skips restore) -> restructure test-first; source_file coverage incomplete (missing-file assert too weak; valid-file conflict branch yaml.rs:2699-2704 unowned); fixture helper prose vs example mismatch",
+    "round 1 plan (ses_d75a0967effeOVmZPz0p5vS63T): BLESS — all resolved; non-blocking note: tasks.md test 8/9 <abs> wording (interpolate the joined path once)"
+  ]
+}

@@ -1,0 +1,14 @@
+schema: expert-gated
+created: 2026-12-18
+# skip_specs: explicit-null value-source fix (bd rc-4dh4c). Canon is not
+# silent: language-value-boundary "A value-source mapping is never a literal"
+# (:1124-1132) covers wrapped objects, bare null, and unchanged exactly-one
+# validation, and this fix preserves every one of those rules (explicit null
+# counts as one source; bare null untouched). The unspecified case is exactly
+# the bug: the wrapped `value: null` form. No existing requirement or
+# scenario is modified; the change restores loader agreement with the
+# documented schema (route-schema.json accepts null for SetBodyConfig.value,
+# semantically unchanged because schemars ignores deserialize_with) and with
+# camel-dsl CONTEXT.md doctrine (null is a literal). CONTEXT.md is not edited;
+# no YAML reference doc claims null is unset.
+skip_specs: true

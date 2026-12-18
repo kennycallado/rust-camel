@@ -1,0 +1,36 @@
+{
+  "kind": "holistic-review",
+  "change": "dsl-explicit-null-value",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "sessionID": "ses_d758dcfdeffeRtWu9AbVcUASFM",
+  "impl_hash_baseline": "a038fd517",
+  "head_at_review": "799d984af",
+  "findings": [
+    {
+      "severity": "minor",
+      "finding": "LogMessageExpr.value follow-up existed only inside the change dir, not in bd",
+      "resolution": "filed as rc-16tpl (bug, p3, discovered-from:rc-4dh4c) before park"
+    },
+    {
+      "severity": "absurd-minor",
+      "finding": ".bless.json history labels (spec bless retained only as commit ea7569a55)",
+      "resolution": "no action — internally consistent"
+    }
+  ],
+  "claim_audit": "diff scope 7 files, audit complete (3 value fields, all fixed), mechanism verified, no generated-artifact drift (schemas/ in 0 changed files, schema --check re-run OK), docs claims hold (CONTEXT.md doctrine, no null-is-unset claims, no GLOSSARY.md), test-first order honored (56713aa15 before 799d984af), skip_specs rationale matches canon",
+  "gates_independently_rerun_by_reviewer": [
+    "cargo test -p camel-dsl --test explicit_null_value_test: 9/9",
+    "cargo test -p camel-dsl: 1134 lib tests + 45 suites, 0 failures",
+    "cargo clippy -p camel-dsl --all-targets -- -D warnings: exit 0",
+    "cargo fmt --check --all: exit 0",
+    "cargo xtask schema --check: zero diff",
+    "cargo xtask lint-unwrap: exit 0",
+    "openspec validate: valid"
+  ],
+  "gates_not_run": {
+    "bash scripts/gates-local.sh": "disk precondition unmet (df /home/shared 32G < required 55G); large consumers are other sessions' off-limits worktrees/targets (json-schema-budget-atomic 23G, sse-chunked-bom 22G, resequencer-stream-bounds 22G, watch-channel-deadlock 22G); merge-gate precondition — master conductor must run it before squash-merge",
+    "cargo test -p camel-builder": "N/A — camel-builder not touched by this change",
+    "lint-commits / cargo-audit / doc-guide-test": "CI-owned per conductor policy"
+  }
+}

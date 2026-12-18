@@ -741,12 +741,26 @@ pub struct SetPropertyStep {
     pub set_property: SetPropertyData,
 }
 
+/// Deserialize a value-source `value` field, preserving an explicit JSON
+/// `null` as a provided literal distinct from an absent field (rc-4dh4c).
+///
+/// serde calls this hook only when the key is present; an absent key takes
+/// `#[serde(default)]` and stays `None`. A present `null` therefore yields
+/// `Some(Value::Null)` and counts as one value source, while absence
+/// counts as none.
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SetHeaderData {
     pub key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub value: Option<serde_json::Value>,
     #[serde(default)]
     pub language: Option<String>,
@@ -771,7 +785,7 @@ pub struct SetHeaderData {
 #[serde(deny_unknown_fields)]
 pub struct SetPropertyData {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub value: Option<serde_json::Value>,
     #[serde(default)]
     pub language: Option<String>,
@@ -845,7 +859,7 @@ impl schemars::JsonSchema for SetBodyData {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SetBodyConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub value: Option<serde_json::Value>,
     #[serde(default)]
     pub language: Option<String>,
