@@ -1,14 +1,41 @@
 [advisories]
-# RUSTSEC-2023-0071 (rsa, Marvin Attack) — non-applicable in rust-camel.
-# Since sqlx 0.9, MySQL caching_sha2_password RSA auth is behind the opt-in
-# `mysql-rsa` feature; rust-camel does not enable it, so sqlx-mysql no longer
-# pulls `rsa`. The crate remains in the lock only via surrealdb-core 3.2.4 ->
-# jsonwebtoken 10.4.0's `rust_crypto` feature (wasm target). There it verifies
-# RS256 tokens with public material against an operator-configured, trusted
-# SurrealDB instance; rust-camel holds no RSA private key, so the Marvin
-# private-key timing vector does not apply. The auth-issuance path (camel-auth)
-# was migrated off `rsa` to pkcs1/pkcs8 (bd rc-ayu). Remove this entry once
-# surrealdb's jsonwebtoken moves to 11 (or drops the rust_crypto feature).
+# RUSTSEC-2023-0071 (rsa 0.9.x, Marvin Attack) — not reachable from rust-camel
+# code on the checked host graphs (default and --all-features): both
+# `cargo tree -i rsa --workspace` and `cargo tree -i rsa --workspace
+# --all-features` print nothing (exit 0). The crate only resolves in the
+# checked wasm32 dependency graph: `rsa 0.9.10` via jsonwebtoken 11.1.0's
+# `rust_crypto` feature, enabled by surrealdb-core AND surrealdb-expr 4.1.0
+# on cfg(target_family = "wasm") (verified: `cargo tree -i rsa --workspace
+# --target wasm32-unknown-unknown`, exit 0, tree starts rsa v0.9.10 <-
+# jsonwebtoken v11.1.0). With both backends enabled on that node,
+# jsonwebtoken 11.1.0 auto-selects neither CryptoProvider (its
+# src/crypto/mod.rs:93-129); without an explicit
+# CryptoProvider::install_default() the fallback provider panics at first
+# signer/verifier use. Dependency resolution does not establish that the
+# wasm32 workspace builds; CI builds only detached wasm32-wasip2 guest
+# crates (own [workspace], no jsonwebtoken). rust-camel does not call the
+# affected `rsa` crate: camel-auth's RS256 goes through jsonwebtoken's
+# aws_lc_rs CryptoProvider — distinct from camel-auth's own JwtValidator /
+# JwksProvider traits (verification types, not crypto backends). Production
+# RSA private-key material exists (rustls TLS in camel-http accepts
+# operator-supplied keys) but feeds rustls's crypto provider, not the `rsa`
+# crate. The repo contains RSA PEM test fixtures and config placeholders,
+# for example PKCS-8 fixtures in camel-auth/camel-bundles/camel-test (used
+# to sign test JWTs in cfg(test)/tests) and JMS/CXF/XML application.yml
+# placeholders; this list is not exhaustive; none are passed to the `rsa`
+# crate. SurrealDB access, from pool_factory.rs source: embedded `mem://`
+# endpoints run an embedded instance with authentication disabled (no root
+# user, signin skipped); remote endpoints (ws/wss/http/https) use
+# signin(Root{username,password}) — the SDK may store and resend a
+# server-issued access token as bearer auth; the source read shows no
+# client-side RSA signing or verification. Remove this entry when BOTH
+# surrealdb-core and surrealdb-expr stop pinning jsonwebtoken 11 /
+# rust_crypto on wasm: verify with the versioned check
+# `cargo tree -i rsa@0.9.10 --workspace --target wasm32-unknown-unknown`
+# failing with "did not match any packages" (exit 101). An empty
+# unversioned inverse tree is insufficient. Exit 101 checks only
+# `rsa@0.9.10`. Before removing the ignore, also confirm that
+# `Cargo.lock` contains no `rsa` version affected by RUSTSEC-2023-0071.
 #
 # RUSTSEC-2026-0249 (smartstring, unmaintained) — transitive, non-applicable in
 # rust-camel. `smartstring 1.0.1` is a MANDATORY (non-optional) dependency of

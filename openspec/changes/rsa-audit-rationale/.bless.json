@@ -1,0 +1,22 @@
+{
+  "kind": "spec",
+  "change": "rsa-audit-rationale",
+  "mission": 742,
+  "verdict": "SEMANTIC-STOP",
+  "expert": "@experts/e_gpt",
+  "session": "ses_d75551b6effeXI4Vi1LlkpXYTF",
+  "hash": "sha256:6b56274d9a431f813388385037f64430b7c2cbc557742563037a20d793fb26e9",
+  "hash_verified_by_expert": true,
+  "date": "2026-12-18",
+  "note": "Fresh one-dispatch bless (window 742, cap reset after 741 blessing-loop park; e_opus ruling 2026-12-18 authoritative). Verdict SEMANTIC-STOP per ruling fallback: spec gate STOPPED, no re-bless. Mission lands through the conductor path (docs+audit.toml-comment-only diff, cargo audit rc 0, ONE r_gpt code review, park at merge gate).",
+  "semantic_findings": [
+    "signin(Root) proves credential supply, not server-side-only JWT handling: SurrealDB 4.1.0 returns an access token after root sign-in (src/iam/signin.rs:646-687); its HTTP SDK can store/resend it as bearer auth (src/engine/remote/http/mod.rs:1071-1087,498-519). Still shows no client-side RSA signing/verification.",
+    "'The only RSA private-key operations in Rust are tests' is false: production rustls TLS accepts operator-supplied RSA keys (camel-http/src/lib.rs:1676-1705) - distinct from the affected rsa crate.",
+    "Empty unversioned inverse tree cannot distinguish affected rsa 0.9.x from patched; versioned absent-ID query returns exit 101, not 0. Removal check refined to versioned package-ID form."
+  ],
+  "wording_fixes_applied": [
+    "E3 replaced with expert text (exits 0; inverse tree starts rsa v0.9.10 <- jsonwebtoken v11.1.0)",
+    "E6 replaced with expert text (backend selection; fallback provider panics; resolution does not establish wasm builds)"
+  ],
+  "disposition": "All 3 semantic findings + 2 wording fixes folded into proposal.md/design.md as doc-accuracy corrections (evidence citations verified in-worktree: pool_factory.rs:219-225,327-336; camel-http/src/lib.rs:1676-1705; versioned absent-query rc 101 reproduced with rsa@9.9.9). Spec remains UNBLESSED by design - conductor fallback route per e_opus ruling Q1 fallback clause."
+}
