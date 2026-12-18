@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "ws-subprotocols-default",
+  "verdict": "BLESS",
+  "rounds": 2,
+  "expert": "@experts/e_gpt",
+  "sessionID": "ses_d75e14a09ffeYt0G1iGb9cC7i7",
+  "reviewer": "@reviewers/r_glm (ses_d75e595d9ffeppNsxBFCt8lCn4, APPROVE-WITH-FINDINGS 4 minors, all resolved)",
+  "hash_blessed": "sha256:7c8fc7530a2c7e2a52fbcf614a6dcd06f75a0235bf4072efea96b33d060831fa",
+  "fixes_applied": [
+    "round 1: Task 4.1 transient unit executable (—working-directory, --setenv CARGO_TARGET_DIR/TMPDIR, nix develop inside unit, --wait client exit status authoritative, baseline repro in scratch worktree at main); Spec: lines added to Tasks 1.1/2.1 mapping blessed scenarios",
+    "round 2: journalctl demoted to progress-only; lost --wait result => rerun gate, never infer"
+  ]
+}

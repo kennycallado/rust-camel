@@ -77,6 +77,7 @@ wss://host:port/path[?options]
 | `allowOrigin` | `*` | Allowed `Origin` header for upgrade requests |
 | `tlsCert` | required for `wss` | Path to TLS certificate |
 | `tlsKey` | required for `wss` | Path to TLS private key |
+| `subprotocols` | empty (none requested) | Comma-separated WebSocket subprotocols sent as `Sec-WebSocket-Protocol` on client connect |
 
 Reconnection is not a URI parameter. It is configured once as a structured policy under `[components.ws.reconnect]` (`enabled`, `max_attempts`, `initial_delay_ms`, `multiplier`, `max_delay_ms`, `jitter_factor`, and the optional `max_attempts_absolute` hard cap). The flat parameters `reconnect`, `reconnectMaxAttempts`, and `reconnectDelayMs` were removed: a URI that still carries any of them fails endpoint creation with an error naming the replacement. Without the section, the ws defaults apply (enabled, 5 attempts, 1000 ms initial delay, no jitter). See the camel-ws crate README for a full example.
 

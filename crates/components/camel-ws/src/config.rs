@@ -117,7 +117,11 @@ struct WsUriConfig {
         desc = "Use binary payload mode"
     )]
     binary_payload: bool,
-    #[uri_param(name = "subprotocols", desc = "Comma-separated WebSocket subprotocols")]
+    #[uri_param(
+        name = "subprotocols",
+        default = "",
+        desc = "Comma-separated WebSocket subprotocols"
+    )]
     subprotocols_str: String,
 }
 
@@ -747,6 +751,29 @@ mod config_validation_tests {
     fn test_from_uri_subprotocols_trims_whitespace() {
         let cfg = WsEndpointConfig::from_uri("ws://localhost:8080?subprotocols=a, b").unwrap();
         assert_eq!(cfg.subprotocols, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn ws_metadata_marks_subprotocols_optional_with_empty_default() {
+        let meta = WsEndpointConfig::metadata();
+        let opt = meta
+            .uri_options
+            .iter()
+            .find(|o| o.name == "subprotocols")
+            .expect("metadata() must list subprotocols");
+        assert!(
+            !opt.required,
+            "subprotocols must not be required: plain ws:// URIs are valid"
+        );
+        assert_eq!(opt.default_value.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_from_uri_subprotocols_filters_empty_segments() {
+        let cfg =
+            WsEndpointConfig::from_uri("ws://localhost:8080/path?subprotocols=json,,protobuf,")
+                .unwrap();
+        assert_eq!(cfg.subprotocols, vec!["json", "protobuf"]);
     }
 
     #[test]

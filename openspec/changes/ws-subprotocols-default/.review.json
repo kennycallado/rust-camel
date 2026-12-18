@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "change": "ws-subprotocols-default",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "sessionID": "ses_d75d0df57ffe60F8U7pdEuQ77r",
+  "impl_hash": "sha256:7c8fc7530a2c7e2a52fbcf614a6dcd06f75a0235bf4072efea96b33d060831fa",
+  "findings": [
+    {
+      "severity": "minor-nonblocking",
+      "disposition": "bd follow-up rc-32bti (corpus e2e lock: plain ws:// example through production catalog) — explicitly out of scope per blessed tasks"
+    }
+  ],
+  "informational": [
+    "config.rs line refs in design/tasks are pre-change numbers (artifacts hash-pinned, correct when written)",
+    "ruriknown_tests.rs 1699->1775 lines; appending is the established pattern"
+  ],
+  "verification": "diff-only review (disk floor); all cargo verification delivered by Task 4.1 sweep + per-task gates, all exit 0"
+}

@@ -1699,3 +1699,79 @@ rest:
         "a poisoned document must not influence a subsequent clean document's diagnostics"
     );
 }
+
+#[test]
+fn ws_plain_uri_with_optional_default_option_is_silent() {
+    // `subprotocols` is optional with a default; a plain ws:// URI that
+    // omits it must produce no RUriKnown diagnostics.
+    let catalog = StubCatalog::empty()
+        .with("direct", ComponentMetadata::minimal("direct"))
+        .with(
+            "ws",
+            meta_with_options(
+                "ws",
+                vec![
+                    UriOption::new(
+                        "subprotocols",
+                        "Comma-separated WebSocket subprotocols",
+                        OptionKind::String,
+                    )
+                    .with_default(""),
+                ],
+            ),
+        );
+    let source = "id: r1\nfrom: direct:start\nsteps:\n  - to: ws://localhost:8080/path\n";
+    let diags = analyze(source, &catalog);
+    assert!(
+        ruriknown_only(&diags).is_empty(),
+        "optional-with-default `subprotocols` must be silent on a plain ws URI; got: {:?}",
+        diags
+    );
+}
+
+#[test]
+fn ws_required_option_still_reports_while_optional_default_absent_is_silent() {
+    // A required option on the same component still reports, while the
+    // absent optional-with-default `subprotocols` remains silent.
+    let catalog = StubCatalog::empty()
+        .with("direct", ComponentMetadata::minimal("direct"))
+        .with(
+            "ws",
+            meta_with_options(
+                "ws",
+                vec![
+                    UriOption::new(
+                        "subprotocols",
+                        "Comma-separated WebSocket subprotocols",
+                        OptionKind::String,
+                    )
+                    .with_default(""),
+                    UriOption::new("brokerPath", "required path", OptionKind::String).required(),
+                ],
+            ),
+        );
+    let source = "id: r1\nfrom: direct:start\nsteps:\n  - to: ws://localhost:8080/path\n";
+    let diags = analyze(source, &catalog);
+    assert_eq!(
+        count_subcode(&diags, UriKnownSubCode::MissingRequiredOption),
+        1,
+        "expected one MissingRequiredOption; got: {:?}",
+        ruriknown_only(&diags)
+    );
+    let missing = diags
+        .iter()
+        .find(|d| d.code == DiagnosticCode::RUriKnown(UriKnownSubCode::MissingRequiredOption))
+        .expect("MissingRequiredOption diagnostic present");
+    assert!(
+        missing.message.contains("brokerPath"),
+        "diagnostic must name `brokerPath`; got: {}",
+        missing.message
+    );
+    for d in ruriknown_only(&diags) {
+        assert!(
+            !d.message.contains("subprotocols"),
+            "absent optional-with-default `subprotocols` must not be reported; got: {}",
+            d.message
+        );
+    }
+}
