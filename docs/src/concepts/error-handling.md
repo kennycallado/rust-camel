@@ -198,13 +198,17 @@ it, and an error that matches no clause is retried by the route policy.
 receives the failed exchange as a side effect, and the original error
 propagates.
 
-Two layouts are load errors:
+Three layouts are load errors:
 
 - `handled_by` inside the `retry` block. The retry model rejects unknown
   fields, so the legacy `retry: {handled_by: ...}` layout fails to load.
   `dead_letter_channel` is the catch-all delegate at the route level.
 - `steps` and `handled_by` on one clause. Loading fails with the typed
   `ConfigValidationError::OnExceptionStepsHandledByConflict`.
+- A `to:` step inside a clause's inline `steps`, including nested inside
+  another step. Loading fails with an error that names the step and points
+  at `handled_by`. Route the exchange to another endpoint with the
+  clause-level `handled_by` field instead.
 
 ### Catch-all clause (kind: "*")
 

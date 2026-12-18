@@ -1,0 +1,34 @@
+{
+  "kind": "holistic-review",
+  "change": "on-exceptions-to-error",
+  "mission": 740,
+  "reviewer": "r_glm",
+  "session": "ses_d752151e8ffeloUd964NWvDUrH",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewed_diff": "main(9cf49f1ac)...HEAD(5c00bb196), 5 commits, 9 files, +885/-1",
+  "findings": [
+    {
+      "severity": "minor-nonblocking",
+      "finding": "docs/src/concepts/error-handling.md:206-208 bullet's 'an error that names the step' is imprecise for a to: nested inside a transacted block (transacted scan wins precedence, error names the transacted block). Substance holds in every sub-case (load error + handled_by remedy). Bullet is verbatim from the plan-blessed tasks.md; reviewer ruled 'Not blocking', suggested optional archive-time phrasing.",
+      "disposition": "recorded, no action this change — fixing it would deviate from plan-blessed text without a re-bless; flagged for archive-time or a future docs touch-up"
+    },
+    {
+      "severity": "minor-informational",
+      "finding": "reviewer reported two commits outside the change on the branch (b99f1a155 archive rsa-audit-rationale, 5c9997210 audit rationale refresh). Conductor verification: those commits are on MAIN (main advanced past 9cf49f1ac after dispatch), NOT on this branch; branch HEAD is exactly the five change commits. Merge-base is 9cf49f1ac; the two main-side commits touch openspec/changes-archive/** and .cargo/audit.toml only — zero overlap with this change's 9 files.",
+      "disposition": "recorded — master conductor should note main moved by two non-overlapping audit commits before squash-merge"
+    }
+  ],
+  "verification": {
+    "delta_coverage": "8/8 scenarios pinned by named tests through production entry points; no no-warn promises (Q2 option b honored)",
+    "walker_coverage": "lowered_child_steps verified variant-by-variant against BuilderStep; any-depth claim holds; no silent-drop hole remains for to:",
+    "canon_merge": "ADD-only delta; requirement name collides with none of the 13 error-handler canon requirements; dsl canon untouched; clean archive merge",
+    "docs_blast_radius": "no to: inside any on_exceptions clause in examples/ or docs/; CONTEXT-MAP.md, GLOSSARY.md, camel-dsl CONTEXT.md unaffected",
+    "code_quality": "+22 lines in compile.rs mirroring the house walker pattern; no unwrap; no dead code"
+  },
+  "gates_at_review_time": {
+    "registry_sweep": "31/31 PASS + lanes failed: 0 (gates-local.sh transient unit, 14m38s wall)",
+    "conductor_additions": "cargo build --workspace exit 0; cargo test --workspace --lib exit 0; cargo test -p camel-core --test hexagonal_architecture_boundaries_test exit 0 (33 passed)",
+    "mission_gates": "cargo test -p camel-dsl exit 0; clippy -p camel-dsl --all-targets -D warnings exit 0; fmt --check --all exit 0; xtask lint-unwrap OK; openspec validate valid",
+    "skipped_by_design": "lint-commits (conductor deviation: remote op, CI owns); doc-guide-test, cargo-audit, lint-bridge-releases (network/docs-toolchain gates skipped by sweep default, CI owns); no #[ignore]/Docker tests touched — integration verification deferred to CI"
+  }
+}

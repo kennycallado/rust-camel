@@ -1,0 +1,45 @@
+{
+  "kind": "plan",
+  "change": "on-exceptions-to-error",
+  "expert": "e_gpt",
+  "session": "ses_d755dbb39ffeSaf78MLAXC5h4I",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:0dde40b32aacf1315363fce0a5cd49438d1ac138c86a0b8ec1eea6947a17861e",
+      "note": "r_glm APPROVE-WITH-FINDINGS minors pre-applied; expert found 2 important (log fixture lowering, red-run ordering) + 2 minor"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:ec57ddc5b0fe2e80b6c0eef9c0ffc55f0d02cd665a200f12695647ccac5549b3",
+      "note": "3 of 4 findings closed; 1 minor remained (docs acceptance scoping + stale grep)"
+    },
+    {
+      "round": 3,
+      "verdict": "BLESSED",
+      "hash": "sha256:16ebd9eb1be577b94ad5a764bfa5e5a56d3121883d36c737a716c34847403fd9",
+      "note": "zero findings; plan gate closed"
+    }
+  ],
+  "verdict": "BLESSED",
+  "blessed_hash": "sha256:16ebd9eb1be577b94ad5a764bfa5e5a56d3121883d36c737a716c34847403fd9",
+  "plan_review": {
+    "reviewer": "r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "session": "ses_d756057bdffeGgKiAQIPll6G3j",
+    "note": "2 minors applied before round-1 plan bless; spec coverage, fixture shapes, insertion anchors, regression safety, scope all verified"
+  },
+  "spec_gate_history": {
+    "rounds": 2,
+    "final": "BLESS-WITH-FIXES (all-mechanical) → gate closed per e_opus ruling 2026-12-18",
+    "blessed_hash": "sha256:dd19e7421e0cda2705772a59e32329b863259a89ae3f9872970e5786ed72621d"
+  },
+  "budget": {
+    "spec_gate_dispatches": 2,
+    "plan_gate_dispatches": 3,
+    "escalations": 0,
+    "consecutive_task_rejections": 0
+  }
+}

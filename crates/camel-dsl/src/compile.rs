@@ -1113,6 +1113,13 @@ fn compile_error_handler_with(
                             .into(),
                     ));
                 }
+                if lowered_steps_contain_to(&compiled_steps) {
+                    return Err(CamelError::RouteError(
+                        "error_handler.on_exceptions: a `to:` step is not supported inline \
+                         — use handled_by instead"
+                            .into(),
+                    ));
+                }
                 let total = compiled_steps.len();
                 // The composed pipeline is opaque to the route walk, so its
                 // claim is computed here, from the lowered processors, BEFORE
@@ -1211,6 +1218,21 @@ fn lowered_steps_contain_transacted(steps: &[BuilderStep]) -> bool {
             || lowered_child_steps(step)
                 .iter()
                 .any(|child| lowered_steps_contain_transacted(child))
+    })
+}
+
+/// Whether any step in `steps` is a destination `to:` hop, at any depth.
+///
+/// `BuilderStep::To` is an endpoint-URI routing step: it cannot be
+/// composed into the inline exception pipeline (rc-bh0ct). Mirrors
+/// `lowered_steps_contain_transacted`: the container enumeration lives in
+/// [`lowered_child_steps`], recursion at any depth.
+fn lowered_steps_contain_to(steps: &[BuilderStep]) -> bool {
+    steps.iter().any(|step| {
+        matches!(step, BuilderStep::To(_))
+            || lowered_child_steps(step)
+                .iter()
+                .any(|child| lowered_steps_contain_to(child))
     })
 }
 
