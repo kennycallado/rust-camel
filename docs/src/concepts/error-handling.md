@@ -308,6 +308,22 @@ upper bound keeps 600+ out of the 5xx branch. Read the numeric
 The `do_try` catch wildcard (`exception: ["*"]`) is the segment-scoped
 equivalent. It applies within a `do_try` block instead of the whole route.
 
+### Unmatchable startup error kinds
+
+Startup fail-fast errors abort route compilation or creation. They never reach
+the route error handler, so their `CamelError` variants are rejected as unknown
+`on_exceptions` kinds: `EndpointUri` (endpoint-URI construction or merge at
+YAML parse and route assembly) and `ConfigValidation` are the built-in
+examples. `TemplateReload` is deferred pending a lifecycle-path decision.
+
+`InvalidUri` is the deliberate exception that stays matchable. Besides
+URI/parameter parsing at endpoint build (startup), the Redis component raises
+it at exchange-processing time when a producer-side endpoint uses the
+consumer-only `command=XREADGROUP`. The clause catches that rejection at
+runtime. The public `Processor` contract permits any producer to surface
+`CamelError` variants at exchange time, so runtime sources are not limited to
+this example.
+
 ### Global error handler
 
 Set a default handler on `CamelContext`. Routes without a per-route handler

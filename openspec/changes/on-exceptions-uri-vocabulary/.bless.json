@@ -1,0 +1,28 @@
+{
+  "kind": "plan",
+  "change": "on-exceptions-uri-vocabulary",
+  "verdict": "BLESS",
+  "hash": "sha256:657bc584faf0bb8bb5de372291d49d3b47a9f7459ce2dced6e3a5d2accede0e9",
+  "expert": "@experts/e_gpt",
+  "spec_bless_superseded": "sha256:9d6181b8a9910a8f493256cb8b2796a15969b1c5f2bb8079c592cb03eaff897b",
+  "rounds": [
+    {
+      "round": 1,
+      "hash": "sha256:91b0ee2c4e7ced86839d3fee067013dc455383544f0c8dc83810997b614e9cad",
+      "verdict": "BLESS-WITH-FIXES",
+      "finding": "Broken two-positional-filter cargo command (Task 1.2) — replace with `cargo test -p camel-dsl`; add full `cargo test -p camel-component-redis` lane to Task 1.1 acceptance; make the 8 retained scenarios' ownership explicit."
+    },
+    {
+      "round": 2,
+      "hash": "sha256:ba3e2bde1a5dd4c1f9b6898948b59d0dc9baf3ab0dbeedd145fb61a94b60a4cd",
+      "verdict": "BLESS-WITH-FIXES",
+      "finding": "Media scenarios mapped to the wrong test — cite test_compile_error_handler_unsupported_media_type_matches (:4378) and test_compile_error_handler_not_acceptable_matches (:4420), negative match is Io not ValidationError."
+    },
+    {
+      "round": 3,
+      "hash": "sha256:657bc584faf0bb8bb5de372291d49d3b47a9f7459ce2dced6e3a5d2accede0e9",
+      "verdict": "BLESS",
+      "finding": "Media mapping verified; ready for implementation."
+    }
+  ]
+}

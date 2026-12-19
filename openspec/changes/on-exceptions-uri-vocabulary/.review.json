@@ -1,0 +1,24 @@
+{
+  "kind": "holistic-review",
+  "change": "on-exceptions-uri-vocabulary",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_d70db6d24ffeLelahREmFlQ9c5",
+  "impl_hash": "sha256:657bc584faf0bb8bb5de372291d49d3b47a9f7459ce2dced6e3a5d2accede0e9",
+  "head": "5c84187e49389b82ad29a020423649e6db56dbba",
+  "base": "31ce2da887c31ebfbc90e4f48783acf267f67c58",
+  "diff_scope": "10 files, 685 insertions, 0 deletions",
+  "findings": [
+    {
+      "severity": "minor-absurd",
+      "file": "docs/src/concepts/error-handling.md:323",
+      "note": "Shipped 'The clause catches' vs prescribed 'can catch' — scoped by surrounding context, backed by the delta scenario and the task-1.1 pin; discarded per absurd-minor rule."
+    }
+  ],
+  "verification": [
+    "Every SHALL in the blessed delta satisfied (vocabulary doc comment, guard-comment exclusion, camel-component-redis pin, vocabulary/matcher/pins unchanged)",
+    "All citations verified at exact lines (executor.rs:362/:996-998, producer.rs:317-318, stream_fake_tests.rs:705-723, config.rs:339, lib.rs:186-195, processor.rs contract)",
+    "Cross-surface story consistent (proposal/design/comments/docs/test tell one story)",
+    "8 retained scenario headers preserved verbatim; openspec validate --strict exit 0 (reviewer-run)"
+  ]
+}

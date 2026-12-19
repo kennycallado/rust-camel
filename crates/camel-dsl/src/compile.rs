@@ -1349,6 +1349,24 @@ fn ensure_known_exception_kind(kind: &str) -> Result<(), CamelError> {
 /// never fire for them. `STARTUP_UNMATCHABLE_VARIANTS` (in the test module
 /// below) is the full inventory of that set; this function's vocabulary is
 /// its complement, minus the sets described next.
+///
+/// `InvalidUri` is deliberately NOT in the startup-unmatchable set: besides
+/// the startup-window URI/parameter parse sites (camel-endpoint `uri.rs`
+/// `parse_uri` internals, generated parameter parsers in
+/// `camel-endpoint-macros`, component `from_uri`/config parse,
+/// `create_consumer` fail-fasts), it has a runtime raise path: the Redis
+/// component rejects a producer-side `command=XREADGROUP` endpoint with
+/// `CamelError::InvalidUri` on the first exchange, after connection
+/// checkout, and it propagates unchanged to the route error handler
+/// (`camel-component-redis/src/executor.rs:362`, retry passthrough
+/// `executor.rs:996-998`, producer propagation `producer.rs:317-318`;
+/// pinned by the `camel-component-redis`
+/// `producer_xreadgroup_rejection_raises_invalid_uri_at_runtime` test).
+/// The public `Processor` contract (`camel-api/src/processor.rs`) permits
+/// any producer to surface `CamelError` variants per exchange, so Redis is
+/// the audited built-in example, not an exclusive source. `EndpointUri`
+/// stays unmatchable because its raises are construction/merge-time only
+/// (YAML parse duplicate-key, canonical-URI merge at route assembly).
 /// Deferred (pending bd decision, rc-5u8co): `TemplateReload` is raised on
 /// the lifecycle-command path, which bypasses route error handlers; it is
 /// rejected until an in-pipeline raise path (if any) is decided on.
@@ -3544,6 +3562,9 @@ mod tests {
     /// Variants raised only at startup fail-fast: they abort route
     /// compilation/creation and never reach the route error handler, so an
     /// `on_exceptions` clause could never fire for them (rc-5u8co).
+    /// `InvalidUri` is deliberately absent from this set (runtime
+    /// producer-side raise path; see the vocabulary doc comment above), so
+    /// classifying it here would break the disjoint-union guard.
     const STARTUP_UNMATCHABLE_VARIANTS: &[&str] = &[
         "ConfigInstrument",
         "ConfigValidation",

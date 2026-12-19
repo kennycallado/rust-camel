@@ -286,6 +286,9 @@ pub use pool_factory::RedisPoolFactory;
 mod blocking_pop_tests;
 
 #[cfg(test)]
+mod producer_command_rejection_tests;
+
+#[cfg(test)]
 #[path = "stream_fake_tests.rs"]
 mod stream_fake_tests;
 
