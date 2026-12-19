@@ -1,0 +1,13 @@
+schema: expert-gated
+created: 2026-12-19
+# skip_specs: test-only gating fix (bd rc-93ln2) — no behavioural requirement is
+# added, changed, or removed. The canon already pins the build-flavor fallback:
+# without the integration features an endpoint degrades to the smoke path's
+# `infra-unavailable` (camel-cli scenario.rs BOOT_SCHEMES, ADR-0069 section 8).
+# This change only adds the missing feature gates to the two driver tests that
+# require capabilities slim builds lack (`validate_only_partner_proxies_varying_query`
+# needs the http harness partner behind `integration-http`;
+# `scenario_doc_error_counts_as_parse_error` needs a full-boot scheme behind
+# any of integration-http/sql/surreal/redis), matching the existing gating of
+# scenario_tests.rs. No delta under openspec/specs/** is authored or edited.
+skip_specs: true

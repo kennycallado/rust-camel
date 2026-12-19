@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "change": "slim-flavor-partner-validate-test",
+  "verdict": "BLESSED",
+  "hash": "sha256:e48be97f7429381d1feeaf437a13cd3a77080b9c13d2417dd13f1c322a736100",
+  "expert": "experts/e_gpt",
+  "session": "ses_d707e45b4ffeqQv3GjQPnoxIsA",
+  "date": "2026-12-19",
+  "spec_hash_superseded": "sha256:de7009807c42e21336882dc3e006a4bc845f220eaac8acfd610a5ae9fd47ca25",
+  "plan_hashes_superseded": [
+    "sha256:306e6d32b6f984fd3a38467b706f3e3b3b4ffc2e030e9bb378db5464daede298",
+    "sha256:fd29f763164158eeffb693f91a766f77bde6af23475b1b7d50cce3675835deb1"
+  ],
+  "rounds": 4,
+  "amendment": "post-fix full slim --lib run exposed second sibling gap (scenario_doc_error_counts_as_parse_error needs a full-boot scheme); amended per mission order deliverable 2 (any sibling with the same gap); gate is any(integration-http/sql/surreal/redis)",
+  "findings": []
+}

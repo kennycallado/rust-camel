@@ -1125,6 +1125,12 @@ async fn junit_document_error_and_expansion() {
 /// must still count it in the parse-error channel, exactly like a unit
 /// document-level failure. `missing.yaml` is never written — `direct`
 /// is a boot scheme, so route discovery fails before any context start.
+#[cfg(any(
+    feature = "integration-http",
+    feature = "integration-sql",
+    feature = "integration-surreal",
+    feature = "integration-redis"
+))]
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_doc_error_counts_as_parse_error() {
     let dir = temp_dir("scenario-parse-err");
@@ -2716,6 +2722,7 @@ async fn ambient_only_stays_unresolved() {
 /// is the flagship retry fixture (`${env:PARTNER_URL}/order`), and the
 /// loopback dial needs the `[components.http] allow_internal` opt-in
 /// the same fixture declares.
+#[cfg(feature = "integration-http")]
 #[tokio::test(flavor = "multi_thread")]
 async fn validate_only_partner_proxies_varying_query() {
     let dir = temp_dir("validate-only-partner");
