@@ -545,6 +545,7 @@ pub(crate) fn route_dsl_to_declarative_route(
                                 code: clause.code,
                                 kind: clause.kind,
                                 message_contains: clause.message_contains,
+                                status_range: clause.status_range,
                                 retry: clause.retry.map(|retry| DeclarativeRedeliveryPolicy {
                                     max_attempts: retry.max_attempts,
                                     initial_delay_ms: retry.initial_delay_ms,

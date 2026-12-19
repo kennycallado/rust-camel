@@ -420,6 +420,12 @@ pub struct RouteDslOnException {
     pub kind: Option<String>,
     #[serde(default)]
     pub message_contains: Option<String>,
+    /// Inclusive HTTP status range the clause matches: `"LO-HI"` (for example
+    /// `"400-499"`) or a single status (`"503"`). Matches only
+    /// `CamelError::HttpOperationFailed` whose `status_code` is inside the
+    /// range; reads the primary error, so a cleanup carry is transparent.
+    #[serde(default)]
+    pub status_range: Option<String>,
     #[serde(default)]
     pub retry: Option<RouteDslRedeliveryPolicy>,
     #[serde(default)]

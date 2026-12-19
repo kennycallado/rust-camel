@@ -2205,6 +2205,14 @@
             }
           ]
         },
+        "status_range": {
+          "default": null,
+          "description": "Inclusive HTTP status range the clause matches: `\"LO-HI\"` (for example\n`\"400-499\"`) or a single status (`\"503\"`). Matches only\n`CamelError::HttpOperationFailed` whose `status_code` is inside the\nrange; reads the primary error, so a cleanup carry is transparent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "steps": {
           "items": {
             "$ref": "#/$defs/RouteDslStep"

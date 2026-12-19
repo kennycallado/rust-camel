@@ -246,6 +246,11 @@ pub struct DeclarativeOnException {
     pub code: Option<String>,
     pub kind: Option<String>,
     pub message_contains: Option<String>,
+    /// Inclusive HTTP status range the clause matches: `"LO-HI"` (for example
+    /// `"400-499"`) or a single status (`"503"`). Matches only
+    /// `CamelError::HttpOperationFailed` whose `status_code` is inside the
+    /// range; reads the primary error, so a cleanup carry is transparent.
+    pub status_range: Option<String>,
     pub retry: Option<DeclarativeRedeliveryPolicy>,
     pub steps: Vec<DeclarativeStep>,
     pub handled: Option<bool>,

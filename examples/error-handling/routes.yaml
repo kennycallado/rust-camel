@@ -1,0 +1,19 @@
+# ANCHOR: http-status-predicate
+routes:
+  - id: "http-triage"
+    from: "direct:http-triage"
+    error_handler:
+      on_exceptions:
+        - status_range: "400-499"
+          handled: true
+        - status_range: "500-599"
+          handled_by: "direct:server-fault"
+    steps:
+      - to: "http://svc/api"
+  - id: "server-fault"
+    from: "direct:server-fault"
+    steps:
+      - set_header:
+          key: "fault-class"
+          value: "server-fault"
+# ANCHOR_END: http-status-predicate

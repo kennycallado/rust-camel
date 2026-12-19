@@ -803,6 +803,7 @@ mod tests {
                 code: None,
                 kind: None,
                 message_contains: Some("boom".to_string()),
+                status_range: None,
                 retry: None,
                 steps: vec![block(
                     "pg",

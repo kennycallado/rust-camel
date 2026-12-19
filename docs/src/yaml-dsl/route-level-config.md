@@ -34,6 +34,7 @@ original error propagates.
 |---|---|---|---|
 | `kind` | string | no | Error variant name to match |
 | `message_contains` | string | no | Substring match on error message |
+| `status_range` | string | no | Inclusive HTTP status range `"LO-HI"` or single status (`"503"`); matches only `HttpOperationFailed` in range (100-599, rejected at load otherwise) |
 | `retry` | object | no | Per-clause redelivery policy |
 | `steps` | list | no | Handler steps |
 | `handled` | bool | no | Absorb the error |

@@ -12,6 +12,23 @@ fn guide_yaml_route_uses_the_real_parser() {
     assert_eq!(routes[0].route_id(), "hello-timer");
 }
 
+/// Doc gate for the anchored `status_range` predicate example
+/// (`on-exceptions-http-status-predicate`, Task 2.1): the YAML included
+/// from `docs/src/concepts/error-handling.md` must parse through the real
+/// parser and yield the triage route plus its server-fault delegate.
+#[test]
+fn http_status_predicate_example_parses() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/error-handling/routes.yaml");
+    let yaml = fs::read_to_string(path).expect("error-handling YAML example must be readable");
+
+    let routes = camel_dsl::parse_yaml(&yaml).expect("error-handling YAML example must parse");
+
+    assert_eq!(routes.len(), 2, "both example routes must lower");
+    let ids: Vec<&str> = routes.iter().map(|r| r.route_id()).collect();
+    assert_eq!(ids, vec!["http-triage", "server-fault"]);
+}
+
 /// Doc gate for the anchored rest-block `security_policy` example
 /// (`unify-transport-auth`, Task 2.10): the YAML included from
 /// `docs/src/yaml-dsl/route-structure.md` must lower and compile through

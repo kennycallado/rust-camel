@@ -1041,10 +1041,14 @@ fn compile_error_handler_with(
 
     if let Some(on_exceptions) = def.on_exceptions {
         for clause in on_exceptions {
-            if clause.kind.is_none() && clause.message_contains.is_none() && clause.code.is_none() {
+            if clause.kind.is_none()
+                && clause.message_contains.is_none()
+                && clause.code.is_none()
+                && clause.status_range.is_none()
+            {
                 return Err(CamelError::Config(
-                    "error_handler.on_exceptions clause must set `code`, `kind` or \
-                     `message_contains`"
+                    "error_handler.on_exceptions clause must set `code`, `kind`, \
+                     `message_contains` or `status_range`"
                         .into(),
                 ));
             }
@@ -1056,6 +1060,11 @@ fn compile_error_handler_with(
             let code = clause.code;
             let kind = clause.kind;
             let message_contains = clause.message_contains;
+            let status_range = clause
+                .status_range
+                .as_deref()
+                .map(parse_status_range)
+                .transpose()?;
             let handled = clause.handled.unwrap_or(false);
             let continued = clause.continued.unwrap_or(false);
 
@@ -1079,7 +1088,14 @@ fn compile_error_handler_with(
                 let message_ok = message_contains
                     .as_ref()
                     .is_none_or(|needle| primary.to_string().contains(needle));
-                code_ok && kind_ok && message_ok
+                let status_ok = status_range.is_none_or(|(lo, hi)| {
+                    matches!(
+                        primary,
+                        CamelError::HttpOperationFailed { status_code, .. }
+                            if lo <= *status_code && *status_code <= hi
+                    )
+                });
+                code_ok && kind_ok && message_ok && status_ok
             });
 
             // Clause retry overrides the route default entirely; an omitting
@@ -1372,6 +1388,40 @@ fn supported_exception_kinds() -> Vec<&'static str> {
         "Business",
         "Transaction",
     ]
+}
+
+fn parse_status_range(raw: &str) -> Result<(u16, u16), CamelError> {
+    let invalid = || {
+        CamelError::RouteError(format!(
+            "error_handler.on_exceptions: invalid `status_range` {:?}: expected \"LO-HI\" \
+             inclusive (for example \"400-499\") or a single status \"503\", bounds 100-599",
+            raw
+        ))
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid());
+    }
+    let parse_bound = |part: &str| -> Result<u16, CamelError> {
+        let part = part.trim();
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        part.parse::<u16>().map_err(|_| invalid())
+    };
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    let (lo, hi) = match parts.as_slice() {
+        [single] => {
+            let value = parse_bound(single)?;
+            (value, value)
+        }
+        [lo, hi] => (parse_bound(lo)?, parse_bound(hi)?),
+        _ => return Err(invalid()),
+    };
+    if lo > hi || !(100..=599).contains(&lo) || !(100..=599).contains(&hi) {
+        return Err(invalid());
+    }
+    Ok((lo, hi))
 }
 
 fn exception_kind_matches(kind: &str, err: &CamelError) -> bool {
@@ -3067,6 +3117,7 @@ mod tests {
                 DeclarativeOnException {
                     kind: Some("Io".into()),
                     message_contains: None,
+                    status_range: None,
                     code: None,
                     retry: Some(DeclarativeRedeliveryPolicy {
                         max_attempts: 3,
@@ -3083,6 +3134,7 @@ mod tests {
                 DeclarativeOnException {
                     kind: Some("ProcessorError".into()),
                     message_contains: Some("validation".into()),
+                    status_range: None,
                     code: None,
                     retry: Some(DeclarativeRedeliveryPolicy {
                         max_attempts: 1,
@@ -3126,6 +3178,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: Some(DeclarativeRedeliveryPolicy {
                     max_attempts: 2,
@@ -3179,6 +3232,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3218,6 +3272,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3291,6 +3346,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3338,6 +3394,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("NotRealKind".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3361,6 +3418,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: None,
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3718,6 +3776,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: None,
                 message_contains: None,
+                status_range: None,
                 code: Some("ORDER_NOT_FOUND".into()),
                 retry: None,
                 steps: vec![],
@@ -3767,6 +3826,247 @@ mod tests {
     }
 
     #[test]
+    fn status_range_parses_bounds_single_and_trimmed() {
+        assert_eq!(
+            parse_status_range("400-499").expect("400-499 must parse"),
+            (400, 499),
+            "a LO-HI range parses to its inclusive bounds"
+        );
+        assert_eq!(
+            parse_status_range("503").expect("503 must parse"),
+            (503, 503),
+            "a single status parses to lo == hi"
+        );
+        assert_eq!(
+            parse_status_range(" 400 - 499 ").expect(" 400 - 499  must parse"),
+            (400, 499),
+            "surrounding whitespace is trimmed"
+        );
+    }
+
+    #[test]
+    fn status_range_rejects_invalid_forms_naming_the_field() {
+        for raw in [
+            "",
+            "4xx",
+            "+400",
+            "-400",
+            "400-",
+            "400-499-500",
+            "499-400",
+            "99-100",
+            "600-699",
+            "99999",
+        ] {
+            let err = parse_status_range(raw)
+                .expect_err("invalid status_range must be rejected as a parse error");
+            match err {
+                CamelError::RouteError(msg) => {
+                    assert!(
+                        msg.contains("`status_range`"),
+                        "rejection for {raw:?} must name the `status_range` field, got: {msg}"
+                    );
+                    assert!(
+                        msg.contains(raw),
+                        "rejection for {raw:?} must include the rejected input, got: {msg}"
+                    );
+                }
+                other => {
+                    panic!("invalid status_range {raw:?} must yield RouteError, got: {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_range_conjunct_matches_only_http_in_range() {
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: None,
+                status_range: Some("400-499".into()),
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: Some(true),
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(config.policies.len(), 1, "one clause yields one policy");
+        let matches = |err: &CamelError| (config.policies[0].matches)(err);
+
+        let in_range = CamelError::HttpOperationFailed {
+            method: "GET".into(),
+            url: "http://x".into(),
+            status_code: 404,
+            status_text: "Not Found".into(),
+            response_body: None,
+        };
+        assert!(
+            matches(&in_range),
+            "HttpOperationFailed 404 must match 400-499"
+        );
+
+        let out_of_range = CamelError::HttpOperationFailed {
+            method: "GET".into(),
+            url: "http://x".into(),
+            status_code: 500,
+            status_text: "Internal Server Error".into(),
+            response_body: None,
+        };
+        assert!(
+            !matches(&out_of_range),
+            "HttpOperationFailed 500 must not match 400-499"
+        );
+
+        let business = CamelError::Business {
+            code: "X".into(),
+            kind: "test".into(),
+            message: "m".into(),
+            data: None,
+        };
+        assert!(
+            !matches(&business),
+            "Business must not match a status_range-only clause"
+        );
+
+        let processor = CamelError::ProcessorError("boom".into());
+        assert!(
+            !matches(&processor),
+            "ProcessorError must not match a status_range-only clause"
+        );
+    }
+
+    #[test]
+    fn status_range_conjunct_matches_wrapped_error_through_primary() {
+        use camel_api::transaction::{TransactionError, TransactionOutcome};
+
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: None,
+                status_range: Some("400-499".into()),
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: Some(true),
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(config.policies.len(), 1, "one clause yields one policy");
+
+        let wrapped = CamelError::WithCleanup {
+            primary: Box::new(CamelError::HttpOperationFailed {
+                method: "GET".into(),
+                url: "http://x".into(),
+                status_code: 404,
+                status_text: "Not Found".into(),
+                response_body: None,
+            }),
+            cleanup: TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            outcome: TransactionOutcome::Committed,
+        };
+        assert!(
+            (config.policies[0].matches)(&wrapped),
+            "a wrapped HttpOperationFailed 404 primary must match 400-499"
+        );
+
+        let wrapped_out_of_range = CamelError::WithCleanup {
+            primary: Box::new(CamelError::HttpOperationFailed {
+                method: "GET".into(),
+                url: "http://x".into(),
+                status_code: 500,
+                status_text: "Internal Server Error".into(),
+                response_body: None,
+            }),
+            cleanup: TransactionError::RollbackUncertain {
+                datasource: "pg".into(),
+            },
+            outcome: TransactionOutcome::Committed,
+        };
+        assert!(
+            !(config.policies[0].matches)(&wrapped_out_of_range),
+            "a wrapped HttpOperationFailed 500 primary must not match 400-499"
+        );
+    }
+
+    #[test]
+    fn status_only_clause_passes_the_empty_clause_gate() {
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: None,
+                status_range: Some("400-499".into()),
+                code: None,
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("a status_range-only clause must pass the empty-clause gate");
+
+        assert_eq!(
+            config.policies.len(),
+            1,
+            "a status_range-only clause yields one policy"
+        );
+    }
+
+    #[test]
+    fn code_plus_status_range_clause_never_matches_http() {
+        let config = compile_error_handler(DeclarativeErrorHandler {
+            dead_letter_channel: None,
+            retry: None,
+            on_exceptions: Some(vec![DeclarativeOnException {
+                kind: None,
+                message_contains: None,
+                status_range: Some("400-499".into()),
+                code: Some("ORDER_NOT_FOUND".into()),
+                retry: None,
+                steps: vec![],
+                handled: None,
+                continued: None,
+                handled_by: None,
+            }]),
+            use_original_message: false,
+        })
+        .expect("compile should succeed");
+
+        assert_eq!(config.policies.len(), 1, "one clause yields one policy");
+        let http_not_found = CamelError::HttpOperationFailed {
+            method: "GET".into(),
+            url: "http://x".into(),
+            status_code: 404,
+            status_text: "Not Found".into(),
+            response_body: None,
+        };
+        assert!(
+            !(config.policies[0].matches)(&http_not_found),
+            "a clause with both code and status_range must not match \
+             HttpOperationFailed (code requires Business)"
+        );
+    }
+
+    #[test]
     fn on_exception_message_contains_sees_the_primary_message() {
         use camel_api::transaction::{TransactionError, TransactionOutcome};
 
@@ -3776,6 +4076,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: None,
                 message_contains: Some("timed out after 30 ms".into()),
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3823,6 +4124,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: None,
                 message_contains: Some("rollback on datasource 'pg' is uncertain".into()),
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -3977,6 +4279,7 @@ mod tests {
                 on_exceptions: Some(vec![DeclarativeOnException {
                     kind: Some(kind.into()),
                     message_contains: None,
+                    status_range: None,
                     code: None,
                     retry: None,
                     steps: vec![],
@@ -4018,6 +4321,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("AuthProviderUnavailable".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4051,6 +4355,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorError".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4081,6 +4386,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("UnsupportedMediaType".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4121,6 +4427,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("NotAcceptable".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4162,6 +4469,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorErrorWithSource".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4203,6 +4511,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorError".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4251,6 +4560,7 @@ mod tests {
                 on_exceptions: Some(vec![DeclarativeOnException {
                     kind: Some(kind.into()),
                     message_contains: None,
+                    status_range: None,
                     code: None,
                     retry: None,
                     steps: vec![],
@@ -4290,6 +4600,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("EndpointCreationFailedWithSource".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4325,6 +4636,7 @@ mod tests {
                 DeclarativeOnException {
                     kind: Some("Io".into()),
                     message_contains: Some("validation".into()),
+                    status_range: None,
                     code: None,
                     retry: Some(DeclarativeRedeliveryPolicy {
                         max_attempts: 1,
@@ -4341,6 +4653,7 @@ mod tests {
                 DeclarativeOnException {
                     kind: Some("Io".into()),
                     message_contains: None,
+                    status_range: None,
                     code: None,
                     retry: Some(DeclarativeRedeliveryPolicy {
                         max_attempts: 2,
@@ -4381,6 +4694,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4405,6 +4719,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: Some(DeclarativeRedeliveryPolicy {
                     max_attempts: 2,
@@ -4443,6 +4758,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("Io".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![DeclarativeStep::To(ToStepDef::new("log:out"))],
@@ -4475,6 +4791,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: None,
                 message_contains: Some("validation".into()),
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4503,6 +4820,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ConsumerStopping".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4527,6 +4845,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("RouteError".to_string()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![DeclarativeStep::Log(LogStepDef {
@@ -4556,6 +4875,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("RouteError".to_string()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4580,6 +4900,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorError".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4604,6 +4925,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorError".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4624,6 +4946,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorError".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -4648,6 +4971,7 @@ mod tests {
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some("ProcessorError".into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -5091,6 +5415,7 @@ rest:
             on_exceptions: Some(vec![DeclarativeOnException {
                 kind: Some(kind.into()),
                 message_contains: None,
+                status_range: None,
                 code: None,
                 retry: None,
                 steps: vec![],
@@ -5390,6 +5715,7 @@ rest:
                 on_exceptions: Some(vec![DeclarativeOnException {
                     kind: Some(kind.into()),
                     message_contains: None,
+                    status_range: None,
                     code: None,
                     retry: None,
                     steps: vec![],
@@ -5829,6 +6155,7 @@ rest:
                 DeclarativeOnException {
                     kind: Some("*".into()),
                     message_contains: Some("timeout".into()),
+                    status_range: None,
                     code: None,
                     retry: None,
                     steps: vec![],
@@ -5839,6 +6166,7 @@ rest:
                 DeclarativeOnException {
                     kind: Some("*".into()),
                     message_contains: None,
+                    status_range: None,
                     code: None,
                     retry: None,
                     steps: vec![],
@@ -5872,6 +6200,7 @@ rest:
                 code: None,
                 kind: Some("*".into()),
                 message_contains,
+                status_range: None,
                 retry: None,
                 steps: vec![],
                 handled: None,

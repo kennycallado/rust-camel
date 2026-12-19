@@ -6,4 +6,11 @@ export type RouteDslOnException = {
 /**
  * Restricts the clause to a business error whose `code` equals this value.
  */
-code: string | null, kind: string | null, message_contains: string | null, retry: RouteDslRedeliveryPolicy | null, steps: Array<RouteDslStep>, handled: boolean | null, continued: boolean | null, handled_by: string | null, };
+code: string | null, kind: string | null, message_contains: string | null, 
+/**
+ * Inclusive HTTP status range the clause matches: `"LO-HI"` (for example
+ * `"400-499"`) or a single status (`"503"`). Matches only
+ * `CamelError::HttpOperationFailed` whose `status_code` is inside the
+ * range; reads the primary error, so a cleanup carry is transparent.
+ */
+status_range: string | null, retry: RouteDslRedeliveryPolicy | null, steps: Array<RouteDslStep>, handled: boolean | null, continued: boolean | null, handled_by: string | null, };

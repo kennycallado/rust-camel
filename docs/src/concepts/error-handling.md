@@ -38,6 +38,8 @@ the error sets the `CamelHttpResponseCode` header (numeric) and the
 `CamelHttpResponseText` header (string status text), so error handling reads
 the typed value — never parse the status from the error message. See
 [Exchange and Message](exchange-message.md) for the header contract.
+`on_exceptions` status matching reads the typed `status_code`, never the
+message, consistent with the cleanup-carry rule.
 
 `Stop` is not a `CamelError`. A `stop` step ends the route as successful
 control flow. The pipeline reports it as `PipelineOutcome::Stopped`, never as
@@ -216,7 +218,12 @@ endpoint, and its own disposition. Put broad clauses before specific clauses.
 A broad clause first shadows the rest.
 
 `handled_by` is a clause-level field, beside `kind`, `message_contains`,
-`handled`, `continued`, `retry`, and `steps`. It delegates the failed
+`status_range`, `handled`, `continued`, `retry`, and `steps`. `status_range`
+is an inclusive `"LO-HI"` string or a single status such as `"503"` (bounds
+100-599; invalid ranges are rejected at load). It matches only
+`HttpOperationFailed` by the typed `status_code` of the primary error, with a
+cleanup-context carry transparent, and ANDs with the other clause fields.
+`handled_by` delegates the failed
 exchange to another endpoint. Retry and delegation compose: the failing
 step is retried first, and the delegate runs once retries are exhausted.
 With no `retry` block in the clause and no route-level `retry` block, the
@@ -280,38 +287,23 @@ routes:
           value: "422"
 ```
 
-Classify client and server HTTP failures in the `handled_by` delegate. The
-`choice` lives inside the delegate route's `steps`, never beside `handled_by`
-in the same clause. The upper bound keeps 600+ out of the 5xx branch. Read the
-numeric `CamelHttpResponseCode` header, never the rendered error message.
+Triage HTTP failures with `status_range` clauses first. The first matching
+clause wins. The example handles client-fault responses in place and
+delegates server-fault responses to a cleanup route: the 5xx clause is a
+tap, so `server-fault` runs and the original error then propagates — set
+`handled: true` on that clause to absorb it instead. The clause matches the
+typed `status_code` of `HttpOperationFailed`; it never reads the message.
 
 ```yaml
-routes:
-  - id: "http-classify"
-    from: "direct:http-classify"
-    error_handler:
-      on_exceptions:
-        - kind: "HttpOperationFailed"
-          handled: true
-          handled_by: "direct:classify"
-    steps:
-      - to: "http://svc/api"
-  - id: "classify"
-    from: "direct:classify"
-    steps:
-      - choice:
-          when:
-            - simple: "${header.CamelHttpResponseCode} >= 400 && ${header.CamelHttpResponseCode} < 500"
-              steps:
-                - set_header:
-                    key: "fault-class"
-                    value: "client-fault"
-            - simple: "${header.CamelHttpResponseCode} >= 500 && ${header.CamelHttpResponseCode} < 600"
-              steps:
-                - set_header:
-                    key: "fault-class"
-                    value: "server-fault"
+{{#include ../../../examples/error-handling/routes.yaml:http-status-predicate}}
 ```
+
+The classifier delegate route with a `choice` over `CamelHttpResponseCode`
+remains the legacy alternative for outcomes the predicate cannot express (it
+sees only the typed status, not the body). The `choice` lives inside the
+delegate route's `steps`, never beside `handled_by` in the same clause. The
+upper bound keeps 600+ out of the 5xx branch. Read the numeric
+`CamelHttpResponseCode` header, never the rendered error message.
 
 The `do_try` catch wildcard (`exception: ["*"]`) is the segment-scoped
 equivalent. It applies within a `do_try` block instead of the whole route.

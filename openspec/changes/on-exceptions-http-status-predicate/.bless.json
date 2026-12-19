@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVE",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:d78a96e6a1dba17ae2c49e3e465194eabafb12b43d9749e8db0044b47de99421",
+  "rounds": 2,
+  "history": [
+    "plan-r1 APPROVE-WITH-FIXES: explicit Business fixture fields; typed RouteError + format prefix + quoted-value assertions (incl. quoted-empty); docs example moved to examples/error-handling/routes.yaml + documentation_examples.rs drift gate",
+    "plan-r2 APPROVE"
+  ],
+  "supersedes": "spec bless sha256:53866bd68f909d571cfce6f4f08794cee695f1d3a143a5df30ea051431cc8785",
+  "date": "2026-12-19"
+}
