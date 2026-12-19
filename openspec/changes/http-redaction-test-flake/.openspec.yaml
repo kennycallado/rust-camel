@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-19
+# skip_specs: test-only determinism fix (bd rc-kevnm) — no behavioural requirement is
+# added, changed, or removed. The redact-by-construction contract for failed-auth error
+# paths already exists as pinned behaviour in camel-component-http lib tests; this
+# change only serializes the crate's log-capture-dependent tests on a process-wide lock
+# so concurrent tests cannot interfere through tracing-test's process-wide buffer.
+# No delta under openspec/specs/** is authored or edited.
+skip_specs: true

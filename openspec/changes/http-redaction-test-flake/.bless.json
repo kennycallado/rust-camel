@@ -1,0 +1,45 @@
+{
+  "kind": "plan",
+  "change": "http-redaction-test-flake",
+  "verdict": "BLESS",
+  "round": 4,
+  "expert": "experts/e_gpt",
+  "plan_hash": "sha256:893d497fff060d68ec06624987c7d6072042b83cb91090a88ecea7d626583f42",
+  "final_hash": "sha256:aebb768165d8b5b723a305f8ad6211a618c833d1c9f364dea9f72256111f85bf",
+  "final_hash_note": "Round-4 blessed plan hash 893d497f... included bless-final-hash.txt (conductor bookkeeping created at spec-bless time, before the Task 1.4 no-files-under-change-dir prohibition was known). Holistic review flagged the contradiction (APPROVE-WITH-FINDINGS, Important). Resolution sanctioned by the plan-bless expert as metadata-only: the file was removed (its a86eab... value was unverifiable bookkeeping superseded by .bless.json), and final_hash records the post-removal artifact hash. No blessed artifact content changed; verdicts stand.",
+  "history": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:e474ca39d4cbe90fe6026e4448d9bea3cf402584361e773d25b442c890561bce",
+      "findings": [
+        "important: start_len private -> unify on pub(crate) window(); 1.1 grep contradiction; proposal gates missing from tasks",
+        "minor: &[&str] coercion, single call site :442, -- filter syntax, cold-build wording, ordering line"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:f2d6e33976e9fc1a7b455e15e50d86dd5f5608d16423b913467f22d5244f9cc6",
+      "findings": [
+        "important: free-function window(guard) in helper body; 691-filtered-out baseline; tls::tests:: prefix in --list",
+        "important: evidence pipeline relative paths / status masking; separate-line negative conjunction; no files under change dir (hash exclusion)"
+      ]
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:bb55265f24301a8bad54134282791f5fe1b249fc0f87978a2c889176d0e9462c",
+      "findings": [
+        "important: Task 1.4 bash loop — trailing [ ] && { } returns 1 on success; set -e kills rc=$?; explicit if forms required"
+      ]
+    },
+    {
+      "round": 4,
+      "verdict": "BLESS",
+      "hash": "sha256:893d497fff060d68ec06624987c7d6072042b83cb91090a88ecea7d626583f42",
+      "note": "expert dry-ran the Task 1.4 block under set -euo pipefail with stubbed cargo (all-20-pass, test-failure, compile-failure, missing-summary paths)"
+    }
+  ],
+  "date": "2026-12-19"
+}

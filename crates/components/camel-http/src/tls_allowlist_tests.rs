@@ -19,6 +19,7 @@ use crate::build_client;
 use crate::config::ExpiredCertAllowEntry;
 use crate::config::HttpConfig;
 use crate::config::TlsConfig;
+use crate::test_log_capture::LogCaptureGuard;
 use crate::tls_harness::HARNESS_OK_REPLY;
 use crate::tls_harness::gen_expired_leaf_signed_by_ca;
 use crate::tls_harness::gen_leaf_signed_by_ca;
@@ -118,16 +119,15 @@ fn harness_body() -> &'static str {
         .unwrap_or_default() // allow-unwrap(test)
 }
 
-/// Counts captured log lines that both name the accepted-expired
-/// message and carry `fingerprint` (the `sha256:`-prefixed form the
-/// warn logs). The tracing-test buffer is process-wide, so the
-/// fingerprint — fresh keys per test — scopes the count to THIS test's
-/// own handshakes; sibling tests' warns cannot collide.
-fn count_expired_accept_warns(fingerprint: &str) -> usize {
-    let buf = tracing_test::internal::global_buf()
-        .lock()
-        .expect("log buffer lock poisoned"); // allow-unwrap(test)
-    String::from_utf8_lossy(&buf)
+/// Counts captured log lines in `capture`'s window that both name the
+/// accepted-expired message and carry `fingerprint` (the `sha256:`-prefixed
+/// form the warn logs). The tracing-test buffer is process-wide; the window
+/// slice limits the read to this test's records, and the fingerprint runs
+/// over that window — fresh keys per test — so sibling tests' warns cannot
+/// collide.
+fn count_expired_accept_warns(fingerprint: &str, capture: &LogCaptureGuard) -> usize {
+    capture
+        .window()
         .lines()
         .filter(|line| {
             line.contains("accepted expired TLS certificate") && line.contains(fingerprint)
@@ -411,6 +411,7 @@ async fn allowlist_does_not_leak_across_components() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn acceptance_warn_is_rate_limited() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let leaf = gen_expired_leaf_signed_by_ca(&ca, ip_san_127());
     let fingerprint = sha256_fingerprint_hex(leaf.cert.der().as_ref());
@@ -439,7 +440,7 @@ async fn acceptance_warn_is_rate_limited() {
     }
 
     assert_eq!(
-        count_expired_accept_warns(&fingerprint),
+        count_expired_accept_warns(&fingerprint, &_capture),
         1,
         "exactly ONE rate-limited warn must carry fingerprint {fingerprint}"
     );
@@ -450,6 +451,7 @@ async fn acceptance_warn_is_rate_limited() {
 #[tracing_test::traced_test]
 #[test]
 fn allowlist_info_log_present() {
+    let _capture = LogCaptureGuard::acquire();
     let config = allowlist_config(vec![allow_entry(
         "127.0.0.1",
         8443,

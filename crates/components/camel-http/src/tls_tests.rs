@@ -5,6 +5,7 @@
 use super::*;
 use crate::HttpComponent;
 use crate::config::TlsConfig;
+use crate::test_log_capture::LogCaptureGuard;
 use crate::tls_harness::*;
 use camel_component_api::Component;
 use camel_component_api::NoOpComponentContext;
@@ -721,6 +722,7 @@ fn test_http_component_new_no_panic_on_empty_ca_store() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn tls_handshake_strict_custom_ca_carried() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap(test)
     let ca_path = dir.path().join("ca.pem");
@@ -766,6 +768,7 @@ async fn tls_handshake_strict_custom_ca_carried() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn tls_handshake_strict_material_free_fails_same_server() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let (server_cert, server_key) =
         gen_leaf_signed_by_ca(&ca, "127.0.0.1".parse().expect("loopback ip")); // allow-unwrap(test)
@@ -821,6 +824,7 @@ async fn tls_handshake_strict_material_free_fails_same_server() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn tls_handshake_strict_mtls_identity_carried() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap(test)
     let ca_path = dir.path().join("ca.pem");
@@ -912,6 +916,7 @@ async fn tls_handshake_strict_mtls_less_client_rejected() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn tls_handshake_nonstrict_valid_ca_carried() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap(test)
     let ca_path = dir.path().join("ca.pem");
@@ -984,6 +989,7 @@ async fn tls_handshake_nonstrict_valid_ca_carried() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn tls_handshake_mtls_identity_only_genuine_fallback_anchor() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap(test)
     let (client_cert_pem, client_key_pem) = gen_client_identity(&ca);
@@ -1270,6 +1276,7 @@ fn strict_rebuild_failure_surfaces_at_endpoint_creation() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn non_strict_rebuild_failure_drops_custom_trust() {
+    let _capture = LogCaptureGuard::acquire();
     let StrictMaterial {
         dir: _dir,
         ca,
@@ -1350,6 +1357,7 @@ async fn non_strict_rebuild_failure_drops_custom_trust() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn tls_parity_nonstrict_itemwise_valid_ca_bad_identity() {
+    let _capture = LogCaptureGuard::acquire();
     let ca = gen_test_ca();
     let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap(test)
     let ca_path = dir.path().join("ca.pem");

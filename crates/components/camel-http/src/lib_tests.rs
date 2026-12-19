@@ -52,6 +52,7 @@ fn test_component_metrics() -> camel_api::ComponentMetrics {
 use super::*;
 use crate::config::TlsConfig;
 use crate::rest_match::{SegmentPart, SegmentPattern};
+use crate::test_log_capture::{LogCaptureGuard, captured_logs_contain, captured_logs_contain_all};
 use crate::tls_harness::*;
 use camel_component_api::test_support::http::{
     HttpTestServer, Responder, Response, ResponseHeaders, serve_connection,
@@ -1320,6 +1321,7 @@ fn endpoint_with_config_overrides(
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn producer_invalid_configured_headers_surfaced() {
+    let _capture = LogCaptureGuard::acquire();
     use tower::ServiceExt;
 
     let (bad_url, bad_captured, _bad_handle) = start_request_capturing_server().await;
@@ -2311,6 +2313,7 @@ async fn test_redirect_hops_never_replay_suppressed_body() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn test_suppressed_body_logs_exactly_one_warn() {
+    let _capture = LogCaptureGuard::acquire();
     use tower::ServiceExt;
 
     let (url, _handle, _captured) = start_capture_server().await;
@@ -2357,6 +2360,7 @@ async fn test_suppressed_body_logs_exactly_one_warn() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn test_empty_body_get_emits_no_warn() {
+    let _capture = LogCaptureGuard::acquire();
     use tower::ServiceExt;
 
     let (url, _handle, _captured) = start_capture_server().await;
@@ -11006,11 +11010,12 @@ async fn bridge_proxy_route_set_response_header_survives() {
 // appear in the reply body nor in any tracing record emitted while the
 // request is handled.
 //
-// Capture scope: `#[traced_test]` installs a per-crate env filter
-// (`camel_component_http=trace`), so records from OTHER targets
-// (`camel_auth`, `camel_processor`, etc.) are NOT captured here. The
-// redaction contract for those crates is guarded by their own tests.
-// Revisit this capture scope if camel-auth ever logs on the auth path.
+// Capture scope: `#[traced_test]` (workspace feature `no-env-filter`)
+// installs ONE process-global subscriber with env filter `trace` (all
+// targets, all levels) writing to an append-only shared buffer. Per-test
+// isolation comes from `LogCaptureGuard` window slicing, not from target
+// filtering: every traced test holds a guard from its first statement
+// through its last assertion and reads only its own window slice.
 use camel_api::security_policy::CredentialSource;
 use camel_auth::credential_source::extract_token_from_exchange;
 use camel_auth::native_auth::NativeCredentialStore;
@@ -11123,17 +11128,10 @@ async fn spawn_failing_auth_route(
     });
 }
 
-/// Whether any tracing record captured so far (process-wide) contains
-/// `needle`. `#[traced_test]` installs a global subscriber writing to a
-/// shared buffer, so logs from spawned request-handling tasks are included.
-fn captured_logs_contain(needle: &str) -> bool {
-    let buf = tracing_test::internal::global_buf().lock().unwrap();
-    String::from_utf8_lossy(&buf).contains(needle)
-}
-
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn error_context_redacts_query_sentinel() {
+    let _capture = LogCaptureGuard::acquire();
     let (port, registry) = spawn_test_server().await;
     spawn_failing_auth_route(
         &registry,
@@ -11162,21 +11160,22 @@ async fn error_context_redacts_query_sentinel() {
         "reply body must not contain the query credential"
     );
     assert!(
-        !captured_logs_contain(SENTINEL_QRY_42),
+        !captured_logs_contain(SENTINEL_QRY_42, &_capture),
         "no tracing record during request handling may render the query credential"
     );
-    // Permanent positive control: the failed-auth warn! must be captured.
-    // If the per-crate env filter ever stops matching, this fails loudly
-    // instead of letting the sentinel assertions pass vacuously.
+    // Positive control: the failed-auth warn! for THIS request must be
+    // captured, pinned by the route-unique `path` field marker so a sibling
+    // test's identical warn message cannot satisfy it.
     assert!(
-        captured_logs_contain("Authentication failed"),
-        "positive control: the failed-auth warn! must be captured by the test subscriber"
+        captured_logs_contain_all(&["Authentication failed", "path=/secure-query"], &_capture),
+        "positive control: this request's failed-auth warn! must be captured by the test subscriber"
     );
 }
 
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn error_context_redacts_cookie_sentinel() {
+    let _capture = LogCaptureGuard::acquire();
     let (port, registry) = spawn_test_server().await;
     spawn_failing_auth_route(
         &registry,
@@ -11203,7 +11202,7 @@ async fn error_context_redacts_cookie_sentinel() {
         "reply body must not contain the cookie credential"
     );
     assert!(
-        !captured_logs_contain(SENTINEL_CKY_7),
+        !captured_logs_contain(SENTINEL_CKY_7, &_capture),
         "no tracing record during request handling may render the cookie credential"
     );
 }
@@ -11211,6 +11210,7 @@ async fn error_context_redacts_cookie_sentinel() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn error_reply_no_credential_value() {
+    let _capture = LogCaptureGuard::acquire();
     let (port, registry) = spawn_test_server().await;
     spawn_failing_auth_route(
         &registry,
@@ -11237,7 +11237,7 @@ async fn error_reply_no_credential_value() {
         "reply body must not contain the credential value"
     );
     assert!(
-        !captured_logs_contain(SENTINEL_BAD_1),
+        !captured_logs_contain(SENTINEL_BAD_1, &_capture),
         "error logs must not render the credential value"
     );
 }

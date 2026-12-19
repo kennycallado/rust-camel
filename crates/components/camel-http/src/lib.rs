@@ -38,6 +38,9 @@ pub(crate) mod ssrf;
 pub mod static_config;
 pub mod static_dispatch;
 pub mod static_endpoint;
+/// Test-only log-capture serialization; see design.md "Fix"
+#[cfg(test)]
+mod test_log_capture;
 pub(crate) mod tls;
 pub(crate) mod tls_allowlist;
 #[cfg(test)]
