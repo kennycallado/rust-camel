@@ -1,0 +1,37 @@
+{
+  "kind": "plan",
+  "verdict": "REJECTED",
+  "round": 4,
+  "dispatches": 4,
+  "expert": "e_gpt",
+  "session_id": "ses_d70358940ffen3SLGv4VcmFDMV",
+  "rejected_hash": "sha256:395b1f929242b7be688691f9bc3b22b04507bcd1070a1f159c0d061788b7b9c8",
+  "resolution": "reviewer-dictated fix applied",
+  "closed_hash": "sha256:c98f999e38a64f8e681eedef28aca3425dcf7bf63090918a17617d70fe3b6cd3",
+  "closed_by": "e_opus ruling 759",
+  "ruling_ref": ".opencode/fleet/inbox/reference/ruling-eopus-759-2026-12-19.md",
+  "residual_finding": "mock-uri-block-exact accepted an extra blank line and a malformed closing fence; cause: $(...) strips trailing newlines and /^```/ matches any backtick-fence closer. Fix (ruling-dictated): awk-capture the fence block from opener through second marker and diff against printf'd exact 3-line expected block; bash required.",
+  "hash_proof": {
+    "reverted_sha": "sha256:395b1f929242b7be688691f9bc3b22b04507bcd1070a1f159c0d061788b7b9c8",
+    "reverted_method": "pre-fix check block restored in a repo-internal temp copy of the change dir; bless-hash.sh on the copy reproduced the gate-seen hash exactly (path-independence verified first: identical content at a different path hashes identically)",
+    "diff_scope": "tasks.md mock-uri-block-exact only",
+    "diff_stat": "1 file changed, 6 insertions(+), 6 deletions(-), single hunk @@ -191,16 +191,16 @@",
+    "mutants": {
+      "correct_block": 0,
+      "extra_blank_line_before_closer": 1,
+      "oops_closer": 1,
+      "txt_opener": 1,
+      "trailing_space_on_uri_line": 1,
+      "missing_closer": 1
+    }
+  },
+  "spec_gate_record": {
+    "kind": "spec",
+    "verdict": "BLESS",
+    "hash": "sha256:1c9a398b446cb910c700257c26c835aa3548712f3282a90fb5bcd61da015a95e",
+    "expert": "e_gpt",
+    "session_id": "ses_d70405978ffeVDWQ95GowbygRn",
+    "date": "2026-12-19",
+    "rounds": "initial + 3 fixes applied across 2 re-blesses (cap 3)"
+  }
+}

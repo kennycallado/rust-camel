@@ -53,14 +53,14 @@ The Mock endpoint is the same in both APIs. The Rust builder and the YAML DSL co
 ## URI
 
 ```text
-mock:<name>
+mock:<name>[?retain=N&copy=true|false&failFast=true|false&expectedCount=N&anyOrder=true|false]
 ```
 
 | Segment | Required | Description |
 | --- | --- | --- |
 | `name` | yes | Logical name for this endpoint. The same name creates the same recorded-exchange store, so two routes that send to `mock:result` share one buffer. |
 
-The Mock has no query parameters. Every behavior is controlled through the Rust API on `MockComponent` and `MockEndpointInner`.
+Query parameters set per-endpoint behavior: omitted `retain`, `copy`, `failFast`, and `anyOrder` fall back to the [`MockConfig`](#mockconfig) defaults; omitted `expectedCount` has no component fallback. Parameters bind at the first creation of an endpoint — a later `mock:` URI with different parameters does not reconfigure it. See [Endpoint expectations](../testing/camel-test.md#endpoint-expectations) for `anyOrder` matching.
 
 ## Why producer-only
 

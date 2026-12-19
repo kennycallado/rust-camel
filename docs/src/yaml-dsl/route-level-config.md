@@ -32,6 +32,7 @@ original error propagates.
 ## OnException clause
 | Field | Type | Required | Description |
 |---|---|---|---|
+| `code` | string | no | Restricts the clause to a business error whose `code` equals this value |
 | `kind` | string | no | Error variant name to match |
 | `message_contains` | string | no | Substring match on error message |
 | `status_range` | string | no | Inclusive HTTP status range `"LO-HI"` or single status (`"503"`); matches only `HttpOperationFailed` in range (100-599, rejected at load otherwise) |

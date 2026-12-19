@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-19
+# skip_specs: documentation-only change (two docs gaps rc-duu46 + rc-uqgz3);
+# no requirement, scenario, or capability surface changes — the docs are
+# brought back in line with shipped code. See design.md "Spec disposition".
+skip_specs: true
