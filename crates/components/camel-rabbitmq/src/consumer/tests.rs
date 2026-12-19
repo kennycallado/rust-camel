@@ -609,3 +609,13 @@ fn route_transport_loss_under_a_carry_is_still_abandoned() {
         "a wrapped Business must not abandon the delivery"
     );
 }
+
+// Task 1.2: consume arguments stay empty by contract until a stream
+// offset/group contract exists.
+#[test]
+fn consume_arguments_table_is_empty_by_contract() {
+    assert!(
+        consume_arguments_field_table().inner().is_empty(),
+        "consume arguments must stay empty: no stream offset/group contract"
+    );
+}

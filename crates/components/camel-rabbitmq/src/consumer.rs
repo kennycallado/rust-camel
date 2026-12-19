@@ -529,6 +529,16 @@ async fn reopen_backoff(cancel: &CancellationToken) -> bool {
     }
 }
 
+/// Consume arguments table for `basic_consume`.
+///
+/// Consume arguments are not supported; the table stays empty because
+/// `x-stream-offset` and stream group arguments have no supported contract
+/// (canon requirement "Stream queue consumption is not supported"). This
+/// function is the single ratchet point both route subscription sites consume.
+fn consume_arguments_field_table() -> FieldTable {
+    FieldTable::default()
+}
+
 /// Set QoS and register the consumer on `channel`, returning the delivery stream.
 ///
 /// The channel's origin connection is owned by the caller, which inspects its
@@ -551,7 +561,7 @@ async fn register_consumer(
             ShortString::from(queue),
             ShortString::default(),
             BasicConsumeOptions::default(),
-            FieldTable::default(),
+            consume_arguments_field_table(),
         )
         .await
         .map_err(|error| {
@@ -920,7 +930,7 @@ impl Consumer for RabbitConsumer {
                     ShortString::from(queue.as_str()),
                     ShortString::default(),
                     BasicConsumeOptions::default(),
-                    FieldTable::default(),
+                    consume_arguments_field_table(),
                 )
                 .await
             {

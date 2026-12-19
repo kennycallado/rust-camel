@@ -311,4 +311,20 @@ mod tests {
             "a string must map to LongString"
         );
     }
+
+    #[test]
+    fn x_queue_type_reaches_queue_declare_mapping() {
+        let config = RabbitEndpointConfig::from_uri(
+            r#"rabbitmq:default?queue=q&autoDeclare=true&queueArguments={"x-queue-type":"stream"}"#,
+        )
+        .expect("x-queue-type queueArguments must parse");
+
+        let table = queue_arguments_field_table(&config.queue_arguments);
+
+        assert_eq!(
+            table.inner().get("x-queue-type"),
+            Some(&AMQPValue::LongString(LongString::from("stream"))),
+            "x-queue-type must map to LongString(\"stream\") for queue_declare"
+        );
+    }
 }

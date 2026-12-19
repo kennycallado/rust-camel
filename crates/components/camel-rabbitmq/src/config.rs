@@ -908,4 +908,23 @@ mod tests {
         assert_eq!(policy.max_delay, Duration::from_secs(30));
         assert_eq!(policy.jitter_factor, 0.0);
     }
+
+    #[test]
+    fn stream_offset_uri_option_fails_closed() {
+        let err = RabbitEndpointConfig::from_uri("rabbitmq:default?queue=q&x-stream-offset=first")
+            .expect_err("x-stream-offset must fail closed");
+        assert!(
+            matches!(&err, CamelError::InvalidUri(_)),
+            "x-stream-offset must be rejected as InvalidUri, got: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("x-stream-offset"),
+            "error must name the unknown parameter, got: {message}"
+        );
+        assert!(
+            message.contains("unknown query parameter"),
+            "error must use the unknown-parameter diagnostic, got: {message}"
+        );
+    }
 }

@@ -252,10 +252,26 @@ cargo run -p rabbitmq-example
 
 The `rmq`/`rmq` credentials belong to this ephemeral local fixture. They are not a production secret. Override `RABBITMQ_URL` for any other broker.
 
+## Stream queues
+
+Stream queues are not supported as a consumer contract.
+
+`basic_consume` passes no consume arguments on the initial start and on every reopen, so `x-stream-offset` and stream group arguments cannot be set. The broker's default start position applies if the subscription succeeds.
+
+Stream single-active-consumer is unsupported, because it requires the native RabbitMQ Stream protocol.
+
+The component's local test suite does not validate behavior against a stream queue.
+
+A declaration is possible but untested. With `autoDeclare=true`, `queueArguments` can pass `x-queue-type: stream` through to `queue_declare`. Durability follows `durableQueue`, which defaults to `true`. The parser accepts `false`, but RabbitMQ stream queues must be durable, so the broker would reject that declaration and the route start fails.
+
+The non-global `prefetch` (`basic_qos`) is unchanged and broker-supported for stream queues.
+
+Unknown stream options fail closed. A URI parameter such as `x-stream-offset` is rejected at parse time.
+
 ## Limitations
 
 - AMQP 1.0 is not supported. The `amqp:` scheme is reserved for a future component.
-- Streams, transactions, batching, and a manual ack mode are not supported.
+- Streams are not supported as a consumer contract (see [Stream queues](#stream-queues)). Transactions, batching, and a manual ack mode are not supported.
 - mTLS and client certificates are not supported. `tls.server_name` is unsupported by lapin 4.12.0 and is rejected at boot.
 - The component is at-least-once. A redelivery can duplicate a message.
 

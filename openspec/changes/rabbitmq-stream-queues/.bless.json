@@ -1,0 +1,38 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "expert": "e_gpt",
+  "session_id": "ses_d72ee6638ffemIoP1RRi3SUwZv",
+  "round": 0,
+  "hash": "sha256:69d3589ad7efc801f2748ffd20e0c86083d0f4506063f4b75177ebdb3abd4baf",
+  "park_findings": "none (one non-blocking minor from the plan bless: Task 1.4 check name/scoping — applied during execution; no artifact change)",
+  "dispatch_history": [
+    { "round": 0, "hash": "sha256:69d3589ad7efc801f2748ffd20e0c86083d0f4506063f4b75177ebdb3abd4baf", "verdict": "BLESS" }
+  ],
+  "reviewer_loop": [
+    { "reviewer": "r_glm", "round": 1, "verdict": "APPROVE-WITH-FINDINGS (2 minors: six/seven acceptance count; test-first step ordering — both fixed before the bless; session ses_d72f04425ffef41M2W1vk1X0IP)" }
+  ],
+  "spec_gate": {
+    "verdict": "BLESS",
+    "expert": "e_gpt",
+    "session_id": "ses_d72f26f3effeqZesuzb03niUpC",
+    "round": 3,
+    "re_bless_round": 3,
+    "re_bless_cap": 3,
+    "hash": "sha256:d690ab23c1ddbff0c49fcd6eeb5b4d3f12d5ce50cafdac5941ea39d4e253491c",
+    "dispatch_history": [
+      { "round": 0, "hash": "sha256:03f35d15fd5804dba6ecf44a8f1ef191bbf2ca54015df8a94f9458659b604be3", "verdict": "BLESS-WITH-FIXES", "session_id": "ses_d72fa1a1effeaPyBXEr5FIT1U2" },
+      { "round": 1, "hash": "sha256:2dedda58a7b4f8d2bc6f4e1873093b000dfbf04dcb262405bb2fb27e67011618", "verdict": "BLESS-WITH-FIXES", "session_id": "ses_d72f710ecffefVvPi2pwWnfbIO" },
+      { "round": 2, "hash": "sha256:3294e0dd36f3c0272d377ac318d5d02c880f64f3c8fd902c0244684eeae626ac", "verdict": "BLESS-WITH-FIXES", "session_id": "ses_d72f47c11ffe3VjNfPl9FOf6kh" },
+      { "round": 3, "hash": "sha256:d690ab23c1ddbff0c49fcd6eeb5b4d3f12d5ce50cafdac5941ea39d4e253491c", "verdict": "BLESS", "session_id": "ses_d72f26f3effeqZesuzb03niUpC" }
+    ]
+  },
+  "budget": {
+    "expert_escalations_used": 0,
+    "expert_escalation_cap": 3,
+    "consecutive_task_rejections": 0,
+    "consecutive_task_rejection_cap": 2,
+    "self_bless_relabel": "none — both gates dispatched to experts/e_gpt; no reviewer verdict recorded as an expert blessing"
+  },
+  "task_reviews": "r_glm APPROVE x4, zero findings each — 1.1 ses_d72e9fa10ffeidK4ZwF1Ei6TKg, 1.2 ses_d72e7dd4affePzUfZjRS8A2OdH, 1.3 ses_d72e60c1effeV9Cl0d2ptkv00P, 1.4 ses_d72e4a056ffe0DUXb7P5xV2uc4; holistic r_glm APPROVE (zero findings, ses_d72bda02affe9m37qkesr77COZ) recorded in committed .review.json"
+}

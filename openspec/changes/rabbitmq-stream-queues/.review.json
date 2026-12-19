@@ -1,0 +1,14 @@
+{
+  "kind": "holistic-review",
+  "change": "rabbitmq-stream-queues",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:69d3589ad7efc801f2748ffd20e0c86083d0f4506063f4b75177ebdb3abd4baf",
+  "impl_commit": "19a2ad4a0",
+  "base_commit": "d529f08f2",
+  "plan_bless_hash": "sha256:69d3589ad7efc801f2748ffd20e0c86083d0f4506063f4b75177ebdb3abd4baf",
+  "spec_bless_hash": "sha256:d690ab23c1ddbff0c49fcd6eeb5b4d3f12d5ce50cafdac5941ea39d4e253491c",
+  "findings": "none",
+  "gate_summary": "31 gates PASS / 0 FAIL; skips-with-reason: lint-commits (conductor deviation, remote), lint-bridge-releases + cargo-audit (network/CI), doc-guide-test (mdbook test run manually twice, exit 0); conductor additions cargo build --workspace / cargo test --workspace --lib / camel-core hexagonal test all exit 0; camel-component-rabbitmq --lib lane PASS (125 tests); docker lane skipped (GATES_LANES=all opt-in, CI-owned); openspec validate valid",
+  "date": "2026-12-19"
+}
