@@ -106,7 +106,14 @@
 //! the fn block) terminate for the whole body; non-terminal locals
 //! (let/closure/for/match-arm bindings, nested-block items) add a
 //! `<local>` candidate but the walk continues so a late shadow cannot
-//! suppress an earlier awaited import call.
+//! suppress an earlier awaited import call. Alias expansion memoizes per
+//! visited state (path + branch-local visited set) within a single
+//! expansion, so repeated expansion states are served from the memo
+//! without changing readings. `use` items directly inside an inline `mod`
+//! declared in a test fn body are intentionally not collected into the
+//! fn-wide candidate set: they bind only inside the mod, and admitting
+//! them would let a mod-local alias masquerade as an enclosing binding
+//! and suppress real findings (documented limitation, bd rc-jto7c).
 //!
 //! # Boundedness
 //!
@@ -370,6 +377,49 @@ struct Candidate {
     provenance: Provenance,
 }
 
+/// Dedup candidate readings by `(path, kind, origin)`.
+///
+/// Returns the candidates in first-appearance order. Identical readings
+/// (same path, same provenance kind, same `from_body_top_or_chain`
+/// origin for `Named`) collapse to one candidate retaining the innermost
+/// (greatest) depth when both are depth-bearing (`Named` or `Glob`).
+/// Conflicting readings are kept distinct.
+fn dedup_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut positions: HashMap<(String, u8, bool), usize> = HashMap::new();
+    for candidate in candidates {
+        let (depth, kind, origin) = match candidate.provenance {
+            Provenance::Named {
+                depth,
+                from_body_top_or_chain,
+            } => (Some(depth), 1_u8, from_body_top_or_chain),
+            Provenance::Glob { depth } => (Some(depth), 2_u8, false),
+            Provenance::Literal => (None, 3_u8, false),
+            Provenance::Local => (None, 4_u8, false),
+            Provenance::BareArtifact => (None, 5_u8, false),
+        };
+        let key = (candidate.path.clone(), kind, origin);
+        if let Some(&index) = positions.get(&key) {
+            if let Some(new_depth) = depth {
+                let stored_depth = match out[index].provenance {
+                    Provenance::Named { depth, .. } => depth,
+                    Provenance::Glob { depth } => depth,
+                    Provenance::Literal | Provenance::Local | Provenance::BareArtifact => {
+                        continue;
+                    }
+                };
+                if new_depth > stored_depth {
+                    out[index].provenance = candidate.provenance;
+                }
+            }
+        } else {
+            positions.insert(key, out.len());
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// What one scope contributed to the candidate walk (see
 /// [`ResolvesPaths::push_scope_readings`]).
 #[derive(Default)]
@@ -611,17 +661,26 @@ fn item_name(item: &Item) -> Option<String> {
     }
 }
 
+/// Memo key: expanded path plus the sorted branch-local visited set.
+type MemoKey = (String, Vec<String>);
+
+/// Expansion memo keyed by state `(path, visited_sorted)`.
+type Memo = HashMap<MemoKey, Vec<(String, Option<usize>)>>;
+
 /// Expand a path through named imports and glob roots, returning all
 /// possible resolved readings tagged with the scope depth of the glob
 /// that produced them (`Some(depth)`) or `None` for explicit
-/// (named-target / as-written) readings. Memoized and cycle-safe
-/// within a single call.
+/// (named-target / as-written) readings. Memoized by path plus the
+/// branch-local visited set and served at every depth; the memo is
+/// local to a single expansion call and cycle-safe.
 fn expand_readings(
     path: &str,
     chain: &[Imports],
     body_top: &Imports,
     body_nested: &[(Imports, usize)],
 ) -> Vec<(String, Option<usize>)> {
+    #[cfg(test)]
+    EXPAND_CALLS.with(|c| c.set(0));
     if path.starts_with("::") {
         return vec![(path.to_string(), None)];
     }
@@ -630,7 +689,7 @@ fn expand_readings(
     // beyond every real block-nesting depth so their products order
     // deeper than body_top (500) and the module chain (< 500).
     let nested_depth = 1000 + body_nested.iter().map(|(_, d)| *d).max().unwrap_or(0);
-    let mut memo: HashMap<String, Vec<(String, Option<usize>)>> = HashMap::new();
+    let mut memo: Memo = HashMap::new();
     let visited: HashSet<String> = HashSet::new();
     expand_inner(
         path,
@@ -643,16 +702,31 @@ fn expand_readings(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXPAND_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Expand one state `(path, visited)`. Results are memoized under the
+/// full `(path, visited_sorted)` key and served at every depth; the memo
+/// lives only for one `expand_readings` call.
 fn expand_inner(
     path: &str,
     chain: &[Imports],
     body_top: &Imports,
     body_nested: &Imports,
     nested_depth: usize,
-    memo: &mut HashMap<String, Vec<(String, Option<usize>)>>,
+    memo: &mut Memo,
     visited: &HashSet<String>,
 ) -> Vec<(String, Option<usize>)> {
-    if let Some(cached) = memo.get(path) {
+    #[cfg(test)]
+    EXPAND_CALLS.with(|c| c.set(c.get() + 1));
+    // Cycle truncation depends on visited-set membership, not order, so
+    // the memo key sorts the set once per call.
+    let mut visited_sorted: Vec<String> = visited.iter().cloned().collect();
+    visited_sorted.sort();
+    let key = (path.to_string(), visited_sorted);
+    if let Some(cached) = memo.get(&key) {
         return cached.clone();
     }
 
@@ -663,10 +737,8 @@ fn expand_inner(
     debug_assert!(!leading.is_empty(), "splitn yields a first part");
     let rest = parts.next();
 
-    // Cycle detection
+    // Cycle detection: return the truncation directly (O(1), uncached).
     if visited.contains(leading) {
-        // Cycle-truncated reading: memoizing it would leak this
-        // branch's truncation into later, cycle-free branches.
         return vec![(path.to_string(), None)];
     }
 
@@ -770,12 +842,9 @@ fn expand_inner(
     let mut seen = HashSet::new();
     result.retain(|s| seen.insert(s.0.clone()));
 
-    // Only memoize root-context expansions: a result computed under a
-    // branch-local `visited` set can be cycle-truncated, and reusing it
-    // in another branch would drop readings (false negatives).
-    if visited.is_empty() {
-        memo.insert(path.to_string(), result.clone());
-    }
+    // The key carries the exact branch-local visited set: a result
+    // computed under one visited state is valid only for that state.
+    memo.insert(key, result.clone());
     result
 }
 
@@ -927,6 +996,9 @@ trait ResolvesPaths {
 
     /// Build the candidate set for `name`.
     /// `value_ns` = true for single-segment (value) lookups, false for qualified first-segment.
+    ///
+    /// Identical readings dedup to one candidate with the innermost
+    /// (greatest) depth retained; conflicting readings are untouched.
     fn candidates(&self, name: &str, value_ns: bool) -> Vec<Candidate> {
         let mut result = Vec::new();
         let mut had_named_binding = false;
@@ -965,7 +1037,7 @@ trait ResolvesPaths {
             relative_glob_contributed |= contribution.relative_glob_contributed;
             absolute_glob_contributed |= contribution.absolute_glob_contributed;
             if contribution.terminal {
-                return result; // TERMINAL
+                return dedup_candidates(result); // TERMINAL
             }
         }
 
@@ -983,7 +1055,7 @@ trait ResolvesPaths {
             relative_glob_contributed |= contribution.relative_glob_contributed;
             absolute_glob_contributed |= contribution.absolute_glob_contributed;
             if contribution.terminal {
-                return result; // TERMINAL
+                return dedup_candidates(result); // TERMINAL
             }
         }
 
@@ -1003,7 +1075,7 @@ trait ResolvesPaths {
             });
         }
 
-        result
+        dedup_candidates(result)
     }
 
     /// True when `path` denotes a timeout target (bounding).
@@ -2528,7 +2600,11 @@ impl Visit<'_> for WaitFinder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RATCHET_FILE, Report, ScanError, run, scan_source};
+    use super::{
+        Candidate, EXPAND_CALLS, Imports, Provenance, RATCHET_FILE, Report, ScanError,
+        dedup_candidates, expand_readings, run, scan_source,
+    };
+    use std::cell::Cell;
     use std::path::Path;
 
     fn findings(src: &str) -> Vec<usize> {
@@ -3781,5 +3857,109 @@ mod tests {
         // Rule 1 blocked: Named from body_nested (origin restriction)
         let src = "#[tokio::test]\nasync fn t() {\n    { use tokio::time::timeout; }\n    let r = timeout(d, async { rx.recv().await; }).await;\n}\n";
         assert_eq!(findings(src), vec![4]);
+    }
+
+    // ---- alias-expansion memo (Task 1.1) -------------------------------
+
+    #[test]
+    fn expand_memo_serves_repeated_states_linear() {
+        let mut top = Imports::new();
+        for i in 1..=11 {
+            let from = format!("a{i}");
+            let to = format!("a{}", i + 1);
+            top.named.insert(from, vec![to.clone(), to]);
+        }
+        top.named.insert(
+            "a12".to_string(),
+            vec![
+                "tokio::time::timeout".to_string(),
+                "tokio::time::timeout".to_string(),
+            ],
+        );
+        let result = expand_readings("a1", &[], &top, &[]);
+        let calls = EXPAND_CALLS.with(Cell::get);
+        assert!(
+            calls <= 4 * 12 + 32,
+            "expand_inner calls {calls} exceeded linear bound"
+        );
+
+        let mut control = Imports::new();
+        control.named.insert(
+            "a1".to_string(),
+            vec![
+                "tokio::time::timeout".to_string(),
+                "tokio::time::timeout".to_string(),
+            ],
+        );
+        let control_result = expand_readings("a1", &[], &control, &[]);
+        assert_eq!(
+            result,
+            vec![("tokio::time::timeout".to_string(), None)],
+            "12-edge alias chain reading"
+        );
+        assert_eq!(result, control_result);
+    }
+
+    #[test]
+    fn expand_memo_reconvergence_yields_both_readings() {
+        let mut top = Imports::new();
+        top.named
+            .insert("r".to_string(), vec!["a".to_string(), "x".to_string()]);
+        top.named.insert("a".to_string(), vec!["x".to_string()]);
+        top.named.insert("x".to_string(), vec!["a".to_string()]);
+        let mut readings = expand_readings("r::t", &[], &top, &[]);
+        readings.sort();
+        assert_eq!(
+            readings,
+            vec![("a::t".to_string(), None), ("x::t".to_string(), None)]
+        );
+    }
+
+    // ---- candidate dedup (Task 1.2) -------------------------------------
+
+    #[test]
+    fn shadow_duplicate_alias_bounds_without_overreport() {
+        let src = "mod tests {\n    use tokio::time::timeout as tt;\n    mod deep {\n        use tokio::time::timeout as tt;\n        #[tokio::test]\n        async fn t() {\n            let v = tt(d, async { rx.recv().await }).await;\n        }\n    }\n}\n";
+        assert!(findings(src).is_empty());
+    }
+
+    #[test]
+    fn conflicting_duplicate_alias_still_reports() {
+        let src = "mod tests {\n    use tokio::time::timeout as tt;\n    mod deep {\n        use std::fake::timeout as tt;\n        #[tokio::test]\n        async fn t() {\n            let v = tt(d, async { rx.recv().await }).await;\n        }\n    }\n}\n";
+        assert_eq!(findings(src), vec![7]);
+    }
+
+    #[test]
+    fn dedup_keeps_greatest_depth_for_identical_readings() {
+        let first = Candidate {
+            path: "tokio::time::timeout".to_string(),
+            provenance: Provenance::Named {
+                depth: 1,
+                from_body_top_or_chain: true,
+            },
+        };
+        let second = Candidate {
+            path: "tokio::time::timeout".to_string(),
+            provenance: Provenance::Named {
+                depth: 2,
+                from_body_top_or_chain: true,
+            },
+        };
+        let deduped = dedup_candidates(vec![first, second]);
+        assert_eq!(deduped.len(), 1, "identical readings dedup to one");
+        match deduped[0].provenance {
+            Provenance::Named { depth, .. } => {
+                assert_eq!(depth, 2, "innermost depth retained");
+            }
+            other => panic!("expected Named provenance, got {other:?}"),
+        }
+    }
+
+    // ---- mod-in-fn imports do not leak (Task 1.3) -----------------------
+
+    #[test]
+    fn mod_local_alias_does_not_leak_into_enclosing_resolution() {
+        let src = "#[tokio::test]\nasync fn t() {\n    use helpers::timeout as tt;\n    mod inner {\n        use tokio::time as helpers;\n    }\n    let v = tt(d, async { rx.recv().await }).await;\n}\n";
+        assert_eq!(findings(src), vec![7]);
     }
 }
