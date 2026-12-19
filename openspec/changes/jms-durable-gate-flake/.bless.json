@@ -1,0 +1,16 @@
+{
+  "change": "jms-durable-gate-flake",
+  "kind": "plan",
+  "verdict": "APPROVE",
+  "hash": "sha256:c06b483752b45af2ec924bc14d3b03d24cf6aa5981da116a7e57746444c7829f",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-19",
+  "rounds": 2,
+  "notes": "Plan bless over tasks.md (supersedes spec hash 60c05732...). Round 1 BLESS-WITH-FIXES: Task 1.2 acceptance must block on any failed stress iteration (never substitute a first-failure report for 12/12 green); nonblocking naming fix for the component sibling (selector gate, not durable). Round 2 APPROVE. Plan review (r_glm) APPROVE before bless: 12-edit inventory verified site-by-site, exclusion list proven complete by call-site exhaustion.",
+  "spec_bless": {
+    "verdict": "APPROVE",
+    "hash": "sha256:60c05732ab733d991993d2087c151f1ad0c126756cae85044acd88dd6f644aff",
+    "expert": "experts/e_gpt",
+    "rounds": 4
+  }
+}

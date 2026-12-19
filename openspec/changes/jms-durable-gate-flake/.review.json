@@ -1,0 +1,35 @@
+{
+  "change": "jms-durable-gate-flake",
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "date": "2026-12-19",
+  "impl_hash": "sha256:01d3a6d2f456bbfbd9be2c10cf2983c1da10ae28960e4e15839b658c73d39049",
+  "findings": [
+    {
+      "severity": "legitimate-minor",
+      "summary": "design.md sibling-inventory table enumerated 11 of its 12 edits (bridge_client_test.rs:1424 ready_stub_process row missing)",
+      "resolution": "table row added post-review as the reviewer directed (docs-only factual correction; the 12th site was blessed, planned, and implemented all along)"
+    }
+  ],
+  "verification_record": {
+    "stress": "preflight --list --exact = 5; 12/12 loaded iterations green (8 spinners, taskset 0-5 shared); reviewer reproduced preflight 5/5 + 2/2 spot iterations",
+    "full_lane": "cargo test -p camel-component-jms exit 0: lib 362 passed / 0 ignored; tests/ 6+1 passed; doc-tests 0; no native-bridge-dependent tests",
+    "gate_sweep": "bash scripts/gates-local.sh via transient systemd unit, EXIT 0: fmt PASS, clippy PASS, all xtask lints PASS, schema-check OK, doc-build PASS; lanes camel-component-jms local PASS, docker lane camel-test --test jms_test SKIPPED (docker opt-in, CI owns, named); skipped-by-default: lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit (CI owns)",
+    "openspec_validate": "valid (skip_specs, zero deltas)"
+  },
+  "bless_history": {
+    "spec": {
+      "expert": "experts/e_gpt",
+      "verdict": "APPROVE",
+      "hash": "sha256:60c05732ab733d991993d2087c151f1ad0c126756cae85044acd88dd6f644aff",
+      "rounds": 4
+    },
+    "plan": {
+      "expert": "experts/e_gpt",
+      "verdict": "APPROVE",
+      "hash": "sha256:c06b483752b45af2ec924bc14d3b03d24cf6aa5981da116a7e57746444c7829f",
+      "rounds": 2
+    }
+  }
+}

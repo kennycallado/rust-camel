@@ -1421,7 +1421,7 @@ pub(crate) async fn ready_stub_process(
         camel_bridge::process::BrokerType::ActiveMq,
         None,
         None,
-        2_000,
+        30_000,
         30_000,
         30_000,
         Some("/var/lib/state/rust-camel/jms-bridge".to_string()),

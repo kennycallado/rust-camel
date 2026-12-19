@@ -2881,7 +2881,7 @@ mod tests {
             BrokerType::ActiveMq,
             None,
             None,
-            2_000,
+            30_000,
             30_000,
             30_000,
             Some("/var/lib/state/rust-camel/jms-bridge".to_string()),
@@ -2890,7 +2890,7 @@ mod tests {
         );
         let result = JmsBridgePool::start_bridge_process_with_config(
             &config,
-            2_000,
+            30_000,
             false,
             &std::sync::atomic::AtomicBool::new(true),
             &std::sync::atomic::AtomicBool::new(false),
@@ -3462,7 +3462,7 @@ mod tests {
             BrokerType::ActiveMq,
             None,
             None,
-            2_000,
+            30_000,
             30_000,
             30_000,
             Some("/var/lib/state/rust-camel/jms-bridge".to_string()),
@@ -3476,7 +3476,7 @@ mod tests {
         let channel1 = connect_scripted(bridge.port).await;
         let (process1, _channel1) = JmsBridgePool::start_bridge_process_with_config(
             &config,
-            2_000,
+            30_000,
             false,
             &selector_required,
             &durable_required,
@@ -3491,7 +3491,7 @@ mod tests {
         let channel2 = connect_scripted(bridge.port).await;
         let result = JmsBridgePool::start_bridge_process_with_config(
             &config,
-            2_000,
+            30_000,
             false,
             &selector_required,
             &durable_required,
