@@ -295,3 +295,61 @@ async fn corpus_contains_no_build_artifacts() {
         "corpus must not contain target/ build artifacts; leaked: {leaked:?}"
     );
 }
+
+/// Lock for the plain `ws://` route (rc-32bti, rc-zjdqk): the fixture must
+/// emit **zero** diagnostics from the production engine.
+///
+/// Catches a regression of rc-zjdqk's `default = ""` on the camel-ws
+/// `subprotocols` URI option: reverting that default makes the option
+/// required metadata again, so `R-URI-known:missing-required-option` fires on
+/// the plain URI (no query options) and this assertion fails with the
+/// observed diagnostics.
+///
+/// Act B is a non-vacuity control: the same engine on a `?unknownopt=1`
+/// variant must emit `R-URI-known:unknown-option`, proving the catalog and
+/// ws metadata registration are live, so Act A cannot pass through a
+/// silently-broken catalog.
+#[tokio::test]
+async fn ws_plain_uri_emits_no_diagnostics() {
+    let path =
+        workspace_root().join("crates/camel-cli/tests/fixtures/lint-corpus/ws-plain-uri.yaml");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read ws plain-uri fixture {path:?}: {e}"));
+    let engine = production_engine()
+        .await
+        .expect("production engine builds for ws lock test");
+
+    // Act A (the lock): raw engine output, no R-MOCK filtering.
+    let diags = engine.lint(&source);
+    assert!(
+        diags.is_empty(),
+        "plain ws:// route must emit no diagnostics after rc-zjdqk; got: {diags:?}"
+    );
+
+    // Act B (non-vacuity control): an unknown query option must still be
+    // reported, proving ws metadata is registered and the rule is live.
+    let control = "routes:\n  - id: ws-control\n    from: \"ws://localhost:8080/path?unknownopt=1\"\n    steps:\n      - log: \"ready\"\n";
+    let control_diags = engine.lint(control);
+    assert!(
+        control_diags
+            .iter()
+            .any(|d| d.code.to_string() == "R-URI-known:unknown-option"),
+        "ws control route must emit R-URI-known:unknown-option; got: {control_diags:?}"
+    );
+}
+
+/// Corpus-membership proof (rc-32bti): `discover_corpus()` must return the
+/// plain-ws fixture.
+///
+/// `run_corpus` records diagnostics, so a zero-diagnostic fixture proves
+/// nothing about discovery by itself; if discovery ever skipped this file,
+/// the zero-diagnostics lock would silently lose its witness.
+#[test]
+fn ws_plain_uri_fixture_is_discovered() {
+    let expected = "crates/camel-cli/tests/fixtures/lint-corpus/ws-plain-uri.yaml";
+    let rels: Vec<String> = discover_corpus().into_iter().map(|(rel, _)| rel).collect();
+    assert!(
+        rels.iter().any(|rel| rel == expected),
+        "corpus discovery must include `{expected}`; discovered: {rels:?}"
+    );
+}

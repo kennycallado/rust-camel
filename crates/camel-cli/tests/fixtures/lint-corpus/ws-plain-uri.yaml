@@ -1,0 +1,14 @@
+# Corpus fixture (rc-32bti, rc-zjdqk): a plain ws:// URI with no query
+# options. Since rc-zjdqk the ws `subprotocols` URI option is optional
+# (metadata default ""), so R-URI-known must NOT emit
+# missing-required-option for this route — reverting that default would
+# fail this gate. The production catalog registers ws through the
+# camel-ws component metadata; this file exercises that registration
+# end-to-end (the corpus held no ws:// example before rc-32bti).
+# Expected: zero diagnostics, no baseline entry (the explicit ws
+# assertion lives in lint_corpus.rs).
+routes:
+  - id: ws-plain-uri
+    from: "ws://localhost:8080/path"
+    steps:
+      - log: "ready"

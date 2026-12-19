@@ -1,0 +1,34 @@
+{
+  "kind": "holistic-review",
+  "change": "camel-test-lint-corpus-ws",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d736b4f5bffezOQWM7YzGiL2vU",
+  "date": "2026-12-19",
+  "impl_hash": "sha256:3b328c39637521757e38a313693dc05b87e856f3376aaa9672d3ba878d3418f3",
+  "impl_hash_note": "bless-hash over the change dir at holistic-review time; byte-identical to the plan-bless hash (xtask hash-artifacts normalizes tasks.md checkbox flips, so the [x] 1.1-1.3 ledger state is not drift)",
+  "blessing_chain": {
+    "spec_bless": "sha256:38a949f3a56fbe4125c1c8d2f7cc821ed1d1e3cfce40923d1ce0c2b2bf01cbb6 (e_gpt BLESSED, 2026-12-19)",
+    "plan_bless": "sha256:3b328c39637521757e38a313693dc05b87e856f3376aaa9672d3ba878d3418f3 (e_gpt BLESSED after 2 fix rounds; see .bless.json history)"
+  },
+  "findings": [
+    {
+      "severity": "minor",
+      "where": "openspec/changes/camel-test-lint-corpus-ws/design.md Implementation section",
+      "what": "Two stale sentences from the spec-bless snapshot: (1) lock described as 'same engine + Stage C exemption logic as run_corpus' while the shipped test asserts RAW engine output (the strictest form tasks.md Task 1.2 mandated); (2) 'Affected crates: +1 test' while two tests shipped (ws_plain_uri_emits_no_diagnostics + ws_plain_uri_fixture_is_discovered) and the Act B non-vacuity control is tasks.md-only.",
+      "disposition": "ACCEPTED — tasks.md (the blessed plan) is authoritative. Conductor decision: design.md is frozen at its spec-bless state and patching it post-verdict without a re-bless would break the blessing-hash evidence chain (self-bless adjacent). Behaviorally identical (fixture uses log:, never mock:, so Stage C filtering could never differ). Recorded here so the merge reviewer sees the explicit resolution."
+    }
+  ],
+  "composition_verification": "Reviewer traced the target regression end-to-end with no hole: reverting camel-ws subprotocols default=\"\" (config.rs:120-125) re-infers required metadata -> ruriknown.rs:365-378 emits R-URI-known:missing-required-option(Error) -> corpus gate FALSE-POSITIVE (baseline has no entry) AND lock Act A fails with the targeted message; a deregistration regression trips Act B (unverified-scheme suppresses option diagnostics, so the control URI must emit unknown-option); fixture deletion trips the membership test + the lock's read panic. Stage C exemption suppresses R-MOCK only — no suppression hole.",
+  "gate_evidence": {
+    "lint_corpus": "6 passed / 0 failed (cargo test -p camel-cli --test lint_corpus)",
+    "camel_cli_lib_unfiltered": "701 passed / 0 failed (commands::job harness found a built camel binary; the 26 documented pre-existing failures did NOT manifest)",
+    "clippy": "cargo clippy -p camel-cli --all-targets -- -D warnings exit 0",
+    "fmt": "cargo fmt --check --all exit 0",
+    "lint_unwrap": "cargo xtask lint-unwrap exit 0",
+    "openspec_validate": "valid: true (skip_specs INFO only)",
+    "gates_local": "NOT RUN at review time — conductor-owned at park; disk floor check pending"
+  },
+  "scope": "Complete diff = change-dir artifacts + fixture ws-plain-uri.yaml + lint_corpus.rs (+58) + tasks.md ledger. No production code, no baseline touch, no .opencode/.github/flake.nix/ADR/docs edits.",
+  "post_review_actions": "All three tasks complete; final feature commit follows this file; gates-local decision at park."
+}

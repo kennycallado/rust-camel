@@ -1,0 +1,16 @@
+{
+  "kind": "plan",
+  "change": "camel-test-lint-corpus-ws",
+  "verdict": "BLESSED",
+  "hash": "sha256:3b328c39637521757e38a313693dc05b87e856f3376aaa9672d3ba878d3418f3",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-19",
+  "session": "ses_d737ed969ffezFSVN5e0CZJN2r",
+  "rounds": 2,
+  "history": [
+    "r0 dispatch sha256:b8e039448a47fb2c87bf1649e2650fd43c5dc35ee2c9b99b100e5d16ec134321 -> BLESS-WITH-FIXES (2 structural: corpus-membership proof, unfiltered full-lib gate restored)",
+    "r1 dispatch sha256:1d95e97edbbea8f0ed43ec56a756f2fc5b6cdf9373739785fb4d60bb80d9d97f -> BLESS-WITH-FIXES (3 stale-text: decomposition sentence, Files note, Tests bullet naming)",
+    "r2 dispatch sha256:3b328c39637521757e38a313693dc05b87e856f3376aaa9672d3ba878d3418f3 -> BLESSED"
+  ],
+  "notes": "Plan gate consumed 3 of 4 allowed dispatches (first pass + 2 re-blesses). No semantic findings in rounds 1-2; both re-bless rounds were wording/consistency only. Expert confirmed: absent ws scheme emits unverified-scheme; empty option catalog cannot emit the control's unknown-option; making subprotocols required trips the plain-route assertion (ruriknown.rs:301-329,365-378)."
+}

@@ -1,0 +1,12 @@
+schema: expert-gated
+created: 2026-12-19
+# skip_specs: test-only lock (bd rc-32bti), follow-up of rc-zjdqk. No
+# runtime or lint behaviour changes: the ws metadata default already
+# makes `subprotocols` optional, and the corpus probe confirmed a plain
+# ws:// route emits zero diagnostics through the production catalog.
+# The deliverable is one corpus fixture plus an explicit assertion in
+# lint_corpus.rs; no requirement or scenario in openspec/specs/ is
+# created, modified, or removed. The camel-lint capability canon
+# (R-URI-known required-option semantics) is unchanged — the change
+# only locks the existing agreement with a corpus-level witness.
+skip_specs: true
