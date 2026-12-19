@@ -254,7 +254,7 @@ async fn controller_style_abort_does_not_cut_graceful_shutdown() {
 
     assert_eq!(stop_calls.load(Ordering::SeqCst), 1, "delegate stop ran");
     assert!(
-        leadership.stepped_down(),
+        leadership.step_down_acks() >= 1,
         "lease must be stepped down on graceful shutdown"
     );
 }

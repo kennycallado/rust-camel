@@ -18,6 +18,9 @@ pub(crate) struct MasterConsumer {
     pub(crate) result_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     pub(crate) stop_token: Option<CancellationToken>,
     pub(crate) runtime: Arc<dyn camel_component_api::RuntimeObservability>,
+    /// Per-fixture test observability (Task 1.3); cfg(test)-only.
+    #[cfg(test)]
+    pub(crate) observability: Arc<crate::tests::Observability>,
 }
 
 impl MasterConsumer {
@@ -44,6 +47,8 @@ impl MasterConsumer {
             result_rx: None,
             stop_token: None,
             runtime,
+            #[cfg(test)]
+            observability: Arc::new(crate::tests::Observability::default()),
         }
     }
 }

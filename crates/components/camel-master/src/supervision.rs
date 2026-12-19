@@ -79,6 +79,8 @@ impl Consumer for MasterConsumer {
         let stop_token_loop = stop_token.clone();
         let leadership_handle = handle;
         let leader_epoch = leadership_handle.leader_epoch_arc();
+        #[cfg(test)]
+        let observability = Arc::clone(&self.observability);
 
         // The route controller aborts the handle returned by
         // `background_task_handle()` as soon as the route context is
@@ -93,8 +95,10 @@ impl Consumer for MasterConsumer {
             let mut is_leading = false;
             let mut retry_tick = interval(DELEGATE_RETRY_INTERVAL);
             // Error that ends the task after the graceful tail: a permanent
-            // delegate task failure, or the transient one the acquisition
-            // budget refused to retry (rc-77wln).
+            // delegate task failure, the transient one the acquisition
+            // budget refused to retry (rc-77wln), or any reconciliation
+            // error routed through the tail (initial snapshot, watch event,
+            // permanent stale-stamp/acquisition re-dispatch).
             let mut fatal: Option<CamelError> = None;
 
             let rctx = ReconcileContext {
@@ -104,6 +108,7 @@ impl Consumer for MasterConsumer {
                 route_id,
                 sender: &sender,
                 parent_cancel: &parent_cancel,
+                stop_token: &stop_token_loop,
                 drain_timeout,
                 metrics: &metrics,
                 platform_service: &platform_service,
@@ -112,6 +117,8 @@ impl Consumer for MasterConsumer {
                 attempts: AtomicU32::new(0),
                 reconnect,
                 in_flight,
+                #[cfg(test)]
+                observability,
             };
 
             let initial_event = { events.borrow().clone() };
@@ -129,12 +136,16 @@ impl Consumer for MasterConsumer {
                 if let Err(err) = reconcile_event(initial_event, &mut state, &rctx).await {
                     // log-policy: system-broken
                     error!(lock = %lock_name, "master delegate error: {err}");
-                    return Err(err);
+                    // The initial-snapshot error ends the task through the
+                    // graceful tail (bounded step down): skip the loop and
+                    // still reach the tail below.
+                    fatal = Some(err);
                 }
             }
 
-            loop {
-                tokio::select! {
+            if fatal.is_none() {
+                loop {
+                    tokio::select! {
                     _ = stop_token_loop.cancelled() => {
                         break;
                     }
@@ -168,11 +179,19 @@ impl Consumer for MasterConsumer {
                             if let Err(err) = reconcile_event(event, &mut state, &rctx).await {
                                 // log-policy: system-broken
                                 error!(lock = %lock_name, "master delegate error: {err}");
-                                return Err(err);
+                                // Watch reconciliation errors are fail-fast
+                                // through the tail; transient watch teardown
+                                // failures are classified but never retried.
+                                fatal = Some(err);
+                                break;
                             }
                         }
                     }
                     _ = retry_tick.tick() => {
+                        #[cfg(test)]
+                        rctx.observability
+                            .tick_arm_seq
+                            .fetch_add(1, Ordering::Relaxed);
                         // Transient delegate task error seen in THIS tick.
                         // Per-tick so it cannot go stale across ticks or
                         // leadership epochs: the acquisition branch below
@@ -222,9 +241,35 @@ impl Consumer for MasterConsumer {
                                 &rctx,
                             )
                             .await
-                                && log_reconcile_failure(&lock_name, &err)
                             {
-                                return Err(err);
+                                // Permanent stale-stamp errors fail fast
+                                // through the tail.
+                                if log_reconcile_failure(&lock_name, &err) {
+                                    fatal = Some(err);
+                                    break;
+                                }
+                                // Transient failed dispatch — normative
+                                // order: the drain already ran inside the
+                                // failed dispatch; then this cancellation
+                                // check (a cancellation observed here breaks
+                                // with no consult and no create; a
+                                // `start_error` recorded at the post-teardown
+                                // decision stands, and the task ends without
+                                // the reconciliation error); then
+                                // `dispatched = false` (the failed dispatch
+                                // drained but attempted no create); then
+                                // `tick_err = Some(err)` (the same-tick
+                                // acquisition consult below admits on the
+                                // fresh budget or its refusal surfaces the
+                                // classified error via `fatal =
+                                // tick_err.take()`).
+                                if stop_token_loop.is_cancelled()
+                                    || parent_cancel.is_cancelled()
+                                {
+                                    break;
+                                }
+                                dispatched = false;
+                                tick_err = Some(err);
                             }
                         }
 
@@ -298,6 +343,16 @@ impl Consumer for MasterConsumer {
                             // rctx.attempts counts create deliveries within
                             // the acquisition epoch; reconcile_event itself
                             // consults and increments it (design §2).
+                            #[cfg(test)]
+                            {
+                                rctx.observability
+                                    .consult_entries
+                                    .fetch_add(1, Ordering::Relaxed);
+                                rctx.observability.consult_last_tick.store(
+                                    rctx.observability.tick_arm_seq.load(Ordering::Relaxed),
+                                    Ordering::Relaxed,
+                                );
+                            }
                             let attempts = rctx.attempts.load(Ordering::Relaxed);
                             if !rctx.reconnect.should_retry(attempts) {
                                 warn!(
@@ -332,10 +387,15 @@ impl Consumer for MasterConsumer {
                             .await
                                 && log_reconcile_failure(&lock_name, &err)
                             {
-                                return Err(err);
+                                // Permanent acquisition re-dispatch errors
+                                // fail fast through the tail; the transient
+                                // side stays on the retry path.
+                                fatal = Some(err);
+                                break;
                             }
                         }
                     }
+                }
                 }
             }
 

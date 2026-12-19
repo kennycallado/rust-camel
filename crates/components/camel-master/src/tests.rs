@@ -9,11 +9,12 @@ use camel_api::{
 };
 use camel_component_api::NoOpComponentContext;
 use camel_component_api::test_support::PanicRuntimeObservability;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -26,8 +27,23 @@ struct FakeLeadershipService {
     /// takeover flap while the delegate stays Active.
     leader_epoch: Arc<AtomicU64>,
     initial: Option<LeadershipEvent>,
-    /// Set when the handle's `step_down()` cancels the elector loop.
-    stepped_down: Arc<AtomicBool>,
+    /// Count of fake elector-loop cancellations observed by the watcher.
+    /// `LeadershipHandle::Drop` cancels the same token as `step_down()`, so
+    /// this is a signalling-only assertion, not a verified platform release.
+    step_down_acks: Arc<AtomicUsize>,
+    /// Fired when the elector-cancel watcher observes cancellation and
+    /// enters the step-down path.
+    step_down_entered: Arc<Notify>,
+    /// Released by tests driving the exit template; while held, the armed
+    /// latch keeps the watcher blocked inside the step-down path so the
+    /// task-pending assertion proves the tail invoked `step_down()`.
+    release_step_down: Arc<Notify>,
+    /// Fired after the acknowledgement is counted and before `term_tx` is
+    /// sent, so awaiting it is the release-signalling barrier.
+    ack_notify: Arc<Notify>,
+    /// Opt-in latch flag read by the watcher at cancellation time. `new()`
+    /// leaves it disarmed so legacy fixtures keep immediate acknowledgement.
+    latch_armed: Arc<AtomicBool>,
 }
 
 impl FakeLeadershipService {
@@ -38,12 +54,34 @@ impl FakeLeadershipService {
             is_leader: Arc::new(AtomicBool::new(starts_as_leader)),
             leader_epoch: Arc::new(AtomicU64::new(1)),
             initial,
-            stepped_down: Arc::new(AtomicBool::new(false)),
+            step_down_acks: Arc::new(AtomicUsize::new(0)),
+            step_down_entered: Arc::new(Notify::new()),
+            release_step_down: Arc::new(Notify::new()),
+            ack_notify: Arc::new(Notify::new()),
+            latch_armed: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn stepped_down(&self) -> bool {
-        self.stepped_down.load(Ordering::SeqCst)
+    /// Arm the step-down latch before `start()`: the watcher spawned by
+    /// `start()` reads the flag at cancellation time.
+    fn arm_step_down_latch(&self) {
+        self.latch_armed.store(true, Ordering::SeqCst);
+    }
+
+    fn step_down_acks(&self) -> usize {
+        self.step_down_acks.load(Ordering::SeqCst)
+    }
+
+    fn step_down_entered(&self) -> Arc<Notify> {
+        Arc::clone(&self.step_down_entered)
+    }
+
+    fn release_step_down(&self) -> Arc<Notify> {
+        Arc::clone(&self.release_step_down)
+    }
+
+    fn ack_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.ack_notify)
     }
 
     /// Shared handle to the epoch counter for bump-from-test access.
@@ -75,11 +113,20 @@ impl LeadershipService for FakeLeadershipService {
 
         let cancel = CancellationToken::new();
         let cancel_wait = cancel.clone();
-        let stepped_down = Arc::clone(&self.stepped_down);
+        let step_down_acks = Arc::clone(&self.step_down_acks);
+        let step_down_entered = Arc::clone(&self.step_down_entered);
+        let release_step_down = Arc::clone(&self.release_step_down);
+        let ack_notify = Arc::clone(&self.ack_notify);
+        let latch_armed = Arc::clone(&self.latch_armed);
         let (term_tx, term_rx) = oneshot::channel();
         tokio::spawn(async move {
             cancel_wait.cancelled().await;
-            stepped_down.store(true, Ordering::SeqCst);
+            step_down_entered.notify_one();
+            if latch_armed.load(Ordering::SeqCst) {
+                release_step_down.notified().await;
+            }
+            step_down_acks.fetch_add(1, Ordering::SeqCst);
+            ack_notify.notify_one();
             let _ = term_tx.send(());
         });
 
@@ -194,10 +241,36 @@ enum ConsumerFault {
     ErrorOnCancel(CamelError),
 }
 
+/// Optional probe injection for the error-delegate fixtures
+/// (master-lease-step-down Task 1.4). Every probe is a per-fixture `Arc`;
+/// no process-wide statics.
+#[derive(Default, Clone)]
+struct FakeProbeOptions {
+    /// Handed to every created consumer: notified when the consumer's
+    /// `start()` future returns (all paths).
+    consumer_exit_probe: Option<Arc<Notify>>,
+    /// Handed to the FIRST created consumer only: fired at drain entry
+    /// (`context.cancelled().await` resolved) after storing the fixture's
+    /// current `observability.tick_arm_seq` into the tuple's `AtomicU64`;
+    /// the delegate then blocks on the second `Notify` before returning
+    /// its injected error.
+    first_consumer_cancel_probe: Option<Arc<(Notify, Notify, AtomicU64)>>,
+    /// Handed to every created consumer: at `start()` entry the consumer
+    /// stores the current tick-arm tag into the tuple's `AtomicU64`, then
+    /// notifies the first `Notify`.
+    consumer_start_probe: Option<Arc<(Notify, AtomicU64)>>,
+    /// Fixture observability shared with the probes (they stamp the current
+    /// tick-arm tag from it).
+    observability: Option<Arc<Observability>>,
+}
+
 struct ErrorDelegateComponent {
     create_endpoint_calls: Arc<AtomicUsize>,
     create_consumer_calls: Arc<AtomicUsize>,
     endpoint_error: Option<CamelError>,
+    /// Per-call endpoint error sequence: popped by call ordinal when
+    /// non-empty, else `endpoint_error` is used as the fallback.
+    endpoint_error_seq: Mutex<VecDeque<Option<CamelError>>>,
     consumer_error_after: usize, // fail start() this many times, then succeed
     consumer_error: Option<CamelError>,
     /// One-shot exit signal handed to the FIRST created consumer (create
@@ -207,6 +280,8 @@ struct ErrorDelegateComponent {
     first_exit_signal: Arc<Mutex<Option<watch::Receiver<()>>>>,
     /// Fault handed to the FIRST created consumer (create ordinal 1) only.
     first_consumer_fault: Option<ConsumerFault>,
+    /// Optional per-fixture probes handed to the created consumers.
+    probes: FakeProbeOptions,
 }
 
 impl Component for ErrorDelegateComponent {
@@ -220,8 +295,17 @@ impl Component for ErrorDelegateComponent {
         _ctx: &dyn ComponentContext,
     ) -> Result<Box<dyn Endpoint>, CamelError> {
         self.create_endpoint_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(ref err) = self.endpoint_error {
-            return Err(err.clone());
+        let endpoint_error = match self
+            .endpoint_error_seq
+            .lock()
+            .expect("mutex poisoned: delegate endpoint error sequence")
+            .pop_front()
+        {
+            Some(error) => error,
+            None => self.endpoint_error.clone(),
+        };
+        if let Some(err) = endpoint_error {
+            return Err(err);
         }
         Ok(Box::new(ErrorDelegateEndpoint {
             create_consumer_calls: Arc::clone(&self.create_consumer_calls),
@@ -229,6 +313,7 @@ impl Component for ErrorDelegateComponent {
             consumer_error: self.consumer_error.clone(),
             first_exit_signal: Arc::clone(&self.first_exit_signal),
             first_consumer_fault: self.first_consumer_fault.clone(),
+            probes: self.probes.clone(),
         }))
     }
 }
@@ -239,6 +324,7 @@ struct ErrorDelegateEndpoint {
     consumer_error: Option<CamelError>,
     first_exit_signal: Arc<Mutex<Option<watch::Receiver<()>>>>,
     first_consumer_fault: Option<ConsumerFault>,
+    probes: FakeProbeOptions,
 }
 
 impl Endpoint for ErrorDelegateEndpoint {
@@ -273,7 +359,18 @@ impl Endpoint for ErrorDelegateEndpoint {
         } else {
             None
         };
-        Ok(Box::new(SuccessDelegateConsumer { exit_signal, fault }))
+        Ok(Box::new(SuccessDelegateConsumer {
+            exit_signal,
+            fault,
+            exit_probe: self.probes.consumer_exit_probe.clone(),
+            cancel_probe: if call_idx == 1 {
+                self.probes.first_consumer_cancel_probe.clone()
+            } else {
+                None
+            },
+            start_probe: self.probes.consumer_start_probe.clone(),
+            observability: self.probes.observability.clone(),
+        }))
     }
 
     fn create_producer(
@@ -292,17 +389,58 @@ impl Endpoint for ErrorDelegateEndpoint {
 struct SuccessDelegateConsumer {
     exit_signal: Option<watch::Receiver<()>>,
     fault: Option<ConsumerFault>,
+    exit_probe: Option<Arc<Notify>>,
+    cancel_probe: Option<Arc<(Notify, Notify, AtomicU64)>>,
+    start_probe: Option<Arc<(Notify, AtomicU64)>>,
+    observability: Option<Arc<Observability>>,
 }
 
 #[async_trait]
 impl Consumer for SuccessDelegateConsumer {
     async fn start(&mut self, context: ConsumerContext) -> Result<(), CamelError> {
-        if let Some(ConsumerFault::StartError(err)) = self.fault.take() {
-            return Err(err);
+        if let Some(probe) = &self.start_probe {
+            let tag = self
+                .observability
+                .as_ref()
+                .expect("start probe requires fixture observability")
+                .tick_arm_seq
+                .load(Ordering::Relaxed);
+            probe.1.store(tag, Ordering::Relaxed);
+            probe.0.notify_one();
         }
+        let result = self.start_body(context).await;
+        if let Some(probe) = &self.exit_probe {
+            probe.notify_one();
+        }
+        result
+    }
+
+    async fn stop(&mut self) -> Result<(), CamelError> {
+        Ok(())
+    }
+}
+
+impl SuccessDelegateConsumer {
+    async fn start_body(&mut self, context: ConsumerContext) -> Result<(), CamelError> {
+        let on_cancel = match self.fault.take() {
+            Some(ConsumerFault::StartError(err)) => return Err(err),
+            Some(ConsumerFault::ErrorOnCancel(err)) => Some(err),
+            None => None,
+        };
         context.send(Exchange::new(Message::new("ok"))).await?;
-        if let Some(ConsumerFault::ErrorOnCancel(err)) = self.fault.take() {
+        if let Some(err) = on_cancel {
             context.cancelled().await;
+            if let Some(probe) = &self.cancel_probe {
+                let tag = self
+                    .observability
+                    .as_ref()
+                    .expect("cancel probe requires fixture observability")
+                    .tick_arm_seq
+                    .load(Ordering::Relaxed);
+                probe.2.store(tag, Ordering::Relaxed);
+                probe.0.notify_one();
+                probe.1.notified().await;
+            }
             return Err(err);
         }
         match self.exit_signal.as_mut() {
@@ -311,10 +449,6 @@ impl Consumer for SuccessDelegateConsumer {
             }
             None => context.cancelled().await,
         }
-        Ok(())
-    }
-
-    async fn stop(&mut self) -> Result<(), CamelError> {
         Ok(())
     }
 }
@@ -345,6 +479,34 @@ fn build_error_delegate_master(
 const METRICS_TEST_LOCK: &str = "lock-err";
 
 const METRICS_TEST_ROUTE: &str = "master-test-route";
+
+/// Per-fixture tick/consult/drain observability (cfg(test)-only; master-lease-step-down
+/// Task 1.3). Each fixture owns a fresh `Arc<Observability>`; no process-wide statics.
+/// All fields are zero-initialized.
+pub(crate) struct Observability {
+    /// Retry-tick arm sequence; incremented as the first statement of the tick arm.
+    pub(crate) tick_arm_seq: AtomicU64,
+    /// `tick_arm_seq` observed at `stop_delegate_classified` entry.
+    pub(crate) drain_tick: AtomicU64,
+    /// Attempts count observed at `stop_delegate_classified` entry.
+    pub(crate) drain_attempts: AtomicU32,
+    /// Count of consult entries (counted before the retry verdict).
+    pub(crate) consult_entries: AtomicUsize,
+    /// `tick_arm_seq` observed at the latest consult entry.
+    pub(crate) consult_last_tick: AtomicU64,
+}
+
+impl Default for Observability {
+    fn default() -> Self {
+        Self {
+            tick_arm_seq: AtomicU64::new(0),
+            drain_tick: AtomicU64::new(0),
+            drain_attempts: AtomicU32::new(0),
+            consult_entries: AtomicUsize::new(0),
+            consult_last_tick: AtomicU64::new(0),
+        }
+    }
+}
 
 /// Exported family name of the leadership state gauge. The recording
 /// collector logs gauge edges into the shared observation log under this
@@ -475,6 +637,79 @@ fn start_error_events(metrics: &RecordingMetricsCollector, reason: &str) -> usiz
         .count()
 }
 
+/// Start a master over `build_start_error_master` with a fresh leader fake.
+fn start_error_fixture(
+    fault: ConsumerFault,
+    max_attempts: u32,
+) -> (
+    MasterConsumer,
+    Arc<FakeLeadershipService>,
+    Arc<RecordingMetricsCollector>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    let (master, leadership, metrics, create_endpoint_calls, create_consumer_calls, _observability) =
+        start_error_fixture_with_probes(fault, max_attempts, FakeProbeOptions::default());
+    (
+        master,
+        leadership,
+        metrics,
+        create_endpoint_calls,
+        create_consumer_calls,
+    )
+}
+
+/// Like [`start_error_fixture`], with probe injection and the fixture's
+/// per-fixture `Observability` returned so tests can assert tick identity
+/// (master-lease-step-down Task 1.4). The fixture owns the `Observability`
+/// and assigns the same Arc to both the master and the probe options.
+#[allow(clippy::type_complexity)] // fixture tuple mandated by plan Task 1.4
+fn start_error_fixture_with_probes(
+    fault: ConsumerFault,
+    max_attempts: u32,
+    probes: FakeProbeOptions,
+) -> (
+    MasterConsumer,
+    Arc<FakeLeadershipService>,
+    Arc<RecordingMetricsCollector>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<Observability>,
+) {
+    let leadership = Arc::new(FakeLeadershipService::new(Some(
+        LeadershipEvent::StartedLeading,
+    )));
+    let leadership_dyn: Arc<dyn LeadershipService> = leadership.clone();
+    let platform_service = Arc::new(FakePlatformService::new(leadership_dyn));
+    let create_endpoint_calls = Arc::new(AtomicUsize::new(0));
+    let create_consumer_calls = Arc::new(AtomicUsize::new(0));
+    let metrics = Arc::new(RecordingMetricsCollector {
+        events: Mutex::new(Vec::new()),
+    });
+    let observability = Arc::new(Observability::default());
+    let probes = FakeProbeOptions {
+        observability: Some(Arc::clone(&observability)),
+        ..probes
+    };
+    let master = build_start_error_master(
+        platform_service,
+        Arc::clone(&create_endpoint_calls),
+        Arc::clone(&create_consumer_calls),
+        Some(fault),
+        max_attempts,
+        Arc::clone(&metrics) as Arc<dyn MetricsCollector>,
+        probes,
+    );
+    (
+        master,
+        leadership,
+        metrics,
+        create_endpoint_calls,
+        create_consumer_calls,
+        observability,
+    )
+}
+
 /// Like [`build_error_delegate_master_with_metrics`], but injects a fault
 /// into the consumer created at ordinal 1 (rc-77wln).
 fn build_start_error_master(
@@ -484,6 +719,7 @@ fn build_start_error_master(
     first_consumer_fault: Option<ConsumerFault>,
     max_attempts: u32,
     metrics: Arc<dyn MetricsCollector>,
+    probes: FakeProbeOptions,
 ) -> MasterConsumer {
     let reconnect = NetworkRetryPolicy {
         max_attempts,
@@ -492,24 +728,31 @@ fn build_start_error_master(
         multiplier: 1.0,
         ..NetworkRetryPolicy::default()
     };
-    MasterConsumer::new(
+    let observability = probes.observability.clone();
+    let mut master = MasterConsumer::new(
         METRICS_TEST_LOCK.to_string(),
         "errdelegate:delegate".to_string(),
         Arc::new(ErrorDelegateComponent {
             create_endpoint_calls,
             create_consumer_calls,
             endpoint_error: None,
+            endpoint_error_seq: Mutex::new(VecDeque::new()),
             consumer_error_after: 0,
             consumer_error: None,
             first_exit_signal: Arc::new(Mutex::new(None)),
             first_consumer_fault,
+            probes,
         }),
         metrics,
         platform_service,
         Duration::from_millis(500),
         reconnect,
         Arc::new(PanicRuntimeObservability) as Arc<dyn camel_component_api::RuntimeObservability>,
-    )
+    );
+    if let Some(observability) = observability {
+        master.observability = observability;
+    }
+    master
 }
 
 /// Expected complete label set of a `master_leadership_transitions_total`
@@ -550,16 +793,82 @@ fn build_error_delegate_master_with_metrics(
             create_endpoint_calls,
             create_consumer_calls,
             endpoint_error,
+            endpoint_error_seq: Mutex::new(VecDeque::new()),
             consumer_error_after,
             consumer_error,
             first_exit_signal: Arc::new(Mutex::new(None)),
             first_consumer_fault: None,
+            probes: FakeProbeOptions::default(),
         }),
         metrics,
         platform_service,
         Duration::from_millis(500),
         reconnect,
         Arc::new(PanicRuntimeObservability) as Arc<dyn camel_component_api::RuntimeObservability>,
+    )
+}
+
+/// Build a master with a per-endpoint-call error sequence, returning the
+/// fixture handles owned by the running fixture. The sequence is popped by
+/// `create_endpoint` call ordinal; `endpoint_error` stays `None`, so once
+/// the sequence is exhausted creates succeed.
+#[allow(clippy::type_complexity)] // fixture tuple mandated by plan Task 1.2
+fn build_endpoint_error_seq_master(
+    leadership: Arc<FakeLeadershipService>,
+    endpoint_error_seq: Vec<Option<CamelError>>,
+    max_attempts: u32,
+    metrics: Arc<RecordingMetricsCollector>,
+) -> (
+    MasterConsumer,
+    Arc<FakeLeadershipService>,
+    Arc<RecordingMetricsCollector>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<Notify>,
+) {
+    let platform_service = Arc::new(FakePlatformService::new(
+        Arc::clone(&leadership) as Arc<dyn LeadershipService>
+    ));
+    let create_endpoint_calls = Arc::new(AtomicUsize::new(0));
+    let create_consumer_calls = Arc::new(AtomicUsize::new(0));
+    let exit_probe = Arc::new(Notify::new());
+    let reconnect = NetworkRetryPolicy {
+        max_attempts,
+        initial_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(5),
+        multiplier: 1.0,
+        ..NetworkRetryPolicy::default()
+    };
+    let master = MasterConsumer::new(
+        METRICS_TEST_LOCK.to_string(),
+        "errdelegate:delegate".to_string(),
+        Arc::new(ErrorDelegateComponent {
+            create_endpoint_calls: Arc::clone(&create_endpoint_calls),
+            create_consumer_calls: Arc::clone(&create_consumer_calls),
+            endpoint_error: None,
+            endpoint_error_seq: Mutex::new(VecDeque::from(endpoint_error_seq)),
+            consumer_error_after: 0,
+            consumer_error: None,
+            first_exit_signal: Arc::new(Mutex::new(None)),
+            first_consumer_fault: None,
+            probes: FakeProbeOptions {
+                consumer_exit_probe: Some(Arc::clone(&exit_probe)),
+                ..FakeProbeOptions::default()
+            },
+        }),
+        Arc::clone(&metrics) as Arc<dyn MetricsCollector>,
+        platform_service,
+        Duration::from_millis(500),
+        reconnect,
+        Arc::new(PanicRuntimeObservability) as Arc<dyn camel_component_api::RuntimeObservability>,
+    );
+    (
+        master,
+        leadership,
+        metrics,
+        create_endpoint_calls,
+        create_consumer_calls,
+        exit_probe,
     )
 }
 
@@ -682,6 +991,8 @@ mod leadership_lifecycle;
 mod leadership_state_gauge;
 #[cfg(test)]
 mod leadership_transition_edge;
+#[cfg(test)]
+mod lease_step_down;
 #[cfg(test)]
 mod master_uri;
 #[cfg(test)]

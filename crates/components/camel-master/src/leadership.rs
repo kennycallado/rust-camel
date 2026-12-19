@@ -252,6 +252,9 @@ pub(crate) struct ReconcileContext<'a> {
     pub(crate) route_id: String,
     pub(crate) sender: &'a tokio::sync::mpsc::Sender<ExchangeEnvelope>,
     pub(crate) parent_cancel: &'a CancellationToken,
+    /// The supervision loop's stop token, used to gate classification at
+    /// the internal teardowns.
+    pub(crate) stop_token: &'a CancellationToken,
     pub(crate) drain_timeout: Duration,
     pub(crate) metrics: &'a Arc<dyn MetricsCollector>,
     pub(crate) platform_service: &'a Arc<dyn PlatformService>,
@@ -273,6 +276,59 @@ pub(crate) struct ReconcileContext<'a> {
     /// `stamp_tx` entry) and consulted by the epoch bridge as a mint-if-none
     /// safety net for delegates that push raw envelopes.
     pub(crate) in_flight: Option<Arc<InFlightGauge>>,
+    /// Per-fixture tick/consult/drain observability (Task 1.3);
+    /// cfg(test)-only.
+    #[cfg(test)]
+    pub(crate) observability: Arc<crate::tests::Observability>,
+}
+
+/// Stop the delegate at a `reconcile_event` internal teardown and classify
+/// a teardown failure as a `start_error` lifecycle observation.
+///
+/// The classification decision is taken once, after the teardown, against
+/// the cancellation state at that moment; a later cancellation cannot
+/// withdraw an emitted `start_error`. The finished-delegate-task path keeps
+/// its pre-drain check (`supervision.rs`, the finished-handle branch) and is
+/// unaffected.
+async fn stop_delegate_classified(
+    state: &mut DelegateState,
+    ctx: &ReconcileContext<'_>,
+) -> Result<(), CamelError> {
+    #[cfg(test)]
+    {
+        ctx.observability.drain_tick.store(
+            ctx.observability.tick_arm_seq.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        ctx.observability
+            .drain_attempts
+            .store(ctx.attempts.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    let result = stop_delegate(
+        state,
+        ctx.drain_timeout,
+        ctx.lock_name,
+        ctx.route_id.as_str(),
+        ctx.metrics,
+    )
+    .await;
+    if let Err(ref err) = result
+        && !ctx.stop_token.is_cancelled()
+        && !ctx.parent_cancel.is_cancelled()
+    {
+        emit_lifecycle(
+            ctx.metrics,
+            ctx.lock_name,
+            ctx.route_id.as_str(),
+            "start_error",
+            if is_retryable_camel_error(err) {
+                "transient"
+            } else {
+                "permanent"
+            },
+        );
+    }
+    result
 }
 
 pub(crate) async fn reconcile_event(
@@ -305,14 +361,16 @@ pub(crate) async fn reconcile_event(
             // the drain destroys the Active state and its epoch.
             let term_bump = matches!(&*state, DelegateState::Active { .. });
 
-            stop_delegate(
-                state,
-                ctx.drain_timeout,
-                ctx.lock_name,
-                ctx.route_id.as_str(),
-                ctx.metrics,
-            )
-            .await?;
+            // The term-bump budget reset precedes the drain so a drain
+            // failure reaches the acquisition consult on the fresh budget
+            // (fixes the stranded consumer); the consult stays after the
+            // drain (no-zombie ordering — a refused consult performs no
+            // create).
+            if term_bump {
+                ctx.attempts.swap(0, Ordering::Relaxed);
+            }
+
+            stop_delegate_classified(state, ctx).await?;
 
             let delegate_ctx = MasterDelegateContext {
                 delegate_component: Arc::clone(ctx.delegate_component),
@@ -320,13 +378,21 @@ pub(crate) async fn reconcile_event(
                 platform_service: Arc::clone(ctx.platform_service),
             };
 
-            // Exact acquisition budget (design §2): AFTER the drain
-            // (no-zombie ordering). The consult evaluates the pre-increment
-            // count, but the counter increments on EVERY delivery regardless
-            // of the verdict — it counts deliveries, not successful creates.
-            // A refused consult performs no create.
-            if term_bump {
-                ctx.attempts.swap(0, Ordering::Relaxed);
+            // Exact acquisition budget (design §2): the consult evaluates
+            // the pre-increment count, but the counter increments on EVERY
+            // delivery regardless of the verdict — it counts deliveries, not
+            // successful creates. A refused consult performs no create. The
+            // term-bump reset above ran before the drain; the consult itself
+            // stays after the drain (no-zombie ordering).
+            #[cfg(test)]
+            {
+                ctx.observability
+                    .consult_entries
+                    .fetch_add(1, Ordering::Relaxed);
+                ctx.observability.consult_last_tick.store(
+                    ctx.observability.tick_arm_seq.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
             }
             let count = ctx.attempts.load(Ordering::Relaxed);
             ctx.attempts
@@ -448,14 +514,7 @@ pub(crate) async fn reconcile_event(
         }
         camel_api::LeadershipEvent::StoppedLeading => {
             info!(lock = %ctx.lock_name, "master leadership lost");
-            stop_delegate(
-                state,
-                ctx.drain_timeout,
-                ctx.lock_name,
-                ctx.route_id.as_str(),
-                ctx.metrics,
-            )
-            .await?;
+            stop_delegate_classified(state, ctx).await?;
         }
         // Future leadership events require no state change.
         _ => {}

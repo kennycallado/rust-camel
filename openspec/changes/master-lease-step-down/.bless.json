@@ -1,0 +1,77 @@
+{
+  "kind": "spec",
+  "change": "master-lease-step-down",
+  "expert": "experts/e_gpt",
+  "verdict": "BLESS-WITH-FIXES",
+  "round": 3,
+  "dispatches": 4,
+  "blessed_hash": "sha256:002865b1c166a4ce4e6c963490b409e0f4d2352f6eb5f5a91e10eeb4ba438902",
+  "closed_hash": "sha256:95b196a09901254e3f3236d00dbf8a21d1dd518792d9c2ce26b42d84c251600d",
+  "closed_by": "e_opus ruling 760",
+  "hash_proof": "diff(rebuilt-r3, f9caf88b7) = proposal.md cancellation-regime bullet ONLY (1 line replaced; design.md, .openspec.yaml, specs/master-component/spec.md byte-identical per cmp) + recomputed shas: rebuilt set sha256:002865b1c166a4ce4e6c963490b409e0f4d2352f6eb5f5a91e10eeb4ba438902 (exact), f9caf88b7 sha256:95b196a09901254e3f3236d00dbf8a21d1dd518792d9c2ce26b42d84c251600d (exact) + openspec validate valid, zero issues",
+  "rounds": [
+    {
+      "round": 0,
+      "hash": "sha256:27d94dcf06814bdc16e4e13f85ae6c04281631493944b177661479edd9ad4682",
+      "verdict": "REJECTED",
+      "findings": "4 important: transient-retry contradiction; stop() overpromise; F1b/F2 cancellation race undefined; vacuity-proof method (inverted assert) impossible"
+    },
+    {
+      "round": 1,
+      "hash": "sha256:a36c0c8119af80e07f3c208678d2014f9a14ffebc986c544000fbc6948edd241",
+      "verdict": "REJECTED",
+      "findings": "4 important: cancellation rules conflict (post-drain rule must scope to helper sites); stop() must specify sampled state (sample-after-cancel); seeded mutation missed the tested path (tail vs helper); original-error guarantee includes cancellation exit that drops the error"
+    },
+    {
+      "round": 2,
+      "hash": "sha256:ffec6a577eb3a1ac833c6edbaeaaf2e9f205f2435c07842a19379eb1dd334fca",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": "2 important: error-free cancellation exit must scope to transient stale-stamp retry path only; name the cancellation cutoff (suppression holds only while the retry check observes cancellation)"
+    },
+    {
+      "round": 3,
+      "hash": "sha256:002865b1c166a4ce4e6c963490b409e0f4d2352f6eb5f5a91e10eeb4ba438902",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": "1 mechanical: align proposal.md acceptance criterion with the blessed spec/design cancellation regimes. Expert confirmed both round-2 fixes present in delta spec; spec.md and design.md blessed in substance"
+    }
+  ],
+  "sessions": [
+    "ses_d7041e237ffeI08LXyNAqO8v1O",
+    "ses_d703eeaa2ffeS7DFDhhSGmF4sB",
+    "ses_d703c8c43ffef19Wk6mNtv6mFs",
+    "ses_d703a79a5ffeJi9QSWIISy5noM"
+  ],
+  "note": "Spec gate CLOSED by e_opus ruling 760 (2026-12-19) after the mandated hash proof: the r3 artifact set was reconstructed, hashed 002865b1 exactly, differed from f9caf88b7 only in the proposal.md cancellation bullet, and the post-fix state hashed 95b196a0 exactly with validate clean. STAGE 2 executed per ruling Q2; PLAN GATE record below.",
+  "plan": {
+    "kind": "plan",
+    "verdict": "BLESS-WITH-FIXES",
+    "round": 3,
+    "dispatches": 4,
+    "rounds": [
+      {
+        "round": 0,
+        "hash": "sha256:d0ddda795115ec6e177ec62f8c04ca573dd96b2339e8ba1916079cc3b29ae816",
+        "findings": "4 important + 1 minor"
+      },
+      {
+        "round": 1,
+        "hash": "sha256:333f74e814c2fc584ec12706fb4e2a5af64557c2f7012a2e0e1b7b520fff321a",
+        "findings": "3 important + 2 minor"
+      },
+      {
+        "round": 2,
+        "hash": "sha256:0723ec31667c941f344d3accbb7a6f5375521999be34cddb579def92fe643977",
+        "findings": "5 important"
+      },
+      {
+        "round": 3,
+        "hash": "sha256:d497ce406162e631303086df07de4604695544ec932c3acc506a907083c9ba2e",
+        "findings": "3 important"
+      }
+    ],
+    "blessed_hash": "sha256:d497ce406162e631303086df07de4604695544ec932c3acc506a907083c9ba2e",
+    "closed_hash": "sha256:35f8c4ece69c6c214947e16b83614e26af264450858ddc7dfff689b788c4b06f",
+    "closed_by": "e_opus ruling 760-plan",
+    "hash_proof": "r3 rebuild attempted by reverting the 3 fixture-wiring items (per-fixture Observability, pre-verdict consult_entries counting, FakeProbeOptions/builder-handle injection) from the 21dbef348 text in a scratch dir: recomputed sha256:5846db2b70802d3bf5a6a9b3ac5c1f2f9de2c14f67238f1efdb4257e5b0a1e7a != d497ce40, and the pre-fix text was never committed — r3 rebuild unavailable, pre-fix text uncommitted; NO match claimed. Closure stands on the verified checks: bless-hash recompute on the change dir gives sha256:35f8c4ece69c6c214947e16b83614e26af264450858ddc7dfff689b788c4b06f exactly; git diff 5f86888ce..21dbef348 over proposal.md/design.md/specs/ is empty (0 lines — normative set still at spec-gate closed hash 95b196a0); all 3 r3 items present in tasks.md (per-fixture Observability Arc, consult_entries/consult_last_tick counted before the retry verdict incl. the tick preflight, FakeProbeOptions through the builders with concrete-handle seq builder and arm_step_down_latch before start); placeholder scan 0; openspec validate valid with zero issues. Reviewer session r3: ses_d702049e7ffeWwe3XyEYcpd6t2."
+  }
+}

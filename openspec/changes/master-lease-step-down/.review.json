@@ -1,0 +1,41 @@
+{
+  "kind": "holistic-review",
+  "change": "master-lease-step-down",
+  "bd": "rc-46pat",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "review_sessions": {
+    "holistic_r1": "ses_d6fddfe47ffe38M3DxJ5pwxOyx (APPROVE-WITH-FINDINGS: 2 legitimate doc minors)",
+    "holistic_r2": "ses_d6fd76320ffe4nQO2G9GIF08RA (spot-check of fix commit f1f6fbe6 -> final APPROVE)"
+  },
+  "head_at_review": "f1f6fbe686afbdea898a0ea694dadfe7780a8407",
+  "branch": "feature/master-lease-step-down",
+  "base": "main d0e303158",
+  "impl_hash": "sha256:35f8c4ece69c6c214947e16b83614e26af264450858ddc7dfff689b788c4b06f (frozen plan; checkbox flips normalize to the same hash; tasks.md is the 4-round-blessed artifact)",
+  "per_task_reviews": [
+    {"task": "1.1", "verdict": "APPROVE (r1)", "commit": "7958d0364", "notes": "four-run seed matrix, bd rc-cxio4 closed with sha"},
+    {"task": "1.2", "verdict": "APPROVE-WITH-FINDINGS (r2 after 1 critical fix)", "commits": ["2cf2a8217", "0a170baa5"], "notes": "critical: ack_notify-before-term FIFO race in exit template -> fixed with bounded background_task_handle() proxy await before stop(); 2 non-blocking carry-forward minors"},
+    {"task": "1.3", "verdict": "APPROVE (r1)", "commit": "8c17be372", "notes": "F2 helper + per-fixture Observability carry-forward implemented"},
+    {"task": "1.4", "verdict": "APPROVE (r1)", "commit": "5fb0b9a5", "notes": "F1b restructure, tick-identity ordering proofs, Seed C red evidence in bd rc-cxio4"},
+    {"task": "1.5", "verdict": "DONE, full park gates (worker-run)", "commit": "239710a21", "notes": "README + coverage map; gates-local.sh exit 0"}
+  ],
+  "deviations_ledger": [
+    {"task": "1.2", "deviation": "unreleased-latch test completion wait: plan's literal stop()-as-bounded-wait contradicted the frozen spec's sampled-state stop() contract; replaced with bounded background_task_handle() proxy await (timeout 2s) then stop()", "adjudication": "LEGITIMATE by r_glm round-1 review — spec outranks plan test mechanics; assertions unchanged; test-only"},
+    {"task": "1.2->1.3", "deviation": "plan Task 1.2 step 7 per-fixture Observability plumbing deferred and introduced in Task 1.3", "adjudication": "sanctioned by r_glm round-1 review carry-forward; 1.3 reviewer verified the introduction"},
+    {"task": "1.4", "deviation": "consumer_exit_probe folded into FakeProbeOptions -> mechanical literal updates in acquisition_budget.rs/stale_stamp.rs (outside 1.4 file list); FakeProbeOptions carries observability: Option<Arc<Observability>>; start_error_fixture keeps 2-arg signature delegating with defaults", "adjudication": "compile-only/mechanical per r_glm 1.4 review"},
+    {"task": "1.2-1.4", "deviation": "frozen plan's await_task_finished/yield-spin helper never implemented; exit-template completion wait is the bounded proxy await per ruling 760-plan Q2 (no sleeps/polling)", "adjudication": "ruling-mandated; recorded here per the ruling's 'note it in .review.json'"},
+    {"task": "holistic", "deviation": "2 doc minors fixed in f1f6fbe6 (README same-tick clause; stale fatal doc comment)", "adjudication": "resolved; reviewer round-2 spot-check APPROVE"}
+  ],
+  "observation_recorded": "F1b's 'or refuses it' arm (fatal = tick_err.take() via the stale-stamp transient path) is unreachable given F1a — the same-tick consult always reads attempts == 0 which every policy admitting attempt 0 accepts; the refusal verdict remains exercised via the finished-handle variant (canon exhausted-budget scenario). Spec text defensive, not violated; no coverage gap per holistic review.",
+  "gates_at_head": {
+    "cargo_test_p_camel_master": "73 lib + 4 integration passed, 0 failed (re-run after f1f6fbe6)",
+    "gates_local_sh": "exit 0 on f1f6fbe6-tree (full registry sweep; lanes 1 passed / 0 failed / 0 skipped; no-lane 0; required infra: no docker lane for touched crates)",
+    "cargo_fmt_check_all": "exit 0",
+    "cargo_clippy": "exit 0 (-p camel-master --all-targets -- -D warnings)",
+    "lint_unwrap": "OK (no violations)",
+    "lint_test_sleep": "OK (471 findings = max 471)",
+    "lint_unbounded_wait": "OK (0 findings = max 0)"
+  },
+  "coverage": "12/12 spec scenarios mapped to tests (9 in lease_step_down.rs incl. dedicated unreleased-latch timeout test; 4 preserved canon scenarios in delegate_errors.rs hardened by Task 1.1 vacuity evidence)",
+  "parked_merge_gate": "mission session does not merge; park report at /home/kenny/dev/rust-camel/.opencode/fleet/inbox/master-lease-step-down-parked.json"
+}

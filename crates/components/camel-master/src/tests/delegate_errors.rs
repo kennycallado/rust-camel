@@ -107,44 +107,6 @@ async fn delegate_transient_error_retries_and_eventually_succeeds() {
 
 // ── rc-77wln: delegate task failures are classified ─────────────────
 
-/// Start a master over `build_start_error_master` with a fresh leader fake.
-fn start_error_fixture(
-    fault: ConsumerFault,
-    max_attempts: u32,
-) -> (
-    MasterConsumer,
-    Arc<FakeLeadershipService>,
-    Arc<RecordingMetricsCollector>,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-) {
-    let leadership = Arc::new(FakeLeadershipService::new(Some(
-        LeadershipEvent::StartedLeading,
-    )));
-    let leadership_dyn: Arc<dyn LeadershipService> = leadership.clone();
-    let platform_service = Arc::new(FakePlatformService::new(leadership_dyn));
-    let create_endpoint_calls = Arc::new(AtomicUsize::new(0));
-    let create_consumer_calls = Arc::new(AtomicUsize::new(0));
-    let metrics = Arc::new(RecordingMetricsCollector {
-        events: Mutex::new(Vec::new()),
-    });
-    let master = build_start_error_master(
-        platform_service,
-        Arc::clone(&create_endpoint_calls),
-        Arc::clone(&create_consumer_calls),
-        Some(fault),
-        max_attempts,
-        Arc::clone(&metrics) as Arc<dyn MetricsCollector>,
-    );
-    (
-        master,
-        leadership,
-        metrics,
-        create_endpoint_calls,
-        create_consumer_calls,
-    )
-}
-
 #[tokio::test]
 async fn transient_delegate_start_error_is_retried() {
     let (mut master, _leadership, metrics, endpoint_calls, consumer_calls) =
@@ -184,9 +146,13 @@ async fn permanent_delegate_start_error_ends_task_with_error() {
     master.start(ctx).await.unwrap();
 
     assert!(await_leadership_task_exit(&master).await);
-    // `step_down` awaits the fake's termination signal, which is sent after
-    // the flag is set, so the flag is deterministic once the task finished.
-    assert!(leadership.stepped_down());
+    // The fake's elector-cancel watcher counts the acknowledgement before
+    // completing `step_down`, so the count is deterministic once the task
+    // finished.
+    assert!(
+        leadership.step_down_acks() >= 1,
+        "leadership step_down must run on graceful shutdown"
+    );
     assert_eq!(start_error_events(&metrics, "permanent"), 1);
     assert_eq!(start_error_events(&metrics, "transient"), 0);
     let err = master.stop().await.unwrap_err();
