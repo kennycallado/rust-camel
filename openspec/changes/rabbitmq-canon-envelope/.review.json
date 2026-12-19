@@ -1,0 +1,30 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d73def306ffemNYDoKvSiRnA8s",
+  "date": "2026-12-19",
+  "head_at_review": "b7236abad",
+  "spec_commit": "b0acdeb86",
+  "plan_commit": "a55a76cc3",
+  "findings": [
+    {
+      "severity": "Minor",
+      "summary": "tasks.md preflight wording is literally unsatisfiable at Task 1.2 (task 1.1's sanctioned checkbox commit touched tasks.md, so the plan-commit diff is 1 path, not empty).",
+      "resolution": "Record-only per reviewer: design.md byte-stable since plan_commit; tasks.md diverges only by the two sanctioned checkbox ticks; invariant (plan snapshot semantically pinned) holds; no artifact edit. Recorded in the park report."
+    }
+  ],
+  "cross_checks": {
+    "spec_drift": "delta byte-identical to b0acdeb86; every design.md hunk maps to its documented supersession/correction/enrichment closed set; zero stale references (rustls--ring, aws-lc edge, =1s/=2s)",
+    "inventory": "18 requirements / 46 scenarios; delta-minus-archived = 2 rename targets + 13 new; archived-minus-delta = 2 rename sources; 16 archived requirement names verbatim",
+    "scope": "diff = 6 files, all under openspec/changes/rabbitmq-canon-envelope/; no crates/docs/.github/examples/scripts/ADR paths",
+    "archive_readiness": "openspec validate valid true zero issues; single ADDED section; archive will create openspec/specs/rabbitmq-component/spec.md (specsUpdated)",
+    "install_default_precedence": "grounded in docs rabbitmq.md:221 and verified true against rustls-connector 0.23.12:125-137"
+  },
+  "gate_table": {
+    "rust_cargo_gates": "N/A — no Rust changed (0 .rs / Cargo.toml paths in 40d4dd021..HEAD)",
+    "doc-guide-test": "N/A — no docs/ change",
+    "lint-commits": "SKIPPED — conductor rule (remote fetch); CI owns branch-diff checks",
+    "openspec-validate": "PASS (valid: true, issues: [])"
+  }
+}

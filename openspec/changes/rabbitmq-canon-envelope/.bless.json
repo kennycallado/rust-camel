@@ -1,0 +1,16 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "note": "BLESS-WITH-FIXES round 2: four mechanical fixes applied per mission order (mechanical-only fixes are a pass path). No semantic findings outstanding. plan_commit pins the approved plan snapshot.",
+  "blessed_hash": "sha256:358824abd04b79822274a8e1c2129baa1600d1c372fe291cd3f018adc3ca9a65",
+  "final_hash_after_mechanical_fixes": "sha256:67e66d47bc759c255ae82b56d2fd52163fda5cb960a0bd286e24ea2f6d987294",
+  "plan_commit": "a55a76cc3",
+  "spec_bless_commit": "b0acdeb86",
+  "expert": "experts/e_gpt",
+  "rounds": [
+    {"round": 0, "hash": "sha256:f10e58e3adc23c920dccc7dc5f0882ba71b719b9b9ec5924fdbc9d4b65ce64f2", "verdict": "REJECTED", "findings": "3 Imp (edit authorization, scope guard gaps, 3 uncovered checks) + 2 Min"},
+    {"round": 1, "hash": "sha256:14140e5a86c160bbe2e0c34858b6fb05b8e8ddc5f0e7e7fc0c83b47b3d0d31af", "verdict": "REJECTED", "findings": "Imp-1 partial (commit pinning), Imp-3 partial (parity scope), Min-4 partial (13 names inline, TLS literal normalize)"},
+    {"round": 2, "hash": "sha256:358824abd04b79822274a8e1c2129baa1600d1c372fe291cd3f018adc3ca9a65", "verdict": "BLESS-WITH-FIXES", "findings": "4 mechanical, all applied (preflight clean-tree, drop masked git clause, P1-P4 union terminology, heading-pair wording)"}
+  ],
+  "date": "2026-12-19"
+}
