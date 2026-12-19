@@ -1,0 +1,11 @@
+{
+  "kind": "holistic-review",
+  "change": "camel-test-failure-expect-extract",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:6bd3ded3359edab09837c607e1d80d09cc15129a76400f9048b954f28d7488a8",
+  "head": "c0911aa82",
+  "date": "2026-12-19",
+  "findings": [],
+  "notes": "Byte-identity of both moved blocks proven against 9a61907ec with only permitted deltas (pub(super) prefixes + rustfmt signature wrap). Import ripple exactly as audited. No spec drift; no public API/docs surface change. Gate evidence from UUID-scoped sweep unit accepted (exit 0, non-PARTIAL, 31 PASS / 0 FAIL / 4 SKIP documented defaults, exact camel-cli lane PASS row)."
+}

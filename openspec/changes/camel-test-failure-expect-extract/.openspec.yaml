@@ -1,0 +1,5 @@
+schema: expert-gated
+created: 2026-12-19
+# skip_specs: pure refactor (file extraction); no requirement, scenario, or
+# capability surface changes — see proposal.md "Spec impact".
+skip_specs: true

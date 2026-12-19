@@ -27,8 +27,7 @@ use tower::ServiceExt;
 
 use super::beans::{collect_bean_calls, stub_from_decl};
 use super::document::{
-    ExpectFailureDoc, ExpectReply, ExpectSet, InputBody, RepositoriesDoc, TestDocError,
-    TestDocument, TestInput,
+    ExpectReply, ExpectSet, InputBody, RepositoriesDoc, TestDocError, TestDocument, TestInput,
 };
 
 /// Instability budget: stability-mode traffic must quiesce within this
@@ -72,34 +71,6 @@ enum DeliveryError {
     Harness(String),
     /// The pipeline surfaced this error — eligibility decides.
     Route(CamelError),
-}
-
-/// True when `err` is a harness or authoring fault: endpoint creation
-/// failure (including a missing `direct:` consumer), producer creation
-/// failure, unregistered component, invalid URI, configuration error, or
-/// shutdown/stop signaling. Such faults stay document errors even under
-/// `expectFailure`; eligibility is `!is_harness_fault(err)`.
-///
-/// Eligibility is decided by error class via `primary()`, per the
-/// error-taxonomy canon — `primary()` skips every `WithCleanup` carry. The
-/// failure-expectation `message` matcher applies to the full rendered
-/// `Display` of the surfaced error.
-///
-/// This predicate is a denylist: new infrastructure-class `CamelError`
-/// variants MUST be added to this predicate, or they will be treated as
-/// eligible route failures under `expectFailure`.
-fn is_harness_fault(err: &CamelError) -> bool {
-    matches!(
-        err.primary(),
-        CamelError::EndpointCreationFailed(_)
-            | CamelError::EndpointCreationFailedWithSource(..)
-            | CamelError::ComponentNotFound(_)
-            | CamelError::InvalidUri(_)
-            | CamelError::Config(_)
-            | CamelError::ConfigValidation(_)
-            | CamelError::ConsumerStopping
-            | CamelError::ChannelClosed
-    )
 }
 
 /// Outcome of running one test document.
@@ -517,36 +488,6 @@ fn settle_failure_result(error: String) -> TestDocResult {
             detail: None,
         }],
         doc_error: None,
-    }
-}
-
-/// Evaluate a completed failure expectation against the rendered route
-/// failure text: one `<failure>` row, PASS carrying the matched error as
-/// its detail (keeping the typed diagnostic visible) or FAIL naming the
-/// expected matcher (via its `Display`) and the actual rendered error.
-fn evaluate_failure_expectation(expect: &ExpectFailureDoc, error_text: &str) -> EndpointResult {
-    let matched = expect
-        .message
-        .as_ref()
-        .is_none_or(|matcher| matcher.matches(&Body::Text(error_text.to_string())));
-    if matched {
-        EndpointResult {
-            endpoint: "<failure>".to_string(),
-            outcome: Ok(()),
-            detail: Some(format!("matched expected failure: {error_text}")),
-        }
-    } else {
-        let expected = expect
-            .message
-            .as_ref()
-            .map_or_else(String::new, |matcher| matcher.to_string());
-        EndpointResult {
-            endpoint: "<failure>".to_string(),
-            outcome: Err(format!(
-                "expected failure mismatch: expected {expected}, actual {error_text}"
-            )),
-            detail: None,
-        }
     }
 }
 
@@ -1084,6 +1025,10 @@ pub(super) async fn run_test_doc_with_defs(
 
     (result, mock)
 }
+
+#[path = "expect_failure.rs"]
+mod expect_failure;
+use expect_failure::{evaluate_failure_expectation, is_harness_fault};
 
 #[cfg(test)]
 #[path = "runner_tests.rs"]

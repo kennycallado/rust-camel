@@ -1,0 +1,36 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "experts/e_gpt",
+  "session_id": "ses_d73c83830ffezMAvA9vjQqbyFP",
+  "round": 4,
+  "hash": "sha256:6bd3ded3359edab09837c607e1d80d09cc15129a76400f9048b954f28d7488a8",
+  "park_findings": "none",
+  "dispatch_history": [
+    { "round": 1, "session_id": "ses_d73cf6d80ffeyOZuumiwU5R2uj", "hash": "sha256:0ace4d3adbcbc5e030bb69e3742fee6cf001d3d53e4ba50854626cb27f508630", "verdict": "BLESS-WITH-FIXES" },
+    { "round": 2, "session_id": "ses_d73cc4425ffe6pXsxcJ71zZIop", "hash": "sha256:2507f1109c67a59a9525f73c4265117bfdb938849e36cc9b6a94441287d281fd", "verdict": "BLESS-WITH-FIXES" },
+    { "round": 3, "session_id": "ses_d73c9d54bffeYbM6tZ0gU9rlGr", "hash": "sha256:eed47d769d9c54d090896872813018ab5171ca3a0d640715c0cc06c16ab6539a", "verdict": "BLESS-WITH-FIXES" },
+    { "round": 4, "session_id": "ses_d73c83830ffezMAvA9vjQqbyFP", "hash": "sha256:6bd3ded3359edab09837c607e1d80d09cc15129a76400f9048b954f28d7488a8", "verdict": "BLESSED" }
+  ],
+  "fix_rounds_note": "rounds 1-3 BLESS-WITH-FIXES were mechanical evidence-discipline fixes (sweep invocation/exit capture, whole-inventory + pass-name-set equality, unique-unit/journal-row/skip-set rules); no behavioural finding at any round",
+  "blessing_cap": "plan gate reached the 3-re-bless cap exactly (4 dispatches); 4th dispatch pre-announced as final, came back BLESSED",
+  "reviewer_loop": [
+    { "reviewer": "r_glm", "round": 1, "verdict": "PROCEED (1 minor — clippy variant swapped to the two exact registry rows; applied; session ses_d73d0dc6fffe6a37atNK9Uv4DI)" },
+    { "reviewer": "r_glm", "task": "1.1", "verdict": "CLEAN (session ses_d73bc8c4bffe2hN41mtpAj7RD0)" },
+    { "reviewer": "r_glm", "task": "1.2", "verdict": "CLEAN (1 absurd-class plan-prose note, no action; session ses_d739b6e0dffeTfuLpWkvZkDw4Z)" },
+    { "reviewer": "r_glm", "scope": "holistic", "verdict": "APPROVE, no findings (session ses_d7399b184ffeCkguoQ69eofIPf)" }
+  ],
+  "spec_gate": {
+    "expert": "experts/e_gpt",
+    "round": 2,
+    "session_id": "ses_d73d2c107ffeytqlRKxn3LMkqo",
+    "hash": "sha256:a21dca6f0616883d05f4e02e6cedd3272c9858079080c6b13de00693ef54f6aa",
+    "verdict": "BLESSED",
+    "dispatch_history": [
+      { "round": 1, "session_id": "ses_d73d4a29cffeIM0f6HTv6IBOfm", "hash": "sha256:58f43249d8db715cb78711bdce120c8e802d5696c02f44cdddd5e57de1e0e674", "verdict": "BLESS-WITH-FIXES" },
+      { "round": 2, "session_id": "ses_d73d2c107ffeytqlRKxn3LMkqo", "hash": "sha256:a21dca6f0616883d05f4e02e6cedd3272c9858079080c6b13de00693ef54f6aa", "verdict": "BLESSED" }
+    ],
+    "fix_rounds_note": "round 1 BLESS-WITH-FIXES: honest line-count projection (1090 -> ~1039, drop sub-1k target) and corrected #[cfg(test)] test-wiring order in design example"
+  },
+  "budget": { "expert_escalations_for_stuck_tasks": 0, "consecutive_task_rejections": 0, "workers": "w_fast only (both tasks)" }
+}
