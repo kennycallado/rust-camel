@@ -4166,3 +4166,594 @@ async fn reply_text_equals_against_json_reply_names_shape() {
         "reply fail line must name the body shape: {fail_line}"
     );
 }
+
+/// Spec scenario "templated route file materializes in the unit tier
+/// (routeFiles)": the route file carries only `templates:` and
+/// `templated_routes:`, so a loader that boots zero routes makes every
+/// send fail (`EndpointCreationFailed` → doc error → exit 2) — a vacuous
+/// PASS is impossible.
+#[tokio::test(flavor = "multi_thread")]
+async fn templated_route_file_materializes_route_files_form() {
+    let dir = temp_dir("templated-route-files");
+    let route_file = dir.join("routes.yaml");
+    fs::write(
+        &route_file,
+        r#"
+routes: []
+templates:
+  - id: direct-mock
+    parameters:
+      - name: name
+    routes:
+      - id: "materialized-direct"
+        from: "direct:{{name}}"
+        steps:
+          - to: "mock:{{name}}"
+templated_routes:
+  - route_template_ref: direct-mock
+    route_id: "t1"
+    parameters:
+      name: t1
+  - route_template_ref: direct-mock
+    route_id: "t2"
+    parameters:
+      name: t2
+"#,
+    )
+    .expect("write templated route file"); // allow-unwrap
+    let doc_path = dir.join("x.test.yaml");
+    fs::write(
+        &doc_path,
+        r#"
+routeFiles: [routes.yaml]
+inputs:
+  - to: "direct:t1"
+    body: "x"
+  - to: "direct:t2"
+    body: "x"
+expects:
+  mock:t1:
+    count: 1
+  mock:t2:
+    count: 1
+"#,
+    )
+    .expect("write templated routeFiles doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_path), &mut out, &mut err).await;
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert_eq!(
+        summary.exit_code, 0,
+        "both materialized routes must run — out: {out} | err: {err}"
+    );
+    assert_eq!(summary.parse_errors, 0, "no document-error rows: {err}");
+    assert_eq!(summary.failed, 0, "no failed rows: {out}");
+    let expected_t1 = format!("PASS {}#t1", doc_path.display());
+    let expected_t2 = format!("PASS {}#t2", doc_path.display());
+    assert!(
+        out.lines().any(|line| line == expected_t1.as_str()),
+        "exact PASS t1 row required: {out}"
+    );
+    assert!(
+        out.lines().any(|line| line == expected_t2.as_str()),
+        "exact PASS t2 row required: {out}"
+    );
+    assert!(err.is_empty(), "no document-error lines: {err}");
+}
+
+/// Spec scenario "template and instantiation split across files
+/// materialize (routeFilesFromRoot)": template in `routes/tpl.yaml`,
+/// instantiations in `routes/inst.yaml`, doc at `tests/x.test.yaml`.
+/// Materialization is document-wide (cross-file), not per-file.
+#[tokio::test(flavor = "multi_thread")]
+async fn templated_route_split_files_materializes_route_files_from_root_form() {
+    let dir = temp_dir("templated-route-split");
+    let camel_toml = dir.join("Camel.toml");
+    fs::write(&camel_toml, "log_level = \"info\"\n").expect("write Camel.toml"); // allow-unwrap
+    let routes_dir = dir.join("routes");
+    let tests_dir = dir.join("tests");
+    fs::create_dir_all(&routes_dir).expect("create routes dir"); // allow-unwrap
+    fs::create_dir_all(&tests_dir).expect("create tests dir"); // allow-unwrap
+    let tpl_file = routes_dir.join("tpl.yaml");
+    fs::write(
+        &tpl_file,
+        r#"
+routes: []
+templates:
+  - id: direct-mock
+    parameters:
+      - name: name
+    routes:
+      - id: "materialized-direct"
+        from: "direct:{{name}}"
+        steps:
+          - to: "mock:{{name}}"
+"#,
+    )
+    .expect("write template route file"); // allow-unwrap
+    let inst_file = routes_dir.join("inst.yaml");
+    fs::write(
+        &inst_file,
+        r#"
+routes: []
+templated_routes:
+  - route_template_ref: direct-mock
+    route_id: "t1"
+    parameters:
+      name: t1
+  - route_template_ref: direct-mock
+    route_id: "t2"
+    parameters:
+      name: t2
+"#,
+    )
+    .expect("write instantiation route file"); // allow-unwrap
+    let doc_path = tests_dir.join("x.test.yaml");
+    fs::write(
+        &doc_path,
+        r#"
+routeFilesFromRoot: [routes/tpl.yaml, routes/inst.yaml]
+inputs:
+  - to: "direct:t1"
+    body: "x"
+  - to: "direct:t2"
+    body: "x"
+expects:
+  mock:t1:
+    count: 1
+  mock:t2:
+    count: 1
+"#,
+    )
+    .expect("write split routeFilesFromRoot doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_path), &mut out, &mut err).await;
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert_eq!(
+        summary.exit_code, 0,
+        "cross-file materialization must boot both routes — out: {out} | err: {err}"
+    );
+    assert_eq!(summary.failed, 0, "no failed rows: {out}");
+    let expected_t1 = format!("PASS {}#t1", doc_path.display());
+    let expected_t2 = format!("PASS {}#t2", doc_path.display());
+    assert!(
+        out.lines().any(|line| line == expected_t1.as_str()),
+        "exact PASS t1 row required: {out}"
+    );
+    assert!(
+        out.lines().any(|line| line == expected_t2.as_str()),
+        "exact PASS t2 row required: {out}"
+    );
+}
+
+/// Spec scenario "instance materialization failure names file, template,
+/// and route id": a `Number`-typed parameter with non-numeric value `soon`
+/// exits 2 and the FIRST stderr line is the full document-prefixed
+/// diagnostic (Q2 diagnostic pin).
+#[tokio::test(flavor = "multi_thread")]
+async fn materialization_failure_bad_param_exits_two_naming_route_id() {
+    let dir = temp_dir("templated-bad-param");
+    let route_file = dir.join("routes.yaml");
+    fs::write(
+        &route_file,
+        r#"
+routes: []
+templates:
+  - id: direct-mock
+    parameters:
+      - name: delay
+        type: number
+    routes:
+      - id: "materialized-direct"
+        from: "direct:start"
+        steps:
+          - delay: "{{delay}}"
+          - to: "mock:out"
+templated_routes:
+  - route_template_ref: direct-mock
+    route_id: "bad1"
+    parameters:
+      delay: soon
+"#,
+    )
+    .expect("write bad-param route file"); // allow-unwrap
+    let doc_path = dir.join("x.test.yaml");
+    fs::write(
+        &doc_path,
+        r#"
+routeFiles: [routes.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    )
+    .expect("write bad-param doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_path), &mut out, &mut err).await;
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert_eq!(
+        summary.exit_code, 2,
+        "materialization failure must exit 2 — out: {out} | err: {err}"
+    );
+    let first_err = err.lines().next().unwrap_or_default();
+    let expected = format!(
+        "{}: {} (template 'direct-mock', route 'bad1'): parameter 'delay' declared type number but value 'soon' is not coercible",
+        doc_path.display(),
+        route_file.display()
+    );
+    assert_eq!(first_err, expected, "full first stderr line: {err}");
+}
+
+/// Spec scenario "document env fixture resolves a typed template
+/// parameter (numeric and invalid)": mirrors the `envtyped_route_docs.rs`
+/// typed-template shape plus a terminal producer and an explicit instance
+/// id. Proves the load seam (route id override + numeric delay 1) and
+/// execution for the numeric doc, and the full document-prefixed
+/// diagnostic on the FIRST stderr line for the `soon` doc.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_env_param_numeric_materializes_and_soon_fails_full_diagnostic() {
+    let dir = temp_dir("templated-typed-env");
+    let route_file = dir.join("routes.yaml");
+    fs::write(
+        &route_file,
+        r#"
+routes: []
+templates:
+  - id: rc8-delay-tpl
+    parameters:
+      - name: delay
+        type: number
+    routes:
+      - id: "rc8-delay-route"
+        from: "direct:start"
+        steps:
+          - delay: "{{delay}}"
+          - to: "mock:delayed"
+templated_routes:
+  - route_template_ref: rc8-delay-tpl
+    route_id: typed-delay
+    parameters:
+      delay: "${env:T_MS}"
+"#,
+    )
+    .expect("write typed-env route file"); // allow-unwrap
+    let numeric_doc = dir.join("numeric.test.yaml");
+    fs::write(
+        &numeric_doc,
+        r#"
+routeFiles: [routes.yaml]
+env:
+  T_MS: "1"
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:delayed:
+    count: 1
+"#,
+    )
+    .expect("write numeric typed-env doc"); // allow-unwrap
+    let soon_doc = dir.join("soon.test.yaml");
+    fs::write(
+        &soon_doc,
+        r#"
+routeFiles: [routes.yaml]
+env:
+  T_MS: soon
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:delayed:
+    count: 1
+"#,
+    )
+    .expect("write soon typed-env doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![dir.clone()]);
+
+    // Load seam: instance route_id override and numeric delay step value.
+    let numeric = parse_doc_at(&numeric_doc);
+    let defs = match runner::load_routes(&numeric, &dir).await {
+        Ok(defs) => defs,
+        Err(e) => panic!("numeric typed-env load must succeed: {e}"),
+    };
+    assert_eq!(defs.len(), 1, "one materialized definition");
+    assert_eq!(
+        defs[0].route_id(),
+        "typed-delay",
+        "instance route_id override must apply to the materialized route"
+    );
+    let delay_ms = defs[0].steps().iter().find_map(|step| match step {
+        camel_core::BuilderStep::Delay { config } => Some(config.delay_ms),
+        _ => None,
+    });
+    assert_eq!(
+        delay_ms,
+        Some(1),
+        "whole-node substitution must emit numeric delay 1"
+    );
+
+    // Driver execution: the exchange flows through the typed materialized route.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&numeric_doc), &mut out, &mut err).await;
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert_eq!(
+        summary.exit_code, 0,
+        "numeric doc must run green — out: {out} | err: {err}"
+    );
+    let expected_row = format!("PASS {}#delayed", numeric_doc.display());
+    assert!(
+        out.lines().any(|line| line == expected_row.as_str()),
+        "exact PASS delayed row required: {out}"
+    );
+
+    // Soon doc: full document-prefixed diagnostic on the FIRST stderr line.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&soon_doc), &mut out, &mut err).await;
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let err = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert_eq!(
+        summary.exit_code, 2,
+        "non-numeric typed parameter must exit 2 — out: {out} | err: {err}"
+    );
+    let first_err = err.lines().next().unwrap_or_default();
+    let expected = format!(
+        "{}: {} (template 'rc8-delay-tpl', route 'typed-delay'): parameter 'delay' declared type number but value 'soon' is not coercible",
+        soon_doc.display(),
+        route_file.display()
+    );
+    assert_eq!(first_err, expected, "full first stderr line: {err}");
+}
+
+/// Inline `routes:` carrying a `templates:` key stays rejected by the
+/// document schema at parse time: exit 2 with the existing lowercase
+/// `UnknownField` message, no new error class.
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_routes_with_templates_key_still_rejected_unknown_field() {
+    let dir = temp_dir("inline-templates-rejected");
+    let doc_path = dir.join("a.test.yaml");
+    fs::write(
+        &doc_path,
+        r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - to: "mock:out"
+templates: []
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    )
+    .expect("write inline-routes plus templates doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_path), &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code, 2,
+        "inline routes with templates key must stay a parse/document error"
+    );
+    let err_text = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    let first = err_text.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("unknown field in test document"),
+        "first stderr line must carry the existing UnknownField message: {err_text}"
+    );
+}
+
+/// Template-free executable routes stay unchanged through the discovery
+/// seam: exact route id, from URI, step set, and interpolated header value
+/// on the load seam, plus a green driver run with the exact PASS rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn template_free_file_routes_unchanged_through_discovery() {
+    let dir = temp_dir("plain-file-routes");
+    let route_file = dir.join("routes.yaml");
+    fs::write(
+        &route_file,
+        r#"
+routes:
+  - id: plain-route
+    from: "direct:start"
+    steps:
+      - set_header:
+          key: X-Plain
+          value: ${env:N:-plain}
+      - to: "mock:result"
+"#,
+    )
+    .expect("write template-free route file"); // allow-unwrap
+    let doc_path = dir.join("a.test.yaml");
+    fs::write(
+        &doc_path,
+        r#"
+routeFiles: [routes.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+    expectReply:
+      headers:
+        X-Plain: plain
+expects:
+  mock:result:
+    count: 1
+"#,
+    )
+    .expect("write template-free route doc"); // allow-unwrap
+    let _guard = CleanupPaths(vec![dir.clone()]);
+
+    // Definition half (load seam): id, from, step set and interpolated value.
+    let doc = parse_doc_at(&doc_path);
+    let defs = match runner::load_routes(&doc, &dir).await {
+        Ok(defs) => defs,
+        Err(e) => panic!("template-free route load must succeed: {e}"),
+    };
+    assert_eq!(defs.len(), 1, "exactly one route definition");
+    let def = &defs[0];
+    assert_eq!(def.route_id(), "plain-route", "route id unchanged");
+    assert_eq!(def.from_uri(), "direct:start", "from URI unchanged");
+    assert_eq!(
+        def.steps().len(),
+        2,
+        "step set unchanged: {:?}",
+        def.steps()
+    );
+    let mut saw_header = false;
+    let mut saw_to = false;
+    for step in def.steps() {
+        match step {
+            camel_core::BuilderStep::DeclarativeSetHeader { key, value } => {
+                assert_eq!(key, "X-Plain", "set_header key");
+                assert_eq!(
+                    value,
+                    &camel_api::declarative::ValueSourceDef::Literal(serde_json::Value::String(
+                        "plain".to_string()
+                    )),
+                    "set_header value must carry the interpolated default"
+                );
+                saw_header = true;
+            }
+            camel_core::BuilderStep::To(uri) => {
+                assert_eq!(uri, "mock:result", "terminal mock URI");
+                saw_to = true;
+            }
+            other => panic!("unexpected step in template-free route: {other:?}"),
+        }
+    }
+    assert!(saw_header, "set_header step present");
+    assert!(saw_to, "mock:result step present");
+
+    // Execution half (driver run_tests): both verdict rows PASS at exit 0.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_path), &mut out, &mut err).await;
+    let out_text = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let err_text = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    assert_eq!(
+        summary.exit_code, 0,
+        "template-free document must run green — out: {out_text} | err: {err_text}"
+    );
+    let result_row = format!("PASS {}#result", doc_path.display());
+    let reply_row = format!("PASS {}#reply[0] direct:start", doc_path.display());
+    assert!(
+        out_text.lines().any(|line| line == result_row.as_str()),
+        "exact PASS result row required: {out_text}"
+    );
+    assert!(
+        out_text.lines().any(|line| line == reply_row.as_str()),
+        "exact PASS reply row required: {out_text}"
+    );
+}
+
+/// Byte-exact legacy compatibility pins for the three single-fault
+/// document errors: missing route file, unresolved no-default env
+/// placeholder, and malformed YAML — asserted on the FIRST stderr line.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_single_fault_errors_exact_first_stderr_line() {
+    let dir = temp_dir("legacy-fault-lines");
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let valid_tail =
+        "inputs:\n  - to: \"direct:start\"\n    body: \"x\"\nexpects:\n  mock:out:\n    count: 1\n";
+
+    // (a) Missing route file: legacy metadata pre-check io text + wrapper.
+    let doc_a = dir.join("a.test.yaml");
+    fs::write(&doc_a, format!("routeFiles: [nope.yaml]\n{valid_tail}"))
+        .expect("write missing-file doc"); // allow-unwrap
+    let nope = dir.join("nope.yaml");
+    let os_err = fs::metadata(&nope)
+        .expect_err("fixture route file must be absent") // allow-unwrap
+        .to_string();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_a), &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2, "missing route file must exit 2");
+    let err_text = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    let first = err_text.lines().next().unwrap_or_default();
+    let expected = format!(
+        "{}: {}: IO error: Failed to read metadata of {}: {}",
+        doc_a.display(),
+        nope.display(),
+        nope.display(),
+        os_err
+    );
+    assert_eq!(
+        first, expected,
+        "missing-file first stderr line: {err_text}"
+    );
+
+    // (b) Unresolved no-default env placeholder.
+    let doc_b = dir.join("b.test.yaml");
+    fs::write(&doc_b, format!("routeFiles: [r.yaml]\n{valid_tail}")).expect("write env-hole doc"); // allow-unwrap
+    let r_file = dir.join("r.yaml");
+    fs::write(
+        &r_file,
+        "routes:\n  - id: r1\n    from: \"direct:start\"\n    steps:\n      - to: \"mock:${env:MISSING_X}\"\n",
+    )
+    .expect("write env-hole route file"); // allow-unwrap
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_b), &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2, "unresolved env must exit 2");
+    let err_text = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    let first = err_text.lines().next().unwrap_or_default();
+    let expected = format!(
+        "{}: {}: Route error: Environment variable 'MISSING_X' not set (required by {})",
+        doc_b.display(),
+        r_file.display(),
+        r_file.display()
+    );
+    assert_eq!(
+        first, expected,
+        "unresolved-env first stderr line: {err_text}"
+    );
+
+    // (c) Malformed YAML: pinned prefix + parser tail shape + suffix.
+    let doc_c = dir.join("c.test.yaml");
+    fs::write(&doc_c, format!("routeFiles: [bad.yaml]\n{valid_tail}"))
+        .expect("write malformed-yaml doc"); // allow-unwrap
+    let bad_file = dir.join("bad.yaml");
+    fs::write(&bad_file, "routes: [").expect("write malformed route file"); // allow-unwrap
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(std::slice::from_ref(&doc_c), &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 2, "malformed YAML must exit 2");
+    let err_text = String::from_utf8(err).expect("err is utf-8"); // allow-unwrap
+    let first = err_text.lines().next().unwrap_or_default();
+    let prefix = format!("{}: {}: Route error: ", doc_c.display(), bad_file.display());
+    let suffix = format!(" (in {})", bad_file.display());
+    assert!(
+        first.starts_with(&prefix),
+        "malformed-YAML first line must carry the pinned prefix '{prefix}': {err_text}"
+    );
+    assert!(
+        first.ends_with(&suffix),
+        "malformed-YAML first line must carry the pinned suffix '{suffix}': {err_text}"
+    );
+    let middle = first
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(&suffix))
+        .unwrap_or_default();
+    assert!(
+        middle.contains("YAML parse error"),
+        "malformed-YAML parser message tail required: {err_text}"
+    );
+}

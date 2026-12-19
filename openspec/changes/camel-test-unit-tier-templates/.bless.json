@@ -1,0 +1,27 @@
+{
+  "gate": "plan",
+  "kind": "plan",
+  "change": "camel-test-unit-tier-templates",
+  "verdict": "BLESSED",
+  "round": 3,
+  "dispatches": 4,
+  "expert": "@experts/e_gpt",
+  "blessed_hash": "sha256:65b1c131c935b3eb2d9f3b96f5ab472472f1ab336e8be942cadcff5cc33327a5",
+  "notes": "ABSURD-MINOR (non-blocking, carried to Task 1.2 worker dispatch): cite template/materializer.rs:285-289 for the successful route-ID override alongside discovery.rs:1189-1193 for the failure diagnostic.",
+  "reviewer_loop": "r_glm 3 rounds: 6 IMPORTANT+4 MINOR -> 2 IMPORTANT+1 MINOR -> 1 MINOR, all applied",
+  "previous_gate_spec": {
+    "gate": "spec",
+    "verdict": "BLESS-WITH-FIXES",
+    "round": 4,
+    "dispatches": 4,
+    "expert": "@experts/e_gpt",
+    "blessed_hash": "sha256:809c57274b2843455d2f5c98eb09db1b1652b23bd917eb4ca5f07538d2c4fccb",
+    "closed_hash": "sha256:b035579e9ac855519c168635070fc4135e92e568171bdef477afa35908dfe226",
+    "closed_by": "e_opus ruling 754 (ruling-eopus-754-2026-12-19.md)",
+    "fixes_applied_post_verdict": [
+      "r4 IMPORTANT: delta requirement sentence split; DSL-payload allowance moved into the compatibility-exceptions list",
+      "r4 MINOR: 'produce the same discovery path' phrasing with explicit non-trigger clause"
+    ],
+    "hash_proof": "r4 text reconstructed from session-log edit strings; recomputed sha matched 809c5727 exactly; diff confined to the three ruling items; proposal.md identical; openspec validate clean"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "gate": "holistic-review",
+  "change": "camel-test-unit-tier-templates",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "impl_hash": "sha256:65b1c131c935b3eb2d9f3b96f5ab472472f1ab336e8be942cadcff5cc33327a5",
+  "plan_blessed_hash": "sha256:65b1c131c935b3eb2d9f3b96f5ab472472f1ab336e8be942cadcff5cc33327a5",
+  "diff_range": "6bc72069b8d61f2550cba2b48d259e43897a7734...23820eaa8 (9 files, +1972/-26)",
+  "findings": [
+    "ABSURD-MINOR (non-blocking): runner.rs already >=1k lines pre-change; map_discovery_error + pre-check block (~90 lines) is a future extraction candidate",
+    "ABSURD-MINOR (non-blocking): runner.rs glob::glob Ok-let silently drops PatternError — unreachable after the pattern_is_literal gate; no-match fallback is the documented behavior"
+  ],
+  "coverage": "every delta scenario owned by a test; no clause weakened; inline routes arm + no-source error byte-identical",
+  "gate_evidence": {
+    "gates_local": "31 passed / 0 failed (skips: lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit — CI-owned/network) + camel-cli lane row exit 0 (1242 passed; compiled_artifact_test::route_server_drains_inflight_request flaky, rerun-passed)",
+    "conductor_additions": "cargo build --workspace exit 0; cargo test --workspace --lib 75 suites ok; cargo test -p camel-core --test hexagonal_architecture_boundaries_test 33 ok",
+    "openspec_validate": "valid: true, issues: []"
+  },
+  "reviewed_at": "2026-12-19"
+}

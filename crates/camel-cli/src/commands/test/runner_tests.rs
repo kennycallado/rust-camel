@@ -642,3 +642,475 @@ async fn settle_stability_window_resets_on_arrival() {
         "no instability-budget burn, elapsed {elapsed:?}"
     );
 }
+
+fn parse_runner_doc(yaml: &str) -> TestDocument {
+    crate::commands::test::document::parse_test_document(yaml).expect("test document must parse") // allow-unwrap
+}
+
+#[test]
+fn discovery_error_mapping_matches_legacy_strings() {
+    use camel_api::template::TemplateError;
+    use camel_dsl::{DiscoveryError, MaterializationFailure};
+    use std::collections::HashMap;
+
+    let map = |entries: &[(&str, &str)]| -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    };
+
+    let rows: Vec<(DiscoveryError, HashMap<String, String>, &str)> = vec![
+        (
+            DiscoveryError::Env {
+                path: "/d/r.yaml".to_string(),
+                var_name: "V".to_string(),
+            },
+            map(&[]),
+            "/d/r.yaml: Route error: Environment variable 'V' not set (required by /d/r.yaml)",
+        ),
+        (
+            DiscoveryError::Yaml {
+                path: "/d/r.yaml".to_string(),
+                error: "Route error: bad step (at line 3)".to_string(),
+            },
+            map(&[("/d/r.yaml", "/d/./r.yaml")]),
+            "/d/./r.yaml: Route error: bad step (at line 3) (in /d/./r.yaml)",
+        ),
+        (
+            DiscoveryError::Yaml {
+                path: "/d/r.yaml".to_string(),
+                error: "Config error: x".to_string(),
+            },
+            map(&[]),
+            "/d/r.yaml: Config error: x",
+        ),
+        (
+            DiscoveryError::Io {
+                path: "/d/r.yaml".to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Route file `/d/r.yaml` is 16777217 bytes, exceeds max 16777216 bytes",
+                ),
+            },
+            map(&[]),
+            "/d/r.yaml: IO error: Route file `/d/r.yaml` is 16777217 bytes, exceeds max 16777216 bytes",
+        ),
+        (
+            DiscoveryError::Io {
+                path: "/d/r.yaml".to_string(),
+                source: std::io::Error::other("is a directory"),
+            },
+            map(&[]),
+            "/d/r.yaml: IO error: Failed to read /d/r.yaml: is a directory",
+        ),
+        (
+            DiscoveryError::MaterializationFailures {
+                failures: vec![
+                    MaterializationFailure {
+                        path: "/d/r.yaml".to_string(),
+                        template_ref: "direct-mock".to_string(),
+                        route_id: Some("bad1".to_string()),
+                        error: TemplateError::InvalidParameter(
+                            "name".to_string(),
+                            "number".to_string(),
+                            "soon".to_string(),
+                        ),
+                    },
+                    MaterializationFailure {
+                        path: "/d/r2.yaml".to_string(),
+                        template_ref: "direct-mock".to_string(),
+                        route_id: None,
+                        error: TemplateError::NotFound("nope".to_string()),
+                    },
+                ],
+            },
+            map(&[]),
+            "/d/r.yaml (template 'direct-mock', route 'bad1'): parameter 'name' declared type number but value 'soon' is not coercible\n/d/r2.yaml (template 'direct-mock'): template not found: nope",
+        ),
+        (
+            DiscoveryError::DuplicateRouteId {
+                path: "/d/r.yaml".to_string(),
+                route_id: "t1".to_string(),
+            },
+            map(&[]),
+            "Duplicate route id 't1' in /d/r.yaml",
+        ),
+        (
+            DiscoveryError::MaterializationFailed {
+                path: "/d/r.yaml".to_string(),
+                source: TemplateError::MissingParameter("p".to_string()),
+            },
+            map(&[]),
+            "/d/r.yaml: missing required parameter: p",
+        ),
+        (
+            DiscoveryError::TemplateSpec {
+                path: "/d/r.yaml".to_string(),
+                error: "duplicate template id 'x'".to_string(),
+            },
+            map(&[]),
+            "/d/r.yaml: duplicate template id 'x'",
+        ),
+        (
+            DiscoveryError::ReservedDocumentSuffix {
+                path: "/d/a.test.yaml".to_string(),
+            },
+            map(&[("/d/a.test.yaml", "/d/./a.test.yaml")]),
+            "Route file /d/./a.test.yaml uses a reserved document suffix ('.test.yaml'/'.test.yml' names a camel test document; '.job.yaml'/'.job.yml' names a camel job document). Run it with 'camel test /d/./a.test.yaml' or 'camel job /d/./a.test.yaml', or rename it if it is a route.",
+        ),
+    ];
+
+    for (idx, (err, originals, expected)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            map_discovery_error(err, &originals),
+            expected,
+            "table row {idx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_route_file_pre_check_exact_string() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    let doc = parse_runner_doc(
+        r#"
+routeFiles: [nope.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err = match load_routes(&doc, dir.path()).await {
+        Ok(_) => panic!("missing route file must be a document error"),
+        Err(e) => e,
+    };
+    let path = dir.path().join("nope.yaml");
+    let p = path.display();
+    let os_err = std::fs::metadata(&path)
+        .expect_err("fixture file must be absent") // allow-unwrap
+        .to_string();
+    let expected_prefix = format!("{p}: IO error: Failed to read metadata of {p}: ");
+    assert!(
+        err.starts_with(&expected_prefix),
+        "full loader-shaped prefix mismatch: {err}"
+    );
+    assert_eq!(err, format!("{expected_prefix}{os_err}"));
+}
+
+#[tokio::test]
+async fn metachar_and_non_utf8_route_paths_rejected_name_original() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    for declared in ["routes[1].yaml", "a*b.yaml", "c?d.yaml"] {
+        let doc = parse_runner_doc(&format!(
+            r#"
+routeFiles: ["{declared}"]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#
+        ));
+        let err = match load_routes(&doc, dir.path()).await {
+            Ok(_) => panic!("metacharacter path {declared} must be rejected"),
+            Err(e) => e,
+        };
+        let anchored = dir.path().join(declared).display().to_string();
+        assert!(
+            err.contains(&anchored),
+            "error must name original anchored spelling {anchored}: {err}"
+        );
+        assert!(
+            !err.contains("Glob pattern error"),
+            "metacharacter rejection must happen before discovery glob: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let parent = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+        let bad_component = OsString::from_vec(b"non-utf8-\xff-dir".to_vec());
+        // The UTF-8 gate fires before any filesystem access, so the invalid
+        // component need not be creatable on this filesystem.
+        let doc_dir = parent.path().join(bad_component);
+        let doc = parse_runner_doc(
+            r#"
+routeFiles: [routes.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+        );
+        let err = match load_routes(&doc, &doc_dir).await {
+            Ok(_) => panic!("non-utf8 route path must be rejected"),
+            Err(e) => e,
+        };
+        let lossy = doc_dir.join("routes.yaml").to_string_lossy().into_owned();
+        assert!(
+            err.contains(&lossy),
+            "error must carry the lossy display {lossy}: {err}"
+        );
+        assert!(
+            !err.contains("Glob pattern error"),
+            "UTF-8 gate must not reach discovery: {err}"
+        );
+        assert!(
+            !err.contains("Failed to read metadata"),
+            "UTF-8 gate must fire before metadata: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn path_spelling_substitution_uses_original_anchored_form() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("create sub dir"); // allow-unwrap
+    std::fs::write(sub.join("bad.yaml"), "routes: [").expect("write malformed route file"); // allow-unwrap
+    let doc = parse_runner_doc(
+        r#"
+routeFiles: ["sub//bad.yaml"]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err = match load_routes(&doc, dir.path()).await {
+        Ok(_) => panic!("malformed route file must fail"),
+        Err(e) => e,
+    };
+    let original = dir.path().join("sub//bad.yaml").display().to_string();
+    let collapsed = dir.path().join("sub/bad.yaml").display().to_string();
+    assert_eq!(
+        err.matches(&original).count(),
+        2,
+        "original spelling in both prefix and (in ...) suffix: {err}"
+    );
+    assert!(
+        !err.contains(&collapsed),
+        "collapsed discovery spelling must not leak: {err}"
+    );
+    assert_eq!(
+        err.matches("YAML parse error").count(),
+        1,
+        "parse body appears once: {err}"
+    );
+}
+
+#[tokio::test]
+async fn alias_spelling_first_declared_wins() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("create sub dir"); // allow-unwrap
+    std::fs::write(sub.join("bad.yaml"), "routes: [").expect("write malformed route file"); // allow-unwrap
+    let doc = parse_runner_doc(
+        r#"
+routeFiles: ["sub//bad.yaml", "sub/bad.yaml"]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err = match load_routes(&doc, dir.path()).await {
+        Ok(_) => panic!("malformed route file must fail"),
+        Err(e) => e,
+    };
+    let first = dir.path().join("sub//bad.yaml").display().to_string();
+    let collapsed = dir.path().join("sub/bad.yaml").display().to_string();
+    assert_eq!(
+        err.matches(&first).count(),
+        2,
+        "first declared spelling in both prefix and (in ...) suffix: {err}"
+    );
+    assert!(
+        !err.contains(&collapsed),
+        "collapsed discovery spelling must not leak: {err}"
+    );
+}
+
+/// Pins the `.json` exception clause of the discovery delta: a `.json`
+/// route file loads through the shared discovery JSON arm with the
+/// document env steering the typed probe at `throttle.max_requests`.
+#[tokio::test]
+async fn json_route_file_loads_through_discovery_json_arm() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    std::fs::write(
+        dir.path().join("r.json"),
+        r#"{"routes":[{"id":"json-int","from":"direct:start","steps":[{"throttle":{"max_requests":"${env:J:-2}","period_secs":1}}]}]}"#,
+    )
+    .expect("write r.json"); // allow-unwrap
+    let doc = parse_runner_doc(
+        r#"
+routeFiles: [r.json]
+env:
+  J: "3"
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let defs = match load_routes(&doc, dir.path()).await {
+        Ok(defs) => defs,
+        Err(e) => panic!("json route load must succeed: {e}"),
+    };
+    assert_eq!(defs.len(), 1, "exactly one JSON route definition");
+    assert_eq!(defs[0].route_id(), "json-int", "route id");
+    let max_requests = defs[0].steps().iter().find_map(|step| match step {
+        camel_core::BuilderStep::Throttle { config, .. } => Some(config.max_requests),
+        _ => None,
+    });
+    assert_eq!(
+        max_requests,
+        Some(3),
+        "JSON-arm typed probe must coerce max_requests from the document env"
+    );
+}
+
+/// Pinned precedence: the metadata pre-check over all declared files runs
+/// before discovery parses anything, so a missing later file beats an
+/// earlier malformed file and an earlier unresolved env placeholder.
+#[tokio::test]
+async fn missing_declared_file_wins_over_earlier_faults() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    std::fs::write(dir.path().join("bad.yaml"), "routes: [").expect("write malformed bad.yaml"); // allow-unwrap
+    std::fs::write(
+        dir.path().join("envhole.yaml"),
+        "routes:\n  - id: r1\n    from: \"direct:start\"\n    steps:\n      - set_header:\n          key: k\n          value: ${env:MISSING_HOLE}\n",
+    )
+    .expect("write envhole.yaml"); // allow-unwrap
+    let gone = dir.path().join("gone.yaml").display().to_string();
+
+    let bad_doc = parse_runner_doc(
+        r#"
+routeFiles: [bad.yaml, gone.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err_a = match load_routes(&bad_doc, dir.path()).await {
+        Ok(_) => panic!("a missing declared route file must fail"),
+        Err(e) => e,
+    };
+    assert!(err_a.contains(&gone), "error must name gone.yaml: {err_a}");
+    assert!(
+        err_a.contains("IO error: Failed to read metadata"),
+        "missing-file pre-check diagnostic required: {err_a}"
+    );
+    assert!(
+        !err_a.contains("YAML parse error"),
+        "missing-file pre-check must outrank the earlier malformed file: {err_a}"
+    );
+
+    let env_doc = parse_runner_doc(
+        r#"
+routeFiles: [envhole.yaml, gone.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err_b = match load_routes(&env_doc, dir.path()).await {
+        Ok(_) => panic!("a missing declared route file must fail"),
+        Err(e) => e,
+    };
+    assert!(err_b.contains(&gone), "error must name gone.yaml: {err_b}");
+    assert!(
+        err_b.contains("IO error: Failed to read metadata"),
+        "missing-file pre-check diagnostic required: {err_b}"
+    );
+    assert!(
+        !err_b.contains("Environment variable"),
+        "missing-file pre-check must outrank the earlier env hole: {err_b}"
+    );
+}
+
+/// The discovery extension and reserved-suffix gates fail loud naming the
+/// anchored path, with the exact rendered `Display` text for the
+/// unsupported extension and no YAML parse error in either message.
+#[tokio::test]
+async fn extension_and_reserved_suffix_exceptions_fail_loud_naming_path() {
+    let dir = tempfile::tempdir().expect("tempdir"); // allow-unwrap
+    let txt = dir.path().join("x.txt");
+    std::fs::write(&txt, "").expect("create x.txt"); // allow-unwrap
+    let txt_doc = parse_runner_doc(
+        r#"
+routeFiles: [x.txt]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err_txt = match load_routes(&txt_doc, dir.path()).await {
+        Ok(_) => panic!("unsupported extension must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err_txt,
+        format!("Unsupported file extension 'txt' in {}", txt.display()),
+        "exact Display text for the unsupported extension"
+    );
+    assert!(
+        !err_txt.contains("YAML parse error"),
+        "extension gate must fail before parsing: {err_txt}"
+    );
+
+    let reserved = dir.path().join("a.test.yaml");
+    std::fs::write(&reserved, "").expect("create a.test.yaml"); // allow-unwrap
+    let reserved_doc = parse_runner_doc(
+        r#"
+routeFiles: [a.test.yaml]
+inputs:
+  - to: "direct:start"
+    body: "x"
+expects:
+  mock:out:
+    count: 1
+"#,
+    );
+    let err_reserved = match load_routes(&reserved_doc, dir.path()).await {
+        Ok(_) => panic!("reserved document suffix must fail"),
+        Err(e) => e,
+    };
+    let anchored = reserved.display().to_string();
+    assert!(
+        err_reserved.contains(&anchored),
+        "reserved-suffix error must name the path {anchored}: {err_reserved}"
+    );
+    assert!(
+        err_reserved.contains("reserved document suffix"),
+        "reserved-suffix diagnostic must name the class: {err_reserved}"
+    );
+    assert!(
+        !err_reserved.contains("YAML parse error"),
+        "reserved-suffix gate must fail before parsing: {err_reserved}"
+    );
+}

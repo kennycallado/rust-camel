@@ -4,6 +4,7 @@
 //!
 //! Spec: openspec/changes/mock-declarative-testkit (design D3-D7).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use camel_core::cache::MemoryCacheRepository;
 use camel_core::claim_check::MemoryClaimCheckRepository;
 use camel_core::idempotent::MemoryIdempotentRepository;
 use camel_core::intercept::InterceptRules;
+use camel_dsl::DiscoveryError;
 use noyalib::compat::serde_yaml;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
@@ -166,11 +168,13 @@ pub(crate) fn find_camel_toml_root(start: &Path) -> Option<PathBuf> {
 /// `routeFilesFromRoot` paths resolve against the nearest ancestor
 /// `Camel.toml` directory found by [`find_camel_toml_root`]; no such root
 /// is a document error ([`TestDocError::NoProjectRoot`]). `routeFiles`
-/// paths resolve relative to `doc_dir`, and both file forms load through
-/// `camel_dsl::load_from_file_with_env` (the same per-file parser `camel
-/// run` uses, including the 16 MiB cap and path-annotated errors). Inline
+/// paths resolve relative to `doc_dir`. Both file forms load through the
+/// shared discovery pass (`camel_dsl::discover_routes_with_threshold_security_and_env`)
+/// once per document, with the unit tier's default stream-cache threshold
+/// and default security compile context, and map discovery errors back to
+/// the document-error strings the per-file loader used to report. Inline
 /// `routes` are re-serialized to YAML and load through the same
-/// `camel_dsl::parse_routes_with_env` seam as the file forms.
+/// `camel_dsl::parse_routes_with_env` seam as before.
 ///
 /// All three route sources resolve `${env:}` placeholders through the
 /// document `env:` map first (rc-l7m7t), then inline `:-default`s — the
@@ -196,30 +200,64 @@ pub(super) async fn load_routes(
     // first, inline `:-default`s second, ambient never. `doc` is borrowed
     // immutably here, so no clone is needed.
     let lookup = &|name: &str| doc.env.get(name).cloned();
-    if let Some(files) = &doc.route_files_from_root {
-        let root = find_camel_toml_root(doc_dir).ok_or_else(|| {
-            TestDocError::NoProjectRoot {
-                doc_dir: doc_dir.display().to_string(),
+    let file_source: Option<(PathBuf, &Vec<String>)> =
+        if let Some(files) = &doc.route_files_from_root {
+            let root = find_camel_toml_root(doc_dir).ok_or_else(|| {
+                TestDocError::NoProjectRoot {
+                    doc_dir: doc_dir.display().to_string(),
+                }
+                .to_string()
+            })?;
+            Some((root, files))
+        } else {
+            doc.route_files
+                .as_ref()
+                .map(|files| (doc_dir.to_path_buf(), files))
+        };
+
+    if let Some((base, files)) = file_source {
+        let mut patterns = Vec::with_capacity(files.len());
+        let mut original: HashMap<String, String> = HashMap::new();
+        for path in files {
+            // (a) Anchor join; (b) UTF-8 representability; (c) literal-path
+            // gate; (d) metadata pre-check in declared order. All declared
+            // files pass these gates before discovery parses anything.
+            let full = base.join(path);
+            let Some(anchored) = full.to_str() else {
+                return Err(format!(
+                    "{}: route file path is not valid UTF-8",
+                    full.to_string_lossy()
+                ));
+            };
+            if !camel_dsl::discovery::pattern_is_literal(anchored) {
+                return Err(format!(
+                    "{anchored}: routeFiles entries are literal file paths, not glob patterns"
+                ));
             }
-            .to_string()
-        })?;
-        let mut defs = Vec::new();
-        for path in files {
-            let full = root.join(path);
-            let loaded = camel_dsl::load_from_file_with_env(&full, lookup)
-                .map_err(|e| format!("{}: {e}", full.display()))?;
-            defs.extend(loaded);
+            if let Err(e) = std::fs::metadata(&full) {
+                return Err(format!(
+                    "{anchored}: IO error: Failed to read metadata of {anchored}: {e}"
+                ));
+            }
+            // Record the original anchored spelling for each actual glob
+            // match string (glob 0.3.4 collapses a doubled separator). First
+            // declared spelling wins on key collision.
+            if let Ok(entries) = glob::glob(anchored) {
+                for matched in entries.flatten() {
+                    original
+                        .entry(matched.to_string_lossy().into_owned())
+                        .or_insert_with(|| anchored.to_string());
+                }
+            }
+            patterns.push(anchored.to_string());
         }
-        Ok(defs)
-    } else if let Some(files) = &doc.route_files {
-        let mut defs = Vec::new();
-        for path in files {
-            let full = doc_dir.join(path);
-            let loaded = camel_dsl::load_from_file_with_env(&full, lookup)
-                .map_err(|e| format!("{}: {e}", full.display()))?;
-            defs.extend(loaded);
-        }
-        Ok(defs)
+        camel_dsl::discover_routes_with_threshold_security_and_env(
+            &patterns,
+            camel_api::stream_cache::DEFAULT_STREAM_CACHE_THRESHOLD,
+            camel_dsl::SecurityCompileContext::default(),
+            lookup,
+        )
+        .map_err(|err| map_discovery_error(err, &original))
     } else if let Some(value) = &doc.routes {
         // `parse_routes_with_env` expects a top-level `routes:` key; wrap
         // the inline value (the array under `routes:`) back into that
@@ -241,6 +279,84 @@ pub(super) async fn load_routes(
         }
     } else {
         Err("document declares none of routeFiles, routeFilesFromRoot, or routes".to_string())
+    }
+}
+
+/// Maps a route-discovery error back into the legacy document-error string
+/// shape the unit tier reports, building every message from the variant's
+/// structured fields and substituting the original anchored path spelling
+/// when the declared form differs from discovery's normalized path.
+fn map_discovery_error(err: DiscoveryError, original: &HashMap<String, String>) -> String {
+    let original_path = |path: &str| -> String {
+        original
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| path.to_string())
+    };
+    match err {
+        DiscoveryError::Env { path, var_name } => {
+            let p = original_path(&path);
+            format!("{p}: Route error: Environment variable '{var_name}' not set (required by {p})")
+        }
+        DiscoveryError::Yaml { path, error } => {
+            let p = original_path(&path);
+            if error.starts_with("Route error: ") {
+                format!("{p}: {error} (in {p})")
+            } else {
+                format!("{p}: {error}")
+            }
+        }
+        DiscoveryError::Io { path, source } => {
+            let p = original_path(&path);
+            let source_text = source.to_string();
+            if source_text.contains("exceeds max") {
+                let inner = if path == p {
+                    source_text
+                } else {
+                    source_text.replacen(&format!("`{path}`"), &format!("`{p}`"), 1)
+                };
+                format!("{p}: IO error: {inner}")
+            } else {
+                format!("{p}: IO error: Failed to read {p}: {source_text}")
+            }
+        }
+        DiscoveryError::MaterializationFailures { failures } => failures
+            .iter()
+            .map(|failure| {
+                let p = original_path(&failure.path);
+                let route = match &failure.route_id {
+                    Some(route_id) => format!(", route '{route_id}'"),
+                    None => String::new(),
+                };
+                format!(
+                    "{p} (template '{}'{route}): {}",
+                    failure.template_ref, failure.error
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        DiscoveryError::MaterializationFailed { path, source } => {
+            let p = original_path(&path);
+            format!("{p}: {source}")
+        }
+        DiscoveryError::TemplateSpec { path, error } => {
+            let p = original_path(&path);
+            format!("{p}: {error}")
+        }
+        DiscoveryError::DuplicateRouteId { path, route_id } => {
+            let p = original_path(&path);
+            format!("Duplicate route id '{route_id}' in {p}")
+        }
+        other => {
+            let text = other.to_string();
+            match other.path() {
+                Some(path) if !path.is_empty() => match original.get(path) {
+                    Some(orig) => text.replace(path, orig),
+                    None => text,
+                },
+                _ => text,
+            }
+        }
     }
 }
 
