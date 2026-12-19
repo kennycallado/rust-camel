@@ -3906,3 +3906,263 @@ async fn expect_failure_junit_report_rows() {
         "the matching suite must count zero failures: {text}"
     );
 }
+
+// --- camel-test-unit-body-json: delivery + diagnostic driver tests -------
+
+/// Write a pass-through `direct:start` → `mock:out` unit-tier document.
+/// `body_line` is inserted under the single input (empty omits `body`),
+/// `expect_reply` is inserted as an optional `expectReply` block under the
+/// input, and `expects` is wrapped under the `mock:out:` endpoint key
+/// (empty omits the whole `expects:` key).
+fn write_body_doc(
+    dir: &Path,
+    name: &str,
+    body_line: &str,
+    expect_reply: &str,
+    expects: &str,
+) -> PathBuf {
+    let path = dir.join(name);
+    let input_body = if body_line.is_empty() {
+        String::new()
+    } else {
+        format!("    {body_line}\n")
+    };
+    let expect_reply_block = if expect_reply.is_empty() {
+        String::new()
+    } else {
+        format!("    {expect_reply}\n")
+    };
+    let expects_block = if expects.is_empty() {
+        String::new()
+    } else {
+        format!("expects:\n  mock:out:\n    {expects}\n")
+    };
+    fs::write(
+        &path,
+        format!(
+            r#"
+routes:
+  - id: r1
+    from: "direct:start"
+    steps:
+      - to: "mock:out"
+inputs:
+  - to: "direct:start"
+{input_body}{expect_reply_block}{expects_block}"#
+        ),
+    )
+    .expect("write body doc"); // allow-unwrap
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_body_delivers_as_json() {
+    let dir = temp_dir("body-map-json");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body:\n      a: 1",
+        "",
+        "count: 1\n    bodies:\n      - equals: {a: 1}",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1, "the endpoint must pass");
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(out.contains("PASS"), "out: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn array_body_delivers_as_json() {
+    let dir = temp_dir("body-array-json");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body: [1, 2]",
+        "",
+        "count: 1\n    bodies:\n      - equals: [1, 2]",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1, "the endpoint must pass");
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(out.contains("PASS"), "out: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn string_body_delivers_unchanged() {
+    let dir = temp_dir("body-string-text");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body: \"x\"",
+        "",
+        "count: 1\n    bodies:\n      - equals: \"x\"",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        0,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.passed, 1, "the endpoint must pass");
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(out.contains("PASS"), "out: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn absent_body_delivers_empty() {
+    let dir = temp_dir("body-absent-empty");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "",
+        "",
+        "count: 1\n    bodies:\n      - exists: null",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(
+        summary.exit_code,
+        1,
+        "err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(summary.failed, 1, "the exists expectation must fail");
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    assert!(out.contains("FAIL"), "out: {out}");
+    assert!(out.contains("exists"), "out: {out}");
+    assert!(out.contains("Empty"), "out: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_equals_against_json_body_names_shape() {
+    let dir = temp_dir("body-shape-text-vs-json");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body:\n      a: 1",
+        "",
+        "count: 1\n    bodies:\n      - equals: '{\"a\":1}'",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let fail_line = out
+        .lines()
+        .find(|line| line.starts_with("FAIL"))
+        .expect("FAIL row"); // allow-unwrap
+    assert!(
+        fail_line.contains("body is JSON, expected text"),
+        "fail line must name the body shape: {fail_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_equals_against_text_body_names_shape() {
+    let dir = temp_dir("body-shape-json-vs-text");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body: \"x\"",
+        "",
+        "count: 1\n    bodies:\n      - equals: {other: 1}",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let fail_line = out
+        .lines()
+        .find(|line| line.starts_with("FAIL"))
+        .expect("FAIL row"); // allow-unwrap
+    assert!(
+        fail_line.contains("body is text, expected JSON"),
+        "fail line must name the body shape: {fail_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_variant_value_mismatch_has_no_shape_note() {
+    let dir = temp_dir("body-equal-value-mismatch");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body:\n      a: 1",
+        "",
+        "count: 1\n    bodies:\n      - equals: {a: 2}",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let fail_line = out
+        .lines()
+        .find(|line| line.starts_with("FAIL"))
+        .expect("FAIL row"); // allow-unwrap
+    assert!(
+        fail_line.contains("expected equals {\"a\":2}, got {\"a\":1}"),
+        "fail line must carry the value mismatch: {fail_line}"
+    );
+    assert!(
+        !fail_line.contains("body is JSON, expected text")
+            && !fail_line.contains("body is text, expected JSON")
+            && !fail_line.contains("body variant differs from expected"),
+        "equal-variant value mismatch must carry no shape note: {fail_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_text_equals_against_json_reply_names_shape() {
+    let dir = temp_dir("reply-shape-text-vs-json");
+    let path = write_body_doc(
+        &dir,
+        "a.test.yaml",
+        "body:\n      a: 1",
+        "expectReply:\n      body: '{\"a\":1}'",
+        "",
+    );
+    let _guard = CleanupPaths(vec![dir.clone()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let summary = run_tests(&[path], &mut out, &mut err).await;
+    assert_eq!(summary.exit_code, 1);
+    let out = String::from_utf8(out).expect("out is utf-8"); // allow-unwrap
+    let fail_line = out
+        .lines()
+        .find(|line| line.starts_with("FAIL") && line.contains("reply[0] direct:start"))
+        .expect("reply FAIL row"); // allow-unwrap
+    assert!(
+        fail_line.contains("body is JSON, expected text"),
+        "reply fail line must name the body shape: {fail_line}"
+    );
+}

@@ -1,0 +1,10 @@
+{
+  "change": "camel-test-unit-body-json",
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:23f1eede92ea96b1a1f8f5addd27639b7cd25f6654ff9011e7253afa102a6673",
+  "expert": "experts/e_gpt",
+  "rounds": 2,
+  "date": "2026-12-19",
+  "notes": "Plan blessed after one BLESS-WITH-FIXES round (as_deref assertions; FAIL-row pinning incl. reply[0] direct:start; explicit lane/unfiltered --lib verification assignment; docs wording scoped to ordered+expectReply rendering). Spec bless hash c496f00e superseded by this plan hash. r_glm plan review round returned PROCEED-AFTER-FIXES; all four findings applied before the first plan-bless dispatch."
+}

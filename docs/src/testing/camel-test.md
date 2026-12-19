@@ -152,6 +152,8 @@ inputs:
       body: "enriched"
 ```
 
+An input `body` delivers by its declared form: a string delivers to the route as text, a map or array delivers as JSON (`Body::Json`), and an absent `body` delivers empty. `equals` is variant-tagged, so a string payload matches a text body and a map or array payload matches a JSON body; assert `equals: {a: 1}` to match the delivered `{a: 1}`, not `equals: '{"a":1}'`. When the expected and received variants differ, the `FAIL` message names the mismatch on ordered mock assertions and `expectReply` rows, not on the `anyOrder` diagnostic path. A text payload against a JSON body renders the note `body is JSON, expected text`, and a JSON payload against a text body renders `body is text, expected JSON`; every other cross-variant pair renders the static fallback note `body variant differs from expected`, and an equal-variant value mismatch renders without a note.
+
 `expectReply.body` uses dual grammar. Every bare scalar (string, number, boolean, `null`) and every array is literal `equals`. A string becomes `Body::Text`. Other scalars and arrays become `Body::Json`. An object with one recognized body-matcher key selects that matcher. Any other object is literal `equals` with structural equality. `expectReply.headers` values use the same dual header grammar as `expects.headers`. The reply must satisfy every expected header. Extra headers on the reply do not fail the assertion.
 
 The reply message is the route output when the route set one. Otherwise it is the final input message. Nothing in the lean `camel test` component set sets the output today. The reply pairs with the input by delivery order. Inputs deliver strictly sequentially, so `reply[i]` matches the `i`-th input.

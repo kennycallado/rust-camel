@@ -1,0 +1,15 @@
+{
+  "change": "camel-test-unit-body-json",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:23f1eede92ea96b1a1f8f5addd27639b7cd25f6654ff9011e7253afa102a6673",
+  "date": "2026-12-19",
+  "findings": [
+    {
+      "severity": "minor-absurd",
+      "location": "crates/components/camel-mock/src/matcher.rs:172-182",
+      "summary": "Equal-variant arm enumerates all six Body variants; a future 7th variant would route equal-variant Equals pairs into the fallback note instead of None. Latent, untriggerable today, and prescribed by the blessed contract's arm shape (wildcard required by #[non_exhaustive]). Discarded per flow."
+    }
+  ],
+  "verification": "Reviewer independently ran: cargo fmt --check --all clean; cargo test -p camel-component-mock 164+2 doctests 0 failed; cargo test -p camel-cli --lib commands::test 300 passed 0 failed; all 4 mock + 8 driver tests pass by name. Cross-layer note strings byte-identical across matcher/tests/docs/spec/tasks. No spec drift; ADD-only delta honored."
+}

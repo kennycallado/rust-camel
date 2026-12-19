@@ -169,7 +169,18 @@ impl BodyMatcher {
                     }
                 }
             }
-            BodyMatcher::Equals(_) | BodyMatcher::Exists => None,
+            BodyMatcher::Equals(expected) => match (expected, actual) {
+                (Body::Empty, Body::Empty)
+                | (Body::Bytes(_), Body::Bytes(_))
+                | (Body::Text(_), Body::Text(_))
+                | (Body::Json(_), Body::Json(_))
+                | (Body::Xml(_), Body::Xml(_))
+                | (Body::Stream(_), Body::Stream(_)) => None,
+                (Body::Text(_), Body::Json(_)) => Some("body is JSON, expected text"),
+                (Body::Json(_), Body::Text(_)) => Some("body is text, expected JSON"),
+                _ => Some("body variant differs from expected"),
+            },
+            BodyMatcher::Exists => None,
             BodyMatcher::JsonSchema { .. } => match json_value(actual) {
                 None => Some("body is not JSON"),
                 Some(_) => None,
@@ -527,6 +538,54 @@ mod tests {
         assert_eq!(
             regex.mismatch_note(Some(&Value::Null)),
             Some("value is not a string")
+        );
+    }
+
+    #[test]
+    fn equals_text_expected_json_received_note() {
+        let matcher = BodyMatcher::Equals(Body::Text("{\"a\":1}".into()));
+        let received = Body::Json(json!({"a": 1}));
+        assert_eq!(
+            matcher.verdict_note(&received).as_deref(),
+            Some("body is JSON, expected text")
+        );
+        assert!(!matcher.matches(&received));
+    }
+
+    #[test]
+    fn equals_json_expected_text_received_note() {
+        let matcher = BodyMatcher::Equals(Body::Json(json!({"a": 1})));
+        let received = Body::Text("{\"a\":1}".into());
+        assert_eq!(
+            matcher.verdict_note(&received).as_deref(),
+            Some("body is text, expected JSON")
+        );
+        assert!(!matcher.matches(&received));
+    }
+
+    #[test]
+    fn equals_equal_variant_no_note() {
+        let matcher = BodyMatcher::Equals(Body::Json(json!({"a": 1})));
+        let received = Body::Json(json!({"a": 2}));
+        assert_eq!(matcher.verdict_note(&received).as_deref(), None);
+    }
+
+    #[test]
+    fn equals_cross_variant_fallback_note() {
+        let matcher = BodyMatcher::Equals(Body::Bytes(b"x".to_vec().into()));
+        let received = Body::Stream(camel_component_api::StreamBody {
+            stream: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            metadata: Default::default(),
+        });
+        assert_eq!(
+            matcher.verdict_note(&received).as_deref(),
+            Some("body variant differs from expected")
+        );
+        assert_eq!(
+            BodyMatcher::Equals(Body::Xml("<a/>".into()))
+                .verdict_note(&Body::Bytes(b"y".to_vec().into()))
+                .as_deref(),
+            Some("body variant differs from expected")
         );
     }
 }
