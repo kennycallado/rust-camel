@@ -48,6 +48,10 @@ pub(crate) enum PublishOutcome {
 /// Delegates the reserved/free-form mapping to [`crate::headers::outbound`]
 /// (the single two-way source): reserved names map onto `BasicProperties`,
 /// everything else rides the free-form `FieldTable` as a `LongString`.
+/// The delivery fields `rabbitmq.exchange`, `rabbitmq.routingKey`, and
+/// `rabbitmq.redelivered` are dropped by [`crate::headers::outbound`] and
+/// never ride a publish; the publish target still comes only from the
+/// endpoint URI.
 /// `delivery_mode` is 2 when `persistent`, else 1, and `content_type` comes
 /// from the URI option first, then the exchange's `contentType` header.
 pub(crate) fn build_properties(

@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-19
+# skip_specs: no rabbitmq canon spec exists under openspec/specs/ (verified). The
+# archived 2026-10-17-rabbitmq-component delta documents only inbound redelivery
+# mapping and GENERIC free-form forwarding — it contains NO envelope-drop
+# requirement either, so the envelope rule was never spec'd anywhere. Full canon
+# sync (incl. the envelope rule) is a separate bd issue rc-gl9dd; this change must
+# not attempt it. Nothing under openspec/specs/** is edited (mission 746 constraint).
+skip_specs: true

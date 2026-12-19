@@ -49,11 +49,13 @@ pub(crate) const ROUTING_KEY_HEADER: &str = "rabbitmq.routingKey";
 
 /// Delivery-envelope headers that only make sense on the consumed exchange.
 ///
-/// They describe how the broker routed an inbound delivery (`basic.deliver`
-/// fields, not basic properties, so they are not [`RESERVED_HEADERS`]).
-/// [`outbound`] drops them so a consumed exchange forwarded to a producer does
-/// not republish them as free-form AMQP headers.
-pub(crate) const DELIVERY_ENVELOPE_HEADERS: &[&str] = &[EXCHANGE_HEADER, ROUTING_KEY_HEADER];
+/// The exchange, routing key, and the broker redelivery flag are delivery
+/// fields describing the consumed delivery only (`basic.deliver` fields, not
+/// basic properties, so they are not [`RESERVED_HEADERS`]). [`outbound`]
+/// drops them so no publish republishes them as free-form AMQP headers; the
+/// producer target still comes only from the endpoint URI.
+pub(crate) const DELIVERY_ENVELOPE_HEADERS: &[&str] =
+    &[EXCHANGE_HEADER, ROUTING_KEY_HEADER, REDELIVERED_HEADER];
 
 /// Convert one free-form AMQP value into a camel JSON value.
 ///
@@ -173,8 +175,13 @@ pub(crate) fn inbound_delivery(
 /// mapping. Malformed reserved values (non-string, out-of-range `priority`,
 /// negative `timestamp`, or a >255-byte `ShortString`) are dropped without
 /// panicking. The consumer's delivery-envelope headers
-/// ([`DELIVERY_ENVELOPE_HEADERS`]) are dropped as well: they describe the
-/// inbound routing and must not be republished.
+/// ([`DELIVERY_ENVELOPE_HEADERS`]) are dropped as well.
+///
+/// [`inbound`] stamps `rabbitmq.redelivered` from the broker flag (written
+/// last, so a free-form entry cannot spoof it), and [`inbound_delivery`] adds
+/// `rabbitmq.exchange` and `rabbitmq.routingKey` (also written last). All
+/// three describe the inbound delivery, and [`outbound`] drops them so no
+/// publish republishes them.
 pub(crate) fn outbound(headers: &Headers) -> (BasicProperties, FieldTable) {
     let mut props = BasicProperties::default();
     let mut table = FieldTable::default();
@@ -329,6 +336,10 @@ mod tests {
             ShortString::from(EXCHANGE_HEADER),
             AMQPValue::LongString(LongString::from("spoofed")),
         );
+        table.insert(
+            ShortString::from(REDELIVERED_HEADER),
+            AMQPValue::LongString(LongString::from("true")),
+        );
         let headers = inbound_delivery(
             &table,
             &BasicProperties::default(),
@@ -340,6 +351,11 @@ mod tests {
         assert_eq!(
             headers.get(ROUTING_KEY_HEADER),
             Some(&json!("dev.t-02.evento"))
+        );
+        assert_eq!(
+            headers.get(REDELIVERED_HEADER),
+            Some(&json!(false)),
+            "the broker boolean written last must win over the wire flag"
         );
 
         // Plain `inbound` (the reply path) keeps its old shape.
@@ -460,7 +476,7 @@ mod tests {
         let consumed = inbound_delivery(
             &FieldTable::default(),
             &BasicProperties::default(),
-            false,
+            true,
             "amq.topic",
             "dev.t-01.evento",
         );
@@ -473,12 +489,17 @@ mod tests {
             !table.contains_key(ROUTING_KEY_HEADER),
             "rabbitmq.routingKey must not ride the free-form table"
         );
+        assert!(
+            !table.contains_key(REDELIVERED_HEADER),
+            "rabbitmq.redelivered must not ride the free-form table"
+        );
 
         // The same names set by a route are dropped too (outbound cannot tell
         // them apart from the consumer's), and nothing leaks into properties.
         let mut headers = Headers::new();
         headers.insert(EXCHANGE_HEADER.to_string(), json!("x"));
         headers.insert(ROUTING_KEY_HEADER.to_string(), json!("y"));
+        headers.insert(REDELIVERED_HEADER.to_string(), json!(true));
         headers.insert("x-custom".to_string(), json!("abc"));
         let (props, table) = outbound(&headers);
         assert_eq!(table.inner().len(), 1, "only x-custom survives");
@@ -487,11 +508,10 @@ mod tests {
     }
 
     #[test]
-    fn delivery_round_trip_keeps_redelivered_unchanged() {
+    fn delivery_round_trip_rebuilds_redelivered_from_broker() {
         // inbound_delivery -> outbound -> inbound_delivery: the envelope is
-        // rebuilt from the NEW delivery (not carried over), while
-        // rabbitmq.redelivered keeps today's behaviour (it still rides the
-        // free-form table and is then overwritten by the broker flag).
+        // rebuilt from the NEW delivery (not carried over), including the
+        // broker redelivery flag, which the outbound table must not forward.
         let mut table = FieldTable::default();
         table.insert(
             ShortString::from("x-custom"),
@@ -505,10 +525,7 @@ mod tests {
             "dev.t-01.evento",
         );
         let (props, forwarded) = outbound(&first);
-        assert!(
-            forwarded.contains_key(REDELIVERED_HEADER),
-            "rabbitmq.redelivered handling is unchanged by this patch"
-        );
+        assert!(!forwarded.contains_key(REDELIVERED_HEADER));
         assert!(!forwarded.contains_key(EXCHANGE_HEADER));
         assert!(!forwarded.contains_key(ROUTING_KEY_HEADER));
 

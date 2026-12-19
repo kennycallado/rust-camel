@@ -87,6 +87,38 @@ fn build_properties_maps_free_form_headers() {
 }
 
 #[test]
+fn build_properties_drops_redelivered() {
+    let mut headers = camel_api::Headers::new();
+    headers.insert(
+        crate::headers::REDELIVERED_HEADER.to_string(),
+        serde_json::json!(true),
+    );
+    headers.insert("x-custom".to_string(), serde_json::json!("abc"));
+
+    let props = build_properties(true, None, &headers);
+    let table = props
+        .headers()
+        .as_ref()
+        .expect("build_properties must always attach a header table");
+
+    assert!(
+        !table.contains_key(crate::headers::REDELIVERED_HEADER),
+        "rabbitmq.redelivered must not ride a publish"
+    );
+    match table.inner().get("x-custom") {
+        Some(lapin::types::AMQPValue::LongString(value)) => {
+            assert_eq!(value.as_bytes(), b"abc", "x-custom must be a LongString");
+        }
+        other => panic!("expected LongString for x-custom, got {other:?}"),
+    }
+    assert_eq!(
+        *props.delivery_mode(),
+        Some(2),
+        "persistent default must set delivery mode 2"
+    );
+}
+
+#[test]
 fn producer_uses_config_target() {
     let config = RabbitEndpointConfig::from_uri("rabbitmq:ex?queue=q&routingKey=rk")
         .expect("URI must parse");

@@ -181,9 +181,9 @@ directions. Every other header travels as a free-form AMQP header, written as a 
 deliveries also carry the delivery envelope: `rabbitmq.redelivered`, `rabbitmq.exchange` (empty for
 the default exchange) and `rabbitmq.routingKey` (the key the message was published with, not the
 binding pattern). The envelope is written after the free-form headers, so a publisher cannot spoof
-it. `rabbitmq.exchange` and `rabbitmq.routingKey` are delivery fields, not basic properties: a
-producer never republishes them (they are dropped when headers are serialized outbound) and takes
-its target from the URI.
+it. `rabbitmq.redelivered`, `rabbitmq.exchange` and `rabbitmq.routingKey` are delivery fields, not
+basic properties: a producer never republishes them (they are dropped when headers are serialized
+outbound) and takes its target from the URI.
 AMQP timestamps cross the wire as Unix seconds and surface as epoch milliseconds.
 
 ## TLS (amqps://)

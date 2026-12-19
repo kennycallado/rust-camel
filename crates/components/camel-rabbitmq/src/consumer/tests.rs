@@ -484,6 +484,63 @@ async fn reply_sent_after_route_success() {
 }
 
 #[tokio::test]
+async fn outbound_drops_redelivered_on_reply() {
+    let publisher = RecordingReplyPublisher::default();
+    let original = request_reply_headers();
+
+    // The consumed delivery's redelivered flag rides the selected route OUT
+    // message; the reply must not forward it as a free-form AMQP header, while
+    // non-envelope headers still travel.
+    let mut input = Message::new(Body::Bytes(bytes::Bytes::from_static(b"in")));
+    input.headers = original.clone();
+    let mut exchange = Exchange::new(input);
+    let mut out = Message::new(Body::Bytes(bytes::Bytes::from_static(b"out")));
+    out.headers.insert(
+        crate::headers::REDELIVERED_HEADER.to_string(),
+        serde_json::json!(true),
+    );
+    out.headers
+        .insert("x-route".to_string(), serde_json::json!("keep"));
+    exchange.output = Some(out);
+
+    let result: Result<Exchange, CamelError> = Ok(exchange);
+    let intent = maybe_reply(&result, &original)
+        .expect("an Ok route with replyTo+correlationId must publish a reply");
+    send_reply(&intent, &publisher)
+        .await
+        .expect("the reply publish must succeed");
+
+    let calls = publisher.recorded();
+    assert_eq!(calls.len(), 1, "exactly one reply must be published");
+    let (_reply_to, correlation_id, _body, props) = &calls[0];
+    assert_eq!(correlation_id, "c1");
+    let table = props
+        .headers()
+        .as_ref()
+        .expect("the reply properties must attach a header table");
+    assert!(
+        !table.contains_key(crate::headers::REDELIVERED_HEADER),
+        "rabbitmq.redelivered must not ride a reply"
+    );
+    match table.inner().get("x-route") {
+        Some(lapin::types::AMQPValue::LongString(value)) => {
+            assert_eq!(value.as_bytes(), b"keep", "x-route must be a LongString");
+        }
+        other => panic!("expected LongString for x-route, got {other:?}"),
+    }
+    assert_eq!(
+        props.delivery_mode(),
+        &Some(1),
+        "replies must stay transient (delivery mode 1)"
+    );
+    assert_eq!(
+        props.correlation_id().as_ref().map(|value| value.as_str()),
+        Some("c1"),
+        "the original request correlation id must remain enforced"
+    );
+}
+
+#[tokio::test]
 async fn no_reply_on_route_failure() {
     let publisher = RecordingReplyPublisher::default();
     let original = request_reply_headers();

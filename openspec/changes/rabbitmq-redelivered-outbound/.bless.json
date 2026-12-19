@@ -1,0 +1,11 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:95172826edff220c3381098835979c08888a22bcf3888cef6eeaf95a2c5d7273",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-19",
+  "mission": 746,
+  "bd": "rc-d4nyu",
+  "rounds": 2,
+  "notes": "Supersedes spec bless sha256:5b6b43bfcd689fd6defeaad472449d1c08ee5b4018d164e7086ab288f1b5624e (also e_gpt, 2 rounds). Round 1 BLESS-WITH-FIXES (TDD ordering in 1.1; rustdoc attribution), round 2 BLESS. r_glm plan review: APPROVE-WITH-FINDINGS, 3 minors, all resolved pre-bless."
+}
