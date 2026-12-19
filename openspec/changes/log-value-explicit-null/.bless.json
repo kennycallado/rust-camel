@@ -1,0 +1,26 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "expert": "e_gpt",
+  "session_id": "ses_d74719eb5ffeLiyAPHHaQpbaQf",
+  "round": 3,
+  "hash": "sha256:d2543b75211c1fe3f07bf15ce6c166ba63045199f93c85a36d0de2774c292ea9",
+  "park_findings": "none",
+  "dispatch_history": [
+    { "round": 1, "hash": "sha256:0d33ca81141293d65b2660db117a252f9f4352125ddd6fe42c5096f725cfe50a", "verdict": "BLESS-WITH-FIXES" },
+    { "round": 2, "hash": "sha256:07d6c98b276820a2ad05e1c6525bdb96d136a5660cc853754902d1365e139c39", "verdict": "BLESS-WITH-FIXES" },
+    { "round": 3, "hash": "sha256:d2543b75211c1fe3f07bf15ce6c166ba63045199f93c85a36d0de2774c292ea9", "verdict": "BLESS" }
+  ],
+  "reviewer_loop": [
+    { "reviewer": "r_glm", "round": 1, "verdict": "FINDINGS (1 important, 1 minor — tasks.md-only, applied)" },
+    { "reviewer": "r_glm", "round": 2, "verdict": "CLEAN (session ses_d747be512ffefxm7JtGRIv7vZr)" }
+  ],
+  "spec_gate": {
+    "closed_by": "e_opus ruling 745",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-745-2026-12-19.md",
+    "verdict_recorded": "REJECT (round 3, session ses_d74922bd3ffeRnms1f0R5zqa5l)",
+    "rejected_hash": "sha256:2b17adb71edc2244c5014fffbd5e3dd58db9b394bc10d07ed8023a1d4a00fd89",
+    "post_fix_hash": "sha256:20c61e0e9150be6445241ed6513cf5337219023cd2fc14e8d4981b932f157024",
+    "closure_evidence": "token-revert re-hash reproduced the rejected hash byte-exactly; no 5th dispatch"
+  }
+}

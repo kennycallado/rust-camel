@@ -1075,50 +1075,67 @@ pub(crate) fn route_step_to_declarative_step(
             }))
         }
         RouteDslStep::Log(LogStep { log }) => {
-            let (message_data, level) = match log {
+            let (message_data, level_result): (
+                crate::route_ast::LogMessageData,
+                Result<LogLevelDef, CamelError>,
+            ) = match log {
                 crate::route_ast::LogBody::Message(message) => (
                     crate::route_ast::LogMessageData::Literal(message),
-                    LogLevelDef::Info,
+                    Ok(LogLevelDef::Info),
                 ),
                 crate::route_ast::LogBody::Config(config) => {
-                    let level = match config.level.as_deref().unwrap_or("info") {
-                        "trace" => LogLevelDef::Trace,
-                        "debug" => LogLevelDef::Debug,
-                        "info" => LogLevelDef::Info,
-                        "warn" => LogLevelDef::Warn,
-                        "error" => LogLevelDef::Error,
-                        other => {
-                            return Err(CamelError::RouteError(format!(
+                    let level_result: Result<LogLevelDef, CamelError> =
+                        match config.level.as_deref().unwrap_or("info") {
+                            "trace" => Ok(LogLevelDef::Trace),
+                            "debug" => Ok(LogLevelDef::Debug),
+                            "info" => Ok(LogLevelDef::Info),
+                            "warn" => Ok(LogLevelDef::Warn),
+                            "error" => Ok(LogLevelDef::Error),
+                            other => Err(CamelError::RouteError(format!(
                                 "unsupported log level `{other}`"
-                            )));
-                        }
-                    };
-                    (config.message, level)
+                            ))),
+                        };
+                    (config.message, level_result)
                 }
             };
-            let message = match message_data {
+            let (message, level) = match message_data {
                 // A bare string like `log: "Got ${body}"` is always evaluated as Simple Language,
                 // matching Apache Camel behaviour: the message field "uses simple language".
                 crate::route_ast::LogMessageData::Literal(s) => {
-                    ValueSourceDef::Expression(LanguageExpressionDef {
-                        language: "simple".to_string(),
-                        source: s,
-                    })
+                    let level = level_result?;
+                    (
+                        ValueSourceDef::Expression(LanguageExpressionDef {
+                            language: "simple".to_string(),
+                            source: s,
+                        }),
+                        level,
+                    )
                 }
-                crate::route_ast::LogMessageData::Expr(expr) => parse_value_source(
-                    expr.value.map(serde_json::Value::String),
-                    ExprSourceArgs {
-                        language: expr.language,
-                        source: expr.source,
-                        source_file: expr.source_file,
-                        simple: expr.simple,
-                        rhai: expr.rhai,
-                        jsonpath: expr.jsonpath,
-                        xpath: expr.xpath,
-                        context: "log.message",
-                    },
-                    script_ctx,
-                )?,
+                crate::route_ast::LogMessageData::Expr(expr) => {
+                    if let Some(None) = expr.value {
+                        return Err(CamelError::RouteError(
+                            "log.message: `value: null` is not a valid log message value; set `value` to a string or remove it".into(),
+                        ));
+                    }
+                    let level = level_result?;
+                    (
+                        parse_value_source(
+                            expr.value.flatten().map(serde_json::Value::String),
+                            ExprSourceArgs {
+                                language: expr.language,
+                                source: expr.source,
+                                source_file: expr.source_file,
+                                simple: expr.simple,
+                                rhai: expr.rhai,
+                                jsonpath: expr.jsonpath,
+                                xpath: expr.xpath,
+                                context: "log.message",
+                            },
+                            script_ctx,
+                        )?,
+                        level,
+                    )
+                }
             };
             Ok(DeclarativeStep::Log(LogStepDef { message, level }))
         }

@@ -755,6 +755,19 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+/// Deserialize an `Option<String>` value-source field, preserving an
+/// explicit JSON/YAML `null` as `Some(None)`, distinct from an absent
+/// field (`None`) (rc-16tpl).
+///
+/// serde calls this hook only when the key is present; an absent key
+/// takes `#[serde(default)]` and stays `None`.
+fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -910,11 +923,20 @@ pub enum LogMessageData {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, serde::Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct LogMessageExpr {
-    #[serde(default)]
-    pub value: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<String>", !skip_serializing_if)
+    )]
+    #[cfg_attr(feature = "schema", ts(type = "string | null", optional = false))]
+    pub value: Option<Option<String>>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
