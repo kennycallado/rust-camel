@@ -1,0 +1,17 @@
+{
+  "kind": "holistic",
+  "change": "dsl-step-inner-diagnostics",
+  "reviewer": "reviewers/r_glm",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "findings": "2 absurd-minor, waived: (1) wire_key/is_skip_arm are pub(crate) impl methods though the tasks.md preamble wording says helper items stay module-private — zero external users, export surface itself matches exactly; (2) is_identifier_like bounds at 64 bytes vs design's 64 chars — strictly tighter, fail-closed, ASCII-only charset, no leak possible.",
+  "impl_hash_anchor": "2b30aa91f (plan-gate closure; implementation range 61b468d0..HEAD)",
+  "head_at_review": "post-04df9a4bc + docs ticks (11307482c) + e5bf455f6 (1.8 clippy fix)",
+  "verified": {
+    "derive_serde_zero_diff": "empty removal lines across implementation range",
+    "manifests": "untouched (no Cargo.toml in range)",
+    "containment": "per-commit path audit: every commit ⊆ six allowed paths; docs commits touch openspec/ only",
+    "tests": "lib diagnostics 26/26; matrix 25/25; env_int_probe 28/28 frozen pins; full crate suite green",
+    "gates_local_sweep": "31 passed / 0 failed / 4 CI-owned skips (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit); camel-dsl lane passed; required infra: no docker lane for touched crates"
+  },
+  "summary": "The implementation delivers the closed v2 design end-to-end in exactly six files: a crate-private route_ast::diagnostics module (49-variant StepTag with 46-entry wire-key table, typed owned-Value replay twins for YAML/JSON, a closed-set fixed-form renderer recognizing serde and Noyalib-0.0.54 grammars, a bounded fail-closed raw scanner per format with decoded-key duplicate detection and byte-span tracking, a 19-path depth-bounded position walker, and a splice-based attribution pipeline that replaces only the failing top-level routes[i].steps[j] and demands a fully-successful native RouteDslRoutes replay before appending exactly one suffix after the entire original error), wired through every seam in the design's provenance table — SourceAuthored on the direct string parsers and load_json_from_file, Substituted on file/env/discovery/materializer paths with quiet probes untouched — guarded by structural single-suffix bail and parser-owned-prefix guards against pre-scan echo. Acceptance is provably unchanged: derives byte-identical, manifests pinned, corpus accept/reject identical, quiet/lowering/pre-scan messages byte-identical, and 51 diagnostics-surface tests plus the frozen pins all green. bd: rc-tyv0r; nested attribution follow-up remains rc-krkst."
+}

@@ -24,6 +24,7 @@ use crate::compile::{
 use crate::env_interpolation::ProvenancePath;
 use crate::input_format::{InputFormat, annotate_format};
 use crate::model::SecurityCompileContext;
+use crate::route_ast::diagnostics::KeyProvenance;
 use crate::yaml::{
     RouteDslRoutes, RoutesEnvError, ScriptLoadContext, route_dsl_to_declarative_route,
 };
@@ -36,6 +37,13 @@ pub fn parse_json_to_declarative(
         InputFormat::Json,
         parse_json_to_declarative_inner(json, &ScriptLoadContext::new(None)),
     )
+    .map_err(|e| {
+        crate::route_ast::diagnostics::augment_json_parse_error(
+            e,
+            json,
+            KeyProvenance::SourceAuthored,
+        )
+    })
 }
 
 /// Context-aware twin of [`parse_json_to_declarative`] for the template
@@ -85,6 +93,13 @@ pub fn parse_json(json: &str) -> Result<Vec<RouteDefinition>, CamelError> {
         InputFormat::Json,
         parse_json_inner(json, &ScriptLoadContext::new(None)),
     )
+    .map_err(|e| {
+        crate::route_ast::diagnostics::augment_json_parse_error(
+            e,
+            json,
+            KeyProvenance::SourceAuthored,
+        )
+    })
 }
 
 fn parse_json_inner(
@@ -110,6 +125,13 @@ pub fn parse_json_with_threshold(
             &ScriptLoadContext::new(None),
         ),
     )
+    .map_err(|e| {
+        crate::route_ast::diagnostics::augment_json_parse_error(
+            e,
+            json,
+            KeyProvenance::SourceAuthored,
+        )
+    })
 }
 
 fn parse_json_with_threshold_inner(
@@ -136,6 +158,13 @@ pub fn parse_json_with_threshold_and_security(
         security_ctx,
         &ScriptLoadContext::new(None),
     )
+    .map_err(|e| {
+        crate::route_ast::diagnostics::augment_json_parse_error(
+            e,
+            json,
+            KeyProvenance::SourceAuthored,
+        )
+    })
 }
 
 /// Context-aware twin of [`parse_json_with_threshold_and_security`] for
@@ -512,7 +541,13 @@ pub fn parse_json_routes_with_env(
     };
     match repair_json_with_probe(&spliced, raw, lookup, &probe) {
         Ok(Some(routes)) => Ok(routes),
-        Ok(None) => Err(RoutesEnvError::Parse(first_error)),
+        Ok(None) => Err(RoutesEnvError::Parse(
+            crate::route_ast::diagnostics::augment_json_parse_error(
+                first_error,
+                &spliced,
+                KeyProvenance::Substituted,
+            ),
+        )),
         Err(variable) => Err(RoutesEnvError::Unresolved(variable)),
     }
 }
@@ -523,6 +558,13 @@ pub fn parse_json_to_canonical(json: &str) -> Result<Vec<CanonicalRouteSpec>, Ca
         InputFormat::Json,
         parse_json_to_canonical_inner(json, &ScriptLoadContext::new(None)),
     )
+    .map_err(|e| {
+        crate::route_ast::diagnostics::augment_json_parse_error(
+            e,
+            json,
+            KeyProvenance::SourceAuthored,
+        )
+    })
 }
 
 fn parse_json_to_canonical_inner(
@@ -555,12 +597,20 @@ pub fn load_json_from_file(path: &Path) -> Result<Vec<RouteDefinition>, CamelErr
     // directory (string-based parse entry points keep CWD semantics).
     let script_ctx = ScriptLoadContext::new(path.parent().map(Path::to_path_buf));
     let annotated = annotate_format(InputFormat::Json, parse_json_inner(&content, &script_ctx));
-    let routes = annotated.map_err(|e| match e {
-        CamelError::RouteError(msg) => {
-            CamelError::RouteError(format!("{msg} (in {})", path.display()))
-        }
-        other => other,
-    })?;
+    let routes = annotated
+        .map_err(|e| match e {
+            CamelError::RouteError(msg) => {
+                CamelError::RouteError(format!("{msg} (in {})", path.display()))
+            }
+            other => other,
+        })
+        .map_err(|e| {
+            crate::route_ast::diagnostics::augment_json_parse_error(
+                e,
+                &content,
+                KeyProvenance::SourceAuthored,
+            )
+        })?;
     // File-backed loads have no discovery/reload pass to publish later, so
     // their script dependencies are committed directly.
     let script_paths: BTreeSet<PathBuf> = script_ctx.into_scripts().into_keys().collect();
@@ -1730,6 +1780,54 @@ mod tests {
         assert!(
             json_has_duplicate_keys(text),
             "a duplicate key must be detected at any nesting depth"
+        );
+    }
+}
+
+#[cfg(test)]
+mod step_diagnostics_quiet_tests {
+    use super::*;
+
+    /// Malformed `script` step (unknown field `lang`) — the quiet JSON parse
+    /// chain must keep today's opaque message byte-identical after any
+    /// diagnostics wiring.
+    const QUIET_JSON_DOC: &str =
+        r#"{"routes":[{"id":"r1","from":"direct:start","steps":[{"script":{"lang":"rhai"}}]}]}"#;
+
+    const QUIET_JSON_MESSAGE: &str = "Route error: JSON parse error: data did not match any variant of untagged enum RouteDslStep at line 1 column 80";
+
+    #[test]
+    fn quiet_json_keeps_baseline_message() {
+        let err = match parse_json_with_threshold_and_security_quiet(
+            QUIET_JSON_DOC,
+            1000,
+            SecurityCompileContext::default(),
+            &ScriptLoadContext::new(None),
+        ) {
+            Ok(_) => panic!("malformed script step must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.to_string(), QUIET_JSON_MESSAGE);
+    }
+
+    /// Task 1.4 acceptance pin: the quiet twin stays byte-identical (no
+    /// diagnostic suffix) after the non-probe JSON seams are wired.
+    #[test]
+    fn json_quiet_twin_unchanged() {
+        let err = match parse_json_with_threshold_and_security_quiet(
+            QUIET_JSON_DOC,
+            1000,
+            SecurityCompileContext::default(),
+            &ScriptLoadContext::new(None),
+        ) {
+            Ok(_) => panic!("malformed script step must fail"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert_eq!(message, QUIET_JSON_MESSAGE);
+        assert!(
+            !message.contains(" — step key `"),
+            "quiet twin must not carry a diagnostic suffix, got: {message}"
         );
     }
 }

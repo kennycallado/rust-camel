@@ -280,7 +280,16 @@ fn materialize_template_with_script_ctx(
     })?;
 
     // Step 5: parse to declarative routes against the supplied file context.
-    let mut routes = parse_json_to_declarative_with_script_ctx(&json_str, script_ctx)?;
+    // Materialized bodies are machine-assembled: diagnostic suffixes render
+    // the cause name-free (`Substituted`).
+    let mut routes =
+        parse_json_to_declarative_with_script_ctx(&json_str, script_ctx).map_err(|e| {
+            crate::route_ast::diagnostics::augment_json_parse_error(
+                e,
+                &json_str,
+                crate::route_ast::diagnostics::KeyProvenance::Substituted,
+            )
+        })?;
 
     // Step 6: apply explicit route_id override from the instantiation.
     if let Some(override_id) = &templated.route_id {

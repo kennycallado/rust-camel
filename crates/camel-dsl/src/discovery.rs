@@ -17,11 +17,12 @@ use crate::env_interpolation::{
 };
 use crate::json::parse_json_with_threshold_and_security_with_script_ctx;
 use crate::model::SecurityCompileContext;
+use crate::route_ast::diagnostics::KeyProvenance;
 use crate::script_watch::ScriptWatchRegistry;
 use crate::template::env_scan;
 use crate::template::materializer::materialize_and_compile_with_script_ctx;
 use crate::virtual_config::build_virtual_config;
-use crate::yaml::parse_yaml_with_threshold_and_security_with_script_ctx;
+use crate::yaml::parse_yaml_with_threshold_and_security_with_provenance;
 
 // Re-export of the ADR-0062 reserved-suffix predicates. The single
 // definition lives in `camel_api::reserved_suffix` (below the lint/runtime
@@ -929,11 +930,12 @@ fn parse_document_routes(
                 quiet_probe_parse,
             )
             .or_else(|_| {
-                parse_yaml_with_threshold_and_security_with_script_ctx(
+                parse_yaml_with_threshold_and_security_with_provenance(
                     &content,
                     threshold,
                     security_ctx.cloned().unwrap_or_default(),
                     &script_ctx,
+                    KeyProvenance::Substituted,
                 )
             })
             .map_err(|e| DiscoveryError::Yaml {
@@ -1031,9 +1033,14 @@ fn parse_document_routes(
                         // stands, mapped exactly as before (no replay — the
                         // JSON chain has no logging deserializer).
                         Ok(None) => {
+                            let error = crate::route_ast::diagnostics::augment_json_parse_error(
+                                first_error,
+                                &content,
+                                KeyProvenance::Substituted,
+                            );
                             return Err(DiscoveryError::Json {
                                 path: path_str.to_string(),
-                                error: first_error.to_string(),
+                                error: error.to_string(),
                             });
                         }
                         // Same unresolved-variable mapping as today.

@@ -1,0 +1,81 @@
+{
+ "kind": "spec",
+ "change": "dsl-step-inner-diagnostics",
+ "gate": "fresh",
+ "status": "CLOSED-BY-RULING",
+ "verdict": "REJECTED",
+ "verdict_note": "honest r4 verdict of the fresh gate (cap reached); the gate is CLOSED by e_opus ruling 776-fresh after the two doc-level fixes were applied and hash-proofed - never recorded as BLESSED",
+ "reviewed_hash": "sha256:8ad1647b537f24f3eda42bdddeac6ae9d871644b2e71d743533fdb383544dfb8",
+ "park_hash": "sha256:6a39d93b4c916a842b5f9c74d5e620b3f1f7738d5fc3c4a0cc0f65965916b361",
+ "closed_hash": "sha256:6b9cf2600e7ebbe8557103001c68cac875f2aa4b96efd9ce1d1cf6e84636b4e2",
+ "closed_by": "ruling-eopus-776-fresh-2026-12-20",
+ "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-776-fresh-2026-12-20.md",
+ "dispatches": 4,
+ "cap": 4,
+ "history": [
+  {
+   "round": 1,
+   "verdict": "APPROVED-WITH-FIXES",
+   "hash": "sha256:b5d04c3615575e822785182c6f292fb1f0c31bbba836f0634957c6f0cf5dbafd"
+  },
+  {
+   "round": 2,
+   "verdict": "APPROVED-WITH-FIXES",
+   "hash": "sha256:5b03b779e2a82b02a138823f5330c5cd0baa63b4cdca1fcd19cde9b5a4fc63a1"
+  },
+  {
+   "round": 3,
+   "verdict": "APPROVED-WITH-FIXES",
+   "hash": "sha256:c9b7f6de40baf0e0963311d576788babfd0429eb962aae76b488518d65f2996e"
+  },
+  {
+   "round": 4,
+   "verdict": "REJECTED",
+   "hash": "sha256:8ad1647b537f24f3eda42bdddeac6ae9d871644b2e71d743533fdb383544dfb8"
+  }
+ ],
+ "resolved_blockers": [
+  "1: rule 4 now states a candidate carrying any non-empty nested step container (filter.steps, choice.when[].steps, otherwise.steps, split/loop steps) is BLOCKED in v1 (no independent evidence; rc-krkst owns nested attribution) - design.md",
+  "2: suffix-presence assertions scoped to ELIGIBLE final errors; BLOCKED cases no suffix + original error byte-identical; quiet/probe exact originals - design.md + proposal.md matrix (incl candidate filter with nested steps BLOCKED + control)"
+ ],
+ "hash_proof": {
+  "reverted_hash": "sha256:6a39d93b4c916a842b5f9c74d5e620b3f1f7738d5fc3c4a0cc0f65965916b361",
+  "matches_park": true,
+  "audit_trail_only_delta": "from 8ad1647b to 6a39d93b the only change was the r4 audit-trail entry recorded after the verdict; revert of the two fix hunks reproduced 6a39d93b exactly; restore -> closed_hash",
+  "fix_scope": "design.md rule-4 paragraph + suffix-presence paragraph, proposal.md matrix wording only"
+ },
+ "verified": {
+  "grep": "zero hits for 'every Substituted'; BLOCK sentence in rule 4; proposal matrix states eligible/blocked/quiet expectations",
+  "validate_strict": "valid (passed 1, failed 0)",
+  "specs_unchanged": "skip_specs true; no specs/ dir in the change"
+ },
+ "plan_gate": {
+  "status": "CLOSED-BY-RULING",
+  "verdict": "REJECTED",
+  "note": "Plan blessing gate (fresh budget: pass + 3 re-blesses) stopped at its cap. Spec gate remains CLOSED-BY-RULING. STAGE 3 never started; no source code changed.",
+  "hash_convention": "scripts/bless-hash.sh over the change dir",
+  "rounds": 3,
+  "verdict_note": "honest r3 verdict (cap reached); plan gate CLOSED by e_opus ruling 776-plan after the 5 mechanical items were applied and hash-proofed - never recorded as BLESSED",
+  "closed_by": "ruling-eopus-776-plan-2026-12-20",
+  "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-776-plan-2026-12-20.md",
+  "reviewed_hash": "sha256:b41fe5f1ce3ab6270b74952bf9996ee0af4e811260b0d405127af89c5b91fb04",
+  "park_hash": "sha256:5e9cd3fda9efd834c2457c3799dee62f56924302d09bacd1dd8eaeeb7f03fc37",
+  "closed_hash": "sha256:4677e1b1f31966b97bbd999e2fa8beae1d1db8e7082264a647d2ceee6f98fb69",
+  "hash_proof": {
+   "reverted_hash": "sha256:b41fe5f1ce3ab6270b74952bf9996ee0af4e811260b0d405127af89c5b91fb04",
+   "matches_reviewed": true,
+   "revert_scope": "reverted the tasks.md fix hunks AND removed the post-r3 Plan-gate audit section from design.md (added after the r3 verdict); revert reproduced b41fe5f1 exactly; restore -> closed_hash",
+   "validate": "openspec validate --strict valid (passed 1, failed 0)"
+  },
+  "resolved_items": [
+   "1: Task 1.2 \u2014 scan_raw_document returns RawScan {lossy, spans (route_idx, step_idx, Range)}; YAML block span after the - dash to node end exclusive, JSON {..} exclusive; block-style YAML splicing only, flow YAML no span -> BLOCK passthrough; tests splice_spans_exact_yaml_and_json + flow_yaml_passthrough",
+   "2: Task 1.1 \u2014 owned-only YAML/JSON dispatch signatures (no &Value variant); closed label set extended with real Noyalib labels (mapping->map, unsigned integer/signed integer (i64)/int->integer, float->floating point number, bool->boolean, bytes, char, enum, identifier, variant name); throttle:{} missing field max_requests pin (render_cause_throttle_missing_field_pin) + render_cause_noyalib_type_labels",
+   "3: Task 1.3 \u2014 parser-owned path-grammar guard (YAML parse error: + optional routes[N].steps([M])?: prefix + canonical sentence); bare error log field preserved when no suffix; test yaml_path_prefix_guard_and_bare_error_field",
+   "4: Task 1.6 \u2014 explicit discovery_json_sentinel_absent canary on DiscoveryError::Json (exact name-free suffix + sentinel absence)",
+   "5: Task 1.8 \u2014 containment anchor <first-impl-commit>^ includes the first commit; per-commit path audit; union of committed (^..HEAD), staged, unstaged, untracked vs the six-file allowlist; output recorded in park/done report"
+  ],
+  "verified": {
+   "grep": "span table / BLOCK-STYLE YAML ONLY + flow_yaml_passthrough / max_requests / unsigned integer / routes[N].steps / DiscoveryError::Json / first-impl-commit>^ + PER-COMMIT AUDIT all present; no borrowed-renderer wording (OWNERSHIP ONLY)"
+  }
+ }
+}

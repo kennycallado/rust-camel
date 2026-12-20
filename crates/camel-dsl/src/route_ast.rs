@@ -3205,3 +3205,3456 @@ pub enum StreamCapacityPolicyYaml {
     LogAndDrop,
     DropOldest,
 }
+
+// ---------------------------------------------------------------------------
+// Post-rejection step diagnostics (crate-private)
+//
+// The `#[serde(untagged)]` derives above remain the sole acceptance
+// authority. These helpers only render a fixed-form, value-free cause for
+// an already-failed typed replay; see
+// `openspec/changes/dsl-step-inner-diagnostics/design.md`.
+// ---------------------------------------------------------------------------
+pub(crate) mod diagnostics {
+    use super::*;
+    use crate::input_format::InputFormat;
+    use std::collections::HashSet;
+
+    use camel_api::CamelError;
+
+    /// Rendering policy for the diagnostic suffix. Unrelated to the
+    /// scalar-path `ProvenancePath` used by env interpolation repair: this
+    /// only decides whether field names may be rendered in the cause.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum KeyProvenance {
+        /// Direct author string parser: field names may render (bounded,
+        /// identifier-like).
+        SourceAuthored,
+        /// Interpolated / machine-assembled input: cause renders the shape
+        /// category only, name-free and pathless.
+        Substituted,
+    }
+
+    /// One tag per `RouteDslStep` variant (49 = 46 authorable + 3 inert
+    /// `skip_deserializing` arms).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum StepTag {
+        To,
+        SetHeader,
+        Throw,
+        #[cfg_attr(not(test), allow(dead_code))]
+        SetHeaderIfAbsent,
+        #[cfg_attr(not(test), allow(dead_code))]
+        ContentNegotiation,
+        #[cfg_attr(not(test), allow(dead_code))]
+        ResponseMarshal,
+        RemoveHeader,
+        SetProperty,
+        SetBody,
+        Bean,
+        Choice,
+        DynamicRouter,
+        Filter,
+        Function,
+        LoadBalance,
+        Log,
+        Split,
+        Aggregate,
+        WireTap,
+        Multicast,
+        Transacted,
+        RoutingSlip,
+        RecipientList,
+        ScatterGather,
+        Stop,
+        StreamCache,
+        Throttle,
+        Transform,
+        Script,
+        ConvertBodyTo,
+        Marshal,
+        Unmarshal,
+        Delay,
+        DoTry,
+        Loop,
+        Validate,
+        Enrich,
+        PollEnrich,
+        IdempotentConsumer,
+        Cache,
+        CacheInvalidate,
+        CachePeekStale,
+        CacheClear,
+        CacheStats,
+        ClaimCheck,
+        Sampling,
+        Sort,
+        Resequence,
+        Metric,
+    }
+
+    impl StepTag {
+        /// Wire key of the tag (the `Loop` variant's renamed `loop` key).
+        /// Inert skip arms report the key of their wrapper struct; they never
+        /// enter `STEP_TAG_TABLE`.
+        pub(crate) fn wire_key(self) -> &'static str {
+            match self {
+                StepTag::To => "to",
+                StepTag::SetHeader => "set_header",
+                StepTag::Throw => "throw",
+                StepTag::SetHeaderIfAbsent => "set_header",
+                StepTag::ContentNegotiation => "consumes",
+                StepTag::ResponseMarshal => "marshal",
+                StepTag::RemoveHeader => "remove_header",
+                StepTag::SetProperty => "set_property",
+                StepTag::SetBody => "set_body",
+                StepTag::Bean => "bean",
+                StepTag::Choice => "choice",
+                StepTag::DynamicRouter => "dynamic_router",
+                StepTag::Filter => "filter",
+                StepTag::Function => "function",
+                StepTag::LoadBalance => "load_balance",
+                StepTag::Log => "log",
+                StepTag::Split => "split",
+                StepTag::Aggregate => "aggregate",
+                StepTag::WireTap => "wire_tap",
+                StepTag::Multicast => "multicast",
+                StepTag::Transacted => "transacted",
+                StepTag::RoutingSlip => "routing_slip",
+                StepTag::RecipientList => "recipient_list",
+                StepTag::ScatterGather => "scatter_gather",
+                StepTag::Stop => "stop",
+                StepTag::StreamCache => "stream_cache",
+                StepTag::Throttle => "throttle",
+                StepTag::Transform => "transform",
+                StepTag::Script => "script",
+                StepTag::ConvertBodyTo => "convert_body_to",
+                StepTag::Marshal => "marshal",
+                StepTag::Unmarshal => "unmarshal",
+                StepTag::Delay => "delay",
+                StepTag::DoTry => "do_try",
+                StepTag::Loop => "loop",
+                StepTag::Validate => "validate",
+                StepTag::Enrich => "enrich",
+                StepTag::PollEnrich => "poll_enrich",
+                StepTag::IdempotentConsumer => "idempotent_consumer",
+                StepTag::Cache => "cache",
+                StepTag::CacheInvalidate => "cache_invalidate",
+                StepTag::CachePeekStale => "cache_peek_stale",
+                StepTag::CacheClear => "cache_clear",
+                StepTag::CacheStats => "cache_stats",
+                StepTag::ClaimCheck => "claim_check",
+                StepTag::Sampling => "sampling",
+                StepTag::Sort => "sort",
+                StepTag::Resequence => "resequence",
+                StepTag::Metric => "metric",
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn is_skip_arm(self) -> bool {
+            matches!(
+                self,
+                StepTag::SetHeaderIfAbsent | StepTag::ContentNegotiation | StepTag::ResponseMarshal
+            )
+        }
+    }
+
+    /// Diagnostic-only mapping of the 46 authorable wire keys to tags.
+    pub(crate) const STEP_TAG_TABLE: &[(&str, StepTag)] = &[
+        ("to", StepTag::To),
+        ("set_header", StepTag::SetHeader),
+        ("throw", StepTag::Throw),
+        ("remove_header", StepTag::RemoveHeader),
+        ("set_property", StepTag::SetProperty),
+        ("set_body", StepTag::SetBody),
+        ("bean", StepTag::Bean),
+        ("choice", StepTag::Choice),
+        ("dynamic_router", StepTag::DynamicRouter),
+        ("filter", StepTag::Filter),
+        ("function", StepTag::Function),
+        ("load_balance", StepTag::LoadBalance),
+        ("log", StepTag::Log),
+        ("split", StepTag::Split),
+        ("aggregate", StepTag::Aggregate),
+        ("wire_tap", StepTag::WireTap),
+        ("multicast", StepTag::Multicast),
+        ("transacted", StepTag::Transacted),
+        ("routing_slip", StepTag::RoutingSlip),
+        ("recipient_list", StepTag::RecipientList),
+        ("scatter_gather", StepTag::ScatterGather),
+        ("stop", StepTag::Stop),
+        ("stream_cache", StepTag::StreamCache),
+        ("throttle", StepTag::Throttle),
+        ("transform", StepTag::Transform),
+        ("script", StepTag::Script),
+        ("convert_body_to", StepTag::ConvertBodyTo),
+        ("marshal", StepTag::Marshal),
+        ("unmarshal", StepTag::Unmarshal),
+        ("delay", StepTag::Delay),
+        ("do_try", StepTag::DoTry),
+        ("loop", StepTag::Loop),
+        ("validate", StepTag::Validate),
+        ("enrich", StepTag::Enrich),
+        ("poll_enrich", StepTag::PollEnrich),
+        ("idempotent_consumer", StepTag::IdempotentConsumer),
+        ("cache", StepTag::Cache),
+        ("cache_invalidate", StepTag::CacheInvalidate),
+        ("cache_peek_stale", StepTag::CachePeekStale),
+        ("cache_clear", StepTag::CacheClear),
+        ("cache_stats", StepTag::CacheStats),
+        ("claim_check", StepTag::ClaimCheck),
+        ("sampling", StepTag::Sampling),
+        ("sort", StepTag::Sort),
+        ("resequence", StepTag::Resequence),
+        ("metric", StepTag::Metric),
+    ];
+
+    /// Typed wrapper dispatch for the YAML compat value (owned, matching the
+    /// `serde_yml::from_value` compat signature). Never string-keyed.
+    pub(crate) fn replay_step_tag(
+        tag: StepTag,
+        v: serde_yml::Value,
+    ) -> Result<(), serde_yml::Error> {
+        match tag {
+            StepTag::To => serde_yml::from_value::<ToStep>(v).map(drop),
+            StepTag::SetHeader => serde_yml::from_value::<SetHeaderStep>(v).map(drop),
+            StepTag::Throw => serde_yml::from_value::<ThrowStep>(v).map(drop),
+            StepTag::SetHeaderIfAbsent => serde_yml::from_value::<SetHeaderStep>(v).map(drop),
+            StepTag::ContentNegotiation => {
+                serde_yml::from_value::<ContentNegotiationStep>(v).map(drop)
+            }
+            StepTag::ResponseMarshal => serde_yml::from_value::<MarshalStep>(v).map(drop),
+            StepTag::RemoveHeader => serde_yml::from_value::<RemoveHeaderStep>(v).map(drop),
+            StepTag::SetProperty => serde_yml::from_value::<SetPropertyStep>(v).map(drop),
+            StepTag::SetBody => serde_yml::from_value::<SetBodyStep>(v).map(drop),
+            StepTag::Bean => serde_yml::from_value::<BeanStep>(v).map(drop),
+            StepTag::Choice => serde_yml::from_value::<ChoiceStep>(v).map(drop),
+            StepTag::DynamicRouter => serde_yml::from_value::<DynamicRouterStep>(v).map(drop),
+            StepTag::Filter => serde_yml::from_value::<FilterStep>(v).map(drop),
+            StepTag::Function => serde_yml::from_value::<FunctionStep>(v).map(drop),
+            StepTag::LoadBalance => serde_yml::from_value::<LoadBalanceStep>(v).map(drop),
+            StepTag::Log => serde_yml::from_value::<LogStep>(v).map(drop),
+            StepTag::Split => serde_yml::from_value::<SplitStep>(v).map(drop),
+            StepTag::Aggregate => serde_yml::from_value::<AggregateStep>(v).map(drop),
+            StepTag::WireTap => serde_yml::from_value::<WireTapStep>(v).map(drop),
+            StepTag::Multicast => serde_yml::from_value::<MulticastStep>(v).map(drop),
+            StepTag::Transacted => serde_yml::from_value::<TransactedStep>(v).map(drop),
+            StepTag::RoutingSlip => serde_yml::from_value::<RoutingSlipStep>(v).map(drop),
+            StepTag::RecipientList => serde_yml::from_value::<RecipientListStep>(v).map(drop),
+            StepTag::ScatterGather => serde_yml::from_value::<ScatterGatherStep>(v).map(drop),
+            StepTag::Stop => serde_yml::from_value::<StopStep>(v).map(drop),
+            StepTag::StreamCache => serde_yml::from_value::<StreamCacheStep>(v).map(drop),
+            StepTag::Throttle => serde_yml::from_value::<ThrottleStep>(v).map(drop),
+            StepTag::Transform => serde_yml::from_value::<TransformStep>(v).map(drop),
+            StepTag::Script => serde_yml::from_value::<ScriptStep>(v).map(drop),
+            StepTag::ConvertBodyTo => serde_yml::from_value::<ConvertBodyToStep>(v).map(drop),
+            StepTag::Marshal => serde_yml::from_value::<MarshalStep>(v).map(drop),
+            StepTag::Unmarshal => serde_yml::from_value::<UnmarshalStep>(v).map(drop),
+            StepTag::Delay => serde_yml::from_value::<DelayStep>(v).map(drop),
+            StepTag::DoTry => serde_yml::from_value::<DoTryStep>(v).map(drop),
+            StepTag::Loop => serde_yml::from_value::<LoopStep>(v).map(drop),
+            StepTag::Validate => serde_yml::from_value::<ValidateStep>(v).map(drop),
+            StepTag::Enrich => serde_yml::from_value::<EnrichStep>(v).map(drop),
+            StepTag::PollEnrich => serde_yml::from_value::<PollEnrichStep>(v).map(drop),
+            StepTag::IdempotentConsumer => {
+                serde_yml::from_value::<IdempotentConsumerStep>(v).map(drop)
+            }
+            StepTag::Cache => serde_yml::from_value::<CacheStep>(v).map(drop),
+            StepTag::CacheInvalidate => serde_yml::from_value::<CacheInvalidateStep>(v).map(drop),
+            StepTag::CachePeekStale => serde_yml::from_value::<CachePeekStaleStep>(v).map(drop),
+            StepTag::CacheClear => serde_yml::from_value::<CacheClearStep>(v).map(drop),
+            StepTag::CacheStats => serde_yml::from_value::<CacheStatsStep>(v).map(drop),
+            StepTag::ClaimCheck => serde_yml::from_value::<ClaimCheckStep>(v).map(drop),
+            StepTag::Sampling => serde_yml::from_value::<SamplingStep>(v).map(drop),
+            StepTag::Sort => serde_yml::from_value::<SortStep>(v).map(drop),
+            StepTag::Resequence => serde_yml::from_value::<ResequenceStep>(v).map(drop),
+            StepTag::Metric => serde_yml::from_value::<MetricStep>(v).map(drop),
+        }
+    }
+
+    /// Typed wrapper dispatch for the JSON value (owned) — explicit twin of
+    /// [`replay_step_tag`], never a shared generic.
+    pub(crate) fn replay_step_tag_json(
+        tag: StepTag,
+        v: serde_json::Value,
+    ) -> Result<(), serde_json::Error> {
+        match tag {
+            StepTag::To => serde_json::from_value::<ToStep>(v).map(drop),
+            StepTag::SetHeader => serde_json::from_value::<SetHeaderStep>(v).map(drop),
+            StepTag::Throw => serde_json::from_value::<ThrowStep>(v).map(drop),
+            StepTag::SetHeaderIfAbsent => serde_json::from_value::<SetHeaderStep>(v).map(drop),
+            StepTag::ContentNegotiation => {
+                serde_json::from_value::<ContentNegotiationStep>(v).map(drop)
+            }
+            StepTag::ResponseMarshal => serde_json::from_value::<MarshalStep>(v).map(drop),
+            StepTag::RemoveHeader => serde_json::from_value::<RemoveHeaderStep>(v).map(drop),
+            StepTag::SetProperty => serde_json::from_value::<SetPropertyStep>(v).map(drop),
+            StepTag::SetBody => serde_json::from_value::<SetBodyStep>(v).map(drop),
+            StepTag::Bean => serde_json::from_value::<BeanStep>(v).map(drop),
+            StepTag::Choice => serde_json::from_value::<ChoiceStep>(v).map(drop),
+            StepTag::DynamicRouter => serde_json::from_value::<DynamicRouterStep>(v).map(drop),
+            StepTag::Filter => serde_json::from_value::<FilterStep>(v).map(drop),
+            StepTag::Function => serde_json::from_value::<FunctionStep>(v).map(drop),
+            StepTag::LoadBalance => serde_json::from_value::<LoadBalanceStep>(v).map(drop),
+            StepTag::Log => serde_json::from_value::<LogStep>(v).map(drop),
+            StepTag::Split => serde_json::from_value::<SplitStep>(v).map(drop),
+            StepTag::Aggregate => serde_json::from_value::<AggregateStep>(v).map(drop),
+            StepTag::WireTap => serde_json::from_value::<WireTapStep>(v).map(drop),
+            StepTag::Multicast => serde_json::from_value::<MulticastStep>(v).map(drop),
+            StepTag::Transacted => serde_json::from_value::<TransactedStep>(v).map(drop),
+            StepTag::RoutingSlip => serde_json::from_value::<RoutingSlipStep>(v).map(drop),
+            StepTag::RecipientList => serde_json::from_value::<RecipientListStep>(v).map(drop),
+            StepTag::ScatterGather => serde_json::from_value::<ScatterGatherStep>(v).map(drop),
+            StepTag::Stop => serde_json::from_value::<StopStep>(v).map(drop),
+            StepTag::StreamCache => serde_json::from_value::<StreamCacheStep>(v).map(drop),
+            StepTag::Throttle => serde_json::from_value::<ThrottleStep>(v).map(drop),
+            StepTag::Transform => serde_json::from_value::<TransformStep>(v).map(drop),
+            StepTag::Script => serde_json::from_value::<ScriptStep>(v).map(drop),
+            StepTag::ConvertBodyTo => serde_json::from_value::<ConvertBodyToStep>(v).map(drop),
+            StepTag::Marshal => serde_json::from_value::<MarshalStep>(v).map(drop),
+            StepTag::Unmarshal => serde_json::from_value::<UnmarshalStep>(v).map(drop),
+            StepTag::Delay => serde_json::from_value::<DelayStep>(v).map(drop),
+            StepTag::DoTry => serde_json::from_value::<DoTryStep>(v).map(drop),
+            StepTag::Loop => serde_json::from_value::<LoopStep>(v).map(drop),
+            StepTag::Validate => serde_json::from_value::<ValidateStep>(v).map(drop),
+            StepTag::Enrich => serde_json::from_value::<EnrichStep>(v).map(drop),
+            StepTag::PollEnrich => serde_json::from_value::<PollEnrichStep>(v).map(drop),
+            StepTag::IdempotentConsumer => {
+                serde_json::from_value::<IdempotentConsumerStep>(v).map(drop)
+            }
+            StepTag::Cache => serde_json::from_value::<CacheStep>(v).map(drop),
+            StepTag::CacheInvalidate => serde_json::from_value::<CacheInvalidateStep>(v).map(drop),
+            StepTag::CachePeekStale => serde_json::from_value::<CachePeekStaleStep>(v).map(drop),
+            StepTag::CacheClear => serde_json::from_value::<CacheClearStep>(v).map(drop),
+            StepTag::CacheStats => serde_json::from_value::<CacheStatsStep>(v).map(drop),
+            StepTag::ClaimCheck => serde_json::from_value::<ClaimCheckStep>(v).map(drop),
+            StepTag::Sampling => serde_json::from_value::<SamplingStep>(v).map(drop),
+            StepTag::Sort => serde_json::from_value::<SortStep>(v).map(drop),
+            StepTag::Resequence => serde_json::from_value::<ResequenceStep>(v).map(drop),
+            StepTag::Metric => serde_json::from_value::<MetricStep>(v).map(drop),
+        }
+    }
+
+    /// Position classification verdict; `String` in `RenderableFail` carries
+    /// the raw replay error.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum PositionVerdict {
+        RenderableFail(StepTag, String),
+        RenderablePass,
+        Unverifiable,
+    }
+
+    fn is_identifier_like(name: &str) -> bool {
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if name.len() > 64 {
+            return false;
+        }
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// Fixed-label type vocabulary: raw label → canonical fixed label.
+    /// Covers both serde's `Unexpected` display labels and noyalib 0.0.54's
+    /// real deserializer labels.
+    const TYPE_LABELS: &[(&str, &str)] = &[
+        ("string", "string"),
+        ("integer", "integer"),
+        ("unsigned integer", "integer"),
+        ("signed integer (i64)", "integer"),
+        ("signed integer", "integer"),
+        ("int", "integer"),
+        ("float", "floating point number"),
+        ("floating point number", "floating point number"),
+        ("floating point", "floating point number"),
+        ("boolean", "boolean"),
+        ("bool", "boolean"),
+        ("null", "null"),
+        ("unit value", "null"),
+        ("unit", "null"),
+        ("map", "map"),
+        ("mapping", "map"),
+        ("sequence", "sequence"),
+        ("char", "char"),
+        ("character", "char"),
+        ("byte array", "bytes"),
+        ("bytes", "bytes"),
+        ("enum", "enum"),
+        ("identifier", "identifier"),
+        ("variant name", "variant name"),
+        ("unit variant", "unit variant"),
+        ("newtype struct", "newtype struct"),
+        ("newtype variant", "newtype variant"),
+        ("tuple variant", "tuple variant"),
+        ("struct variant", "struct variant"),
+        ("other", "other"),
+    ];
+
+    /// Match the longest known label at the start of `rest`; the character
+    /// after it must be a boundary (end, comma, or whitespace). Returns the
+    /// fixed label and the remainder.
+    fn match_type_label(rest: &str) -> Option<(&'static str, &str)> {
+        let mut best: Option<(&str, &'static str, &str)> = None;
+        for &(raw, fixed) in TYPE_LABELS {
+            let Some(tail) = rest.strip_prefix(raw) else {
+                continue;
+            };
+            let boundary =
+                tail.is_empty() || tail.starts_with(',') || tail.starts_with(char::is_whitespace);
+            if !boundary {
+                continue;
+            }
+            if best.is_none_or(|(best_raw, _, _)| raw.len() > best_raw.len()) {
+                best = Some((raw, fixed, tail));
+            }
+        }
+        best.map(|(_, fixed, tail)| (fixed, tail))
+    }
+
+    fn render_field(category: &str, name: &str, provenance: KeyProvenance) -> Option<String> {
+        match provenance {
+            KeyProvenance::SourceAuthored => {
+                if is_identifier_like(name) {
+                    Some(format!("{category} `{name}`"))
+                } else {
+                    None
+                }
+            }
+            KeyProvenance::Substituted => Some(category.to_string()),
+        }
+    }
+
+    fn split_backtick_name(rest: &str) -> Option<(&str, &str)> {
+        let end = rest.find('`')?;
+        Some((&rest[..end], &rest[end + 1..]))
+    }
+
+    fn render_type_mismatch(rest: &str) -> Option<String> {
+        let (expected_fixed, tail) = match_type_label(rest)?;
+        let found_rest = tail.strip_prefix(", found ")?;
+        let (found_fixed, _tail) = match_type_label(found_rest)?;
+        Some(format!(
+            "invalid type: {found_fixed}, expected {expected_fixed}"
+        ))
+    }
+
+    /// Fixed-form, value-free cause renderer. Returns `None` for any input
+    /// that does not match an allowlisted grammar (never copies a substring
+    /// from the input error).
+    pub(crate) fn render_cause(raw_inner: &str, provenance: KeyProvenance) -> Option<String> {
+        let trimmed = raw_inner.trim();
+
+        if let Some(rest) = trimmed.strip_prefix("unknown field: ") {
+            return render_field("unknown field", rest.trim_end(), provenance);
+        }
+        if let Some(rest) = trimmed.strip_prefix("unknown field `") {
+            let (name, tail) = split_backtick_name(rest)?;
+            if !tail.is_empty() && !tail.starts_with(", expected") {
+                return None;
+            }
+            return render_field("unknown field", name, provenance);
+        }
+        if let Some(rest) = trimmed.strip_prefix("missing field: ") {
+            return render_field("missing field", rest.trim_end(), provenance);
+        }
+        if let Some(rest) = trimmed.strip_prefix("missing field `") {
+            let (name, tail) = split_backtick_name(rest)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            return render_field("missing field", name, provenance);
+        }
+        if let Some(rest) = trimmed.strip_prefix("duplicate field `") {
+            let (name, tail) = split_backtick_name(rest)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            return render_field("duplicate field", name, provenance);
+        }
+        if let Some(rest) = trimmed.strip_prefix("invalid type: ") {
+            let (fixed, _tail) = match_type_label(rest)?;
+            return Some(format!("invalid type: {fixed}"));
+        }
+        if let Some(rest) = trimmed.strip_prefix("type mismatch: expected ") {
+            return render_type_mismatch(rest);
+        }
+        None
+    }
+
+    /// Position inventory of every typed step-array path in the route AST
+    /// (19 anchored paths over 17 distinct fields).
+    #[cfg_attr(not(test), allow(dead_code))]
+    const POSITION_INVENTORY: &[&str] = &[
+        "routes[].steps",
+        "routes[].error_handler.on_exceptions[].steps",
+        "routes[].circuit_breaker.fallback",
+        "rest[].operations[].steps",
+        "routes[].steps[].loop.steps",
+        "routes[].steps[].filter.steps",
+        "routes[].steps[].choice.when[].steps",
+        "routes[].steps[].aggregate.completion_predicate.steps",
+        "routes[].steps[].choice.otherwise[]",
+        "routes[].steps[].do_try.steps",
+        "routes[].steps[].do_try.catch[].steps",
+        "routes[].steps[].do_try.finally.steps",
+        "routes[].steps[].split.steps",
+        "routes[].steps[].multicast.steps",
+        "routes[].steps[].transacted.steps",
+        "routes[].steps[].idempotent_consumer.steps",
+        "routes[].steps[].cache.on_miss",
+        "routes[].steps[].throttle.steps",
+        "routes[].steps[].load_balance.steps",
+    ];
+
+    /// Bounded raw-scan budgets. Exhausting any budget marks the scan lossy
+    /// (fail-closed: the suffix is blocked).
+    const SCAN_MAX_BYTES: usize = 256 * 1024;
+    const SCAN_MAX_DEPTH: usize = 64;
+    const SCAN_MAX_SPANS: usize = 4096;
+    const WALK_MAX_DEPTH: usize = 64;
+
+    /// Result of the bounded raw scan run before any Value materialization.
+    /// `spans` carries `(route_idx, step_idx, byte range)` for every
+    /// block-style top-level `routes[i].steps[j]` element in document order.
+    #[derive(Debug, Clone)]
+    pub(crate) struct RawScan {
+        pub(crate) lossy: bool,
+        pub(crate) spans: Vec<(usize, usize, std::ops::Range<usize>)>,
+    }
+
+    pub(crate) fn scan_raw_document(raw: &str, format: InputFormat) -> RawScan {
+        match format {
+            InputFormat::Yaml => scan_yaml_raw(raw),
+            InputFormat::Json => scan_json_raw(raw),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Typed position walker + classifier
+    // ------------------------------------------------------------------
+
+    trait DocValue: Clone {
+        fn map_entries(&self) -> Option<Vec<(&str, &Self)>>;
+        fn seq_items(&self) -> Option<Vec<&Self>>;
+        fn replay_tag(&self, tag: StepTag) -> Result<(), String>;
+    }
+
+    impl DocValue for serde_json::Value {
+        fn map_entries(&self) -> Option<Vec<(&str, &Self)>> {
+            self.as_object()
+                .map(|map| map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+        }
+
+        fn seq_items(&self) -> Option<Vec<&Self>> {
+            self.as_array().map(|items| items.iter().collect())
+        }
+
+        fn replay_tag(&self, tag: StepTag) -> Result<(), String> {
+            replay_step_tag_json(tag, self.clone()).map_err(|e| e.to_string())
+        }
+    }
+
+    impl DocValue for serde_yml::Value {
+        fn map_entries(&self) -> Option<Vec<(&str, &Self)>> {
+            self.as_mapping()
+                .map(|map| map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+        }
+
+        fn seq_items(&self) -> Option<Vec<&Self>> {
+            self.as_sequence().map(|items| items.iter().collect())
+        }
+
+        fn replay_tag(&self, tag: StepTag) -> Result<(), String> {
+            replay_step_tag(tag, self.clone()).map_err(|e| e.to_string())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct WalkEntry {
+        #[cfg_attr(not(test), allow(dead_code))]
+        path: String,
+        verdict: PositionVerdict,
+        /// Present only for top-level `routes[i].steps[j]` positions.
+        top_level: Option<(usize, usize)>,
+    }
+
+    #[derive(Debug, Default)]
+    struct WalkReport {
+        entries: Vec<WalkEntry>,
+        /// Top-level `(route_idx, step_idx)` steps that own at least one
+        /// nested step position (non-empty nested step container).
+        nested_nonempty: Vec<(usize, usize)>,
+    }
+
+    impl WalkReport {
+        fn push_container_pass(&mut self, path: String) {
+            self.entries.push(WalkEntry {
+                path,
+                verdict: PositionVerdict::RenderablePass,
+                top_level: None,
+            });
+        }
+
+        fn push_unverifiable(&mut self, path: String) {
+            self.entries.push(WalkEntry {
+                path,
+                verdict: PositionVerdict::Unverifiable,
+                top_level: None,
+            });
+        }
+
+        fn mark_nested(&mut self, ancestor: (usize, usize)) {
+            if !self.nested_nonempty.contains(&ancestor) {
+                self.nested_nonempty.push(ancestor);
+            }
+        }
+    }
+
+    fn map_get<'a, V>(entries: &[(&str, &'a V)], key: &str) -> Option<&'a V> {
+        entries
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| *value)
+    }
+
+    fn classify_step_value<V: DocValue>(value: &V) -> PositionVerdict {
+        let Some(entries) = value.map_entries() else {
+            return PositionVerdict::Unverifiable;
+        };
+        let mut found: Option<StepTag> = None;
+        for (key, _) in &entries {
+            let Some((_, tag)) = STEP_TAG_TABLE.iter().find(|(wire, _)| wire == key) else {
+                continue;
+            };
+            if found.is_some() {
+                return PositionVerdict::Unverifiable;
+            }
+            found = Some(*tag);
+        }
+        let Some(tag) = found else {
+            return PositionVerdict::Unverifiable;
+        };
+        match value.replay_tag(tag) {
+            Ok(()) => PositionVerdict::RenderablePass,
+            Err(raw) => PositionVerdict::RenderableFail(tag, raw),
+        }
+    }
+
+    fn walk_step_array<V: DocValue>(
+        value: &V,
+        path: &str,
+        top_route_idx: Option<usize>,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        if depth > WALK_MAX_DEPTH {
+            report.push_unverifiable(path.to_string());
+            return;
+        }
+        let Some(items) = value.seq_items() else {
+            report.push_unverifiable(path.to_string());
+            return;
+        };
+        report.push_container_pass(path.to_string());
+        for (idx, item) in items.into_iter().enumerate() {
+            let step_path = format!("{path}[{idx}]");
+            let top_level = top_route_idx.map(|ri| (ri, idx));
+            if top_level.is_none()
+                && let Some(ancestor) = ancestor_top
+            {
+                report.mark_nested(ancestor);
+            }
+            let verdict = classify_step_value(item);
+            report.entries.push(WalkEntry {
+                path: step_path.clone(),
+                verdict,
+                top_level,
+            });
+            let child_ancestor = top_level.or(ancestor_top);
+            walk_step_children(item, &step_path, child_ancestor, depth + 1, report);
+        }
+    }
+
+    fn walk_predicate_container<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        let Some(entries) = value.map_entries() else {
+            report.push_unverifiable(path.to_string());
+            return;
+        };
+        report.push_container_pass(path.to_string());
+        if let Some(steps) = map_get(&entries, "steps") {
+            walk_step_array(
+                steps,
+                &format!("{path}.steps"),
+                None,
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+    }
+
+    fn walk_loop_children<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        if let Some(entries) = value.map_entries() {
+            report.push_container_pass(path.to_string());
+            if let Some(steps) = map_get(&entries, "steps") {
+                walk_step_array(
+                    steps,
+                    &format!("{path}.steps"),
+                    None,
+                    ancestor_top,
+                    depth + 1,
+                    report,
+                );
+            }
+        } else if value.seq_items().is_some() {
+            // LoopData accepts a scalar count or a mapping; a sequence matches
+            // neither typed shape.
+            report.push_unverifiable(path.to_string());
+        }
+    }
+
+    fn walk_cache_children<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        if let Some(entries) = value.map_entries() {
+            report.push_container_pass(path.to_string());
+            if let Some(on_miss) = map_get(&entries, "on_miss") {
+                walk_step_array(
+                    on_miss,
+                    &format!("{path}.on_miss"),
+                    None,
+                    ancestor_top,
+                    depth + 1,
+                    report,
+                );
+            }
+        } else if value.seq_items().is_some() {
+            // CacheBody accepts a shorthand string or a mapping; a sequence
+            // matches neither typed shape.
+            report.push_unverifiable(path.to_string());
+        }
+    }
+
+    fn walk_choice_children<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        let Some(entries) = value.map_entries() else {
+            report.push_unverifiable(path.to_string());
+            return;
+        };
+        report.push_container_pass(path.to_string());
+        if let Some(when_value) = map_get(&entries, "when") {
+            let when_path = format!("{path}.when");
+            match when_value.seq_items() {
+                Some(when_items) => {
+                    report.push_container_pass(when_path.clone());
+                    for (k, when_item) in when_items.into_iter().enumerate() {
+                        let item_path = format!("{when_path}[{k}]");
+                        if let Some(when_entries) = when_item.map_entries() {
+                            report.push_container_pass(item_path.clone());
+                            if let Some(steps) = map_get(&when_entries, "steps") {
+                                walk_step_array(
+                                    steps,
+                                    &format!("{item_path}.steps"),
+                                    None,
+                                    ancestor_top,
+                                    depth + 1,
+                                    report,
+                                );
+                            }
+                        } else {
+                            report.push_unverifiable(item_path);
+                        }
+                    }
+                }
+                None => report.push_unverifiable(when_path),
+            }
+        }
+        if let Some(otherwise) = map_get(&entries, "otherwise") {
+            walk_step_array(
+                otherwise,
+                &format!("{path}.otherwise"),
+                None,
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+    }
+
+    fn walk_composite_children<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        let Some(entries) = value.map_entries() else {
+            report.push_unverifiable(path.to_string());
+            return;
+        };
+        report.push_container_pass(path.to_string());
+        if let Some(steps) = map_get(&entries, "steps") {
+            walk_step_array(
+                steps,
+                &format!("{path}.steps"),
+                None,
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+    }
+
+    fn walk_aggregate_children<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        let Some(entries) = value.map_entries() else {
+            report.push_unverifiable(path.to_string());
+            return;
+        };
+        report.push_container_pass(path.to_string());
+        if let Some(predicate) = map_get(&entries, "completion_predicate") {
+            walk_predicate_container(
+                predicate,
+                &format!("{path}.completion_predicate"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+    }
+
+    fn walk_do_try_children<V: DocValue>(
+        value: &V,
+        path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        let Some(entries) = value.map_entries() else {
+            report.push_unverifiable(path.to_string());
+            return;
+        };
+        report.push_container_pass(path.to_string());
+        if let Some(steps) = map_get(&entries, "steps") {
+            walk_step_array(
+                steps,
+                &format!("{path}.steps"),
+                None,
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+        if let Some(catch_value) = map_get(&entries, "catch") {
+            let catch_path = format!("{path}.catch");
+            match catch_value.seq_items() {
+                Some(catch_items) => {
+                    report.push_container_pass(catch_path.clone());
+                    for (k, catch_item) in catch_items.into_iter().enumerate() {
+                        let item_path = format!("{catch_path}[{k}]");
+                        if let Some(catch_entries) = catch_item.map_entries() {
+                            report.push_container_pass(item_path.clone());
+                            if let Some(steps) = map_get(&catch_entries, "steps") {
+                                walk_step_array(
+                                    steps,
+                                    &format!("{item_path}.steps"),
+                                    None,
+                                    ancestor_top,
+                                    depth + 1,
+                                    report,
+                                );
+                            }
+                        } else {
+                            report.push_unverifiable(item_path);
+                        }
+                    }
+                }
+                None => report.push_unverifiable(catch_path),
+            }
+        }
+        if let Some(finally_value) = map_get(&entries, "finally") {
+            let finally_path = format!("{path}.finally");
+            if let Some(finally_entries) = finally_value.map_entries() {
+                report.push_container_pass(finally_path.clone());
+                if let Some(steps) = map_get(&finally_entries, "steps") {
+                    walk_step_array(
+                        steps,
+                        &format!("{finally_path}.steps"),
+                        None,
+                        ancestor_top,
+                        depth + 1,
+                        report,
+                    );
+                }
+            } else {
+                report.push_unverifiable(finally_path);
+            }
+        }
+    }
+
+    fn walk_step_children<V: DocValue>(
+        step: &V,
+        step_path: &str,
+        ancestor_top: Option<(usize, usize)>,
+        depth: usize,
+        report: &mut WalkReport,
+    ) {
+        if depth > WALK_MAX_DEPTH {
+            report.push_unverifiable(step_path.to_string());
+            return;
+        }
+        let Some(entries) = step.map_entries() else {
+            return;
+        };
+        if let Some(value) = map_get(&entries, "loop") {
+            walk_loop_children(
+                value,
+                &format!("{step_path}.loop"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+        if let Some(value) = map_get(&entries, "filter") {
+            walk_predicate_container(
+                value,
+                &format!("{step_path}.filter"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+        if let Some(value) = map_get(&entries, "choice") {
+            walk_choice_children(
+                value,
+                &format!("{step_path}.choice"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+        if let Some(value) = map_get(&entries, "aggregate") {
+            walk_aggregate_children(
+                value,
+                &format!("{step_path}.aggregate"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+        if let Some(value) = map_get(&entries, "do_try") {
+            walk_do_try_children(
+                value,
+                &format!("{step_path}.do_try"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+        for key in [
+            "split",
+            "multicast",
+            "transacted",
+            "idempotent_consumer",
+            "throttle",
+            "load_balance",
+        ] {
+            if let Some(value) = map_get(&entries, key) {
+                walk_composite_children(
+                    value,
+                    &format!("{step_path}.{key}"),
+                    ancestor_top,
+                    depth + 1,
+                    report,
+                );
+            }
+        }
+        if let Some(value) = map_get(&entries, "cache") {
+            walk_cache_children(
+                value,
+                &format!("{step_path}.cache"),
+                ancestor_top,
+                depth + 1,
+                report,
+            );
+        }
+    }
+
+    fn walk_route<V: DocValue>(route: &V, route_idx: usize, report: &mut WalkReport) {
+        let Some(entries) = route.map_entries() else {
+            report.push_unverifiable(format!("routes[{route_idx}]"));
+            return;
+        };
+        report.push_container_pass(format!("routes[{route_idx}]"));
+        if let Some(steps) = map_get(&entries, "steps") {
+            walk_step_array(
+                steps,
+                &format!("routes[{route_idx}].steps"),
+                Some(route_idx),
+                None,
+                0,
+                report,
+            );
+        }
+        if let Some(error_handler) = map_get(&entries, "error_handler") {
+            let handler_path = format!("routes[{route_idx}].error_handler");
+            if let Some(handler_entries) = error_handler.map_entries() {
+                report.push_container_pass(handler_path.clone());
+                if let Some(on_exceptions) = map_get(&handler_entries, "on_exceptions") {
+                    let exceptions_path = format!("{handler_path}.on_exceptions");
+                    match on_exceptions.seq_items() {
+                        Some(items) => {
+                            report.push_container_pass(exceptions_path.clone());
+                            for (k, item) in items.into_iter().enumerate() {
+                                let item_path = format!("{exceptions_path}[{k}]");
+                                if let Some(item_entries) = item.map_entries() {
+                                    report.push_container_pass(item_path.clone());
+                                    if let Some(steps) = map_get(&item_entries, "steps") {
+                                        walk_step_array(
+                                            steps,
+                                            &format!("{item_path}.steps"),
+                                            None,
+                                            None,
+                                            0,
+                                            report,
+                                        );
+                                    }
+                                } else {
+                                    report.push_unverifiable(item_path);
+                                }
+                            }
+                        }
+                        None => report.push_unverifiable(exceptions_path),
+                    }
+                }
+            } else {
+                report.push_unverifiable(handler_path);
+            }
+        }
+        if let Some(circuit_breaker) = map_get(&entries, "circuit_breaker") {
+            let breaker_path = format!("routes[{route_idx}].circuit_breaker");
+            if let Some(breaker_entries) = circuit_breaker.map_entries() {
+                report.push_container_pass(breaker_path.clone());
+                if let Some(fallback) = map_get(&breaker_entries, "fallback") {
+                    walk_step_array(
+                        fallback,
+                        &format!("{breaker_path}.fallback"),
+                        None,
+                        None,
+                        0,
+                        report,
+                    );
+                }
+            } else {
+                report.push_unverifiable(breaker_path);
+            }
+        }
+    }
+
+    fn walk_rest<V: DocValue>(block: &V, rest_idx: usize, report: &mut WalkReport) {
+        let Some(entries) = block.map_entries() else {
+            report.push_unverifiable(format!("rest[{rest_idx}]"));
+            return;
+        };
+        report.push_container_pass(format!("rest[{rest_idx}]"));
+        if let Some(operations) = map_get(&entries, "operations") {
+            let operations_path = format!("rest[{rest_idx}].operations");
+            match operations.seq_items() {
+                Some(items) => {
+                    report.push_container_pass(operations_path.clone());
+                    for (o, item) in items.into_iter().enumerate() {
+                        let item_path = format!("{operations_path}[{o}]");
+                        if let Some(item_entries) = item.map_entries() {
+                            report.push_container_pass(item_path.clone());
+                            if let Some(steps) = map_get(&item_entries, "steps") {
+                                walk_step_array(
+                                    steps,
+                                    &format!("{item_path}.steps"),
+                                    None,
+                                    None,
+                                    0,
+                                    report,
+                                );
+                            }
+                        } else {
+                            report.push_unverifiable(item_path);
+                        }
+                    }
+                }
+                None => report.push_unverifiable(operations_path),
+            }
+        }
+    }
+
+    fn walk_document<V: DocValue>(root: &V) -> WalkReport {
+        let mut report = WalkReport::default();
+        let Some(root_entries) = root.map_entries() else {
+            report.push_unverifiable("$".to_string());
+            return report;
+        };
+        if let Some(routes) = map_get(&root_entries, "routes") {
+            match routes.seq_items() {
+                Some(items) => {
+                    report.push_container_pass("routes".to_string());
+                    for (route_idx, route) in items.into_iter().enumerate() {
+                        walk_route(route, route_idx, &mut report);
+                    }
+                }
+                None => report.push_unverifiable("routes".to_string()),
+            }
+        }
+        if let Some(rest) = map_get(&root_entries, "rest") {
+            match rest.seq_items() {
+                Some(items) => {
+                    report.push_container_pass("rest".to_string());
+                    for (rest_idx, block) in items.into_iter().enumerate() {
+                        walk_rest(block, rest_idx, &mut report);
+                    }
+                }
+                None => report.push_unverifiable("rest".to_string()),
+            }
+        }
+        report
+    }
+
+    /// Walk the parsed document Value and classify every step position and
+    /// container across the 19 typed paths. Returns `(path, verdict)` pairs in
+    /// document order; empty when the raw text does not parse to a Value.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn classify_step_positions(
+        raw_doc: &str,
+        format: InputFormat,
+    ) -> Vec<(String, PositionVerdict)> {
+        match format {
+            InputFormat::Yaml => match serde_yml::from_str::<serde_yml::Value>(raw_doc) {
+                Ok(doc) => walk_document(&doc)
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.verdict))
+                    .collect(),
+                Err(_) => Vec::new(),
+            },
+            InputFormat::Json => match serde_json::from_str::<serde_json::Value>(raw_doc) {
+                Ok(doc) => walk_document(&doc)
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.verdict))
+                    .collect(),
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    /// Full attribution pipeline: bounded raw scan, Value parse, walker,
+    /// unique top-level candidate check, exact-span lookup, raw-span splice
+    /// and native same-format `RouteDslRoutes` replay. Returns the tag and raw
+    /// replay error only when every BLOCK rule passes.
+    fn attribute_step_error(raw_doc: &str, format: InputFormat) -> Option<(StepTag, String)> {
+        let scan = scan_raw_document(raw_doc, format);
+        if scan.lossy {
+            return None;
+        }
+        let report = match format {
+            InputFormat::Yaml => {
+                let doc = serde_yml::from_str::<serde_yml::Value>(raw_doc).ok()?;
+                walk_document(&doc)
+            }
+            InputFormat::Json => {
+                let doc = serde_json::from_str::<serde_json::Value>(raw_doc).ok()?;
+                walk_document(&doc)
+            }
+        };
+        let mut candidate: Option<(usize, usize, StepTag, String)> = None;
+        for entry in &report.entries {
+            match &entry.verdict {
+                PositionVerdict::Unverifiable => return None,
+                PositionVerdict::RenderablePass => {}
+                PositionVerdict::RenderableFail(tag, raw_inner) => {
+                    let Some((route_idx, step_idx)) = entry.top_level else {
+                        // Nested or non-route-array failing position blocks.
+                        return None;
+                    };
+                    if candidate.is_some() {
+                        return None;
+                    }
+                    candidate = Some((route_idx, step_idx, *tag, raw_inner.clone()));
+                }
+            }
+        }
+        let (route_idx, step_idx, tag, raw_inner) = candidate?;
+        if report.nested_nonempty.contains(&(route_idx, step_idx)) {
+            // Candidate carries a non-empty nested step container; no
+            // independent evidence path in v1.
+            return None;
+        }
+        let mut span: Option<std::ops::Range<usize>> = None;
+        for (r_idx, s_idx, range) in &scan.spans {
+            if *r_idx == route_idx && *s_idx == step_idx {
+                if span.is_some() {
+                    // More than one span would need splicing.
+                    return None;
+                }
+                span = Some(range.clone());
+            }
+        }
+        let range = span?;
+        if range.start > range.end || range.end > raw_doc.len() {
+            return None;
+        }
+        if !raw_doc.is_char_boundary(range.start) || !raw_doc.is_char_boundary(range.end) {
+            return None;
+        }
+        let replacement = match format {
+            InputFormat::Yaml => "{ \"to\": \"direct:x\" }",
+            InputFormat::Json => "{\"to\":\"direct:x\"}",
+        };
+        let mut spliced =
+            String::with_capacity(raw_doc.len() - (range.end - range.start) + replacement.len());
+        spliced.push_str(&raw_doc[..range.start]);
+        spliced.push_str(replacement);
+        spliced.push_str(&raw_doc[range.end..]);
+        let replayed = match format {
+            InputFormat::Yaml => serde_yml::from_str::<RouteDslRoutes>(&spliced).is_ok(),
+            InputFormat::Json => serde_json::from_str::<RouteDslRoutes>(&spliced).is_ok(),
+        };
+        if !replayed {
+            return None;
+        }
+        Some((tag, raw_inner))
+    }
+
+    /// Marker of an already-appended diagnostic suffix. Structural
+    /// single-suffix invariant: any message carrying it is returned
+    /// byte-identical, so no seam can append a second suffix.
+    const STEP_DIAGNOSTIC_SUFFIX_MARKER: &str = " — step key `";
+
+    /// Append a fixed-form diagnostic suffix after the entire original error
+    /// when the full pipeline attributes exactly one cause.
+    pub(crate) fn augment_untagged_error(
+        raw_doc: &str,
+        original: &str,
+        format: InputFormat,
+        provenance: KeyProvenance,
+    ) -> String {
+        if original.contains(STEP_DIAGNOSTIC_SUFFIX_MARKER) {
+            return original.to_string();
+        }
+        let Some((tag, raw_inner)) = attribute_step_error(raw_doc, format) else {
+            return original.to_string();
+        };
+        let Some(cause) = render_cause(&raw_inner, provenance) else {
+            return original.to_string();
+        };
+        format!(
+            "{original} — step key `{}` rejected: {cause}",
+            tag.wire_key()
+        )
+    }
+
+    /// Parser-owned composition guard for the JSON typed-stage untagged-step
+    /// error. Accepts ONLY the exact wrapper composition the JSON loader
+    /// emits from `serde_json::from_str::<RouteDslRoutes>`, optionally with
+    /// the format annotation in front (`JSON DSL error: `, present when the
+    /// caller already passed through `annotate_format`):
+    ///
+    /// `JSON parse error: data did not match any variant of untagged enum
+    /// RouteDslStep[ at line N column M]`
+    ///
+    /// Anchoring at the start (never a bare substring search) keeps echoed
+    /// user text (the transacted pre-scan formats unknown keys into the
+    /// error) from opening the augmentation path.
+    fn is_parser_owned_json_untagged_step_error(message: &str) -> bool {
+        if message.contains(STEP_DIAGNOSTIC_SUFFIX_MARKER) {
+            return false;
+        }
+        let message = message.strip_prefix("JSON DSL error: ").unwrap_or(message);
+        let Some(rest) = message.strip_prefix("JSON parse error: ") else {
+            return false;
+        };
+        let Some(tail) =
+            rest.strip_prefix("data did not match any variant of untagged enum RouteDslStep")
+        else {
+            return false;
+        };
+        tail.is_empty() || tail.starts_with(" at line ")
+    }
+
+    /// Non-probe JSON adapter: augment a typed-stage untagged-step error with
+    /// the diagnostic suffix when the error is the parser-owned JSON
+    /// composition; every other error is returned unchanged. Callers attach
+    /// this at the public entry points / substitution call sites, never
+    /// inside the shared parse fns (which serve several provenance classes).
+    pub(crate) fn augment_json_parse_error(
+        err: CamelError,
+        raw: &str,
+        provenance: KeyProvenance,
+    ) -> CamelError {
+        match err {
+            CamelError::RouteError(message) => {
+                if is_parser_owned_json_untagged_step_error(&message) {
+                    let augmented =
+                        augment_untagged_error(raw, &message, InputFormat::Json, provenance);
+                    CamelError::RouteError(augmented)
+                } else {
+                    CamelError::RouteError(message)
+                }
+            }
+            other => other,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // JSON raw scanner (bounded, duplicate-key fail-closed)
+    // ------------------------------------------------------------------
+
+    #[derive(Clone, Copy)]
+    enum JsonCtx {
+        Root,
+        RoutesArray,
+        RouteObject(usize),
+        StepsArray(usize),
+        Other,
+    }
+
+    fn scan_json_raw(raw: &str) -> RawScan {
+        if raw.len() > SCAN_MAX_BYTES {
+            return RawScan {
+                lossy: true,
+                spans: Vec::new(),
+            };
+        }
+        let mut scanner = JsonRawScanner {
+            raw,
+            pos: 0,
+            spans: Vec::new(),
+        };
+        let ok = scanner.run().is_ok();
+        RawScan {
+            lossy: !ok,
+            spans: scanner.spans,
+        }
+    }
+
+    struct JsonRawScanner<'a> {
+        raw: &'a str,
+        pos: usize,
+        spans: Vec<(usize, usize, std::ops::Range<usize>)>,
+    }
+
+    impl<'a> JsonRawScanner<'a> {
+        fn skip_ws(&mut self) {
+            let bytes = self.raw.as_bytes();
+            while let Some(&b) = bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn run(&mut self) -> Result<(), ()> {
+            self.skip_ws();
+            self.parse_value(JsonCtx::Root, 0)?;
+            self.skip_ws();
+            if self.pos != self.raw.len() {
+                return Err(());
+            }
+            Ok(())
+        }
+
+        fn parse_value(&mut self, ctx: JsonCtx, depth: usize) -> Result<(), ()> {
+            if depth > SCAN_MAX_DEPTH {
+                return Err(());
+            }
+            self.skip_ws();
+            let Some(&b) = self.raw.as_bytes().get(self.pos) else {
+                return Err(());
+            };
+            match b {
+                b'{' => self.parse_object(ctx, depth),
+                b'[' => self.parse_array(ctx, depth),
+                b'"' => {
+                    let (_value, next) = decode_json_string(self.raw, self.pos)?;
+                    self.pos = next;
+                    Ok(())
+                }
+                b't' => self.expect_literal("true"),
+                b'f' => self.expect_literal("false"),
+                b'n' => self.expect_literal("null"),
+                b'-' | b'0'..=b'9' => self.parse_number(),
+                _ => Err(()),
+            }
+        }
+
+        fn expect_literal(&mut self, literal: &str) -> Result<(), ()> {
+            let bytes = self.raw.as_bytes();
+            let tail = &bytes[self.pos..];
+            if !tail.starts_with(literal.as_bytes()) {
+                return Err(());
+            }
+            let end = self.pos + literal.len();
+            if let Some(&next) = bytes.get(end)
+                && !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
+            {
+                return Err(());
+            }
+            self.pos = end;
+            Ok(())
+        }
+
+        fn parse_number(&mut self) -> Result<(), ()> {
+            let bytes = self.raw.as_bytes();
+            let mut i = self.pos;
+            if bytes.get(i) == Some(&b'-') {
+                i += 1;
+            }
+            match bytes.get(i) {
+                Some(b'0') => i += 1,
+                Some(b'1'..=b'9') => {
+                    i += 1;
+                    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                        i += 1;
+                    }
+                }
+                _ => return Err(()),
+            }
+            if bytes.get(i) == Some(&b'.') {
+                i += 1;
+                let digits_start = i;
+                while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                    i += 1;
+                }
+                if i == digits_start {
+                    return Err(());
+                }
+            }
+            if matches!(bytes.get(i), Some(b'e') | Some(b'E')) {
+                i += 1;
+                if matches!(bytes.get(i), Some(b'+') | Some(b'-')) {
+                    i += 1;
+                }
+                let digits_start = i;
+                while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                    i += 1;
+                }
+                if i == digits_start {
+                    return Err(());
+                }
+            }
+            if let Some(&next) = bytes.get(i)
+                && !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
+            {
+                return Err(());
+            }
+            self.pos = i;
+            Ok(())
+        }
+
+        fn parse_object(&mut self, ctx: JsonCtx, depth: usize) -> Result<(), ()> {
+            self.pos += 1; // `{`
+            let mut keys: HashSet<String> = HashSet::new();
+            self.skip_ws();
+            if self.raw.as_bytes().get(self.pos) == Some(&b'}') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.skip_ws();
+                if self.raw.as_bytes().get(self.pos) != Some(&b'"') {
+                    return Err(());
+                }
+                let (key, next) = decode_json_string(self.raw, self.pos)?;
+                if !keys.insert(key.clone()) {
+                    // Raw or decoded-equivalent duplicate key: fail-closed.
+                    return Err(());
+                }
+                self.pos = next;
+                self.skip_ws();
+                if self.raw.as_bytes().get(self.pos) != Some(&b':') {
+                    return Err(());
+                }
+                self.pos += 1;
+                let child_ctx = match (ctx, key.as_str()) {
+                    (JsonCtx::Root, "routes") => JsonCtx::RoutesArray,
+                    (JsonCtx::RouteObject(route_idx), "steps") => JsonCtx::StepsArray(route_idx),
+                    _ => JsonCtx::Other,
+                };
+                self.parse_value(child_ctx, depth + 1)?;
+                self.skip_ws();
+                match self.raw.as_bytes().get(self.pos) {
+                    Some(&b',') => self.pos += 1,
+                    Some(&b'}') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(())
+        }
+
+        fn parse_array(&mut self, ctx: JsonCtx, depth: usize) -> Result<(), ()> {
+            self.pos += 1; // `[`
+            self.skip_ws();
+            if self.raw.as_bytes().get(self.pos) == Some(&b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            let mut idx = 0usize;
+            loop {
+                self.skip_ws();
+                let start = self.pos;
+                let child_ctx = match ctx {
+                    JsonCtx::RoutesArray => JsonCtx::RouteObject(idx),
+                    JsonCtx::StepsArray(route_idx) => {
+                        let _ = route_idx;
+                        JsonCtx::Other
+                    }
+                    _ => JsonCtx::Other,
+                };
+                self.parse_value(child_ctx, depth + 1)?;
+                let end = self.pos;
+                if let JsonCtx::StepsArray(route_idx) = ctx {
+                    self.spans.push((route_idx, idx, start..end));
+                    if self.spans.len() > SCAN_MAX_SPANS {
+                        return Err(());
+                    }
+                }
+                idx += 1;
+                self.skip_ws();
+                match self.raw.as_bytes().get(self.pos) {
+                    Some(&b',') => self.pos += 1,
+                    Some(&b']') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_json_hex4(bytes: &[u8], start: usize) -> Result<u16, ()> {
+        let mut value = 0u16;
+        for offset in 0..4 {
+            let &b = bytes.get(start + offset).ok_or(())?;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(()),
+            };
+            value = (value << 4) | digit;
+        }
+        Ok(value)
+    }
+
+    fn decode_json_string(raw: &str, start: usize) -> Result<(String, usize), ()> {
+        let bytes = raw.as_bytes();
+        if bytes.get(start) != Some(&b'"') {
+            return Err(());
+        }
+        let mut i = start + 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'"' => return Ok((out, i + 1)),
+                b'\\' => {
+                    i += 1;
+                    let Some(&esc) = bytes.get(i) else {
+                        return Err(());
+                    };
+                    match esc {
+                        b'"' => {
+                            out.push('"');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            out.push('\\');
+                            i += 1;
+                        }
+                        b'/' => {
+                            out.push('/');
+                            i += 1;
+                        }
+                        b'b' => {
+                            out.push('\u{0008}');
+                            i += 1;
+                        }
+                        b'f' => {
+                            out.push('\u{000C}');
+                            i += 1;
+                        }
+                        b'n' => {
+                            out.push('\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            i += 1;
+                        }
+                        b'u' => {
+                            i += 1;
+                            let hi = parse_json_hex4(bytes, i)?;
+                            i += 4;
+                            let codepoint = if (0xD800..=0xDBFF).contains(&hi) {
+                                if bytes.get(i) != Some(&b'\\') || bytes.get(i + 1) != Some(&b'u') {
+                                    return Err(());
+                                }
+                                i += 2;
+                                let lo = parse_json_hex4(bytes, i)?;
+                                i += 4;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Err(());
+                                }
+                                0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&hi) {
+                                return Err(());
+                            } else {
+                                hi as u32
+                            };
+                            let ch = char::from_u32(codepoint).ok_or(())?;
+                            out.push(ch);
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                b if b < 0x20 => return Err(()),
+                b if b < 0x80 => {
+                    out.push(b as char);
+                    i += 1;
+                }
+                _ => {
+                    let ch = raw[i..].chars().next().ok_or(())?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        Err(())
+    }
+
+    // ------------------------------------------------------------------
+    // YAML raw scanner (bounded block scanner + flow scanner, fail-closed)
+    // ------------------------------------------------------------------
+
+    #[derive(Clone, Copy)]
+    struct YamlLine {
+        start: usize,
+        end: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct YamlCur {
+        content_start: usize,
+        end: usize,
+        indent: usize,
+        base_indent: usize,
+        pending: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum YamlTarget {
+        Root,
+        RoutesList,
+        RouteMap(usize),
+        StepsList(usize),
+        Other,
+    }
+
+    #[derive(Clone, Copy)]
+    enum YamlMapCtx {
+        Root,
+        Route(usize),
+        Other,
+    }
+
+    #[derive(Clone, Copy)]
+    enum YamlSeqCtx {
+        RoutesList,
+        StepsList(usize),
+        Other,
+    }
+
+    fn scan_yaml_raw(raw: &str) -> RawScan {
+        if raw.len() > SCAN_MAX_BYTES {
+            return RawScan {
+                lossy: true,
+                spans: Vec::new(),
+            };
+        }
+        let mut lines = Vec::new();
+        let mut line_start = 0usize;
+        let bytes = raw.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                let mut end = idx;
+                if end > line_start && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                lines.push(YamlLine {
+                    start: line_start,
+                    end,
+                });
+                line_start = idx + 1;
+            }
+        }
+        if line_start < bytes.len() {
+            lines.push(YamlLine {
+                start: line_start,
+                end: bytes.len(),
+            });
+        }
+        let mut scanner = YamlRawScanner {
+            raw,
+            lines,
+            idx: 0,
+            pending: None,
+            spans: Vec::new(),
+            depth: 0,
+            last_end: 0,
+        };
+        let ok = scanner.parse_root().is_ok() && matches!(scanner.peek_significant(), Ok(None));
+        RawScan {
+            lossy: !ok,
+            spans: scanner.spans,
+        }
+    }
+
+    struct YamlRawScanner<'a> {
+        raw: &'a str,
+        lines: Vec<YamlLine>,
+        idx: usize,
+        pending: Option<YamlCur>,
+        spans: Vec<(usize, usize, std::ops::Range<usize>)>,
+        depth: usize,
+        last_end: usize,
+    }
+
+    impl<'a> YamlRawScanner<'a> {
+        fn slice(&self, start: usize, end: usize) -> &'a str {
+            &self.raw[start..end]
+        }
+
+        fn peek_significant(&mut self) -> Result<Option<YamlCur>, ()> {
+            if let Some(pending) = self.pending {
+                return Ok(Some(pending));
+            }
+            loop {
+                if self.idx >= self.lines.len() {
+                    return Ok(None);
+                }
+                let line = self.lines[self.idx];
+                let content = self.slice(line.start, line.end);
+                let mut spaces = 0usize;
+                for &b in content.as_bytes() {
+                    match b {
+                        b' ' => spaces += 1,
+                        b'\t' => return Err(()),
+                        _ => break,
+                    }
+                }
+                let rest = &content[spaces..];
+                let trimmed = rest.trim_end();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('#')
+                    || (spaces == 0 && (trimmed == "---" || trimmed == "..."))
+                {
+                    self.idx += 1;
+                    continue;
+                }
+                return Ok(Some(YamlCur {
+                    content_start: line.start + spaces,
+                    end: line.end,
+                    indent: spaces,
+                    base_indent: spaces,
+                    pending: false,
+                }));
+            }
+        }
+
+        fn consume_line(&mut self, cur: YamlCur) {
+            if cur.pending {
+                self.pending = None;
+            } else {
+                self.idx += 1;
+            }
+            self.last_end = cur.end;
+        }
+
+        fn parse_root(&mut self) -> Result<(), ()> {
+            let Some(cur) = self.peek_significant()? else {
+                return Ok(());
+            };
+            self.parse_block_at(cur, YamlTarget::Root)
+        }
+
+        fn parse_block_at(&mut self, cur: YamlCur, target: YamlTarget) -> Result<(), ()> {
+            let text = self.slice(cur.content_start, cur.end);
+            if is_dash_indicator(text) {
+                let seq_ctx = match target {
+                    YamlTarget::RoutesList => YamlSeqCtx::RoutesList,
+                    YamlTarget::StepsList(route_idx) => YamlSeqCtx::StepsList(route_idx),
+                    _ => YamlSeqCtx::Other,
+                };
+                return self.parse_sequence(cur.indent, seq_ctx);
+            }
+            if text.starts_with('{') || text.starts_with('[') {
+                self.consume_line(cur);
+                return self.parse_inline_value(
+                    cur.content_start,
+                    cur.end,
+                    cur.base_indent,
+                    target,
+                );
+            }
+            if find_mapping_colon(text).is_some() {
+                let map_ctx = match target {
+                    YamlTarget::Root => YamlMapCtx::Root,
+                    YamlTarget::RouteMap(route_idx) => YamlMapCtx::Route(route_idx),
+                    _ => YamlMapCtx::Other,
+                };
+                return self.parse_mapping(cur.indent, map_ctx);
+            }
+            self.consume_line(cur);
+            self.parse_inline_value(cur.content_start, cur.end, cur.base_indent, target)
+        }
+
+        fn enter_depth(&mut self) -> Result<(), ()> {
+            if self.depth >= SCAN_MAX_DEPTH {
+                return Err(());
+            }
+            self.depth += 1;
+            Ok(())
+        }
+
+        fn parse_sequence(&mut self, indent: usize, seq_ctx: YamlSeqCtx) -> Result<(), ()> {
+            self.enter_depth()?;
+            let result = self.parse_sequence_inner(indent, seq_ctx);
+            self.depth -= 1;
+            result
+        }
+
+        fn parse_sequence_inner(&mut self, indent: usize, seq_ctx: YamlSeqCtx) -> Result<(), ()> {
+            let mut item_idx = 0usize;
+            while let Some(cur) = self.peek_significant()? {
+                if cur.indent < indent {
+                    break;
+                }
+                if cur.indent > indent {
+                    return Err(());
+                }
+                let text = self.slice(cur.content_start, cur.end);
+                if !is_dash_indicator(text) {
+                    break;
+                }
+                let bytes = self.raw.as_bytes();
+                let mut pos = cur.content_start + 1;
+                while pos < cur.end && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                let rest = self.slice(pos, cur.end);
+                let trimmed_rest = rest.trim_start();
+                let rest_empty_or_comment =
+                    trimmed_rest.trim_end().is_empty() || trimmed_rest.starts_with('#');
+
+                let step_span_start = match seq_ctx {
+                    YamlSeqCtx::StepsList(route_idx) => {
+                        if rest_empty_or_comment {
+                            // Dash-only step node: cannot pin a span safely.
+                            return Err(());
+                        }
+                        let first = rest.trim_start();
+                        if first.starts_with('{') || first.starts_with('[') {
+                            None // flow-style step node records no span
+                        } else {
+                            Some((route_idx, item_idx, pos))
+                        }
+                    }
+                    _ => None,
+                };
+
+                self.consume_line(cur);
+                if !rest_empty_or_comment {
+                    let line_start = cur.content_start - cur.indent;
+                    self.pending = Some(YamlCur {
+                        content_start: pos,
+                        end: cur.end,
+                        indent: pos - line_start,
+                        base_indent: indent,
+                        pending: true,
+                    });
+                }
+
+                let item_target = match seq_ctx {
+                    YamlSeqCtx::RoutesList => YamlTarget::RouteMap(item_idx),
+                    _ => YamlTarget::Other,
+                };
+                if let Some(pending) = self.pending {
+                    self.parse_block_at(pending, item_target)?;
+                } else if let Some(next) = self.peek_significant()?
+                    && next.indent > indent
+                {
+                    self.parse_block_at(next, item_target)?;
+                }
+                if let Some((route_idx, step_idx, start)) = step_span_start {
+                    if self.spans.len() >= SCAN_MAX_SPANS {
+                        return Err(());
+                    }
+                    if self.last_end < start {
+                        return Err(());
+                    }
+                    self.spans.push((route_idx, step_idx, start..self.last_end));
+                }
+                item_idx += 1;
+            }
+            Ok(())
+        }
+
+        fn parse_mapping(&mut self, indent: usize, ctx: YamlMapCtx) -> Result<(), ()> {
+            self.enter_depth()?;
+            let result = self.parse_mapping_inner(indent, ctx);
+            self.depth -= 1;
+            result
+        }
+
+        fn parse_mapping_inner(&mut self, indent: usize, ctx: YamlMapCtx) -> Result<(), ()> {
+            let mut keys: HashSet<String> = HashSet::new();
+            while let Some(cur) = self.peek_significant()? {
+                if cur.indent < indent {
+                    break;
+                }
+                if cur.indent > indent {
+                    return Err(());
+                }
+                let text = self.slice(cur.content_start, cur.end);
+                if is_dash_indicator(text) {
+                    break;
+                }
+                if text.starts_with('{') || text.starts_with('[') {
+                    return Err(());
+                }
+                let Some(colon) = find_mapping_colon(text) else {
+                    return Err(());
+                };
+                let key_raw = text[..colon].trim_end();
+                let key = decode_yaml_key(key_raw)?;
+                if !keys.insert(key.clone()) {
+                    return Err(());
+                }
+                let child_target = match (ctx, key.as_str()) {
+                    (YamlMapCtx::Root, "routes") => YamlTarget::RoutesList,
+                    (YamlMapCtx::Route(route_idx), "steps") => YamlTarget::StepsList(route_idx),
+                    _ => YamlTarget::Other,
+                };
+                let bytes = self.raw.as_bytes();
+                let mut vpos = cur.content_start + colon + 1;
+                while vpos < cur.end && matches!(bytes[vpos], b' ' | b'\t') {
+                    vpos += 1;
+                }
+                let rhs = self.slice(vpos, cur.end);
+                let stripped = strip_yaml_comment(rhs).trim_end();
+                self.consume_line(cur);
+                if stripped.is_empty() {
+                    if let Some(next) = self.peek_significant()? {
+                        let next_text = self.slice(next.content_start, next.end);
+                        if next.indent > indent
+                            || (next.indent == indent && is_dash_indicator(next_text))
+                        {
+                            self.parse_block_at(next, child_target)?;
+                        }
+                    }
+                    continue;
+                }
+                self.parse_inline_value(vpos, cur.end, indent, child_target)?;
+            }
+            Ok(())
+        }
+
+        fn parse_inline_value(
+            &mut self,
+            vpos: usize,
+            line_end: usize,
+            base_indent: usize,
+            _child_target: YamlTarget,
+        ) -> Result<(), ()> {
+            let rhs = self.slice(vpos, line_end);
+            let stripped = strip_yaml_comment(rhs).trim_end();
+            if stripped.is_empty() {
+                return Ok(());
+            }
+            let node_end = vpos + stripped.len();
+            self.last_end = node_end;
+            let first = stripped.as_bytes()[0];
+            if first == b'|' || first == b'>' {
+                for &b in &stripped.as_bytes()[1..] {
+                    if !matches!(b, b'+' | b'-' | b'1'..=b'9' | b' ' | b'\t') {
+                        return Err(());
+                    }
+                }
+                return self.skip_block_scalar(base_indent);
+            }
+            if first == b'{' || first == b'[' {
+                let mut flow = YamlFlowScanner::new(stripped);
+                flow.parse_value_top()?;
+                if flow.pos != stripped.len() {
+                    return Err(());
+                }
+                return Ok(());
+            }
+            if first == b'\'' || first == b'"' {
+                let used = if first == b'\'' {
+                    decode_yaml_single_quoted(stripped)?.1
+                } else {
+                    decode_yaml_double_quoted(stripped)?.1
+                };
+                if !stripped[used..].trim().is_empty() {
+                    return Err(());
+                }
+                return Ok(());
+            }
+            if matches!(first, b'&' | b'*' | b'!' | b'@' | b'`') {
+                return Err(());
+            }
+            Ok(())
+        }
+
+        fn skip_block_scalar(&mut self, base_indent: usize) -> Result<(), ()> {
+            loop {
+                if self.idx >= self.lines.len() {
+                    break;
+                }
+                let line = self.lines[self.idx];
+                let content = self.slice(line.start, line.end);
+                if content.trim().is_empty() {
+                    self.idx += 1;
+                    continue;
+                }
+                let spaces = content.bytes().take_while(|b| *b == b' ').count();
+                if spaces > base_indent {
+                    self.idx += 1;
+                    self.last_end = line.end;
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn is_dash_indicator(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes.first() == Some(&b'-')
+            && (bytes.len() == 1 || matches!(bytes.get(1), Some(b' ') | Some(b'\t')))
+    }
+
+    fn find_mapping_colon(text: &str) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut flow_depth = 0i32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(b'\'') => {
+                    if b == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                Some(b'"') => {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                _ => match b {
+                    b'\'' => {
+                        quote = Some(b'\'');
+                        i += 1;
+                    }
+                    b'"' => {
+                        quote = Some(b'"');
+                        i += 1;
+                    }
+                    b'[' | b'{' => {
+                        flow_depth += 1;
+                        i += 1;
+                    }
+                    b']' | b'}' => {
+                        flow_depth -= 1;
+                        i += 1;
+                    }
+                    b':' if flow_depth == 0 => {
+                        let next = bytes.get(i + 1);
+                        if next.is_none() || matches!(next, Some(b' ') | Some(b'\t')) {
+                            return Some(i);
+                        }
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+            }
+        }
+        None
+    }
+
+    fn strip_yaml_comment(text: &str) -> &str {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(b'\'') => {
+                    if b == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                Some(b'"') => {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                _ => match b {
+                    b'\'' => {
+                        quote = Some(b'\'');
+                        i += 1;
+                    }
+                    b'"' => {
+                        quote = Some(b'"');
+                        i += 1;
+                    }
+                    b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                        return &text[..i];
+                    }
+                    _ => i += 1,
+                },
+            }
+        }
+        text
+    }
+
+    fn decode_yaml_single_quoted(text: &str) -> Result<(String, usize), ()> {
+        let bytes = text.as_bytes();
+        if bytes.first() != Some(&b'\'') {
+            return Err(());
+        }
+        let mut i = 1usize;
+        let mut out = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                return Ok((out, i + 1));
+            }
+            let ch = text[i..].chars().next().ok_or(())?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        Err(())
+    }
+
+    fn decode_yaml_double_quoted(text: &str) -> Result<(String, usize), ()> {
+        let bytes = text.as_bytes();
+        if bytes.first() != Some(&b'"') {
+            return Err(());
+        }
+        let mut i = 1usize;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'"' => return Ok((out, i + 1)),
+                b'\\' => {
+                    i += 1;
+                    let Some(&esc) = bytes.get(i) else {
+                        return Err(());
+                    };
+                    match esc {
+                        b'0' => {
+                            out.push('\0');
+                            i += 1;
+                        }
+                        b'a' => {
+                            out.push('\u{0007}');
+                            i += 1;
+                        }
+                        b'b' => {
+                            out.push('\u{0008}');
+                            i += 1;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            i += 1;
+                        }
+                        b'n' => {
+                            out.push('\n');
+                            i += 1;
+                        }
+                        b'v' => {
+                            out.push('\u{000B}');
+                            i += 1;
+                        }
+                        b'f' => {
+                            out.push('\u{000C}');
+                            i += 1;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            i += 1;
+                        }
+                        b'e' => {
+                            out.push('\u{001B}');
+                            i += 1;
+                        }
+                        b' ' => {
+                            out.push(' ');
+                            i += 1;
+                        }
+                        b'"' => {
+                            out.push('"');
+                            i += 1;
+                        }
+                        b'/' => {
+                            out.push('/');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            out.push('\\');
+                            i += 1;
+                        }
+                        b'N' => {
+                            out.push('\u{0085}');
+                            i += 1;
+                        }
+                        b'_' => {
+                            out.push('\u{00A0}');
+                            i += 1;
+                        }
+                        b'L' => {
+                            out.push('\u{2028}');
+                            i += 1;
+                        }
+                        b'P' => {
+                            out.push('\u{2029}');
+                            i += 1;
+                        }
+                        b'x' => {
+                            let cp = parse_yaml_hex(bytes, i + 1, 2)?;
+                            out.push(char::from_u32(cp).ok_or(())?);
+                            i += 3;
+                        }
+                        b'u' => {
+                            let cp = parse_yaml_hex(bytes, i + 1, 4)?;
+                            out.push(char::from_u32(cp).ok_or(())?);
+                            i += 5;
+                        }
+                        b'U' => {
+                            let cp = parse_yaml_hex(bytes, i + 1, 8)?;
+                            out.push(char::from_u32(cp).ok_or(())?);
+                            i += 9;
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                b if b < 0x20 => return Err(()),
+                b if b < 0x80 => {
+                    out.push(b as char);
+                    i += 1;
+                }
+                _ => {
+                    let ch = text[i..].chars().next().ok_or(())?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn parse_yaml_hex(bytes: &[u8], start: usize, digits: usize) -> Result<u32, ()> {
+        let mut value = 0u32;
+        for offset in 0..digits {
+            let &b = bytes.get(start + offset).ok_or(())?;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return Err(()),
+            };
+            value = (value << 4) | digit;
+        }
+        Ok(value)
+    }
+
+    fn is_yaml_number(text: &str) -> bool {
+        let unsigned = text
+            .strip_prefix('+')
+            .or_else(|| text.strip_prefix('-'))
+            .unwrap_or(text);
+        if unsigned.is_empty() {
+            return false;
+        }
+        if unsigned.parse::<u64>().is_ok() || unsigned.parse::<i64>().is_ok() {
+            return true;
+        }
+        if unsigned.chars().any(|c| c.is_ascii_digit()) && unsigned.parse::<f64>().is_ok() {
+            return true;
+        }
+        let lower = unsigned.to_ascii_lowercase();
+        matches!(lower.as_str(), ".inf" | ".nan")
+            || lower.starts_with("0x")
+            || lower.starts_with("0o")
+            || lower.starts_with("0b")
+    }
+
+    fn is_non_string_plain_key(text: &str) -> bool {
+        matches!(
+            text,
+            "null"
+                | "Null"
+                | "NULL"
+                | "~"
+                | "true"
+                | "True"
+                | "TRUE"
+                | "false"
+                | "False"
+                | "FALSE"
+                | "yes"
+                | "Yes"
+                | "YES"
+                | "no"
+                | "No"
+                | "NO"
+                | "on"
+                | "On"
+                | "ON"
+                | "off"
+                | "Off"
+                | "OFF"
+        ) || is_yaml_number(text)
+    }
+
+    fn decode_yaml_key(raw: &str) -> Result<String, ()> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(());
+        }
+        if raw == "?" || raw.starts_with("? ") {
+            return Err(());
+        }
+        if raw.starts_with('[') || raw.starts_with('{') {
+            return Err(());
+        }
+        if raw == "<<" {
+            return Err(());
+        }
+        if matches!(raw.as_bytes()[0], b'&' | b'*' | b'!') {
+            return Err(());
+        }
+        if raw.starts_with('\'') {
+            let (decoded, used) = decode_yaml_single_quoted(raw)?;
+            if used != raw.len() {
+                return Err(());
+            }
+            Ok(decoded)
+        } else if raw.starts_with('"') {
+            let (decoded, used) = decode_yaml_double_quoted(raw)?;
+            if used != raw.len() {
+                return Err(());
+            }
+            Ok(decoded)
+        } else {
+            if is_non_string_plain_key(raw) {
+                return Err(());
+            }
+            Ok(raw.to_string())
+        }
+    }
+
+    struct YamlFlowScanner<'a> {
+        text: &'a str,
+        pos: usize,
+        depth: usize,
+    }
+
+    impl<'a> YamlFlowScanner<'a> {
+        fn new(text: &'a str) -> Self {
+            Self {
+                text,
+                pos: 0,
+                depth: 0,
+            }
+        }
+
+        fn bytes(&self) -> &'a [u8] {
+            self.text.as_bytes()
+        }
+
+        fn skip_ws(&mut self) {
+            let bytes = self.bytes();
+            while let Some(&b) = bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn parse_value_top(&mut self) -> Result<(), ()> {
+            self.parse_value()?;
+            self.skip_ws();
+            Ok(())
+        }
+
+        fn parse_value(&mut self) -> Result<(), ()> {
+            if self.depth >= SCAN_MAX_DEPTH {
+                return Err(());
+            }
+            self.depth += 1;
+            let result = self.parse_value_inner();
+            self.depth -= 1;
+            result
+        }
+
+        fn parse_value_inner(&mut self) -> Result<(), ()> {
+            self.skip_ws();
+            let Some(&b) = self.bytes().get(self.pos) else {
+                return Err(());
+            };
+            match b {
+                b'[' => self.parse_sequence(),
+                b'{' => self.parse_mapping(),
+                b'\'' => {
+                    let (_decoded, used) = decode_yaml_single_quoted(&self.text[self.pos..])?;
+                    self.pos += used;
+                    Ok(())
+                }
+                b'"' => {
+                    let (_decoded, used) = decode_yaml_double_quoted(&self.text[self.pos..])?;
+                    self.pos += used;
+                    Ok(())
+                }
+                b'&' | b'*' | b'!' | b',' | b']' | b'}' => Err(()),
+                _ => self.parse_plain_scalar(),
+            }
+        }
+
+        fn parse_plain_scalar(&mut self) -> Result<(), ()> {
+            let bytes = self.bytes();
+            let start = self.pos;
+            while self.pos < bytes.len() {
+                match bytes[self.pos] {
+                    b',' | b']' | b'}' => break,
+                    _ => self.pos += 1,
+                }
+            }
+            let text = self.text[start..self.pos].trim();
+            if text.is_empty() {
+                return Err(());
+            }
+            if matches!(text.as_bytes()[0], b'&' | b'*' | b'!' | b'@' | b'`') {
+                return Err(());
+            }
+            Ok(())
+        }
+
+        fn parse_sequence(&mut self) -> Result<(), ()> {
+            self.pos += 1; // `[`
+            self.skip_ws();
+            if self.bytes().get(self.pos) == Some(&b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.skip_ws();
+                if self.bytes().get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                self.parse_value()?;
+                self.skip_ws();
+                match self.bytes().get(self.pos) {
+                    Some(&b',') => self.pos += 1,
+                    Some(&b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+
+        fn parse_mapping(&mut self) -> Result<(), ()> {
+            self.pos += 1; // `{`
+            let mut keys: HashSet<String> = HashSet::new();
+            self.skip_ws();
+            if self.bytes().get(self.pos) == Some(&b'}') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.skip_ws();
+                if self.bytes().get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                let key = self.parse_flow_key()?;
+                if !keys.insert(key) {
+                    return Err(());
+                }
+                self.skip_ws();
+                if self.bytes().get(self.pos) != Some(&b':') {
+                    return Err(());
+                }
+                self.pos += 1;
+                self.skip_ws();
+                if !matches!(self.bytes().get(self.pos), Some(b',') | Some(b'}') | None) {
+                    self.parse_value()?;
+                }
+                self.skip_ws();
+                match self.bytes().get(self.pos) {
+                    Some(&b',') => self.pos += 1,
+                    Some(&b'}') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+
+        fn parse_flow_key(&mut self) -> Result<String, ()> {
+            self.skip_ws();
+            let Some(&b) = self.bytes().get(self.pos) else {
+                return Err(());
+            };
+            match b {
+                b'\'' => {
+                    let (decoded, used) = decode_yaml_single_quoted(&self.text[self.pos..])?;
+                    self.pos += used;
+                    Ok(decoded)
+                }
+                b'"' => {
+                    let (decoded, used) = decode_yaml_double_quoted(&self.text[self.pos..])?;
+                    self.pos += used;
+                    Ok(decoded)
+                }
+                b'&' | b'*' | b'!' | b'?' | b'[' | b'{' => Err(()),
+                _ => {
+                    let bytes = self.bytes();
+                    let start = self.pos;
+                    while self.pos < bytes.len() {
+                        match bytes[self.pos] {
+                            b':' | b',' | b'}' => break,
+                            _ => self.pos += 1,
+                        }
+                    }
+                    let raw = self.text[start..self.pos].trim();
+                    if raw.is_empty() {
+                        return Err(());
+                    }
+                    decode_yaml_key(raw)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod diagnostics_tests {
+        use super::*;
+        use noyalib::compat::serde_yaml as serde_yml;
+
+        fn all_tags() -> Vec<StepTag> {
+            vec![
+                StepTag::To,
+                StepTag::SetHeader,
+                StepTag::Throw,
+                StepTag::SetHeaderIfAbsent,
+                StepTag::ContentNegotiation,
+                StepTag::ResponseMarshal,
+                StepTag::RemoveHeader,
+                StepTag::SetProperty,
+                StepTag::SetBody,
+                StepTag::Bean,
+                StepTag::Choice,
+                StepTag::DynamicRouter,
+                StepTag::Filter,
+                StepTag::Function,
+                StepTag::LoadBalance,
+                StepTag::Log,
+                StepTag::Split,
+                StepTag::Aggregate,
+                StepTag::WireTap,
+                StepTag::Multicast,
+                StepTag::Transacted,
+                StepTag::RoutingSlip,
+                StepTag::RecipientList,
+                StepTag::ScatterGather,
+                StepTag::Stop,
+                StepTag::StreamCache,
+                StepTag::Throttle,
+                StepTag::Transform,
+                StepTag::Script,
+                StepTag::ConvertBodyTo,
+                StepTag::Marshal,
+                StepTag::Unmarshal,
+                StepTag::Delay,
+                StepTag::DoTry,
+                StepTag::Loop,
+                StepTag::Validate,
+                StepTag::Enrich,
+                StepTag::PollEnrich,
+                StepTag::IdempotentConsumer,
+                StepTag::Cache,
+                StepTag::CacheInvalidate,
+                StepTag::CachePeekStale,
+                StepTag::CacheClear,
+                StepTag::CacheStats,
+                StepTag::ClaimCheck,
+                StepTag::Sampling,
+                StepTag::Sort,
+                StepTag::Resequence,
+                StepTag::Metric,
+            ]
+        }
+
+        #[test]
+        fn tag_table_covers_authorable_variants() {
+            let tags = all_tags();
+            assert_eq!(tags.len(), 49, "RouteDslStep enum has 49 variants");
+            let skip_arms: Vec<StepTag> =
+                tags.iter().copied().filter(|t| t.is_skip_arm()).collect();
+            assert_eq!(
+                skip_arms,
+                vec![
+                    StepTag::SetHeaderIfAbsent,
+                    StepTag::ContentNegotiation,
+                    StepTag::ResponseMarshal,
+                ],
+                "exactly 3 skip_deserializing arms"
+            );
+            assert_eq!(
+                STEP_TAG_TABLE.len(),
+                46,
+                "STEP_TAG_TABLE has 46 authorable entries"
+            );
+            for tag in &tags {
+                if tag.is_skip_arm() {
+                    continue;
+                }
+                let key = tag.wire_key();
+                let matches: Vec<&(&str, StepTag)> =
+                    STEP_TAG_TABLE.iter().filter(|(k, _)| *k == key).collect();
+                assert_eq!(matches.len(), 1, "wire key {key} present once");
+                assert_eq!(matches[0].1, *tag, "wire key {key} maps to {tag:?}");
+            }
+            for tag in &skip_arms {
+                assert!(
+                    !STEP_TAG_TABLE.iter().any(|(_, t)| t == tag),
+                    "skip arm {tag:?} is not a table value"
+                );
+            }
+            assert!(
+                !STEP_TAG_TABLE.iter().any(|(k, _)| *k == "consumes"),
+                "skip-arm-only wire key `consumes` is not a table entry"
+            );
+            assert!(
+                STEP_TAG_TABLE
+                    .iter()
+                    .any(|(k, t)| *k == "loop" && *t == StepTag::Loop),
+                "renamed `loop` key present"
+            );
+        }
+
+        #[test]
+        fn tag_table_keys_unique() {
+            let mut keys: Vec<&str> = STEP_TAG_TABLE.iter().map(|(k, _)| *k).collect();
+            keys.sort_unstable();
+            let before = keys.len();
+            keys.dedup();
+            assert_eq!(before, keys.len(), "duplicate wire key in STEP_TAG_TABLE");
+        }
+
+        #[test]
+        fn replay_step_tag_dispatch_is_typed() {
+            let valid: serde_yml::Value =
+                serde_yml::from_str("to: direct:x\n").expect("valid yaml value");
+            assert!(
+                replay_step_tag(StepTag::To, valid.clone()).is_ok(),
+                "valid `to` mapping deserializes under StepTag::To"
+            );
+            assert!(
+                replay_step_tag(StepTag::Script, valid).is_err(),
+                "the same Value under StepTag::Script errors — typed dispatch"
+            );
+
+            let valid_json: serde_json::Value = serde_json::json!({"to": "direct:x"});
+            assert!(replay_step_tag_json(StepTag::To, valid_json.clone()).is_ok());
+            assert!(replay_step_tag_json(StepTag::Script, valid_json).is_err());
+        }
+
+        #[test]
+        fn render_cause_source_authored_names_field() {
+            let p = KeyProvenance::SourceAuthored;
+            assert_eq!(
+                render_cause("unknown field: lang", p),
+                Some("unknown field `lang`".to_string())
+            );
+            assert_eq!(
+                render_cause(
+                    "unknown field `lang`, expected one of `language`, `source`",
+                    p
+                ),
+                Some("unknown field `lang`".to_string())
+            );
+            assert_eq!(
+                render_cause("missing field `max_requests`", p),
+                Some("missing field `max_requests`".to_string())
+            );
+            assert_eq!(
+                render_cause("missing field: max_requests", p),
+                Some("missing field `max_requests`".to_string())
+            );
+            assert_eq!(
+                render_cause("duplicate field `max_requests`", p),
+                Some("duplicate field `max_requests`".to_string())
+            );
+        }
+
+        #[test]
+        fn render_cause_substituted_name_free() {
+            let p = KeyProvenance::Substituted;
+            assert_eq!(
+                render_cause("unknown field: lang", p),
+                Some("unknown field".to_string())
+            );
+            assert_eq!(
+                render_cause("unknown field `lang`, expected one of `language`", p),
+                Some("unknown field".to_string())
+            );
+            assert_eq!(
+                render_cause("missing field `max_requests`", p),
+                Some("missing field".to_string())
+            );
+            assert_eq!(
+                render_cause("missing field: max_requests", p),
+                Some("missing field".to_string())
+            );
+            assert_eq!(
+                render_cause("duplicate field `max_requests`", p),
+                Some("duplicate field".to_string())
+            );
+        }
+
+        #[test]
+        fn render_cause_type_labels_exhaustive() {
+            let p = KeyProvenance::SourceAuthored;
+            assert_eq!(
+                render_cause("invalid type: string \"x\"", p),
+                Some("invalid type: string".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: integer 42", p),
+                Some("invalid type: integer".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: floating point `1.5`", p),
+                Some("invalid type: floating point number".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: boolean `true`", p),
+                Some("invalid type: boolean".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: map, expected a string", p),
+                Some("invalid type: map".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: sequence, expected a string", p),
+                Some("invalid type: sequence".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: char 'x'", p),
+                Some("invalid type: char".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: unit value, expected string", p),
+                Some("invalid type: null".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: bytes", p),
+                Some("invalid type: bytes".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: important", p),
+                None,
+                "only a boundary-delimited known label matches"
+            );
+            assert_eq!(render_cause("invalid type: wibble", p), None);
+        }
+
+        #[test]
+        fn render_cause_strips_values() {
+            let p = KeyProvenance::SourceAuthored;
+            let inputs = [
+                "invalid type: string \"sentinel-str-776\", expected u64",
+                "invalid type: integer 4111111111111111, expected a string",
+                "unknown field: sentinel-str-776",
+                "missing field `4111111111111111`",
+                "type mismatch: expected unsigned integer, found string \"sentinel-str-776\"",
+            ];
+            for input in inputs {
+                if let Some(out) = render_cause(input, p) {
+                    assert!(!out.contains("sentinel"), "leaked value: {out}");
+                    assert!(!out.contains("4111111111111111"), "leaked value: {out}");
+                }
+            }
+            let sub = KeyProvenance::Substituted;
+            for input in inputs {
+                if let Some(out) = render_cause(input, sub) {
+                    assert!(!out.contains("sentinel"), "leaked value: {out}");
+                    assert!(!out.contains("4111111111111111"), "leaked value: {out}");
+                }
+            }
+        }
+
+        #[test]
+        fn render_cause_rejects_non_identifier_names() {
+            let p = KeyProvenance::SourceAuthored;
+            assert_eq!(render_cause("unknown field: has space", p), None);
+            assert_eq!(render_cause("unknown field: a>b", p), None);
+            assert_eq!(render_cause("missing field: a`b", p), None);
+            assert_eq!(render_cause("unknown field: 123abc", p), None);
+            let long = format!("unknown field: {}", "a".repeat(128));
+            assert_eq!(render_cause(&long, p), None);
+            // Substituted stays name-free for the same inputs.
+            assert_eq!(
+                render_cause("unknown field: has space", KeyProvenance::Substituted),
+                Some("unknown field".to_string())
+            );
+        }
+
+        #[test]
+        fn render_cause_drops_unrecognized() {
+            let p = KeyProvenance::SourceAuthored;
+            assert_eq!(
+                render_cause(
+                    "data did not match any variant of untagged enum RouteDslStep",
+                    p
+                ),
+                None
+            );
+            assert_eq!(render_cause("some free-form serde prose", p), None);
+            assert_eq!(render_cause("", p), None);
+            assert_eq!(
+                render_cause("unknown field `lang` plus trailing garbage", p),
+                None
+            );
+            assert_eq!(render_cause("invalid type: unknown-label 42", p), None);
+        }
+
+        #[test]
+        fn render_cause_noyalib_forms() {
+            let p = KeyProvenance::SourceAuthored;
+            let empty: serde_yml::Value = serde_yml::from_str("throttle: {}\n").unwrap();
+            let err = replay_step_tag(StepTag::Throttle, empty).unwrap_err();
+            let raw = err.to_string();
+            assert!(
+                raw.contains("missing field: max_requests"),
+                "real noyalib error pinned, got: {raw}"
+            );
+            assert_eq!(
+                render_cause(&raw, p),
+                Some("missing field `max_requests`".to_string())
+            );
+            assert_eq!(
+                render_cause(&raw, KeyProvenance::Substituted),
+                Some("missing field".to_string())
+            );
+
+            assert_eq!(
+                render_cause("missing field `max_requests`", p),
+                Some("missing field `max_requests`".to_string())
+            );
+
+            let mismatch = "type mismatch: expected unsigned integer, found string";
+            assert_eq!(
+                render_cause(mismatch, p),
+                Some("invalid type: string, expected integer".to_string())
+            );
+            let bad_found = "type mismatch: expected unsigned integer, found wibble";
+            assert_eq!(render_cause(bad_found, p), None);
+            let bad_expected = "type mismatch: expected wibble, found string";
+            assert_eq!(render_cause(bad_expected, p), None);
+        }
+
+        #[test]
+        fn render_cause_noyalib_type_labels() {
+            let p = KeyProvenance::SourceAuthored;
+            assert_eq!(
+                render_cause("invalid type: mapping, expected a string", p),
+                Some("invalid type: map".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: unsigned integer 42", p),
+                Some("invalid type: integer".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: float 1.5", p),
+                Some("invalid type: floating point number".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: signed integer (i64)", p),
+                Some("invalid type: integer".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: int", p),
+                Some("invalid type: integer".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: bool", p),
+                Some("invalid type: boolean".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: boolean `false`", p),
+                Some("invalid type: boolean".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: null", p),
+                Some("invalid type: null".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: char", p),
+                Some("invalid type: char".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: enum", p),
+                Some("invalid type: enum".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: identifier", p),
+                Some("invalid type: identifier".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: variant name", p),
+                Some("invalid type: variant name".to_string())
+            );
+            assert_eq!(
+                render_cause("invalid type: bytes", p),
+                Some("invalid type: bytes".to_string())
+            );
+            assert_eq!(render_cause("invalid type: mystery", p), None);
+        }
+
+        #[test]
+        fn render_cause_throttle_missing_field_pin() {
+            let empty: serde_yml::Value = serde_yml::from_str("throttle: {}\n").unwrap();
+            let raw = replay_step_tag(StepTag::Throttle, empty)
+                .unwrap_err()
+                .to_string();
+            assert!(raw.contains("missing field: max_requests"), "got: {raw}");
+            assert_eq!(
+                render_cause(&raw, KeyProvenance::SourceAuthored),
+                Some("missing field `max_requests`".to_string())
+            );
+            assert_eq!(
+                render_cause(&raw, KeyProvenance::Substituted),
+                Some("missing field".to_string())
+            );
+        }
+
+        fn verdict_at(entries: &[(String, PositionVerdict)], path: &str) -> PositionVerdict {
+            entries
+                .iter()
+                .find(|(candidate, _)| candidate == path)
+                .map(|(_, verdict)| verdict.clone())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing path {path}; have {:?}",
+                        entries.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()
+                    )
+                })
+        }
+
+        #[test]
+        fn inventory_paths_count_19_and_match_design() {
+            let expected = [
+                "routes[].steps",
+                "routes[].error_handler.on_exceptions[].steps",
+                "routes[].circuit_breaker.fallback",
+                "rest[].operations[].steps",
+                "routes[].steps[].loop.steps",
+                "routes[].steps[].filter.steps",
+                "routes[].steps[].choice.when[].steps",
+                "routes[].steps[].aggregate.completion_predicate.steps",
+                "routes[].steps[].choice.otherwise[]",
+                "routes[].steps[].do_try.steps",
+                "routes[].steps[].do_try.catch[].steps",
+                "routes[].steps[].do_try.finally.steps",
+                "routes[].steps[].split.steps",
+                "routes[].steps[].multicast.steps",
+                "routes[].steps[].transacted.steps",
+                "routes[].steps[].idempotent_consumer.steps",
+                "routes[].steps[].cache.on_miss",
+                "routes[].steps[].throttle.steps",
+                "routes[].steps[].load_balance.steps",
+            ];
+            assert_eq!(expected.len(), 19);
+            assert_eq!(POSITION_INVENTORY, &expected);
+        }
+
+        #[test]
+        fn classifier_verdicts() {
+            let fail_doc =
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[{"script":{"lang":"rhai"}}]}]}"#;
+            let entries = classify_step_positions(fail_doc, InputFormat::Json);
+            match verdict_at(&entries, "routes[0].steps[0]") {
+                PositionVerdict::RenderableFail(tag, raw) => {
+                    assert_eq!(tag, StepTag::Script);
+                    assert!(raw.contains("unknown field"), "raw: {raw}");
+                }
+                other => panic!("expected RenderableFail, got {other:?}"),
+            }
+
+            let pass_doc =
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[{"to":"direct:a"}]}]}"#;
+            assert_eq!(
+                verdict_at(
+                    &classify_step_positions(pass_doc, InputFormat::Json),
+                    "routes[0].steps[0]"
+                ),
+                PositionVerdict::RenderablePass
+            );
+
+            let unverifiable_cases = [
+                // scalar step
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[42]}]}"#,
+                // unknown-key step
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[{"step_typo":{"x":1}}]}]}"#,
+                // two-table-key step
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[{"to":"direct:a","script":{}}]}]}"#,
+                // skip-arm-only key step
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[{"consumes":"application/json"}]}]}"#,
+                // positional-sequence step
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[["direct:a"]]}]}"#,
+            ];
+            for doc in unverifiable_cases {
+                assert_eq!(
+                    verdict_at(
+                        &classify_step_positions(doc, InputFormat::Json),
+                        "routes[0].steps[0]"
+                    ),
+                    PositionVerdict::Unverifiable,
+                    "doc: {doc}"
+                );
+            }
+        }
+
+        #[test]
+        fn duplicate_scan_fail_closed_and_decoded() {
+            let yaml_dup_steps = "routes:\n  - id: r\n    from: direct:a\n    steps:\n      - to: direct:b\n    steps:\n      - to: direct:c\n";
+            assert!(
+                scan_raw_document(yaml_dup_steps, InputFormat::Yaml).lossy,
+                "duplicate YAML mapping key is lossy"
+            );
+            assert!(
+                scan_raw_document(r#"{"routes":[{"id":"a","id":"b"}]}"#, InputFormat::Json).lossy,
+                "duplicate JSON key is lossy"
+            );
+            assert!(
+                scan_raw_document(
+                    r#"{"routes":[{"id":"a","\u0069d":"b"}]}"#,
+                    InputFormat::Json
+                )
+                .lossy,
+                "decoded-key JSON duplicate is lossy"
+            );
+            let yaml_decoded_dup = "routes:\n  - id: a\n    \"\\u0069d\": b\n";
+            assert!(
+                scan_raw_document(yaml_decoded_dup, InputFormat::Yaml).lossy,
+                "decoded-key YAML duplicate is lossy"
+            );
+
+            let anchor = "routes:\n  - id: &id r\n    from: direct:a\n";
+            assert!(
+                scan_raw_document(anchor, InputFormat::Yaml).lossy,
+                "YAML anchor is lossy"
+            );
+            let alias = "routes:\n  - id: r\n    from: *base\n";
+            assert!(
+                scan_raw_document(alias, InputFormat::Yaml).lossy,
+                "YAML alias is lossy"
+            );
+            let merge = "routes:\n  - id: r\n    from: direct:a\n    <<: {sequential: false}\n";
+            assert!(
+                scan_raw_document(merge, InputFormat::Yaml).lossy,
+                "YAML merge key is lossy"
+            );
+            let explicit_tag = "routes:\n  - id: !!str r\n    from: direct:a\n";
+            assert!(
+                scan_raw_document(explicit_tag, InputFormat::Yaml).lossy,
+                "explicit tag is lossy"
+            );
+
+            let depth = SCAN_MAX_DEPTH + 2;
+            let deep_json = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            assert!(
+                scan_raw_document(&deep_json, InputFormat::Json).lossy,
+                "exhausted JSON depth budget is lossy"
+            );
+            let mut deep_yaml = String::new();
+            for i in 0..(SCAN_MAX_DEPTH + 2) {
+                deep_yaml.push_str(&"  ".repeat(i));
+                deep_yaml.push_str("k:\n");
+            }
+            assert!(
+                scan_raw_document(&deep_yaml, InputFormat::Yaml).lossy,
+                "exhausted YAML depth budget is lossy"
+            );
+
+            // A root mapping followed by a dedented-below-root significant
+            // line must not be silently treated as fully consumed.
+            let trailing_dedent = "  routes: []\nx: 1\n";
+            assert!(
+                scan_raw_document(trailing_dedent, InputFormat::Yaml).lossy,
+                "unconsumed dedented significant line is lossy"
+            );
+
+            let clean_yaml =
+                "routes:\n  - id: r\n    from: direct:a\n    steps:\n      - to: direct:b\n";
+            assert!(!scan_raw_document(clean_yaml, InputFormat::Yaml).lossy);
+            let clean_json =
+                r#"{"routes":[{"id":"r","from":"direct:a","steps":[{"to":"direct:b"}]}]}"#;
+            assert!(!scan_raw_document(clean_json, InputFormat::Json).lossy);
+        }
+
+        #[test]
+        fn splice_spans_exact_yaml_and_json() {
+            let yaml = "routes:\n  - id: r1\n    from: direct:a\n    steps:\n      - to: direct:a\n      - script:\n          lang: rhai\n  - id: r2\n    from: direct:b\n    steps:\n      - to: direct:x\n";
+            let scan = scan_raw_document(yaml, InputFormat::Yaml);
+            assert!(!scan.lossy, "fixture must scan cleanly");
+            assert_eq!(scan.spans.len(), 3);
+            let pairs: Vec<(usize, usize)> = scan
+                .spans
+                .iter()
+                .map(|(route_idx, step_idx, _)| (*route_idx, *step_idx))
+                .collect();
+            assert_eq!(pairs, vec![(0, 0), (0, 1), (1, 0)]);
+            assert_eq!(scan.spans[0].2, 57..69);
+            assert_eq!(scan.spans[1].2, 78..106);
+            assert_eq!(scan.spans[2].2, 156..168);
+            assert_eq!(&yaml[57..69], "to: direct:a");
+            assert_eq!(&yaml[78..106], "script:\n          lang: rhai");
+            assert_eq!(&yaml[156..168], "to: direct:x");
+            let candidate = scan.spans[1].2.clone();
+            let spliced = format!(
+                "{}{}{}",
+                &yaml[..candidate.start],
+                "{ \"to\": \"direct:x\" }",
+                &yaml[candidate.end..]
+            );
+            assert!(
+                serde_yml::from_str::<RouteDslRoutes>(&spliced).is_ok(),
+                "spliced YAML must replay natively: {spliced}"
+            );
+
+            let json = r#"{"routes":[{"id":"r1","from":"direct:a","steps":[{"to":"direct:a"},{"script":{"lang":"rhai"}}]},{"id":"r2","from":"direct:b","steps":[{"to":"direct:x"}]}]}"#;
+            let scan = scan_raw_document(json, InputFormat::Json);
+            assert!(!scan.lossy, "fixture must scan cleanly");
+            assert_eq!(scan.spans.len(), 3);
+            let pairs: Vec<(usize, usize)> = scan
+                .spans
+                .iter()
+                .map(|(route_idx, step_idx, _)| (*route_idx, *step_idx))
+                .collect();
+            assert_eq!(pairs, vec![(0, 0), (0, 1), (1, 0)]);
+            assert_eq!(scan.spans[0].2, 49..66);
+            assert_eq!(scan.spans[1].2, 67..93);
+            assert_eq!(scan.spans[2].2, 134..151);
+            assert_eq!(&json[49..66], r#"{"to":"direct:a"}"#);
+            assert_eq!(&json[67..93], r#"{"script":{"lang":"rhai"}}"#);
+            assert_eq!(&json[134..151], r#"{"to":"direct:x"}"#);
+            let candidate = scan.spans[1].2.clone();
+            let spliced = format!(
+                "{}{}{}",
+                &json[..candidate.start],
+                "{\"to\":\"direct:x\"}",
+                &json[candidate.end..]
+            );
+            assert!(
+                serde_json::from_str::<RouteDslRoutes>(&spliced).is_ok(),
+                "spliced JSON must replay natively: {spliced}"
+            );
+        }
+
+        #[test]
+        fn flow_yaml_passthrough() {
+            let original = "YAML parse error: routes[0].steps: data did not match any variant of untagged enum RouteDslStep at line 4 column 7";
+            let flow_steps =
+                "routes:\n  - id: r\n    from: direct:a\n    steps: [{script: {lang: rhai}}]\n";
+            let scan = scan_raw_document(flow_steps, InputFormat::Yaml);
+            assert!(!scan.lossy);
+            assert!(scan.spans.is_empty(), "flow steps record no span");
+            assert_eq!(
+                augment_untagged_error(
+                    flow_steps,
+                    original,
+                    InputFormat::Yaml,
+                    KeyProvenance::SourceAuthored
+                ),
+                original
+            );
+
+            let flow_step_node = "routes:\n  - id: r\n    from: direct:a\n    steps:\n      - {script: {lang: rhai}}\n";
+            let scan = scan_raw_document(flow_step_node, InputFormat::Yaml);
+            assert!(!scan.lossy);
+            assert!(scan.spans.is_empty(), "flow step node records no span");
+            assert_eq!(
+                augment_untagged_error(
+                    flow_step_node,
+                    original,
+                    InputFormat::Yaml,
+                    KeyProvenance::SourceAuthored
+                ),
+                original
+            );
+
+            let flow_candidate = "routes:\n  - id: r\n    from: direct:a\n    steps:\n      - {to: \"direct:a\", set_body: 1}\n";
+            let scan = scan_raw_document(flow_candidate, InputFormat::Yaml);
+            assert!(scan.spans.is_empty());
+            assert_eq!(
+                augment_untagged_error(
+                    flow_candidate,
+                    original,
+                    InputFormat::Yaml,
+                    KeyProvenance::SourceAuthored
+                ),
+                original
+            );
+        }
+
+        #[test]
+        fn candidate_with_nested_steps_blocked() {
+            let doc = "routes:\n  - id: r\n    from: direct:a\n    steps:\n      - filter:\n          bogus: true\n          steps:\n            - to: direct:inner\n";
+            let original = "YAML parse error: routes[0].steps: data did not match any variant of untagged enum RouteDslStep at line 6 column 7";
+            assert!(
+                attribute_step_error(doc, InputFormat::Yaml).is_none(),
+                "candidate with nested steps is blocked"
+            );
+            let out = augment_untagged_error(
+                doc,
+                original,
+                InputFormat::Yaml,
+                KeyProvenance::SourceAuthored,
+            );
+            assert_eq!(out, original);
+        }
+
+        #[test]
+        fn all_pass_replay_blocks() {
+            let doc = "routes:\n  - id: r\n    from: direct:a\n    sequential: \"not-a-bool\"\n    steps:\n      - to: direct:x\n";
+            let original = "YAML parse error: routes[0].sequential: invalid type: string \"not-a-bool\", expected a boolean at line 4 column 17";
+            let entries = classify_step_positions(doc, InputFormat::Yaml);
+            assert_eq!(
+                verdict_at(&entries, "routes[0].steps[0]"),
+                PositionVerdict::RenderablePass
+            );
+            assert!(
+                attribute_step_error(doc, InputFormat::Yaml).is_none(),
+                "all-pass walk without a candidate is blocked"
+            );
+            assert_eq!(
+                augment_untagged_error(
+                    doc,
+                    original,
+                    InputFormat::Yaml,
+                    KeyProvenance::SourceAuthored
+                ),
+                original
+            );
+        }
+
+        #[test]
+        fn unverifiable_container_blocks() {
+            let doc = r#"{"routes":[["direct:a"],{"id":"r2","from":"direct:b","steps":[{"script":{"lang":"rhai"}}]}]}"#;
+            let original = "JSON parse error: data did not match any variant of untagged enum RouteDslStep at line 1 column 90";
+            let entries = classify_step_positions(doc, InputFormat::Json);
+            assert_eq!(
+                verdict_at(&entries, "routes[0]"),
+                PositionVerdict::Unverifiable
+            );
+            match verdict_at(&entries, "routes[1].steps[0]") {
+                PositionVerdict::RenderableFail(StepTag::Script, _) => {}
+                other => panic!("expected RenderableFail(Script), got {other:?}"),
+            }
+            assert!(
+                attribute_step_error(doc, InputFormat::Json).is_none(),
+                "unverifiable positional route blocks attribution"
+            );
+            assert_eq!(
+                augment_untagged_error(
+                    doc,
+                    original,
+                    InputFormat::Json,
+                    KeyProvenance::SourceAuthored
+                ),
+                original
+            );
+        }
+
+        #[test]
+        fn spliced_replay_gates_suffix() {
+            let doc = "routes:\n  - id: r1\n    from: direct:a\n    steps:\n      - script:\n          lang: rhai\n  - id: r2\n    from: direct:b\n    steps:\n      - to: direct:x\n";
+            let (tag, raw) = attribute_step_error(doc, InputFormat::Yaml)
+                .expect("attribution succeeds when the spliced replay parses");
+            assert_eq!(tag, StepTag::Script);
+            assert!(raw.contains("unknown field"), "raw: {raw}");
+            let original = "YAML parse error: routes[0].steps: data did not match any variant of untagged enum RouteDslStep at line 6 column 9";
+            assert_eq!(
+                augment_untagged_error(
+                    doc,
+                    original,
+                    InputFormat::Yaml,
+                    KeyProvenance::SourceAuthored
+                ),
+                format!("{original} — step key `script` rejected: unknown field `lang`")
+            );
+
+            let doc_unknown = "routes:\n  - id: r1\n    from: direct:a\n    steps:\n      - script:\n          lang: rhai\n  - id: r2\n    from: direct:b\n    bogus: true\n    steps:\n      - to: direct:x\n";
+            assert!(
+                attribute_step_error(doc_unknown, InputFormat::Yaml).is_none(),
+                "spliced replay fails on a route-level unknown field"
+            );
+            assert_eq!(
+                augment_untagged_error(
+                    doc_unknown,
+                    original,
+                    InputFormat::Yaml,
+                    KeyProvenance::SourceAuthored
+                ),
+                original
+            );
+        }
+
+        #[test]
+        fn augment_returns_original_when_no_cause() {
+            let doc = "routes:\n  - id: r\n    from: direct:a\n    steps: []\n";
+            let original = "YAML parse error: routes[0].steps: data did not match any variant of untagged enum RouteDslStep at line 4 column 5";
+            let out = augment_untagged_error(
+                doc,
+                original,
+                InputFormat::Yaml,
+                KeyProvenance::SourceAuthored,
+            );
+            assert_eq!(out, original);
+        }
+
+        #[test]
+        fn augment_never_appends_a_second_suffix() {
+            let marker = STEP_DIAGNOSTIC_SUFFIX_MARKER;
+            // YAML choke point: augment_untagged_error returns an already
+            // augmented message byte-identical.
+            let yaml_doc = "routes:\n  - id: r1\n    from: direct:start\n    steps:\n      - script:\n          lang: rhai\n";
+            let yaml_original = "YAML parse error: routes[0].steps: data did not match any variant of untagged enum RouteDslStep at line 5 column 7";
+            let once_yaml = augment_untagged_error(
+                yaml_doc,
+                yaml_original,
+                InputFormat::Yaml,
+                KeyProvenance::SourceAuthored,
+            );
+            assert_eq!(once_yaml.matches(marker).count(), 1);
+            let twice_yaml = augment_untagged_error(
+                yaml_doc,
+                &once_yaml,
+                InputFormat::Yaml,
+                KeyProvenance::SourceAuthored,
+            );
+            assert_eq!(twice_yaml, once_yaml);
+            assert_eq!(twice_yaml.matches(marker).count(), 1);
+
+            // JSON adapter guard: a re-entered augmented error is returned
+            // unchanged (the guard itself refuses before attribution).
+            let json_doc = r#"{"routes":[{"id":"r1","from":"direct:start","steps":[{"script":{"lang":"rhai"}}]}]}"#;
+            let json_original = "JSON DSL error: JSON parse error: data did not match any variant of untagged enum RouteDslStep at line 1 column 80";
+            let once_json = augment_json_parse_error(
+                CamelError::RouteError(json_original.to_string()),
+                json_doc,
+                KeyProvenance::SourceAuthored,
+            );
+            let once_msg = match &once_json {
+                CamelError::RouteError(message) => message.clone(),
+                _ => panic!("expected RouteError after first augmentation"),
+            };
+            assert_eq!(once_msg.matches(marker).count(), 1);
+            assert!(!is_parser_owned_json_untagged_step_error(&once_msg));
+            let twice_json =
+                augment_json_parse_error(once_json, json_doc, KeyProvenance::SourceAuthored);
+            let CamelError::RouteError(twice_msg) = twice_json else {
+                panic!("expected RouteError after second augmentation");
+            };
+            assert_eq!(twice_msg, once_msg);
+            assert_eq!(twice_msg.matches(marker).count(), 1);
+        }
+    }
+}

@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-12-20
+# skip_specs: diagnostics-quality only. Canon openspec/specs/dsl/spec.md pins no
+# normative requirement on untagged step-error wording (its two "did not match"
+# mentions REQUIRE env-unset errors to name the variable, which this change does
+# not touch). Acceptance semantics are unchanged; no delta specs are authored.
+# Rationale recorded in design.md ## Spec disposition.
+skip_specs: true

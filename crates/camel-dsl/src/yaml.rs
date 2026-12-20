@@ -40,6 +40,7 @@ use crate::model::{
     SplitStepDef, StreamCacheStepDef, ThrottleStepDef, ThrottleStrategyDef, ThrowStepDef,
     ToStepDef, TransactedStepDef, ValidateStepDef, ValueSourceDef, WhenStepDef, WireTapStepDef,
 };
+use crate::route_ast::diagnostics::KeyProvenance;
 pub use crate::route_ast::{
     AggregateData, AggregateStep, BeanStep, BeanStepData, CacheBody, CacheClearBody,
     CacheClearStep, CacheConfig, CacheInvalidateBody, CacheInvalidateStep, CachePeekStaleBody,
@@ -110,7 +111,11 @@ const _: () = assert_contract_coverage(&YAML_IMPLEMENTED_MANDATORY_STEPS);
 pub fn parse_yaml_to_declarative(yaml: &str) -> Result<Vec<DeclarativeRoute>, CamelError> {
     annotate_format(
         InputFormat::Yaml,
-        parse_yaml_to_declarative_inner(yaml, &ScriptLoadContext::new(None)),
+        parse_yaml_to_declarative_inner(
+            yaml,
+            &ScriptLoadContext::new(None),
+            KeyProvenance::SourceAuthored,
+        ),
     )
 }
 
@@ -138,6 +143,85 @@ fn stage_error_to_camel_error(e: DeserializeStageError) -> CamelError {
             CamelError::RouteError(format!("YAML parse error: {err}"))
         }
         DeserializeStageError::Shape(err) => err,
+    }
+}
+
+/// Canonical sentence of the untagged `RouteDslStep` rejection.
+const UNTAGGED_STEP_SENTENCE: &str = "data did not match any variant of untagged enum RouteDslStep";
+
+/// Strip the optional parser-owned `routes[N].steps[M]?: ` path prefix.
+/// Only the exact path grammar the typed stage composes is accepted: any
+/// other location (`rest[0]...`, a bare field path, or echoed text) fails
+/// the guard.
+fn strip_parser_owned_step_path(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix("routes[")?;
+    let close = rest.find(']')?;
+    if close == 0 || !rest[..close].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest[close + 1..].strip_prefix(".steps")?;
+    let rest = match rest.strip_prefix('[') {
+        Some(after) => {
+            let close = after.find(']')?;
+            if close == 0 || !after[..close].bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            &after[close + 1..]
+        }
+        None => rest,
+    };
+    rest.strip_prefix(": ")
+}
+
+/// Parser-owned composition guard for the typed untagged-step error.
+///
+/// Accepts ONLY the exact error compositions this crate emits for the
+/// `RouteDslRoutes` typed stage, with an optional format annotation
+/// (`YAML DSL error: `, present on saved probe-path errors):
+///
+/// `YAML parse error: [routes[N].steps[M]?: ]data did not match any variant
+/// of untagged enum RouteDslStep[ at line N column M]`
+///
+/// Anchoring at the start (never a bare substring search) keeps echoed
+/// user text from opening the augmentation path.
+fn is_parser_owned_untagged_step_error(msg: &str) -> bool {
+    let msg = msg.strip_prefix("YAML DSL error: ").unwrap_or(msg);
+    let Some(rest) = msg.strip_prefix("YAML parse error: ") else {
+        return false;
+    };
+    let rest = if rest.starts_with(UNTAGGED_STEP_SENTENCE) {
+        rest
+    } else {
+        match strip_parser_owned_step_path(rest) {
+            Some(after_path) => after_path,
+            None => return false,
+        }
+    };
+    match rest.strip_prefix(UNTAGGED_STEP_SENTENCE) {
+        Some(tail) => tail.is_empty() || tail.starts_with(" at line "),
+        None => false,
+    }
+}
+
+/// Augment a saved first-pass error with the step diagnostic suffix when it
+/// is one of the parser-owned untagged-step compositions. Non-route and
+/// non-eligible errors are returned untouched.
+fn augment_saved_yaml_error(error: CamelError, raw_doc: &str) -> CamelError {
+    match error {
+        CamelError::RouteError(message) => {
+            if is_parser_owned_untagged_step_error(&message) {
+                let augmented = crate::route_ast::diagnostics::augment_untagged_error(
+                    raw_doc,
+                    &message,
+                    InputFormat::Yaml,
+                    KeyProvenance::Substituted,
+                );
+                CamelError::RouteError(augmented)
+            } else {
+                CamelError::RouteError(message)
+            }
+        }
+        other => other,
     }
 }
 
@@ -186,13 +270,32 @@ pub(crate) fn deserialize_route_doc(
 fn parse_yaml_to_declarative_inner(
     yaml: &str,
     script_ctx: &ScriptLoadContext,
+    provenance: KeyProvenance,
 ) -> Result<Vec<DeclarativeRoute>, CamelError> {
     match deserialize_route_doc(yaml, script_ctx) {
         Ok(routes) => Ok(routes),
         Err(DeserializeStageError::FromStr(e)) => {
+            let formatted = format!("YAML parse error: {e}");
+            let augmented = if is_parser_owned_untagged_step_error(&formatted) {
+                crate::route_ast::diagnostics::augment_untagged_error(
+                    yaml,
+                    &formatted,
+                    InputFormat::Yaml,
+                    provenance,
+                )
+            } else {
+                formatted.clone()
+            };
+            // When no suffix applies the log field stays the bare serde
+            // error, byte-identical to the pre-diagnostics behavior.
+            let (log_error, message) = if augmented == formatted {
+                (e.to_string(), formatted)
+            } else {
+                (augmented.clone(), augmented)
+            };
             // log-policy: system-broken
-            error!(error = %e, "yaml parse failed");
-            Err(CamelError::RouteError(format!("YAML parse error: {e}")))
+            error!(error = %log_error, "yaml parse failed");
+            Err(CamelError::RouteError(message))
         }
         // The shape stage logs nothing (pre-split behavior preserved
         // byte-identically).
@@ -235,17 +338,33 @@ fn extract_rest_blocks_json_for_probe(json: &str) -> Result<Vec<RouteDslRest>, C
 }
 
 pub fn parse_yaml(yaml: &str) -> Result<Vec<RouteDefinition>, CamelError> {
+    parse_yaml_with_provenance(
+        yaml,
+        &ScriptLoadContext::new(None),
+        KeyProvenance::SourceAuthored,
+    )
+}
+
+/// Provenance-aware logging parse used by the env seam's final-failure
+/// replay (interpolated text → `Substituted`). The public [`parse_yaml`]
+/// delegates with `SourceAuthored`.
+pub(crate) fn parse_yaml_with_provenance(
+    yaml: &str,
+    script_ctx: &ScriptLoadContext,
+    provenance: KeyProvenance,
+) -> Result<Vec<RouteDefinition>, CamelError> {
     annotate_format(
         InputFormat::Yaml,
-        parse_yaml_inner(yaml, &ScriptLoadContext::new(None)),
+        parse_yaml_inner(yaml, script_ctx, provenance),
     )
 }
 
 fn parse_yaml_inner(
     yaml: &str,
     script_ctx: &ScriptLoadContext,
+    provenance: KeyProvenance,
 ) -> Result<Vec<RouteDefinition>, CamelError> {
-    parse_yaml_to_declarative_inner(yaml, script_ctx)?
+    parse_yaml_to_declarative_inner(yaml, script_ctx, provenance)?
         .into_iter()
         .map(compile_declarative_route)
         .collect()
@@ -285,6 +404,7 @@ pub fn parse_yaml_with_threshold(
             yaml,
             stream_cache_threshold,
             &ScriptLoadContext::new(None),
+            KeyProvenance::SourceAuthored,
         ),
     )
 }
@@ -293,12 +413,14 @@ fn parse_yaml_with_threshold_inner(
     yaml: &str,
     stream_cache_threshold: usize,
     script_ctx: &ScriptLoadContext,
+    provenance: KeyProvenance,
 ) -> Result<Vec<RouteDefinition>, CamelError> {
     parse_yaml_with_threshold_and_security_inner(
         yaml,
         stream_cache_threshold,
         SecurityCompileContext::default(),
         script_ctx,
+        provenance,
     )
 }
 
@@ -325,6 +447,24 @@ pub(crate) fn parse_yaml_with_threshold_and_security_with_script_ctx(
     security_ctx: SecurityCompileContext,
     script_ctx: &ScriptLoadContext,
 ) -> Result<Vec<RouteDefinition>, CamelError> {
+    parse_yaml_with_threshold_and_security_with_provenance(
+        yaml,
+        stream_cache_threshold,
+        security_ctx,
+        script_ctx,
+        KeyProvenance::SourceAuthored,
+    )
+}
+
+/// Provenance-aware context twin used by discovery's logging replay (its
+/// input is interpolated, so the cause renders name-free: `Substituted`).
+pub(crate) fn parse_yaml_with_threshold_and_security_with_provenance(
+    yaml: &str,
+    stream_cache_threshold: usize,
+    security_ctx: SecurityCompileContext,
+    script_ctx: &ScriptLoadContext,
+    provenance: KeyProvenance,
+) -> Result<Vec<RouteDefinition>, CamelError> {
     annotate_format(
         InputFormat::Yaml,
         parse_yaml_with_threshold_and_security_inner(
@@ -332,6 +472,7 @@ pub(crate) fn parse_yaml_with_threshold_and_security_with_script_ctx(
             stream_cache_threshold,
             security_ctx,
             script_ctx,
+            provenance,
         ),
     )
 }
@@ -341,8 +482,9 @@ fn parse_yaml_with_threshold_and_security_inner(
     stream_cache_threshold: usize,
     security_ctx: SecurityCompileContext,
     script_ctx: &ScriptLoadContext,
+    provenance: KeyProvenance,
 ) -> Result<Vec<RouteDefinition>, CamelError> {
-    parse_yaml_to_declarative_inner(yaml, script_ctx)?
+    parse_yaml_to_declarative_inner(yaml, script_ctx, provenance)?
         .into_iter()
         .map(|route| {
             compile_declarative_route_with_stream_cache_threshold(
@@ -395,7 +537,7 @@ fn parse_yaml_to_canonical_inner(
     allow_loss: bool,
     script_ctx: &ScriptLoadContext,
 ) -> Result<Vec<(CanonicalRouteSpec, Option<CanonicalLossReport>)>, CamelError> {
-    let routes = parse_yaml_to_declarative_inner(yaml, script_ctx)?;
+    let routes = parse_yaml_to_declarative_inner(yaml, script_ctx, KeyProvenance::SourceAuthored)?;
     for route in &routes {
         if route.security_policy.is_some() {
             return Err(CamelError::RouteError(
@@ -2967,9 +3109,12 @@ fn parse_routes_with_env_inner(
             // Final-failure replay (logging only): re-run the interpolated
             // text through the logging parser exactly once so genuinely
             // broken documents keep today's error log. The returned error
-            // stays the original first-pass failure.
-            let _ = parse_yaml(&text);
-            Err(RoutesEnvError::Parse(first))
+            // stays the original first-pass failure, augmented with the
+            // Substituted diagnostic suffix on eligible errors.
+            let _ = parse_yaml_with_provenance(&text, script_ctx, KeyProvenance::Substituted);
+            Err(RoutesEnvError::Parse(augment_saved_yaml_error(
+                first, &text,
+            )))
         }
     }
 }
@@ -8517,5 +8662,26 @@ mod yaml_stream_classifier {
                 "expected printable for {s:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod step_diagnostics_quiet_tests {
+    use super::*;
+
+    /// Malformed `script` step (unknown field `lang`) — the quiet probe path
+    /// must keep today's opaque message byte-identical after any diagnostics
+    /// wiring.
+    const QUIET_YAML_DOC: &str = "routes:\n  - id: r1\n    from: direct:start\n    steps:\n      - script:\n          lang: rhai\n";
+
+    const QUIET_YAML_MESSAGE: &str = "Route error: YAML DSL error: YAML parse error: routes[0].steps: data did not match any variant of untagged enum RouteDslStep at line 5 column 7";
+
+    #[test]
+    fn quiet_probe_keeps_baseline_message() {
+        let err = match parse_yaml_for_probe(QUIET_YAML_DOC, &ScriptLoadContext::new(None)) {
+            Ok(_) => panic!("malformed script step must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.to_string(), QUIET_YAML_MESSAGE);
     }
 }
