@@ -667,7 +667,7 @@ fn compile_expands_static_dir_deterministically_and_fails_on_symlink() {
     assert!(fifo.status.success(), "mkfifo must succeed for the fixture");
     std::fs::write(
         dir.path().join("app.yaml"),
-        "routes:\n  - id: static\n    from: timer:t\n    steps:\n      - to: log:x\nstatic_dir: www\n",
+        "routes:\n  - id: static\n    from: timer:t\n    steps:\n      - to: log:x\n        parameters:\n          static_dir: www\n",
     )
     .expect("write document");
 
@@ -748,9 +748,11 @@ routes:
     from: timer:t
     steps:
       - to: log:x
-static_dir:
-  - static/www
-  - static/www/sub
+        parameters:
+          static_dir: static/www
+      - to: log:y
+        parameters:
+          static_dir: static/www/sub
 ",
     )
     .expect("write document");
@@ -784,6 +786,246 @@ static_dir:
     );
     // Tree declarations record no substitution sites (review F4).
     assert!(store.index.substitutions.is_empty());
+}
+
+#[test]
+fn compile_rejects_static_dir_at_denied_positions() {
+    // Sub-case A: document-level `static_dir` at the document root.
+    {
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "\
+routes:
+  - id: r
+    from: timer:t
+    steps:
+      - to: log:x
+static_dir: www
+",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "document-level static_dir must reject: {stderr}"
+        );
+        assert!(
+            stderr.contains("'static_dir'"),
+            "message must quote the authored key: {stderr}"
+        );
+        assert!(
+            stderr.contains("static directory"),
+            "message must name the asset class: {stderr}"
+        );
+        assert!(
+            stderr.contains("document level"),
+            "message must name the denied position: {stderr}"
+        );
+        assert!(
+            stderr.contains("free-form parameters map"),
+            "message must name the permitted shape: {stderr}"
+        );
+        assert!(
+            stderr.contains("static_dir: www"),
+            "message must show the authoring example: {stderr}"
+        );
+        assert!(
+            !dir.path().join("out.bin").exists(),
+            "no output artifact for a rejected document"
+        );
+    }
+
+    // Sub-case B: route-level camelCase `staticDir` beside `id`/`from`.
+    {
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "\
+routes:
+  - id: r
+    from: timer:t
+    steps:
+      - to: log:x
+    staticDir: www
+",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "route-level staticDir must reject: {stderr}"
+        );
+        assert!(
+            stderr.contains("'staticDir'"),
+            "message must quote the authored key: {stderr}"
+        );
+        assert!(
+            stderr.contains("static directory"),
+            "message must name the asset class: {stderr}"
+        );
+        assert!(
+            stderr.contains("route field"),
+            "message must name the denied position: {stderr}"
+        );
+        assert!(
+            stderr.contains("free-form parameters map"),
+            "message must name the permitted shape: {stderr}"
+        );
+        assert!(
+            stderr.contains("static_dir: www"),
+            "message must show the authoring example: {stderr}"
+        );
+        assert!(
+            !dir.path().join("out.bin").exists(),
+            "no output artifact for a rejected document"
+        );
+    }
+
+    // Sub-case C: `static_dir` as a direct sibling of a `to` step field.
+    {
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "\
+routes:
+  - id: r
+    from: timer:t
+    steps:
+      - to: log:x
+        static_dir: www
+",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "step-direct static_dir must reject: {stderr}"
+        );
+        assert!(
+            stderr.contains("'static_dir'"),
+            "message must quote the authored key: {stderr}"
+        );
+        assert!(
+            stderr.contains("static directory"),
+            "message must name the asset class: {stderr}"
+        );
+        assert!(
+            stderr.contains("step field"),
+            "message must name the denied position: {stderr}"
+        );
+        assert!(
+            stderr.contains("free-form parameters map"),
+            "message must name the permitted shape: {stderr}"
+        );
+        assert!(
+            stderr.contains("static_dir: www"),
+            "message must show the authoring example: {stderr}"
+        );
+        assert!(
+            !dir.path().join("out.bin").exists(),
+            "no output artifact for a rejected document"
+        );
+    }
+
+    // Sub-case D: list value in a string-map `parameters` slot.
+    {
+        let dir = ArtifactScratch::new();
+        project_in(&dir);
+        std::fs::write(
+            dir.path().join("app.yaml"),
+            "\
+routes:
+  - id: r
+    from: timer:t
+    steps:
+      - to: log:x
+        parameters:
+          static_dir:
+            - a
+            - b
+",
+        )
+        .expect("write document");
+        let output = compile(dir.path(), "app.yaml", "out.bin", None);
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "list-valued static_dir parameters must reject: {stderr}"
+        );
+        assert!(
+            stderr.contains("'static_dir'"),
+            "message must quote the authored key: {stderr}"
+        );
+        assert!(
+            stderr.contains("static directory"),
+            "message must name the asset class: {stderr}"
+        );
+        assert!(
+            stderr.contains("step field"),
+            "message must name the denied position: {stderr}"
+        );
+        assert!(
+            stderr.contains("single path string"),
+            "message must state the string-map rule: {stderr}"
+        );
+        assert!(
+            stderr.contains("free-form parameters map"),
+            "message must name the permitted shape: {stderr}"
+        );
+        assert!(
+            stderr.contains("static_dir: www"),
+            "message must show the authoring example: {stderr}"
+        );
+        assert!(
+            !dir.path().join("out.bin").exists(),
+            "no output artifact for a rejected document"
+        );
+    }
+}
+
+#[test]
+fn compile_collects_static_dir_from_route_parameters_map() {
+    let dir = ArtifactScratch::new();
+    project_in(&dir);
+    std::fs::create_dir_all(dir.path().join("www")).expect("mkdir www");
+    std::fs::write(dir.path().join("www/a.txt"), "static alpha\n").expect("write a.txt");
+    std::fs::write(
+        dir.path().join("app.yaml"),
+        "\
+routes:
+  - id: r
+    from: timer:t
+    parameters:
+      static_dir: www
+    steps:
+      - to: log:x
+",
+    )
+    .expect("write document");
+
+    let output = compile(dir.path(), "app.yaml", "out.bin", None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "route-level parameters static_dir must compile: {}",
+        stderr_of(&output)
+    );
+    let (_, store, _) = decode_v2(&std::fs::read(dir.path().join("out.bin")).expect("artifact"));
+    assert_eq!(
+        asset_entries(&store),
+        vec![("assets/www/a.txt".into(), Some("static directory".into()))]
+    );
 }
 
 #[test]

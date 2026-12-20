@@ -29,7 +29,8 @@
 //! `caCertPath`/`clientCertPath`/`clientKeyPath` client-side, and the
 //! `protoFile` proto-descriptor parameter),
 //! `xslt`/`xsd` fields, `xslt:`/`validator:` URI operands, `sql:file:`
-//! URI operands, and `static_dir`/`staticDir` trees. Each reference
+//! URI operands, and placement-checked `static_dir`/`staticDir` trees.
+//! Each reference
 //! records its class, declared path, originating document, and the site
 //! context for the substitution table: `literal` for document fields,
 //! `uri` for URI parameters and URI operands. Dynamic `${env:}`
@@ -94,9 +95,10 @@ pub struct AssetRef {
 /// Asset class for a forbidden document field key, or `None` if allowed.
 ///
 /// The revised matrix classes (`cert`/`key`/`client_ca` in TLS contexts,
-/// `xslt`, `xsd`, `static_dir`) are COLLECTED by
-/// [`collect_document_assets`], not forbidden; the document `wasm` field
-/// is a registry name and ordinary data.
+/// `xslt`, `xsd`) are COLLECTED by [`collect_document_assets`], not
+/// forbidden (placement-checked `static_dir`/`staticDir` trees are
+/// handled by its walk directly); the document `wasm` field is a registry
+/// name and ordinary data.
 ///
 /// `allow_route_sources` permits the `routeFiles`/`routeFilesFromRoot`
 /// fields: the entry document's route sources are resolved and embedded
@@ -160,6 +162,13 @@ pub(crate) const XSD_ASSET_CLASS: &str = "xsd schema";
 /// constant, never a literal.
 pub(crate) const SQL_ASSET_CLASS: &str = "sql file";
 
+/// Asset class of a `static_dir`/`staticDir` declared tree. Placement is
+/// checked by the collection walk: declaration-map positions collect,
+/// opaque payload values ignore the key, and every other position is a
+/// compile-time rejection. All sites MUST compare against this constant,
+/// never a literal.
+pub(crate) const STATIC_DIR_ASSET_CLASS: &str = "static directory";
+
 /// Whether `class` resolves in memory at boot: the `proto file`,
 /// `xslt stylesheet`, `xsd schema`, and `sql file` classes register
 /// their bytes into the process-global embedded-asset registries and
@@ -184,7 +193,6 @@ fn collected_field(key: &str, tls_context: bool) -> Option<&'static str> {
         "client_ca" | "clientCaPath" | "client_ca_path" if tls_context => Some("client CA"),
         "xslt" => Some(XSLT_ASSET_CLASS),
         "xsd" => Some(XSD_ASSET_CLASS),
-        "static_dir" | "staticDir" => Some("static directory"),
         _ => None,
     }
 }
@@ -398,6 +406,178 @@ fn walk(
     }
 }
 
+/// Placement state for the mapping level currently being walked. `Dsl`
+/// is the default; declaration maps collect a `static_dir`/`staticDir`
+/// tree; `Opaque` payload data leaves the key untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticPos {
+    Dsl,
+    DeclStringMap,
+    DeclJsonMap,
+    Opaque,
+}
+
+/// The string-map value rule stated in a rejected `static_dir` message.
+const STRING_MAP_RULE: &str = "a string-valued parameters map takes a single path string — \
+     declare each tree in its own parameters entry";
+
+/// Resolve the denied-position word for a mapping: the threaded word when
+/// non-empty, else `route field` for a mapping carrying `id`/`from`
+/// siblings, else the non-free-form mapping fallback — never empty.
+fn resolved_location(deny_site: &'static str, siblings: &[&str]) -> &'static str {
+    if !deny_site.is_empty() {
+        deny_site
+    } else if siblings.contains(&"id") && siblings.contains(&"from") {
+        "route field"
+    } else {
+        "non-free-form mapping"
+    }
+}
+
+/// Build the compile-time rejection for a `static_dir`/`staticDir` key
+/// authored at a denied position.
+fn denied_static_message(key: &str, position: &str) -> String {
+    denied_static_message_with_rule(key, position, None)
+}
+
+/// [`denied_static_message`] with the string-map value rule inserted after
+/// the position word (a list/mapping value in a string-valued parameters
+/// map is a boot-time type error).
+fn denied_static_message_with_rule(key: &str, position: &str, string_rule: Option<&str>) -> String {
+    let rule = string_rule
+        .map(|rule| format!(" {rule};"))
+        .unwrap_or_default();
+    format!(
+        "field '{key}' ({STATIC_DIR_ASSET_CLASS}): not permitted at {position} —{rule} declare \
+         static_dir inside a free-form parameters map (a route's, a to/wire_tap/enrich/poll_enrich \
+         step's, an enrich full config's, a REST operation's, a REST response's headers, or a \
+         security_policy/marshal/unmarshal config); example:\nparameters:\n  static_dir: www"
+    )
+}
+
+/// The deny-site word a descended value carries: a bare
+/// `set_body`/`transform` object keeps its location word for the whole
+/// subtree; every other descent resets to `""`.
+fn reset_deny(deny_site: &'static str) -> &'static str {
+    match deny_site {
+        "set_body value-source object" | "transform value-source object" => deny_site,
+        _ => "",
+    }
+}
+
+/// Compute the placement state and deny-site word for one descended value.
+fn descent_state(
+    pos: StaticPos,
+    deny_site: &'static str,
+    siblings: &[&str],
+    parent: Option<&str>,
+    key: &str,
+    val: &serde_yml::Value,
+    to_is_string: bool,
+) -> (StaticPos, &'static str) {
+    // Opaque payload is sticky: no holder or parent-key rule reclassifies
+    // a nested declaration-shaped mapping inside opaque data.
+    if pos == StaticPos::Opaque {
+        return (StaticPos::Opaque, "");
+    }
+    // JSON-map declaration values tolerate any shape at any depth.
+    if pos == StaticPos::DeclJsonMap {
+        return (StaticPos::DeclJsonMap, "");
+    }
+    // String-map declaration entries descend as ordinary DSL mappings (a
+    // nested mapping under a string-map entry is a boot-time load error).
+    if pos == StaticPos::DeclStringMap {
+        return (StaticPos::Dsl, "");
+    }
+    // Job argument declarations: argument names are ordinary document data.
+    if key == "args" {
+        return (StaticPos::Opaque, "");
+    }
+    if matches!(key, "set_body" | "transform") {
+        return match val {
+            serde_yml::Value::Mapping(inner) => {
+                if inner.get("value").is_some() {
+                    (StaticPos::Dsl, "")
+                } else if key == "set_body" {
+                    (StaticPos::Dsl, "set_body value-source object")
+                } else {
+                    (StaticPos::Dsl, "transform value-source object")
+                }
+            }
+            // A non-object literal passes the lowering: payload data.
+            _ => (StaticPos::Opaque, ""),
+        };
+    }
+    let is_mapping = matches!(val, serde_yml::Value::Mapping(_));
+    if let Some(parent_key) = parent {
+        match (parent_key, key) {
+            ("response", "headers") if is_mapping => {
+                return (
+                    StaticPos::DeclJsonMap,
+                    resolved_location(deny_site, siblings),
+                );
+            }
+            ("response", "schema") => return (StaticPos::Opaque, ""),
+            ("security_policy", "config") if is_mapping => {
+                return (
+                    StaticPos::DeclStringMap,
+                    resolved_location(deny_site, siblings),
+                );
+            }
+            ("throw", "data") => return (StaticPos::Opaque, ""),
+            ("send", "body" | "headers") => return (StaticPos::Opaque, ""),
+            _ => {}
+        }
+    }
+    if key == "parameters" && is_mapping {
+        if siblings.contains(&"route_template_ref") {
+            return (StaticPos::Dsl, "templated route parameters");
+        }
+        if siblings.contains(&"method") && !siblings.contains(&"name") {
+            return (
+                StaticPos::DeclJsonMap,
+                resolved_location(deny_site, siblings),
+            );
+        }
+        if (siblings.contains(&"id") && siblings.contains(&"from"))
+            || to_is_string
+            || siblings.contains(&"wire_tap")
+            || siblings.contains(&"enrich")
+            || siblings.contains(&"poll_enrich")
+            || siblings.contains(&"uri")
+        {
+            return (
+                StaticPos::DeclStringMap,
+                resolved_location(deny_site, siblings),
+            );
+        }
+        return (StaticPos::Dsl, reset_deny(deny_site));
+    }
+    if key == "config"
+        && is_mapping
+        && (siblings.contains(&"marshal") || siblings.contains(&"unmarshal"))
+    {
+        return (
+            StaticPos::DeclJsonMap,
+            resolved_location(deny_site, siblings),
+        );
+    }
+    if key == "value"
+        && (siblings.contains(&"key")
+            || siblings.contains(&"name")
+            || matches!(parent, Some("set_body") | Some("transform")))
+    {
+        return (StaticPos::Opaque, "");
+    }
+    if key == "request_schema" || key == "input_schema" {
+        return (StaticPos::Opaque, "");
+    }
+    if key == "schema" && siblings.contains(&"unmarshal") {
+        return (StaticPos::Opaque, "");
+    }
+    (StaticPos::Dsl, reset_deny(deny_site))
+}
+
 /// Collect every revised-matrix asset reference declared in one
 /// normalized document (r2embed Task 1.2). The returned references carry
 /// class, declared path, originating document, and site context; byte
@@ -409,22 +589,79 @@ pub fn collect_document_assets(
     let root: serde_yml::Value = serde_yml::from_str(document_text)
         .map_err(|e| CompileError::InvalidDocument(format!("not a YAML/JSON document: {e}")))?;
     let mut refs = Vec::new();
-    collect_walk(&root, site, &mut refs, false)?;
+    collect_walk(
+        &root,
+        site,
+        &mut refs,
+        false,
+        StaticPos::Dsl,
+        "document level",
+        None,
+    )?;
     Ok(refs)
 }
 
 /// Recursive collection walk. `tls_context` tracks whether the walk is
-/// inside a TLS/listener subtree.
+/// inside a TLS/listener subtree; `pos`/`deny_site` track the placement
+/// state for `static_dir`/`staticDir` keys; `parent` names the mapping
+/// key whose value this node is (parent-key arming for `response`,
+/// `security_policy`, `throw`, `send`, and `set_body`/`transform`).
 fn collect_walk(
     value: &serde_yml::Value,
     site: &str,
     refs: &mut Vec<AssetRef>,
     tls_context: bool,
+    pos: StaticPos,
+    deny_site: &'static str,
+    parent: Option<&str>,
 ) -> Result<(), CompileError> {
     match value {
         serde_yml::Value::Mapping(map) => {
+            let siblings: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+            let to_is_string = map.get("to").and_then(serde_yml::Value::as_str).is_some();
             for (key, val) in map {
                 let key = key.as_str();
+                if matches!(key, "static_dir" | "staticDir") {
+                    match pos {
+                        StaticPos::Opaque => {}
+                        StaticPos::DeclStringMap => {
+                            if let Some(declared) = val.as_str() {
+                                refs.push(checked(
+                                    key,
+                                    STATIC_DIR_ASSET_CLASS,
+                                    declared,
+                                    site,
+                                    SubstitutionContext::Literal,
+                                )?);
+                            } else {
+                                return Err(CompileError::UnsupportedAsset(
+                                    denied_static_message_with_rule(
+                                        key,
+                                        deny_site,
+                                        Some(STRING_MAP_RULE),
+                                    ),
+                                ));
+                            }
+                        }
+                        StaticPos::DeclJsonMap => {
+                            for declared in string_values(key, STATIC_DIR_ASSET_CLASS, val)? {
+                                refs.push(checked(
+                                    key,
+                                    STATIC_DIR_ASSET_CLASS,
+                                    &declared,
+                                    site,
+                                    SubstitutionContext::Literal,
+                                )?);
+                            }
+                        }
+                        StaticPos::Dsl => {
+                            let position = resolved_location(deny_site, &siblings);
+                            return Err(CompileError::UnsupportedAsset(denied_static_message(
+                                key, position,
+                            )));
+                        }
+                    }
+                }
                 if let Some(class) = collected_field(key, tls_context) {
                     for declared in string_values(key, class, val)? {
                         refs.push(checked(
@@ -440,12 +677,29 @@ fn collect_walk(
                         collect_uri(uri, key, site, refs)?;
                     }
                 }
-                collect_walk(val, site, refs, tls_context || is_asset_context(key))?;
+                let (child_pos, child_deny) =
+                    descent_state(pos, deny_site, &siblings, parent, key, val, to_is_string);
+                collect_walk(
+                    val,
+                    site,
+                    refs,
+                    tls_context || is_asset_context(key),
+                    child_pos,
+                    child_deny,
+                    Some(key),
+                )?;
             }
         }
         serde_yml::Value::Sequence(seq) => {
+            let (item_pos, item_deny) = match pos {
+                StaticPos::Opaque => (StaticPos::Opaque, ""),
+                StaticPos::DeclJsonMap => (StaticPos::DeclJsonMap, ""),
+                StaticPos::DeclStringMap => (StaticPos::Dsl, ""),
+                StaticPos::Dsl if parent == Some("steps") => (StaticPos::Dsl, "step field"),
+                StaticPos::Dsl => (StaticPos::Dsl, reset_deny(deny_site)),
+            };
             for item in seq {
-                collect_walk(item, site, refs, tls_context)?;
+                collect_walk(item, site, refs, tls_context, item_pos, item_deny, None)?;
             }
         }
         _ => {}
@@ -689,116 +943,4 @@ fn any_string(value: &serde_yml::Value, pred: fn(&str) -> bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Job `args:` declarations are ordinary document data and compile,
-    /// while unsupported route assets stay rejected (jobargs Task 3.2).
-    #[test]
-    fn job_args_declarations_permitted_and_assets_rejected() {
-        let declared = "\
-args:
-  value:
-    required: true
-    default: hello
-    description: the value to send
-execute:
-  mode: one-shot
-  timeout: 60s
-  send:
-    to: direct:transform
-    body: \"${arg:value}\"
-routes:
-  - id: job-arg
-    from: direct:transform
-";
-        reject_unsupported_assets(declared, TrailerKind::Job)
-            .expect("args declarations are not compile-time assets");
-
-        let err = reject_unsupported_assets(
-            "args:\n  value:\n    default: hi\nrouteFiles:\n  - routes/*.yaml\n",
-            TrailerKind::Job,
-        )
-        .expect_err("route-file assets must stay rejected alongside declarations");
-        let CompileError::UnsupportedAsset(text) = err else {
-            panic!("unexpected error variant");
-        };
-        assert!(text.contains("routeFiles"), "err: {text}");
-    }
-
-    /// The revised matrix collects TLS document fields, `wasm:` operand
-    /// URIs stay rejected, and the `wasm` REGISTRY-NAME field is
-    /// ordinary data (r2embed Task 1.2).
-    #[test]
-    fn collection_and_rejection_split_the_revised_matrix() {
-        let doc = "\
-routes:
-  - id: r
-    from: timer:t
-    steps:
-      - to: 'wasm:module.wasm'
-    tls:
-      cert: certs/tls.crt
-security_policy:
-  wasm: registry-policy
-";
-        let err = reject_entry_document_assets(doc, TrailerKind::Route)
-            .expect_err("wasm: operands stay rejected");
-        let CompileError::UnsupportedAsset(text) = err else {
-            panic!("unexpected error variant");
-        };
-        assert!(text.contains("wasm:module.wasm"), "err: {text}");
-        assert!(!text.contains("registry-policy"), "err: {text}");
-
-        let refs = collect_document_assets("app.yaml", doc).expect("collection succeeds");
-        assert_eq!(refs.len(), 1, "only the TLS cert is collected: {refs:?}");
-        assert_eq!(refs[0].class, "certificate");
-        assert_eq!(refs[0].site, "app.yaml");
-        assert_eq!(refs[0].context, SubstitutionContext::Literal);
-    }
-
-    /// Config-asset rejection covers every runtime-merged level
-    /// (review F2): the root table, `[default]`, and each selected
-    /// profile section — a `[prod.beans]` plugin escapes nothing, while
-    /// an unselected section never merges and stays permitted — and any
-    /// `[security.policies.wasm.<name>]` module is rejected by name:
-    /// security-policy WASM never reaches an artifact in R2.
-    #[test]
-    fn config_asset_rejection_covers_profile_sections_and_wasm_policies() {
-        let policies: toml::Value =
-            toml::from_str("[security.policies.wasm.corp-auth]\npath = \"plugins/authz.wasm\"\n")
-                .expect("parse policies config");
-        let err = reject_config_assets("Camel.toml", &policies, &[])
-            .expect_err("security-policy WASM never reaches an artifact");
-        let CompileError::UnsupportedAsset(text) = err else {
-            panic!("unexpected error variant");
-        };
-        assert!(text.contains("corp-auth"), "err: {text}");
-        assert!(text.contains("security policy"), "err: {text}");
-
-        let prod_beans: toml::Value =
-            toml::from_str("[prod.beans.loader]\nplugin = \"file-loader\"\n").expect("parse");
-        assert!(
-            reject_config_assets("Camel.toml", &prod_beans, &[]).is_ok(),
-            "an unselected profile section never merges at runtime"
-        );
-        let err = reject_config_assets("Camel.toml", &prod_beans, &["prod".to_string()])
-            .expect_err("a selected profile section's bean plugin must fail closed");
-        let CompileError::UnsupportedAsset(text) = err else {
-            panic!("unexpected error variant");
-        };
-        assert!(
-            text.contains("loader") && text.contains("prod"),
-            "err: {text}"
-        );
-
-        let default_beans: toml::Value =
-            toml::from_str("[default.beans.loader]\nplugin = \"file-loader\"\n").expect("parse");
-        let err = reject_config_assets("Camel.toml", &default_beans, &[])
-            .expect_err("[default] merges with no selection at all");
-        let CompileError::UnsupportedAsset(text) = err else {
-            panic!("unexpected error variant");
-        };
-        assert!(text.contains("loader"), "err: {text}");
-    }
-}
+mod tests;

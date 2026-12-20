@@ -218,9 +218,20 @@ secret and writes mode 0700, otherwise 0755); for dynamic `${env:}`
 placeholders and absolute paths inside asset fields and TLS URI
 parameters; for a symlink inside a `static_dir` tree; and for
 compile-time `CAMEL_*` overrides. Two authoring shapes stay bounded: a
-document-level `static_dir:` key compiles into the store but is rejected
-at discovery as an unknown route field — fail-late, fail-closed
-(bd rc-epx5i); a document-field `tls:` block compiles, embeds, and
+`static_dir`/`staticDir` key outside a free-form map position (document
+level, route or step fields, templated-route parameters) is a
+compile-time rejection — exit 2 naming the quoted key, the static
+directory class, the denied position, the permitted `parameters` shape,
+and a valid authoring example; static trees are collected only from
+placement-checked free-form maps (route and step `parameters`, REST
+operation `parameters`, REST response `headers`,
+`security_policy`/`marshal`/`unmarshal` `config`), and templated-route
+parameters are rejected even when the template declares the parameter
+(bd rc-epx5i; template-body asset collection: bd rc-0auwp); payload
+data — `set_header`/`set_property` values, schemas, job send bodies
+and headers, and job `args:` names —
+stays ordinary uncollected document data; a document-field `tls:` block
+compiles, embeds, and
 materializes but has no booting consumer, because route-level `tls:` is
 an unknown DSL field at discovery — the bootable TLS shape is the
 `https://` URI parameters (bd rc-7mzdu). Explicitly declared route files,

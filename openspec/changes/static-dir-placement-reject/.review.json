@@ -1,0 +1,60 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "verdict_final": "APPROVE (one Minor resolved in-loop, see findings)",
+  "reviewer": "reviewers/r_glm",
+  "impl_commit": "9d7bca8eb",
+  "base": "ae86f4e1b",
+  "reviewed_at": "2026-12-20",
+  "scope": "complete diff ae86f4e1b...HEAD — policy.rs + policy/tests.rs + compile_asset_test.rs + compiled_asset_roundtrip_test.rs (comment) + CONTEXT.md + change dir",
+  "inventory_reconciliation": {
+    "permitted_slots": 11,
+    "opaque_positions": 13,
+    "denied_positions": 15,
+    "cli_sub_cases": 4,
+    "fixture_migrations": 2,
+    "static_route_doc": "byte-identical (comment-only hunk)"
+  },
+  "findings": [
+    {
+      "severity": "minor",
+      "finding": "bare-object deny-site stickiness implemented but unpinned (reset_deny literal-string sync risk)",
+      "resolution": "RESOLVED in-loop: 14th sub-doc asserts 'set_body value-source object' survives deeper descent; confirmed by reviewer (commit 9d7bca8eb)"
+    },
+    {
+      "severity": "minor-recorded",
+      "finding": "CLI sub-case assertion-block duplication",
+      "resolution": "accepted — spec-shaped (tasks.md mandates independent grep-able asserts); matches file convention"
+    },
+    {
+      "severity": "minor-recorded",
+      "finding": "CONTEXT.md :233 junction '.'→';' deviates from pinned text by one character",
+      "resolution": "contract-forced (pinned period + unchanged lowercase TLS clause would break grammar); recorded"
+    },
+    {
+      "severity": "note",
+      "finding": "ADR-0075:48 still states the old fail-late sentence",
+      "resolution": "ADRs immutable per mission order; bd rc-epx5i carries the correction"
+    },
+    {
+      "severity": "note",
+      "finding": "JSON-slot non-string-scalar over-rejection; args-key unconditional opacity; DeclJsonMap location word unused by string_values path",
+      "resolution": "pinned fail-closed / pinned verbatim / uniform tuple contract — recorded, not defects"
+    }
+  ],
+  "gates": {
+    "compile_asset_test": "22 passed / 0 failed",
+    "compiled_asset_roundtrip_test": "17 passed / 0 failed",
+    "lib_compile": "132 passed / 0 failed (re-run by reviewer)",
+    "fmt": "exit 0 (re-run by reviewer)",
+    "clippy": "3/3 variants exit 0 (v2 re-run by reviewer)",
+    "camel_cli_lane_row": "exit 0",
+    "gates_local": "exit 0 (transient systemd unit gates-sdpr2, nix develop -c inside; lanes passed 1 / failed 0 / no-lane 0; required-infra: no docker lane for touched crates)",
+    "openspec_validate_strict": "valid",
+    "build_workspace": "exit 0 (pre-existing `sort` manifest warning noted)",
+    "workspace_lib": "exit 0 — 14,769 passed / 0 failed (74 binaries)",
+    "hexagonal_boundaries": "33 passed / 0 failed",
+    "na_gates": ["doc-guide-test (no docs/** change)", "lint-commits", "cargo-audit (gates-local default skips; CI owns)"]
+  },
+  "spec_state": "frozen delta 69cf00e5 CLOSED-BY-RULING; merge into openspec/specs/ happens at archive time"
+}

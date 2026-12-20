@@ -1,0 +1,52 @@
+{
+  "kind": "spec",
+  "status": "CLOSED-BY-RULING",
+  "verdict": "REJECTED",
+  "expert": "experts/e_gpt",
+  "hash": "65e9c6e5650087b61c71d7c4f724cd5f6d8c05e8efb1c9d8852bc5a27cf2b785",
+  "round": 3,
+  "dispatches": 4,
+  "closed_hash": "sha256:69cf00e5e02708e2fd3844370f9b3dcfe3331274d26fe64a1cf1fd621f16abd5",
+  "closed_by": "experts/e_opus ruling-eopus-764-2026-12-20",
+  "cap": "first pass + 3 re-blesses (owner directive 2026-11-20) — cap reached, gate stopped",
+  "history": [
+    { "round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "9c20dc7c44e269c0093a42943cf21fa65162fb68092426bc3cede5dc2cab94e2" },
+    { "round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "e2d9d7c2e1809be092d8f2a1842e607ca5384dbfbf51c03296e3b9a30fce4fcb" },
+    { "round": 3, "verdict": "REJECTED", "hash": "65e9c6e5650087b61c71d7c4f724cd5f6d8c05e8efb1c9d8852bc5a27cf2b785" }
+  ],
+  "round3_important_findings": [
+    "SIZE blocker — templated routes: templated_routes[].parameters.static_dir was classified as a declaration from the local mapping alone, but template resolution rejects undeclared instance parameters (TemplateError::UnknownParameter, resolve_params materializer.rs:42-56) and the declaring template may live in another document (discovery.rs:1831-1870); a per-document walk cannot deliver the exact compile-versus-boot guarantee.",
+    "Valid job argument misclassified: args: {static_dir: {default: www}} passes the job argument grammar (keys are argument names, normalize_job_args document.rs:668-706) but fell into the proposed denied class."
+  ],
+  "round3_minor": [
+    "stderr checklist asserted the authoring example but not the permitted shape explicitly"
+  ],
+  "hash_proof": {
+    "method": "ONE bounded hand-revert of only the post-reject hunks (ruling-authorized; r3 text was never committed: single commit b05072a3a, reflog ae86f4e1b→b05072a3a, no stash)",
+    "result": "MATCH — recompute equaled the r3-reviewed state exactly: sha256:65e9c6e5650087b61c71d7c4f724cd5f6d8c05e8efb1c9d8852bc5a27cf2b785",
+    "restore": "files restored from backup; bless-hash recompute = sha256:69cf00e5e02708e2fd3844370f9b3dcfe3331274d26fe64a1cf1fd621f16abd5 (exact match with the ruling-verified head b05072a3a); openspec validate = valid, no issues"
+  },
+  "over_rejection_accepted": "templated_routes[].parameters fail-closed; justification: a red compile is never a red boot (fail-closed direction), one corner case only (a template declaring a static_dir parameter whose instance supplies it), boundary recorded in design.md and the delta spec, follow-up rc-0auwp owns template-body asset collection",
+  "disposition": "Round-3 findings applied post-reject (templated-route slot removed → denied fail-closed; job args subtree opaque; permitted-shape assertion explicit). Spec gate CLOSED by ruling on the post-fix state — no new spec-bless dispatch. STAGE 2/3 proceed under the ruling's Q2 guardrails.",
+  "plan_gate": {
+    "kind": "plan",
+    "status": "CLOSED-BY-RULING",
+    "verdict": "BLESS-WITH-FIXES",
+    "expert": "experts/e_gpt",
+    "round": 3,
+    "dispatches": 4,
+    "cap": "first pass + 3 re-blesses — cap reached; closed by ruling, no confirm round",
+    "rounds": [
+      { "round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "a6151f99b5019e042130762776f8fa1162b781f547e26ad6563a5a948f5c7fa1", "findings": "2 Important + 3 Minor (deny-site mechanism, gate list completeness, child test module, dead arm, inventory parity) — all applied" },
+      { "round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "96ff5d94e8d571838691a81cabe02129769de29499912318518c840a7d77a7b1", "findings": "1 open Important (deny-site at declaration-map entry + CLI list case) + 1 Minor (grep count) — applied" },
+      { "round": 3, "verdict": "BLESS-WITH-FIXES", "hash": "5518ccfab2c01c47e5e6ef206a22f93bbdb31a8a2a7dc6234c86acb19205e94c", "findings": "declaration-map fallback must reuse the parent's non-free-form-mapping word (else security_policy.config list errors drop the denied position); minor count word" }
+    ],
+    "residual_fix_applied_unblessed": "declaration-map-entry threading now falls back to the parent's 'non-free-form mapping' word (never empty); security-policy list unit test asserts it; 'three sub-cases' corrected to four; security_policy list CLI coverage remains via unit + sub-case D",
+    "unblessed_hash": "aa41ed4c5c8cfc6ae2bbc3c80e818f96dc5c0cb2efdcade718d49ec712a38cc7",
+    "closed_hash": "sha256:aa41ed4c5c8cfc6ae2bbc3c80e818f96dc5c0cb2efdcade718d49ec712a38cc7",
+    "closed_by": "experts/e_opus ruling-eopus-764-plan-2026-12-20",
+    "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-764-plan-2026-12-20.md",
+    "hash_proof": "revert r3-residual hunks → 5518ccfa… MATCH; diff = residual hunks only; restore → aa41ed4c…; validate valid"
+  },
+  "parked_at": "2026-12-20"
+}

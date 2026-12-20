@@ -293,10 +293,11 @@ routes:
 /// A static-tree-only route: the embedded `www` tree is memory-served
 /// through the registry, so booting needs NO writable temp at all. The
 /// `static_dir` key is carried inside the step's free-form `parameters`
-/// map: the compile-time collection walk gathers it at any mapping
-/// level, while the runtime route parser accepts the step shape (a
-/// document-level `static_dir` key would be rejected as an unknown
-/// route field).
+/// map: the compile-time collection walk gathers it from placement-checked
+/// free-form map positions (step `parameters` maps; a document-level key
+/// is a compile-time rejection), while the runtime route parser accepts
+/// the step shape (a document-level `static_dir` key would be rejected as
+/// an unknown route field).
 const STATIC_ROUTE_DOC: &str = "\
 routes:
   - id: static
