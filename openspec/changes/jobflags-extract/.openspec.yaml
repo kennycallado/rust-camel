@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-12-20
+# skip_specs: pure code relocation, no behavior change (bd rc-gne15). The
+# dynamic-flag engine moves from crates/camel-cli/src/commands/job/mod.rs to
+# commands/job/flags.rs with visibility adjustments only; no requirement in
+# openspec/specs/ describes the internal module layout of camel-cli's job
+# command, so there is no delta to author. Reason also recorded in design.md.
+skip_specs: true

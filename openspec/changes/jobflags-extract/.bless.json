@@ -1,0 +1,79 @@
+{
+  "kind": "spec",
+  "round": 2,
+  "verdict": "BLESS",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:cd918b85d44faadaa1048971533fab662f14a7ede550a7bcd50212d7bae0cf42",
+  "date": "2026-12-20",
+  "rounds": [
+    {
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:f0d416a1d83871ab8423a700c0ee0beda8d19344dfa666ad63c7f806a4db5887"
+    },
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:6add712ad6a26bb50a6ced78538f92c692f0235b3fc6d202ad1baa0d9ee37cf0"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS",
+      "hash": "sha256:cd918b85d44faadaa1048971533fab662f14a7ede550a7bcd50212d7bae0cf42"
+    }
+  ],
+  "plan_rounds": [
+    {
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:548742cff24b6583b9f99deaae01d14fe3ec434c47aff42e43b42b08b28a35a7",
+      "findings": [
+        "important: post-bless design.md evidence append would invalidate the apply-gate hash \u2014 Task 1.2 now edits no repo file; evidence goes to task report -> bd + park report",
+        "important: byte audit now covers the WHOLE flags.rs (7-item top-level inventory + column-0 inventory) in addition to the two extraction diffs",
+        "important: gates-local.sh sweep explicitly assigned (conductor STAGE 4, transient unit polled in-turn, worktree env, exit 0) via a Gates ownership section in tasks.md",
+        "minor: proposal.md Why now names both test modules (flags_tests.rs, tests.rs)"
+      ]
+    },
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: step 1b column-0 allowlist rejected 69 valid lines (60 /// doc lines, 7 closing braces, 2 ) -> signature continuations) \u2014 replaced with whole-file byte comparison: header+4-use-set validation, then reconstruction of expected body from the two pinned slices + 9 name-anchored pub(super) seds + one separator, diff must be EMPTY, EOF after block B",
+        "important: proposal.md AC and design.md evidence section still named design.md as evidence destination \u2014 both now name task report -> bd + park report; pre-move baseline stays in design.md (read-only reference)"
+      ],
+      "hash": "sha256:7d42b32b501acbd17fd2aea1110dc808847b963437be4940c804348d454668c5"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: header audit left the prefix between last import and H unchecked (demonstrated with an injected #[inline(never)]) \u2014 step 1a now validates the ENTIRE prefix before H: grep -vcE over lines 1..H-1 allowing only //! doc lines, blanks, and the four exact use statements; count must be 0"
+      ],
+      "hash": "sha256:9aa089d1caaa7d207a28d8cdabb99ef7ae146125bb935b2d9ff0bf62f42d7af9"
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS",
+      "hash": "sha256:9aa089d1caaa7d207a28d8cdabb99ef7ae146125bb935b2d9ff0bf62f42d7af9",
+      "notes": [
+        "declared-argument contract unchanged; skip_specs appropriate",
+        "allowlist covers every line before the first moved doc comment; byte comparison covers comment..EOF",
+        "fixture-verified: clean fixture 0 prefix rejects; injected #[inline(never)] -> 1 reject; in-block attribute / extra EOF -> body diff failure",
+        "pinned slices require exactly 6 item + 3 field insertions; rustfmt dry run preserves bodies, wraps the parent import, collapses the two seams",
+        "cargo verification remains for implementation"
+      ]
+    }
+  ],
+  "notes": [
+    "seam audit verified by rustfmt dry run: exactly one blank-line deletion per seam, mod.rs otherwise unchanged beyond two declarations",
+    "test wiring verified: both test modules stay declared in mod.rs; private re-import preserves super:: references",
+    "spec scope verified: relocation leaves the declared job argument contract unchanged; zero deltas accepted"
+  ],
+  "plan_verdict": {
+    "verdict": "BLESS",
+    "expert": "experts/e_gpt",
+    "hash": "sha256:9aa089d1caaa7d207a28d8cdabb99ef7ae146125bb935b2d9ff0bf62f42d7af9",
+    "rounds_used": 3,
+    "cap": 3
+  }
+}
