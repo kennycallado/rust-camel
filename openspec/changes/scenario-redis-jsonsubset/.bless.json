@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVE",
+  "expert": "@experts/e_gpt",
+  "hash": "sha256:2ac6cc46371b6c2cfb937f736d4eeee1be54cf897833f23f4e6b793df0f0bb30",
+  "rounds": 2,
+  "history": [
+    "round 1: APPROVE-WITH-FIXES (Task 1.2 acceptance checks: -A1 grep showing lines 92+93, old-wording no-match exit 1, mdbook test as direct evidence — gates-local skips doc-guide-test)",
+    "round 2: APPROVE — fix verified, canonical hash matches",
+    "plan review r_glm round 1: APPROVE-WITH-FINDINGS (4 findings: test-4 filter rename, docs line-92-only pin, worktree placeholder, per-needle asserts) — all applied verbatim"
+  ],
+  "date": "2026-12-20"
+}

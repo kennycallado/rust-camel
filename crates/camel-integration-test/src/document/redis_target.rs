@@ -220,6 +220,42 @@ fn parse_redis_ttl(raw: &RawRedisTtl, index: usize) -> Result<CountBound, DocErr
     }
 }
 
+/// Rejects a `jsonSubset` cell in a redis expectation at load time: redis
+/// cells project to scalars (strings, numbers, or null) by the RESP value
+/// law, so an object pattern can never match; name the coordinates and the
+/// string-matching remedy. Non-array rows/cells are left to the shared
+/// parser.
+fn reject_json_subset_cells(value: &Value, index: usize) -> Result<(), DocError> {
+    let Value::Object(node) = value else {
+        return Ok(());
+    };
+    let Some(Value::Array(rows)) = node.get("rows") else {
+        return Ok(());
+    };
+    for (row_index, row) in rows.iter().enumerate() {
+        let Value::Array(cells) = row else {
+            continue;
+        };
+        for (cell_index, cell) in cells.iter().enumerate() {
+            let Value::Object(cell_map) = cell else {
+                continue;
+            };
+            if cell_map.len() == 1 && cell_map.contains_key("jsonSubset") {
+                return Err(DocError::Validation {
+                    index,
+                    message: format!(
+                        "redis expectation: row {row_index} cell {cell_index}: `jsonSubset` \
+                         never matches a redis cell — cells hold strings, numbers, or null, \
+                         never JSON objects; match the JSON text with `equals`, `contains`, \
+                         or `regex`"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies the redis expectation grammar (redis-state-tier task 1):
 /// the shared sql row grammar with the declared type's inherent schema
 /// applied at load time. `columns`, when declared, SHALL be a subset
@@ -232,6 +268,7 @@ pub(crate) fn redis_expectation_from_value(
     index: usize,
     schema: &[&str],
 ) -> Result<RowsExpectation, DocError> {
+    reject_json_subset_cells(value, index)?;
     let invalid = |message: String| DocError::Validation { index, message };
     let expectation = super::validate::sql_expectation_from_value(value, index)?;
     if let Some(columns) = &expectation.columns {
@@ -574,5 +611,156 @@ scenario:
             parse_redis_ttl(&doc.replace("%s", "atLeast: 1ms, atMost: 60s")),
             Some(CountBound::Range(1, 60_000))
         );
+    }
+
+    #[test]
+    fn redis_json_subset_cell_is_load_error() {
+        let err = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- validate:
+    target:
+      redis:
+        datasource: statedb
+        key: "k"
+        type: hash
+    expectation:
+      rows: [[{jsonSubset: {k: "1"}}, "v"]]
+"#,
+        )
+        .expect_err("parse must fail");
+        let DocError::Validation { index, message } = err else {
+            panic!("expected Validation, got {err:?}");
+        };
+        assert!(index == 0, "error must name the action index");
+        for needle in [
+            "jsonSubset",
+            "row 0",
+            "cell 0",
+            "equals",
+            "contains",
+            "regex",
+        ] {
+            assert!(
+                message.contains(needle),
+                "error must name `{needle}`: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn redis_json_subset_null_payload_names_coordinates() {
+        let err = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- validate:
+    target:
+      redis:
+        datasource: statedb
+        key: "k"
+        type: hash
+    expectation:
+      rows: [["f1", "v1"], ["f2", {jsonSubset: null}]]
+"#,
+        )
+        .expect_err("parse must fail");
+        let DocError::Validation { index, message } = err else {
+            panic!("expected Validation, got {err:?}");
+        };
+        assert!(index == 0, "error must name the action index");
+        for needle in ["row 1", "cell 1", "equals", "contains", "regex"] {
+            assert!(
+                message.contains(needle),
+                "error must name `{needle}`: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn redis_json_subset_bound_only_loads() {
+        parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- validate:
+    target:
+      redis:
+        datasource: statedb
+        key: "k"
+        type: hash
+    expectation:
+      count: 1
+"#,
+        )
+        .expect("parse must succeed");
+    }
+
+    #[test]
+    fn redis_json_subset_scalar_cell_matchers_still_load() {
+        parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- validate:
+    target:
+      redis:
+        datasource: statedb
+        key: "k"
+        type: hash
+    expectation:
+      rows: [["f", {equals: "{\"k\": \"1\"}"}]]
+"#,
+        )
+        .expect("parse must succeed");
+    }
+
+    #[test]
+    fn redis_multi_key_json_subset_cell_is_literal() {
+        parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- validate:
+    target:
+      redis:
+        datasource: statedb
+        key: "k"
+        type: hash
+    expectation:
+      rows: [[{equals: "x", jsonSubset: {k: "1"}}, "v"]]
+"#,
+        )
+        .expect("parse must succeed");
+    }
+
+    #[test]
+    fn redis_json_subset_names_row_and_cell() {
+        let err = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- validate:
+    target:
+      redis:
+        datasource: statedb
+        key: "k"
+        type: list
+    expectation:
+      rows: [[0, "a"], [{jsonSubset: {k: "1"}}, "b"]]
+"#,
+        )
+        .expect_err("parse must fail");
+        let DocError::Validation { index, message } = err else {
+            panic!("expected Validation, got {err:?}");
+        };
+        assert!(index == 0, "error must name the action index");
+        for needle in ["row 1", "cell 0"] {
+            assert!(
+                message.contains(needle),
+                "error must name `{needle}`: {message}"
+            );
+        }
     }
 }

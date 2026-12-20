@@ -1,0 +1,13 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "impl_hash": "sha256:2f0d0234f9f175637466bdf7034e795bc7484c8a8fc8886ecd6123b28ff57da7",
+  "head": "bb8446212",
+  "rounds": 2,
+  "history": [
+    "round 1 (at 1fecd47d4): APPROVE-WITH-FINDINGS — one legitimate-minor: sole-key carve-out (normative in the delta) had no negative-boundary test. No Critical/Important findings; delta fidelity (53+1 scenarios), grammar placement, docs accuracy, scope, and commit hygiene all verified clean.",
+    "round 2 (at bb8446212): APPROVE, no findings — fix commit bb8446212 adds redis_multi_key_json_subset_cell_is_literal pinning the multi-key boundary (guards both len()==1 sites); reviewer re-ran the six-test filter (6 passed), full crate suite (exit 0), fmt/clippy (exit 0). Loop closed."
+  ],
+  "date": "2026-12-20"
+}
