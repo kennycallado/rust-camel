@@ -1,0 +1,32 @@
+# Corpus fixture (bd rc-sy2zg): REST `response.headers` opacity witness for
+# the rc-ni8qu fix (2f5addfd). `response.headers` is a free-form map
+# (arbitrary header names -> values), so the R-URI-known walk must treat the
+# whole map as an OPAQUE leaf: header entries named `uri`, `to`, and
+# `endpoints` are user data, not DSL keys. Before rc-ni8qu a walk into this
+# map false-positived on header values shaped like endpoint URIs (e.g.
+# `uri: timer:...?frequency=1s` was misread as a timer endpoint, flagging its
+# `frequency` option; plain `direct:`/`log:` values tripped
+# `unverified-scheme` under an incomplete catalog). The whole document must
+# lint CLEAN through the production catalog: only the operation-level `to:`
+# is an endpoint. No baseline entry: this file is a zero-false-positives
+# witness — a regression that leaks a header value as an endpoint THAT ALSO
+# EMITS A DIAGNOSTIC (the `timer:...?frequency=1s` entry: R-URI-known flags
+# its unknown `frequency` option) is reported as FALSE-POSITIVE by the gate;
+# a leak whose leaked endpoint is clean (e.g. `direct:a`) is not gate-visible
+# (endpoint leakage is caught by the camel-lint unit pins; silent re-entry
+# emits nothing and is unwitnessed).
+rest:
+  - host: 0.0.0.0
+    port: 8080
+    path: /api
+    operations:
+      - method: GET
+        to: "direct:ok"
+        response:
+          headers:
+            uri: "timer:foo?frequency=1s"
+            to: "log:out"
+            endpoints:
+              - "direct:a"
+              - "direct:b"
+            Content-Type: "application/json"

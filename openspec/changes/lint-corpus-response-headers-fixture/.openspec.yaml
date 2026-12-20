@@ -1,0 +1,12 @@
+schema: expert-gated
+created: 2026-12-20
+# skip_specs: test/fixture/comment-only follow-up (bd rc-sy2zg) to the
+# landed rc-ni8qu opacity fix. No lint behaviour change: the corpus probe
+# confirmed the new fixture emits zero diagnostics through the production
+# catalog (baseline untouched), and the typed-AP container dispatch is
+# documented + pinned by tests, not altered. No requirement, scenario, or
+# capability surface in openspec/specs/ is created, modified, or removed —
+# the route-lint canon already covers the schema-context walk and the
+# corpus gate contract; this change only adds corpus-level coverage for
+# the existing agreement.
+skip_specs: true

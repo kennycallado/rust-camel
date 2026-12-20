@@ -193,7 +193,12 @@ The walk is schema-context scoped (bd rc-ni8qu): each mapping key is interpreted
 against the candidate subschemas describing its node. A declared key dispatches on
 its own subschema. Free-form maps (REST `response.headers`, `security_policy.config`,
 `parameters:` maps) are opaque leaves — their entries are user data, never endpoint
-URIs. An undeclared key the schema permits is opaque. Only a key every candidate
+URIs. An undeclared key the schema permits is dispatched on the FIRST
+container-typed `additionalProperties` schema among the candidates when one exists
+(first-container-wins, pinned by `typed_ap_dispatch_first_container_wins`) and is
+opaque otherwise; today every container-typed AP owner in `ROUTE_SCHEMA` is
+free-form (`CounterSpec.labels`, `HistogramSpec.labels`), so the dispatch is a
+guarded no-op — see `container_typed_ap_owners_are_free_form`. Only a key every candidate
 rejects falls back to the legacy global-name interpretation (`URI_KEYS`/`CONTAINER_KEYS`).
 _Avoid_: route AST, parsed route (use route_view or LintRoute for the struct)
 

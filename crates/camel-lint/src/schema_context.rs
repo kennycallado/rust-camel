@@ -620,4 +620,54 @@ mod tests {
             "the literal branch is not free-form"
         );
     }
+
+    #[test]
+    fn container_typed_ap_owners_are_free_form() {
+        // CURRENT-SCHEMA GUARD for the declared-property dispatch path, NOT
+        // a general reachability proof: every schema node whose
+        // `additionalProperties` is a container-typed schema must be a
+        // free-form map. A free-form owner classifies undeclared entries as
+        // an opaque leaf and never descends, so the AP dispatch in
+        // document.rs stays unreachable; a non-free-form owner would make it
+        // reachable and needs a deliberate re-check of
+        // `typed_ap_dispatch_first_container_wins` and this guard; an
+        // `items`-position owner also trips this (those enter walk contexts
+        // via `items_ctx`).
+        fn scan(node: &serde_json::Value, path: &str, found: &mut Vec<String>) {
+            match node {
+                serde_json::Value::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        scan(item, &format!("{path}/{i}"), found);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    if let Some(ap) = map.get("additionalProperties")
+                        && ap.is_object()
+                        && is_container(ap, &SCHEMA)
+                    {
+                        assert!(
+                            is_free_form(node),
+                            "owner at {path} is not free-form: the undeclared-key dispatch (document.rs) becomes reachable for this owner — re-check typed_ap_dispatch_first_container_wins and this guard deliberately"
+                        );
+                        found.push(path.to_string());
+                    }
+                    for (key, value) in map {
+                        scan(value, &format!("{path}/{key}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut found = Vec::new();
+        scan(&SCHEMA, "", &mut found);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                "/$defs/CounterSpec/properties/labels",
+                "/$defs/HistogramSpec/properties/labels",
+            ]
+        );
+    }
 }

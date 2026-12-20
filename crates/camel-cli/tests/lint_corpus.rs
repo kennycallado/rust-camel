@@ -353,3 +353,77 @@ fn ws_plain_uri_fixture_is_discovered() {
         "corpus discovery must include `{expected}`; discovered: {rels:?}"
     );
 }
+
+/// Lock for the REST `response.headers` fixture (bd rc-sy2zg, rc-ni8qu): the
+/// fixture must emit **zero** diagnostics from the production engine.
+///
+/// `response.headers` is a free-form map (arbitrary header names -> values),
+/// so the R-URI-known walk must treat the whole map as an OPAQUE leaf. Before
+/// rc-ni8qu, header entries named `uri`/`to`/`endpoints` were walked as DSL
+/// keys: `uri: "timer:foo?frequency=1s"` was misread as a timer endpoint and
+/// its unknown `frequency` option flagged.
+///
+/// Act B is a non-vacuity control: mutating only the operation-level `to:`
+/// to `timer:foo?frequency=1s` must emit exactly ONE
+/// `R-URI-known:unknown-option` diagnostic, anchored at the `frequency`
+/// option inside the mutated operation-level assignment (the opaque header
+/// copy stays silent — a leak would add a second diagnostic).
+#[tokio::test]
+async fn rest_response_headers_fixture_emits_no_diagnostics() {
+    let path = workspace_root()
+        .join("crates/camel-cli/tests/fixtures/lint-corpus/rest-response-headers.yaml");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read rest response-headers fixture {path:?}: {e}"));
+    let engine = production_engine()
+        .await
+        .expect("production engine builds for rest response-headers lock test");
+
+    // Act A (the lock): raw engine output, no R-MOCK filtering.
+    let diags = engine.lint(&source);
+    assert!(
+        diags.is_empty(),
+        "response.headers fixture must emit no diagnostics after rc-ni8qu; got: {diags:?}"
+    );
+
+    // Act B (non-vacuity control): an unknown query option on the
+    // operation-level `to:` must still be reported, proving the catalog and
+    // rule are live, while the opaque header copy stays silent.
+    let mutated = "to: \"timer:foo?frequency=1s\"";
+    let control = source.replace("to: \"direct:ok\"", mutated);
+    assert_ne!(control, source, "control mutation must apply");
+    let op = control
+        .find(mutated)
+        .expect("mutated operation to: present");
+    let expected = op + mutated.find("frequency").expect("frequency in mutated to:");
+    let unknown: Vec<_> = engine
+        .lint(&control)
+        .into_iter()
+        .filter(|d| d.code.to_string() == "R-URI-known:unknown-option")
+        .collect();
+    assert_eq!(
+        unknown.len(),
+        1,
+        "control must emit exactly one R-URI-known:unknown-option (header copy opaque); got: {unknown:?}"
+    );
+    assert_eq!(
+        unknown[0].span.start, expected,
+        "diagnostic must anchor at operation-level `frequency`; got span {:?}",
+        unknown[0].span
+    );
+}
+
+/// Corpus-membership proof (bd rc-sy2zg): `discover_corpus()` must return
+/// the REST response-headers fixture.
+///
+/// `run_corpus` records diagnostics, so a zero-diagnostic fixture proves
+/// nothing about discovery by itself; if discovery ever skipped this file,
+/// the zero-diagnostics lock would silently lose its witness.
+#[test]
+fn rest_response_headers_fixture_is_discovered() {
+    let expected = "crates/camel-cli/tests/fixtures/lint-corpus/rest-response-headers.yaml";
+    let rels: Vec<String> = discover_corpus().into_iter().map(|(rel, _)| rel).collect();
+    assert!(
+        rels.iter().any(|rel| rel == expected),
+        "corpus discovery must include `{expected}`; discovered: {rels:?}"
+    );
+}

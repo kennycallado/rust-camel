@@ -395,6 +395,27 @@ fn walk(
                             // dispatch: the FIRST container AP wins, so two
                             // mapping-capable candidates carrying typed APs
                             // can never emit duplicate endpoints.
+                            //
+                            // GUARDED NO-OP TODAY: the schema's only two
+                            // container-typed `additionalProperties` live on
+                            // `CounterSpec.labels` and `HistogramSpec.labels`
+                            // (AP `{"$ref": "LabelExpr"}`, container via the
+                            // anyOf's object variant `ProjectedLabel`), and
+                            // both owners are FREE-FORM (`{type: object,
+                            // additionalProperties: $ref}`, no `properties`),
+                            // so the walk's free-form arm classifies `labels`
+                            // as an opaque leaf and never descends — the AP
+                            // never enters a walk context. `CounterSpec` and
+                            // `HistogramSpec` themselves carry node-level
+                            // `additionalProperties: false`, so undeclared
+                            // keys there take the legacy fallback.
+                            //
+                            // Policy pinned by
+                            // `typed_ap_dispatch_first_container_wins`
+                            // (this file's tests); the free-form-owner guard
+                            // is pinned by
+                            // `container_typed_ap_owners_are_free_form`
+                            // (schema_context.rs tests).
                             if let Some(ap) = typed_ap_schemas(ctx)
                                 .into_iter()
                                 .find(|ap| is_container(ap, &SCHEMA))
@@ -1676,5 +1697,47 @@ steps:
             uris.iter().any(|u| u == "log:out"),
             "sibling step `to` must be captured"
         );
+    }
+
+    #[test]
+    fn typed_ap_dispatch_first_container_wins() {
+        // An undeclared-but-permitted key dispatches on the FIRST
+        // container-typed `additionalProperties` schema among the
+        // candidates: the second candidate's `uri` is never reached, and
+        // the second candidate's distinct shape cannot emit a duplicate.
+        let source = "anykey:\n  to: direct:winner\n  uri: direct:second\n";
+        let noya_doc = cst::parse_document(source).expect("clean parse");
+        let root: Value = (*noya_doc.as_value()).clone();
+        let first = serde_json::json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"to": {"type": "string"}},
+            },
+        });
+        let second = serde_json::json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"uri": {"type": "string"}},
+            },
+        });
+        let nodes = walk(
+            &root,
+            "",
+            &noya_doc,
+            &mut None,
+            &mut Vec::new(),
+            &[],
+            OptionOrigin::StepParameters,
+            &[&first, &second],
+        );
+        let route = LintRoute {
+            from: None,
+            from_parameters: Vec::new(),
+            nodes,
+        };
+        let uris: Vec<_> = route.endpoints().into_iter().map(|e| e.uri.value).collect();
+        assert_eq!(uris, vec!["direct:winner"]);
     }
 }
