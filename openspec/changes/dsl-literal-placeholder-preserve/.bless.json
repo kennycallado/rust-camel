@@ -1,0 +1,80 @@
+{
+  "kind": "spec",
+  "change": "dsl-literal-placeholder-preserve",
+  "mission": 777,
+  "bd": "rc-luew6",
+  "status": "REJECTED-AT-CAP",
+  "verdict": "REJECTED",
+  "expert": "experts/e_gpt",
+  "cap_policy": "1 initial dispatch + 3 re-bless rounds (mission order); cap reached, never self-blessed",
+  "dispatches": 4,
+  "cap": 4,
+  "closed_by": "blessing-loop",
+  "hashes": {
+    "r0_initial": "sha256:8c7901e2d9b844a2a17eee4170345a1ddd19099baa5835f6b99cfe36a6f39489",
+    "r1_rebless": "sha256:123450a91219f5808729ed0931fdcfd9858be39e4c1495f35d0b1f7b00b89ee8",
+    "r2_rebless": "sha256:153c45a5cc1fae9e16192bde0f409378a64a8db89b0a1a94e4b1f5c5bcf160c1",
+    "r3_rebless": "sha256:6cbfa6424f9dde41ab7ce323909e593e16d4cb2ab3dd0c04bab2c52a51dfbeb2"
+  },
+  "sessions": {
+    "r0": "ses_d6b7bf1b5ffeMXy9TRqLHu6Cyl",
+    "r1": "ses_d6b6c25ecffeDrTaVunjYIwqwW",
+    "r2": "ses_d6b62e0fdfferNk2fZpsjy1Gsi",
+    "r3": "ses_d6b59cd7bffezKoYH2xmWsv5pk"
+  },
+  "history": [
+    {
+      "round": "r0",
+      "verdict": "REJECTED",
+      "findings": [
+        "Critical: span-blind assembly (authored \\ + arm-1 product; inserted $ + slot-shaped value assemble live slots)",
+        "Critical: position table mismatches lowering (sticky log.message hit expression selectors; verb names matched at arbitrary depth hit endpoint parameters; bare arrays decoded without a protected position)",
+        "Important: trim boundary unspecified; U+E000 restore scope global",
+        "Important: proofs not plannable (prefix proof partial, selector coverage missed log path, double-quoted fixtures)",
+        "Minor: stale pre-A compat note; scenario counts wrong"
+      ]
+    },
+    {
+      "round": "r1",
+      "verdict": "REJECTED",
+      "findings": [
+        "Critical: trailing-backslash doubling created a NEW compile failure (SLASH=\\ beside authored slot)",
+        "Critical: empty spans hid a seam ($$${env:EMPTY}${env:N})",
+        "Critical: step-list KEY name proved nothing (throw.data carries steps as diagnostic data)",
+        "Important: consumed mask triggered spurious fallback",
+        "Minor: fixture text drift"
+      ]
+    },
+    {
+      "round": "r2",
+      "verdict": "REJECTED",
+      "findings": [
+        "Critical: mask and rule E applied inside authored Simple slot content (two compile-failure probes)",
+        "Important: $$-product provenance vs authored { undefined ($${header.h} canon conflict)",
+        "Important: owner table missed MCP tool/resource step lists and RouteTemplate materializer path",
+        "Glossary: decoder-class distinctions must stay explicit"
+      ]
+    },
+    {
+      "round": "r3",
+      "verdict": "REJECTED",
+      "findings": [
+        "Critical: split opener across two spans (S=\\ then D=$ then authored {unknown) — the trailing-$ escape prefix lost its even/odd run qualifier in r3's provenance rework; main compiles, the mandated rule rejects",
+        "Important: route-file $${header.h} outcome contradicts the scanner trace and the canon sentence (language-value-boundary:1593-1597) — needs a RUNTIME PROBE, not spec prose",
+        "Important: the r3 slot-region mask rule (first-} skip) can never mask the inner \\${ of ${env:N:-\\${header.h}}, contradicting the worked case — mask must be token-aware",
+        "Important: the literal-branch decode applies to ALL documents reaching bare_string_value_source, so 'materialization/splice keep today's semantics' is imprecise — authored \\\\ in a materialized nested string would still collapse; decode-side scoping for non-walk paths is unresolved"
+      ]
+    }
+  ],
+  "open_questions_for_successor": [
+    "PROBE REQUIRED (runtime, not prose): actual wire outcome of route-file $${header.h} through interpolate_string arm-2 + Simple parse — the canon sentence (language-value-boundary:1593-1597 'reaches Simple as the whole slot') and the scanner trace (arm 2 emits one $; arm 3 does not match header.h) disagree; the expert verdict and the trace also disagree. Write the rust test first.",
+    "Trailing-$ prefix rule must retain the even/odd run qualifier alongside the provenance qualification (r3 dropped it).",
+    "Mask slot-region skipping must be token-aware: an env token's own body (up to the first }) must stay maskable for \\${ inside :-default spans.",
+    "Decode-side (yaml.rs literal branch) applies to every document reaching bare_string_value_source — decide: global declared compat break vs provenance-scoped decode; splice/job/materialization semantics claims must be restated accordingly."
+  ],
+  "evidence": {
+    "openspec_validate_strict": "PASS at all four hashes",
+    "canon_scenario_headers": "all preserved verbatim at every round (programmatic check)",
+    "rust_gates": "N/A — no Rust changed; implementation never started (STAGE 3 not entered)"
+  }
+}
