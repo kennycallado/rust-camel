@@ -1,0 +1,59 @@
+{
+  "kind": "spec",
+  "change": "dsl-literal-placeholder-preserve",
+  "mission": 778,
+  "bd": "rc-luew6",
+  "expert": "e_gpt",
+  "final_verdict": "REJECTED",
+  "final_hash": "sha256:f96f725aff39c5bf9244138a31b18217c1a0d7c638291d1f8b4651da0fdbe96a",
+  "budget": {
+    "cap": "initial pass + 3 re-blesses",
+    "used": 4,
+    "note": "r3 was re-dispatched once as a FRESH session (ses_d6b2c0e00ffeBGRHm5IBVCpqhV) after the first r3 dispatch died on a provider cyber-policy false positive before producing any verdict; the artifact hash was unchanged. Fresh session produced the final REJECTED."
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "hash": "sha256:cd25fc5dd249dde5f7bd3a69256620162abf1a1f0266aba04ce7b7900c2fa2eb",
+      "verdict": "REJECTED",
+      "session": "ses_d6b3a5478ffeBRwZzeYwDEbv65",
+      "finding": "16 KiB raw-substitution fallback could re-create a data-controlled live slot (interior opener within a <=16384-byte raw scalar).",
+      "fix_commit": "8c7ca9813"
+    },
+    {
+      "round": 1,
+      "hash": "sha256:2bf769e50f3d035221093a734c83ac58aff4b4d311dd2a991c0bb1b37c6b569a",
+      "verdict": "REJECTED",
+      "session": "ses_d6b3a5478ffeBRwZzeYwDEbv65",
+      "finding": "Bare log strings and string-form log.message always lower to Simple; the no-${ walk decode changed rendered text for substituted double backslashes.",
+      "fix_commit": "dc9fea815"
+    },
+    {
+      "round": 2,
+      "hash": "sha256:3ec21b97b23ba2b33a64b7a10457f2f91eba8237b044e2b2c6c99495ca425e4c",
+      "verdict": "REJECTED",
+      "session": "ses_d6b3a5478ffeBRwZzeYwDEbv65",
+      "finding": "Always-Simple full encoding could push a slot-free cap-boundary bare log (raw 16384 bytes, interior backslash, no ${) past the cap — a slot-free load rejection the design ruled out.",
+      "fix_commit": "763c4bb53"
+    },
+    {
+      "round": 3,
+      "hash": "sha256:f96f725aff39c5bf9244138a31b18217c1a0d7c638291d1f8b4651da0fdbe96a",
+      "verdict": "REJECTED",
+      "session": "ses_d6b2c0e00ffeBGRHm5IBVCpqhV (fresh eyes)",
+      "findings": [
+        "F1 (mechanism): Tier-1 full encoding at a span-trailing-backslash + authored-backslash boundary changes the backslash count and can activate an authored slot (log: '${env:NAME}\\${header.h}' with NAME=x\\): the boundary rule's next-char test misses the backslash-run boundary; the -b design's trailing-run-raw rule was dropped in v1 without re-deriving it. Expert verified both outcomes against the landed decoder.",
+        "F2 (mechanism): The gated cap claim ('only data-slot docs flip') is false: a gated set_body substitution of exactly 16384 raw bytes rendering literal via a data escape loads today; full encoding (+2 bytes) fails the unchanged guard. probe_8/probe_8b do not cover this band.",
+        "F3 (doc + test gap): Tier-2 worked case states the wrong wire (decoder renders x-dollar-brace-y as x-dollar-y, consuming the data backslash; today's wire equals it, so the claim holds but the stated text is wrong); probe_9c has no dollar-brace so the odd-run branch is unpinned.",
+        "F4 (spec consistency): (a) the superseded lvb scenario cites probe_4f for an embedded-token case the probe does not cover (probe_4f is whole-scalar, wire B); (b) deeper: the unconditional leading-dollar rejection contradicts the whole-scalar/nested-literal scenarios that require literal rendering — the leading check needs a join-partner condition (authored output before the span), which would also resolve the proof-2 conflict.",
+        "F5 (spec hygiene): The canon-preservation scenario spells its four-dollar fixture with three dollars; scenario executability broken by F4b."
+      ]
+    }
+  ],
+  "probe_baseline": {
+    "commit": "717fb6597",
+    "tests": 19,
+    "command": "cargo test -p camel-dsl --lib literal_placeholder_probe",
+    "log": "openspec/changes/dsl-literal-placeholder-preserve/probe-log.md"
+  }
+}
