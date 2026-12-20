@@ -1,0 +1,16 @@
+{
+  "kind": "plan",
+  "change": "compile-default-profile-semantics",
+  "verdict": "BLESSED",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:dd284992ae6293f584ae145a4eebd51609ba408af6196026506df12b1e9ef40c",
+  "rounds": 3,
+  "history": [
+    { "round": 0, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:762b556d1f7223ae487d7b6c83bba7917577e4863df830bdca6db64b57339b29", "findings": ["negative without.bin assertion missing", "exact test counts required", "dispatch wording pass-on-first-run"] },
+    { "round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:7bcbb4dc21d1bc049869249c98d6f6575f7e01cef7e258420e533d7d833375fa", "findings": ["diff scope: baseline + staged/untracked coverage", "STOP protocol restore"] },
+    { "round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:eed1c656410c140db04900771eda7bcb88d98d122363c24e7ceeab94d99093a0", "findings": ["task 1.1 missing step 0 baseline", "openspec bookkeeping exclusion", "recorded-commit hunk check"] },
+    { "round": 3, "verdict": "BLESSED", "hash": "sha256:dd284992ae6293f584ae145a4eebd51609ba408af6196026506df12b1e9ef40c", "findings": [] }
+  ],
+  "reviewer_record": { "reviewer": "reviewers/r_glm", "rounds": 2, "final_verdict": "CLEAN" },
+  "date": "2026-12-20"
+}

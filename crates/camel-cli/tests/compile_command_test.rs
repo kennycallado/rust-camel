@@ -1626,6 +1626,183 @@ fn compile_repeated_profile_flag_is_deduplicated() {
     );
 }
 
+/// `--profile default` on a `[default]`-carrying config is a
+/// self-selection: the compiler synthesizes a `default.profile.toml`
+/// fragment holding a re-serialized copy of the `[default]` section and
+/// references it once. Locks the compile-side half of blessed decision
+/// (B) of openspec change `compile-default-profile-semantics`
+/// (bd rc-qn1ku): the runtime accepts `CAMEL_PROFILE=default` as a
+/// selection no-op (camel-config `apply_profile` :3537-3553 →
+/// camel-dsl `select_profile_sections` :100-122), so compile must keep
+/// accepting it too; the fragment's parsed content (not its source
+/// formatting) is locked.
+#[test]
+fn compile_default_profile_self_selection_is_locked() {
+    let dir = ArtifactScratch::new();
+    let root = dir.path();
+    const CONFIG: &str =
+        "[default]\nlog_level = \"info\"\ntimeout_ms = 30000\n[prod]\nlog_level = \"warn\"\n";
+    std::fs::write(root.join("Camel.toml"), CONFIG).expect("write config");
+    std::fs::write(root.join("app.yaml"), ROUTE_DOC).expect("write document");
+
+    let output = compile_full(
+        root,
+        "app.yaml",
+        "app.bin",
+        None,
+        Some("Camel.toml"),
+        &["default"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--profile default must compile: {}",
+        stderr_of(&output)
+    );
+
+    let bytes = std::fs::read(root.join("app.bin")).expect("artifact exists");
+    let (_, store, _) = decode_v2(&bytes);
+
+    let profiles: Vec<&str> = store
+        .index
+        .entries
+        .iter()
+        .filter(|e| e.kind.as_str() == "profile")
+        .map(|e| e.path.as_str())
+        .collect();
+    assert_eq!(
+        profiles,
+        vec!["default.profile.toml"],
+        "self-selection must synthesize exactly one default profile fragment"
+    );
+
+    let fragment = store
+        .read_text("default.profile.toml")
+        .expect("default.profile.toml must be readable as UTF-8 text");
+    assert_eq!(
+        fragment.lines().next(),
+        Some("[default]"),
+        "fragment first line must be the [default] table header"
+    );
+
+    let config_value: toml::Value = toml::from_str(CONFIG).expect("CONFIG must parse");
+    let default_section = config_value["default"].clone();
+    let mut wrapper = toml::map::Map::new();
+    wrapper.insert("default".to_string(), default_section);
+    let expected = toml::Value::Table(wrapper);
+    let parsed_fragment: toml::Value =
+        toml::from_str(fragment).expect("fragment must parse as TOML");
+    assert_eq!(
+        parsed_fragment, expected,
+        "fragment must map exactly [default] to the config's [default] table"
+    );
+
+    assert_eq!(
+        store
+            .index
+            .config_references
+            .iter()
+            .filter(|p| p.as_str() == "default.profile.toml")
+            .count(),
+        1,
+        "the default profile fragment must be referenced exactly once"
+    );
+}
+
+/// The runtime-resolved configuration of a `--profile default` compile
+/// equals that of the same compile without `--profile`: both resolve
+/// through `camel_dsl::discover_virtual_store` to the `[default]`
+/// content with no `default` wrapper key (`select_profile_sections`
+/// sets `*value = base`). Locks the resolution half of blessed decision
+/// (B) of openspec change `compile-default-profile-semantics`
+/// (bd rc-qn1ku) and locks that the compiler does not embed the
+/// fragment without the flag (design.md:14).
+#[test]
+fn compile_default_profile_resolves_like_no_profile() {
+    let dir = ArtifactScratch::new();
+    let root = dir.path();
+    const CONFIG: &str =
+        "[default]\nlog_level = \"info\"\ntimeout_ms = 30000\n[prod]\nlog_level = \"warn\"\n";
+    std::fs::write(root.join("Camel.toml"), CONFIG).expect("write config");
+    std::fs::write(root.join("app.yaml"), ROUTE_DOC).expect("write document");
+
+    let with_output = compile_full(
+        root,
+        "app.yaml",
+        "with.bin",
+        None,
+        Some("Camel.toml"),
+        &["default"],
+    );
+    assert_eq!(
+        with_output.status.code(),
+        Some(0),
+        "--profile default must compile: {}",
+        stderr_of(&with_output)
+    );
+    let without_output = compile_full(
+        root,
+        "app.yaml",
+        "without.bin",
+        None,
+        Some("Camel.toml"),
+        &[],
+    );
+    assert_eq!(
+        without_output.status.code(),
+        Some(0),
+        "profile-less compile must compile: {}",
+        stderr_of(&without_output)
+    );
+
+    let with_bytes = std::fs::read(root.join("with.bin")).expect("with.bin exists");
+    let (_, with_store, _) = decode_v2(&with_bytes);
+    let without_bytes = std::fs::read(root.join("without.bin")).expect("without.bin exists");
+    let (_, without_store, _) = decode_v2(&without_bytes);
+
+    let with_resolved =
+        camel_dsl::discover_virtual_store(&with_store, &|_: &str| -> Option<String> { None })
+            .expect("runtime discovery");
+    let without_resolved =
+        camel_dsl::discover_virtual_store(&without_store, &|_: &str| -> Option<String> { None })
+            .expect("runtime discovery");
+
+    assert_eq!(
+        with_resolved.config, without_resolved.config,
+        "resolved configuration must be equal with and without --profile default"
+    );
+    assert_eq!(
+        with_resolved.config["log_level"],
+        toml::Value::String("info".into()),
+        "known [default]-carried value must survive --profile default resolution"
+    );
+    assert_eq!(
+        without_resolved.config["log_level"],
+        toml::Value::String("info".into()),
+        "known [default]-carried value must survive profile-less resolution"
+    );
+
+    let without_profiles: Vec<&str> = without_store
+        .index
+        .entries
+        .iter()
+        .filter(|e| e.kind.as_str() == "profile")
+        .map(|e| e.path.as_str())
+        .collect();
+    assert!(
+        without_profiles.is_empty(),
+        "profile-less compile must embed zero profile entries"
+    );
+    assert!(
+        !without_store
+            .index
+            .config_references
+            .iter()
+            .any(|p| p.as_str() == "default.profile.toml"),
+        "profile-less compile must not reference default.profile.toml"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // r4sign Task 1.2: compile-side signing. A signed compile emits the
 // detached `CAMELSG1` envelope at `<artifact>.sig` and a schema-4

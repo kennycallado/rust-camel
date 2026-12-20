@@ -1565,6 +1565,15 @@ mod tests {
         assert_eq!(validate_profile_name("prod.eu"), Ok(()));
     }
 
+    /// rc-qn1ku (decision B): "default" is a valid profile name — the
+    /// self-referential selection stays accepted. Reserving it (option A)
+    /// was rejected: camel-config `apply_profile` accepts CAMEL_PROFILE=default
+    /// (selection no-op), so a CLI-only reservation would break parity.
+    #[test]
+    fn validate_profile_name_accepts_default() {
+        assert_eq!(validate_profile_name("default"), Ok(()));
+    }
+
     /// The include-only diagnostic names the selected profiles, the
     /// rule, and the remedy.
     #[test]

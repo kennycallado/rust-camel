@@ -1,0 +1,12 @@
+{
+  "kind": "holistic-review",
+  "change": "compile-default-profile-semantics",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "git:badd2b7860b54de6f66bfa9b4ff540e53f0a6c73",
+  "base": "7682fc02adef6915d2961ba9f4294771b1fa068e",
+  "diff_scope": "7 files +359: openspec change dir (proposal, design, tasks, .bless.json, .openspec.yaml) + crates/camel-cli/tests/compile_command_test.rs (+177) + crates/camel-cli/src/compile/sources.rs (+9, cfg(test) only)",
+  "findings": [],
+  "notes": "Decision B (tests-only characterization lock) verified end-to-end; skip_specs justified; no docs staleness; single-crate constraint honored. Disclosed deviation: scripts/gates-local.sh NOT run (disk floor unmet: 26G < 55G on shared volume; bounded gates run instead, all green; see park).",
+  "date": "2026-12-20"
+}
