@@ -111,7 +111,7 @@ canonical tree walk produce the identical product (`$$` → `$`).
 | `probe_9_bare_log_double_backslash_today` | bare `log:` string (always Simple) | wire `a\b` — the always-Simple lowering COLLAPSES the doubled backslash today |
 | `probe_9b_log_message_value_double_backslash_today` | `log.message` VALUE mapping (gated) | `Literal("a\\b")` — never reaches Simple, both backslashes verbatim |
 
-| `probe_9c_bare_log_cap_boundary_with_backslash_loads_today` | bare `log:`, raw substituted form exactly 16384 bytes, interior `\`, no `${` | LOADS today (16384 bytes raw, interior backslash, no ${) |
+| `probe_9c_bare_log_cap_boundary_with_backslash_loads_today` | bare `log:`, raw substituted form exactly 16384 bytes, interior `\`, no `${` | LOADS today (16384 bytes raw, interior backslash, no ${). STALE under v1-c: this value ends in `\`, so rule 2 makes it a load error (the declared compat break); the whole-scalar cap boundary gets a NEW test (`rule1_cap_boundary_16384_whole_scalar_loads`). Note: `probe_4b`/`probe_4c` pin whole-scalar forms only — joined shapes get fresh fixtures. |
 
 
 ## Indirect parse paths that reach the same gate (structural, no separate test)
