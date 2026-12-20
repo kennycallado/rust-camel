@@ -2278,11 +2278,22 @@ The `datasource` SHALL be a configured datasource name and the `key` SHALL
 be a document-authored literal; neither is env-interpolated (the
 identifier law). The `type` SHALL be one of `string`, `hash`, `list`,
 `set`, or `zset`. The `expectation` SHALL reuse the SQL state assertion
-grammar exactly: exactly one row shape (`rows` tuples through the shared
-dual matcher grammar, or one row-count bound), an optional `columns`
-list, `unordered: true` switching to multiset matching, and the same
-load-time error catalog naming the action index and the offending field.
-A `deadline` is valid on a redis target.
+grammar with the Redis-specific exception below: exactly one row shape
+(`rows` tuples through the shared dual matcher grammar, or one row-count
+bound), an optional `columns` list, `unordered: true` switching to
+multiset matching, and the same load-time error catalog naming the
+action index and the offending field. A `deadline` is valid on a redis
+target.
+
+One verb of the shared dual grammar is excluded by the value law: a
+`rows` cell whose single matcher key is `jsonSubset` — whatever its
+payload, including a null or non-object payload — SHALL be a
+load-time `doc-validation` error naming the action index, the row
+index, and the cell index. Redis cells hold strings, numbers, and null
+(the fail-closed value law), never JSON objects, so a `jsonSubset` cell
+is statically known never to match; the error names the remedy — match
+the JSON text with `equals`, `contains`, or `regex`. The bound row
+shape carries no cells and is unaffected.
 
 The type schema is inherent and defines the projection:
 
@@ -2446,6 +2457,16 @@ claimed to release it.
 - **WHEN** the document loads
 - **THEN** the load fails `doc-validation` naming the row index (the
   list schema is two cells)
+
+#### Scenario: a jsonSubset cell is a load error
+
+- **GIVEN** a `validate` redis target declaring `type: hash` whose
+  `rows` shape carries a cell whose single key is `jsonSubset`
+- **WHEN** the document loads
+- **THEN** the load fails `doc-validation` naming the action index, the
+  row index, the cell index, and the remedy (`equals`, `contains`, or
+  `regex` against the JSON text); a redis cell is never a JSON object,
+  so the matcher could never match
 
 #### Scenario: empty ttl bound is a load error
 
