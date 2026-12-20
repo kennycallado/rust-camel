@@ -22,12 +22,21 @@ or `$`, or when a data span ends with `$` and the next emitted character
 is `{`. A protected scalar whose escaped form exceeds the 16 KiB Simple
 source cap SHALL fail to load at Simple's unchanged `check_source_len`
 (no raw-substitution fallback: a raw re-run would compile a data slot).
-The always-Simple log positions (the bare `log:` string and string-form
-`log.message`) SHALL keep the escaped assembled text as the final Simple
-source: the walk SHALL NOT decode its insertions there, so substituted
-`\\` renders verbatim (a declared fidelity change over today's collapse,
-pinned by scenario) and a substituted `${...}` still renders literal.
-Route-file `$${header.h}` SHALL keep evaluating the whole
+At GATED positions the only newly-rejected class is documents that today
+load ONLY by compiling a data slot. The always-Simple log positions (the
+bare `log:` string and string-form `log.message`) SHALL keep the encoded
+assembled text as the final Simple source under a three-tier cap rule:
+the full encoding when it fits the 16 KiB cap (substituted `\\` renders
+verbatim — a declared fidelity change over today's collapse, pinned by
+scenario); else MINIMAL ODD-RUN-AWARE `${` ESCAPING when the result fits
+(a data `${` is escaped only when the output before it ends with an even
+number of `\`; substituted backslashes keep today's exact rendering, a
+data `\${` is never double-escaped, and no slot-free today-loading
+document is rejected); else a load error (today that document could only
+have loaded by compiling a data slot). The walk SHALL NOT decode its
+insertions at always-Simple positions, and a substituted `${...}` SHALL
+still render literal there. Route-file `$${header.h}` SHALL keep
+evaluating the whole
 `${header.h}` slot (canon), and `$$$${header.h}` SHALL keep rendering `$`
 plus the live slot. Protected positions SHALL match the value-source gate
 field for field across all 19 step-container owner structs; every
@@ -202,15 +211,19 @@ materialization SHALL stay byte-identical. A bare sequence under
   raw-substitution fallback, because a raw re-run would compile a data
   slot (`probe_4f`'s mechanism; spec-bless r1 finding)
 
-#### Scenario: over-length plain literal keeps loading
+#### Scenario: plain literals keep loading at both position classes
 
 - **GIVEN** a protected scalar past 16 KiB whose substituted value
-  contains no `${`
-- **WHEN** the route is loaded
-- **THEN** it SHALL load as a Literal with the walk-decoded value, exactly
-  as today (pre-change evidence:
-  `probe_8b_over_length_plain_literal_loads_today`; the cap guards Simple
-  sources only)
+  contains no `${`, authored at (a) a gated Literal position (`set_body`)
+  and (b) an always-Simple position (bare `log:`) whose raw form sits at
+  the cap with an interior backslash (pinned by
+  `probe_8b_over_length_plain_literal_loads_today` and
+  `probe_9c_bare_log_cap_boundary_with_backslash_loads_today`)
+- **WHEN** the routes are loaded
+- **THEN** (a) SHALL load as a Literal with the walk-decoded value, no cap
+  involved; (b) SHALL still load under tier 2 with the substituted
+  backslashes rendering exactly as today; no slot-free today-loading
+  scalar SHALL be newly rejected at either class
 
 #### Scenario: legacy splice and job path stay byte-identical
 
@@ -229,7 +242,7 @@ materialization SHALL stay byte-identical. A bare sequence under
   validation error, exactly as today (pre-change evidence:
   `probe_5_gate_caller_inventory`)
 
-#### Scenario: always-Simple log positions keep the escaped form as final source
+#### Scenario: always-Simple log positions keep the encoded form as final source
 
 - **GIVEN** an environment variable `NAME` whose value is `a\\b` (two
   consecutive backslashes, no `${`), a step `log: '${env:NAME}'`, and a
@@ -242,6 +255,18 @@ materialization SHALL stay byte-identical. A bare sequence under
   `log.message` VALUE mapping SHALL keep the literal `a\\b` byte-identical
   to today (pinned by `probe_9b_log_message_value_double_backslash_today`);
   no log form may compile a data slot
+
+#### Scenario: always-Simple cap boundary keeps loading with today's rendering
+
+- **GIVEN** a bare log whose raw substituted form is exactly 16384 bytes,
+  carries an interior backslash, and contains no `${` (pinned by
+  `probe_9c_bare_log_cap_boundary_with_backslash_loads_today`)
+- **WHEN** the route is loaded and run under v1
+- **THEN** the route SHALL still load (tier 2: the `${`-escape-only
+  encoding fits the cap), the substituted `${...}` protection SHALL
+  hold, and the substituted backslashes SHALL render exactly as they do
+  today; no slot-free today-loading document SHALL be newly rejected at
+  an always-Simple position
 
 #### Scenario: route-template materialization keeps today's semantics
 

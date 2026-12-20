@@ -528,9 +528,49 @@ mod tests {
         );
     }
 
-    /// The same value through the `log.message` VALUE mapping: the
-    /// parse_value_source literal arm (no `${` after substitution), so the
-    /// text NEVER reaches Simple and the backslashes survive verbatim.
+    /// The gated `log.message` VALUE mapping keeps both backslashes
+    /// verbatim (Literal branch, never Simple). probe_9c (r3 finding)
+    /// pins the third boundary: a bare log whose RAW substituted form
+    /// fits the 16 KiB cap exactly, carries an interior backslash, and
+    /// contains no `${` LOADS today. Under v1 the full encoding would
+    /// push it to 16385 bytes, so the tier rule must keep it loading with
+    /// the `${`-escape-only form (today's exact backslash rendering).
+    #[tokio::test]
+    async fn probe_9c_bare_log_cap_boundary_with_backslash_loads_today() {
+        // Authored scalar: 16383 filler chars + the 10-char token =>
+        // substituted raw form = 16383 + 1 (the single-backslash value)
+        // = 16384 bytes, exactly at Simple's cap.
+        let filler = "x".repeat(16383);
+        let lookup = |name: &str| (name == "NAME").then(|| "\\".to_string());
+        let interpolated = interpolate(&doc(&format!("log: '{filler}${{env:NAME}}'")), &lookup);
+        let routes = parse_yaml_for_probe(&interpolated, &ScriptLoadContext::new(None))
+            .expect("quiet parse");
+        let source = match &routes[0].steps()[0] {
+            BuilderStep::DeclarativeLog { message, .. } => match message {
+                ValueSourceDef::Expression(expr) => expr.source.clone(),
+                other => panic!("expected Expression, got {other:?}"),
+            },
+            ref other => panic!("expected DeclarativeLog, got {other:?}"),
+        };
+        println!(
+            "PROBE probe_9c_bare_log_cap_boundary_with_backslash_loads_today\n  raw substituted source: {} bytes (cap 16384)",
+            source.len()
+        );
+        assert_eq!(source.len(), 16384, "raw form sits exactly at the cap");
+        let wire = simple_wire(&source, Some("B"))
+            .await
+            .expect("the cap-boundary bare log must LOAD and evaluate today");
+        assert_eq!(wire.len(), 16384, "the wire keeps the full raw text today");
+        assert!(
+            wire.ends_with('\\'),
+            "the interior backslash survives today's lone-backslash verbatim rule"
+        );
+    }
+
+    /// The gated `log.message` VALUE mapping keeps both backslashes
+    /// verbatim (Literal branch, never Simple) — pinned above. probe_9c
+    /// below pins the r3 cap boundary. This test pins the r2 baseline for
+    /// the gated mapping form.
     #[test]
     fn probe_9b_log_message_value_double_backslash_today() {
         let lookup = |name: &str| (name == "NAME").then(|| "a\\\\b".to_string());

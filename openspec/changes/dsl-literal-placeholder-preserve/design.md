@@ -205,14 +205,19 @@ carries a token; all other scalars pass through byte-identical:
    - **ProtectedAlwaysSimple (bare `log:` string and string-form
      `log.message` — r2 finding carve-out):** these positions NEVER take
      the literal branch (`yaml.rs:1083-1113`: bare log strings always
-     lower to Simple), so the walk NEVER decode-decodes them; the escaped
-     assembled text is FINAL and Simple's decoder renders it. Substituted
-     `${x}` renders literal (escaped opener decoded); substituted `\\`
-     renders VERBATIM (two backslashes) — a DECLARED fidelity improvement
-     over today, where the always-Simple lowering collapses the doubled
-     backslash to one on the wire (`probe_9_bare_log_double_backslash_today`:
-     wire `a\b` today, `a\\b` under v1; strictly more preserving, never a
-     live slot, pinned by a delta scenario).
+     lower to Simple), so the walk NEVER decode-decodes them; the encoded
+     assembled text is FINAL and Simple's decoder renders it, under the
+     tier rule of the Length cap section (r3 finding): full encoding when
+     it fits the cap, `${`-escape-only encoding next (backslashes keep
+     TODAY's exact rendering), load error only when today could only have
+     compiled a data slot. Substituted `${x}` renders literal (escaped
+     opener decoded); substituted `\\` renders VERBATIM under tier 1 —
+     a DECLARED fidelity improvement over today, where the always-Simple
+     lowering collapses the doubled backslash to one on the wire
+     (`probe_9_bare_log_double_backslash_today`: wire `a\b` today, `a\\b`
+     under tier 1; strictly more preserving, never a live slot, pinned by
+     a delta scenario). Tier 2 keeps today's exact rendering for
+     cap-boundary scalars (`probe_9c_...` pins the loadable today-doc).
    - **ProtectedNested** (never gated): the walk decodes its own
      insertions fully (`\${` → `${`, `\\` → `\` within encoded spans)
      regardless of `${` presence.
@@ -223,18 +228,43 @@ carries a token; all other scalars pass through byte-identical:
    exist in v1). The gated log.message VALUE mapping keeps today's exact
    behavior (`probe_9b_log_message_value_double_backslash_today`: Literal,
    both backslashes verbatim — unchanged).
-5. **Length cap (r1 finding fix — NO raw re-run):** the escaped protected
-   scalar that exceeds the 16 KiB Simple source cap reaches Simple's
-   UNCHANGED `check_source_len` and fails to load there, exactly as an
-   over-length slot-bearing scalar does today (`probe_8_over_length_slot_bearing_scalar_fails_today`).
+5. **Length cap (r1 finding fix — NO raw re-run; r3 finding fix — tiers
+   at always-Simple positions):** the escaped protected scalar that
+   exceeds the 16 KiB Simple source cap reaches Simple's UNCHANGED
+   `check_source_len` and fails to load there, exactly as an over-length
+   slot-bearing scalar does today (`probe_8_over_length_slot_bearing_scalar_fails_today`).
    There is deliberately NO fallback to raw substitution: a raw re-run of
    a slot-bearing value re-creates the data slot the whole change exists
    to prevent (probe_4f's mechanism — the spec-bless r1 semantic blocker).
-   Plain literals past the cap keep loading (`probe_8b_...`: the cap
-   guards Simple sources only; the Literal branch never reaches it). The
-   only flipped class: documents that today load ONLY by compiling a data
-   slot — a declared hardening, the same class as the prefix-join
-   rejection.
+   Plain literals at GATED positions keep loading with no cap at all
+   (`probe_8b_...`: the cap guards Simple sources only; the Literal branch
+   never reaches it).
+   At **ProtectedAlwaysSimple** positions the r3 finding applies: the
+   full encoding (backslash doubling) can push a slot-free scalar that
+   loads today past the cap (`probe_9c_...`: a raw 16384-byte bare log
+   with an interior backslash loads today; doubling makes it 16385). The
+   always-Simple tier rule therefore is:
+   1. full encoding fits the cap → use it (exact fidelity — probe_9's
+      declared verbatim-`\\` rendering);
+   2. else, MINIMAL ODD-RUN-AWARE `${` ESCAPING: insert `\` before a
+      data `${` only when the emitted output immediately before it ends
+      with an EVEN (incl. zero) number of `\`; a data `${` already
+      preceded by an odd `\` run is left alone (the data's own backslash
+      escapes it, exactly as today). This keeps every substituted
+      backslash on TODAY's exact rendering path (raw runs hit the same
+      collapse rules they hit today; a data `\${` is never double-escaped
+      into a live slot) while every un-escaped data `${` becomes literal;
+      3. else → load error; today that document could only have loaded by
+      compiling a data slot (the declared flipped class — true at BOTH
+      position classes now).
+   With the tiers, the only documents that newly fail are those whose
+   raw form could only load by compiling a data slot; no slot-free
+   today-loading document is rejected. Worked tier-2 cases: data `a\\b`
+   → emitted raw → today's collapse renders `a\b` (exactly today's wire);
+   data `x\${y}` → the `${` sits behind an odd `\` run → left untouched →
+   literal `x\${y}` (exactly today's wire, never double-escaped into a
+   slot); data `${y}` → even run → escaped → literal `${y}` (the
+   protection; today a live slot).
 6. **Legacy paths pass unprotected, byte-identical:** `interpolate_env_with`
    (whole-text splice), `interpolate_with_args` (job path), the JSON repair
    splice, and route-template materialization keep today's semantics
