@@ -1665,6 +1665,8 @@ mcp:
                     rhai: None,
                     jsonpath: None,
                     xpath: None,
+                    js: None,
+                    minijinja: None,
                 },
             })],
         }];

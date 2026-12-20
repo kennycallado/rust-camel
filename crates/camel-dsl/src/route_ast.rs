@@ -579,6 +579,12 @@ pub struct LoopWhileExpr {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -797,6 +803,12 @@ pub struct SetHeaderData {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -822,6 +834,12 @@ pub struct SetPropertyData {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -842,6 +860,9 @@ pub struct TransformStep {
 #[cfg_attr(feature = "schema", derive(ts_rs::TS))]
 #[derive(Deserialize, Debug, Clone)]
 #[serde(untagged)]
+// Parse-tree enum: the config variant carries the full inline-expression
+// field set; boxing it would churn every pattern match for no parse-time gain.
+#[allow(clippy::large_enum_variant)]
 pub enum SetBodyData {
     // A mapping under `set_body`/`transform` is always value-source
     // `SetBodyConfig`, never an implicit literal object: the JSON schema
@@ -896,12 +917,21 @@ pub struct SetBodyConfig {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
 #[derive(Deserialize, Debug, Clone)]
 #[serde(untagged)]
 #[cfg_attr(feature = "schema", schemars(untagged))]
+// Parse-tree enum: the config variant carries the full inline-expression
+// field set; boxing it would churn every pattern match for no parse-time gain.
+#[allow(clippy::large_enum_variant)]
 pub enum LogBody {
     Message(String),
     Config(LogConfig),
@@ -923,6 +953,9 @@ pub struct LogConfig {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(untagged)]
 #[cfg_attr(feature = "schema", schemars(untagged))]
+// Parse-tree enum: the config variant carries the full inline-expression
+// field set; boxing it would churn every pattern match for no parse-time gain.
+#[allow(clippy::large_enum_variant)]
 pub enum LogMessageData {
     Literal(String),
     Expr(LogMessageExpr),
@@ -959,6 +992,12 @@ pub struct LogMessageExpr {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -995,6 +1034,12 @@ pub struct PredicateBlock {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
     #[serde(default)]
     pub steps: Vec<RouteDslStep>,
 }
@@ -1145,6 +1190,12 @@ pub struct SplitExpressionConfig {
     pub jsonpath: Option<String>,
     #[serde(default)]
     pub xpath: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 fn default_split_aggregation() -> String {
@@ -1748,6 +1799,12 @@ pub struct ScriptData {
     /// load time; the extension picks the language unless `language` is set.
     #[serde(default)]
     pub source_file: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -2935,6 +2992,12 @@ pub struct DynamicRouterData {
     pub simple: Option<String>,
     #[serde(default)]
     pub rhai: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
@@ -2980,6 +3043,12 @@ pub struct RoutingSlipData {
     pub simple: Option<String>,
     #[serde(default)]
     pub rhai: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
@@ -3011,6 +3080,12 @@ pub struct RecipientListData {
     pub simple: Option<String>,
     #[serde(default)]
     pub rhai: Option<String>,
+    /// Inline JavaScript expression shorthand; lowers to language `js`.
+    #[serde(default)]
+    pub js: Option<String>,
+    /// Inline MiniJinja template shorthand; lowers to language `minijinja`.
+    #[serde(default)]
+    pub minijinja: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]

@@ -63,7 +63,7 @@ Full-form fields:
 | `max_iterations` | integer | no | Safety cap on iterations |
 
 The `while` block accepts the standard predicate fields (`simple`, `rhai`,
-`jsonpath`, `xpath`, `language`+`source`).
+`jsonpath`, `xpath`, `js`, `minijinja`, `language`+`source`).
 
 ```yaml
 - loop: 3

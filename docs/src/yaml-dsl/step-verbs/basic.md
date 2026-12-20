@@ -73,7 +73,7 @@ Log the exchange state.
 | Full | `log: { message: "...", level: "DEBUG" }` |
 
 The `message` field accepts a bare string or an expression object (`simple`,
-`rhai`, `jsonpath`, `xpath`, or `language`+`source`). `level` is optional.
+`rhai`, `jsonpath`, `xpath`, `js`, `minijinja`, or `language`+`source`). `level` is optional.
 A bare `log: "..."` string and a plain `message: "..."` string are always
 Simple expressions, with or without a `${...}` slot. The nested
 `message: { value: ... }` form goes through the same top-level gate as the
@@ -97,6 +97,8 @@ Set a message header.
 | `rhai` | string | no | Rhai expression |
 | `jsonpath` | string | no | JSONPath expression |
 | `xpath` | string | no | XPath expression |
+| `js` | string | no | JavaScript expression |
+| `minijinja` | string | no | MiniJinja template expression |
 | `language` | string | no | Named expression language |
 | `source` | string | no | Expression source for `language` |
 
@@ -132,6 +134,8 @@ Set an exchange property. Same expression fields as `set_header` but keyed by
 | `rhai` | string | no | Rhai expression |
 | `jsonpath` | string | no | JSONPath expression |
 | `xpath` | string | no | XPath expression |
+| `js` | string | no | JavaScript expression |
+| `minijinja` | string | no | MiniJinja template expression |
 | `language` | string | no | Named expression language |
 | `source` | string | no | Expression source for `language` |
 
@@ -146,7 +150,7 @@ Set the exchange body.
 
 A mapping under `set_body` is always `SetBodyConfig` config, never an implicit
 literal body. The config form accepts `value` plus any expression field
-(`simple`, `rhai`, `jsonpath`, `xpath`, `language`+`source`).
+(`simple`, `rhai`, `jsonpath`, `xpath`, `js`, `minijinja`, `language`+`source`).
 
 | Form | Syntax |
 |---|---|

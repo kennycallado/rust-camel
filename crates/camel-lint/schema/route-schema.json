@@ -693,6 +693,14 @@
           "default": false,
           "type": "boolean"
         },
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "language": {
           "default": null,
           "type": [
@@ -705,6 +713,14 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "rhai": {
           "default": null,
@@ -1175,6 +1191,14 @@
     "LogMessageExpr": {
       "additionalProperties": false,
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -1184,6 +1208,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -1318,6 +1350,14 @@
       "additionalProperties": false,
       "description": "Expression-only predicate for loop while condition.",
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -1327,6 +1367,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -1519,6 +1567,14 @@
     "PredicateBlock": {
       "additionalProperties": false,
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -1528,6 +1584,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -1619,8 +1683,24 @@
           "default": ",",
           "type": "string"
         },
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -2977,8 +3057,24 @@
           "default": false,
           "type": "boolean"
         },
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -3106,8 +3202,24 @@
       "additionalProperties": false,
       "description": "`script:` step payload. Exactly one source form: `language`+`source`, or\n`source_file` (with optional `language`) which resolves to inline source\nat load time.",
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -3146,6 +3258,14 @@
     "SetBodyConfig": {
       "additionalProperties": false,
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -3155,6 +3275,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -3233,6 +3361,14 @@
     "SetHeaderData": {
       "additionalProperties": false,
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -3245,6 +3381,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -3310,6 +3454,14 @@
     "SetPropertyData": {
       "additionalProperties": false,
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -3319,6 +3471,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"
@@ -3491,6 +3651,14 @@
     "SplitExpressionConfig": {
       "additionalProperties": false,
       "properties": {
+        "js": {
+          "default": null,
+          "description": "Inline JavaScript expression shorthand; lowers to language `js`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jsonpath": {
           "default": null,
           "type": [
@@ -3500,6 +3668,14 @@
         },
         "language": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "minijinja": {
+          "default": null,
+          "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",
           "type": [
             "string",
             "null"

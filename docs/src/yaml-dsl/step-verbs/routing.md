@@ -12,6 +12,8 @@ the `steps` list and continues down the pipeline.
 | `rhai` | string | no | Rhai predicate |
 | `jsonpath` | string | no | JSONPath predicate |
 | `xpath` | string | no | XPath predicate |
+| `js` | string | no | JavaScript expression |
+| `minijinja` | string | no | MiniJinja template expression |
 | `language` | string | no | Named expression language |
 | `source` | string | no | Expression source for `language` |
 | `steps` | list | no | Child steps when the predicate holds |
@@ -95,6 +97,8 @@ Resolve recipients from an expression and send to each.
 |---|---|---|---|---|
 | `simple` | string | no | — | Simple expression for the recipient list |
 | `rhai` | string | no | — | Rhai expression |
+| `js` | string | no | — | JavaScript expression |
+| `minijinja` | string | no | — | MiniJinja template expression |
 | `language` | string | no | — | Named expression language |
 | `source` | string | no | — | Expression source for `language` |
 | `delimiter` | string | no | `,` | URI delimiter |
@@ -122,6 +126,8 @@ Route through a list of endpoints carried on the exchange.
 |---|---|---|---|---|
 | `simple` | string | no | — | Simple expression for the slip |
 | `rhai` | string | no | — | Rhai expression |
+| `js` | string | no | — | JavaScript expression |
+| `minijinja` | string | no | — | MiniJinja template expression |
 | `language` | string | no | — | Named expression language |
 | `source` | string | no | — | Expression source for `language` |
 | `uri_delimiter` | string | no | `,` | URI delimiter |
@@ -140,6 +146,8 @@ Resolve the next endpoint at each step until the expression returns empty.
 |---|---|---|---|---|
 | `simple` | string | no | — | Simple expression |
 | `rhai` | string | no | — | Rhai expression |
+| `js` | string | no | — | JavaScript expression |
+| `minijinja` | string | no | — | MiniJinja template expression |
 | `language` | string | no | — | Named expression language |
 | `source` | string | no | — | Expression source for `language` |
 | `uri_delimiter` | string | no | `,` | URI delimiter |

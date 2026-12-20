@@ -2450,7 +2450,7 @@ fn compile_log_message(message: ValueSourceDef) -> Result<String, CamelError> {
         ValueSourceDef::Expression(LanguageExpressionDef { language, source }) => {
             if language != "simple" {
                 return Err(CamelError::RouteError(format!(
-                    "canonical v2 only supports log expressions in simple language; got `{language}`"
+                    "log.message: canonical v2 log messages only support the simple language (allowed languages: simple); got `{language}`"
                 )));
             }
             Ok(source)
@@ -5895,7 +5895,246 @@ rest:
             language: "rhai".into(),
             source: "1+1".into(),
         });
-        assert!(compile_log_message(msg).is_err());
+        let err = compile_log_message(msg).expect_err("non-simple log expression must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("log.message"),
+            "error must name log.message, got: {message}"
+        );
+        assert!(
+            message.contains("allowed languages: simple"),
+            "error must name the allowed language set, got: {message}"
+        );
+        assert!(
+            message.contains("rhai"),
+            "error must name the offending language, got: {message}"
+        );
+    }
+
+    #[test]
+    fn compile_log_message_unregistered_language_rejected() {
+        let msg = ValueSourceDef::Expression(LanguageExpressionDef {
+            language: "no-such-language".into(),
+            source: "x".into(),
+        });
+        let err = compile_log_message(msg).expect_err("unregistered log language must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("log.message"),
+            "error must name log.message, got: {message}"
+        );
+        assert!(
+            message.contains("allowed languages: simple"),
+            "error must name the allowed language set, got: {message}"
+        );
+        assert!(
+            message.contains("no-such-language"),
+            "error must name the offending language, got: {message}"
+        );
+    }
+
+    #[test]
+    fn compile_log_message_simple_still_passes() {
+        let msg = ValueSourceDef::Expression(LanguageExpressionDef {
+            language: "simple".into(),
+            source: "Got ${header.h}".into(),
+        });
+        assert_eq!(compile_log_message(msg).unwrap(), "Got ${header.h}");
+    }
+
+    #[test]
+    fn canonical_route_with_js_log_message_fails_conversion() {
+        let yaml = r#"
+routes:
+  - id: "log-js-canonical"
+    from: "direct:start"
+    steps:
+      - log:
+          message:
+            js: "exchange.id"
+"#;
+        let json = r#"{"routes":[{"id":"log-js-canonical","from":"direct:start","steps":[{"log":{"message":{"js":"exchange.id"}}}]}]}"#;
+
+        for routes in [
+            crate::yaml::parse_yaml_to_declarative(yaml).expect("yaml must parse"),
+            crate::json::parse_json_to_declarative(json).expect("json must parse"),
+        ] {
+            assert_eq!(routes.len(), 1);
+            let route = routes.into_iter().next().expect("one route");
+            let err = compile_declarative_route_to_canonical(route, false)
+                .expect_err("js log message must fail canonical conversion");
+            assert!(
+                matches!(&err, CamelError::RouteError(_)),
+                "expected CamelError::RouteError, got: {err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("log.message"),
+                "error must name log.message, got: {message}"
+            );
+            assert!(
+                message.contains("allowed languages: simple"),
+                "error must name the allowed language set, got: {message}"
+            );
+            assert!(
+                message.contains("js"),
+                "error must name the offending language, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_route_with_minijinja_log_message_fails_conversion() {
+        let yaml = r#"
+routes:
+  - id: "log-minijinja-canonical"
+    from: "direct:start"
+    steps:
+      - log:
+          message:
+            minijinja: "{{ body }}"
+"#;
+        let json = r#"{"routes":[{"id":"log-minijinja-canonical","from":"direct:start","steps":[{"log":{"message":{"minijinja":"{{ body }}"}}}]}]}"#;
+
+        for routes in [
+            crate::yaml::parse_yaml_to_declarative(yaml).expect("yaml must parse"),
+            crate::json::parse_json_to_declarative(json).expect("json must parse"),
+        ] {
+            assert_eq!(routes.len(), 1);
+            let route = routes.into_iter().next().expect("one route");
+            let err = compile_declarative_route_to_canonical(route, false)
+                .expect_err("minijinja log message must fail canonical conversion");
+            assert!(
+                matches!(&err, CamelError::RouteError(_)),
+                "expected CamelError::RouteError, got: {err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("log.message"),
+                "error must name log.message, got: {message}"
+            );
+            assert!(
+                message.contains("allowed languages: simple"),
+                "error must name the allowed language set, got: {message}"
+            );
+            assert!(
+                message.contains("minijinja"),
+                "error must name the offending language, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_route_with_rhai_log_message_fails_conversion() {
+        let yaml = r#"
+routes:
+  - id: "log-rhai-canonical"
+    from: "direct:start"
+    steps:
+      - log:
+          message:
+            rhai: "1 + 1"
+"#;
+        let routes = crate::yaml::parse_yaml_to_declarative(yaml).expect("yaml must parse");
+        assert_eq!(routes.len(), 1);
+        let route = routes.into_iter().next().expect("one route");
+        let err = compile_declarative_route_to_canonical(route, false)
+            .expect_err("rhai log message must fail canonical conversion");
+        assert!(
+            matches!(&err, CamelError::RouteError(_)),
+            "expected CamelError::RouteError, got: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("log.message"),
+            "error must name log.message, got: {message}"
+        );
+        assert!(
+            message.contains("allowed languages: simple"),
+            "error must name the allowed language set, got: {message}"
+        );
+        assert!(
+            message.contains("rhai"),
+            "error must name the offending language, got: {message}"
+        );
+    }
+
+    #[test]
+    fn canonical_route_with_unregistered_log_message_language_fails_conversion() {
+        let yaml = r#"
+routes:
+  - id: "log-unregistered-canonical"
+    from: "direct:start"
+    steps:
+      - log:
+          message:
+            language: "no-such-language"
+            source: "x"
+"#;
+        let routes = crate::yaml::parse_yaml_to_declarative(yaml).expect("yaml must parse");
+        assert_eq!(routes.len(), 1);
+        let route = routes.into_iter().next().expect("one route");
+        let err = compile_declarative_route_to_canonical(route, false)
+            .expect_err("unregistered log language must fail canonical conversion");
+        assert!(
+            matches!(&err, CamelError::RouteError(_)),
+            "expected CamelError::RouteError, got: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("log.message"),
+            "error must name log.message, got: {message}"
+        );
+        assert!(
+            message.contains("allowed languages: simple"),
+            "error must name the allowed language set, got: {message}"
+        );
+        assert!(
+            message.contains("no-such-language"),
+            "error must name the offending language, got: {message}"
+        );
+    }
+
+    #[test]
+    fn canonical_route_with_bare_string_log_converts() {
+        let yaml = r#"
+routes:
+  - id: "log-bare-string"
+    from: "direct:start"
+    steps:
+      - log: "Got ${header.h}"
+"#;
+        let routes = crate::yaml::parse_yaml_to_declarative(yaml).expect("yaml must parse");
+        assert_eq!(routes.len(), 1);
+        let route = routes.into_iter().next().expect("one route");
+        let (spec, _) = compile_declarative_route_to_canonical(route, false)
+            .expect("bare string log must convert");
+        match &spec.steps[0] {
+            CanonicalStepSpec::Log { message } => assert_eq!(message, "Got ${header.h}"),
+            other => panic!("expected CanonicalStepSpec::Log, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canonical_route_with_wrapped_simple_log_converts() {
+        let yaml = r#"
+routes:
+  - id: "log-wrapped-simple"
+    from: "direct:start"
+    steps:
+      - log:
+          message:
+            simple: "Got ${header.h}"
+"#;
+        let routes = crate::yaml::parse_yaml_to_declarative(yaml).expect("yaml must parse");
+        assert_eq!(routes.len(), 1);
+        let route = routes.into_iter().next().expect("one route");
+        let (spec, _) = compile_declarative_route_to_canonical(route, false)
+            .expect("wrapped simple log must convert");
+        match &spec.steps[0] {
+            CanonicalStepSpec::Log { message } => assert_eq!(message, "Got ${header.h}"),
+            other => panic!("expected CanonicalStepSpec::Log, got: {other:?}"),
+        }
     }
 
     #[test]

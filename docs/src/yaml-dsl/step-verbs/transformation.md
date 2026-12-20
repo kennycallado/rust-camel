@@ -61,6 +61,9 @@ Run a mutating script inline. The script writes the Exchange back.
 |---|---|---|---|
 | `language` | string | yes | Script language; must support mutating expressions (`rhai`, `js`) |
 | `source` | string | yes | Script source |
+| `js` | string | no | JavaScript expression |
+| `minijinja` | string | no | MiniJinja template expression |
+| `source_file` | string | no | Path to a script file, resolved relative to the route file; the extension picks the language unless `language` is set |
 
 ```yaml
 - script:

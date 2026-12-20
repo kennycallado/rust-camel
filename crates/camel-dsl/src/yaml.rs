@@ -1130,6 +1130,8 @@ pub(crate) fn route_step_to_declarative_step(
                                 rhai: expr.rhai,
                                 jsonpath: expr.jsonpath,
                                 xpath: expr.xpath,
+                                js: expr.js,
+                                minijinja: expr.minijinja,
                                 context: "log.message",
                             },
                             script_ctx,
@@ -1156,6 +1158,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai: set_header.rhai,
                     jsonpath: set_header.jsonpath,
                     xpath: set_header.xpath,
+                    js: set_header.js,
+                    minijinja: set_header.minijinja,
                     context: "set_header",
                 },
                 script_ctx,
@@ -1229,6 +1233,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai: set_property.rhai,
                     jsonpath: set_property.jsonpath,
                     xpath: set_property.xpath,
+                    js: set_property.js,
+                    minijinja: set_property.minijinja,
                     context: "set_property",
                 },
                 script_ctx,
@@ -1250,6 +1256,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai,
                     jsonpath,
                     xpath,
+                    js,
+                    minijinja,
                 }) => parse_value_source(
                     value,
                     ExprSourceArgs {
@@ -1260,6 +1268,8 @@ pub(crate) fn route_step_to_declarative_step(
                         rhai,
                         jsonpath,
                         xpath,
+                        js,
+                        minijinja,
                         context: "set_body",
                     },
                     script_ctx,
@@ -1279,6 +1289,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai,
                     jsonpath,
                     xpath,
+                    js,
+                    minijinja,
                 }) => parse_value_source(
                     value,
                     ExprSourceArgs {
@@ -1289,6 +1301,8 @@ pub(crate) fn route_step_to_declarative_step(
                         rhai,
                         jsonpath,
                         xpath,
+                        js,
+                        minijinja,
                         context: "transform",
                     },
                     script_ctx,
@@ -1308,6 +1322,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai: None,
                     jsonpath: None,
                     xpath: None,
+                    js: script.js,
+                    minijinja: script.minijinja,
                     context: "script",
                 },
                 script_ctx,
@@ -1433,6 +1449,8 @@ pub(crate) fn route_step_to_declarative_step(
                         rhai,
                         jsonpath,
                         xpath,
+                        js,
+                        minijinja,
                     })) => {
                         let expr = parse_language_expression(
                             ExprSourceArgs {
@@ -1443,6 +1461,8 @@ pub(crate) fn route_step_to_declarative_step(
                                 rhai,
                                 jsonpath,
                                 xpath,
+                                js,
+                                minijinja,
                                 context: "split.expression",
                             },
                             script_ctx,
@@ -1659,6 +1679,8 @@ pub(crate) fn route_step_to_declarative_step(
                     source_file,
                     simple,
                     rhai,
+                    js,
+                    minijinja,
                     uri_delimiter,
                     cache_size,
                     ignore_invalid_endpoints,
@@ -1674,6 +1696,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai,
                     jsonpath: None,
                     xpath: None,
+                    js,
+                    minijinja,
                     context: "dynamic_router",
                 },
                 script_ctx,
@@ -1731,6 +1755,8 @@ pub(crate) fn route_step_to_declarative_step(
                     source_file,
                     simple,
                     rhai,
+                    js,
+                    minijinja,
                     uri_delimiter,
                     cache_size,
                     ignore_invalid_endpoints,
@@ -1745,6 +1771,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai,
                     jsonpath: None,
                     xpath: None,
+                    js,
+                    minijinja,
                     context: "routing_slip",
                 },
                 script_ctx,
@@ -1764,6 +1792,8 @@ pub(crate) fn route_step_to_declarative_step(
                     source_file,
                     simple,
                     rhai,
+                    js,
+                    minijinja,
                     delimiter,
                     parallel,
                     parallel_limit,
@@ -1780,6 +1810,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai,
                     jsonpath: None,
                     xpath: None,
+                    js,
+                    minijinja,
                     context: "recipient_list",
                 },
                 script_ctx,
@@ -2150,6 +2182,8 @@ pub(crate) fn route_step_to_declarative_step(
                     rhai: set_header.rhai,
                     jsonpath: set_header.jsonpath,
                     xpath: set_header.xpath,
+                    js: set_header.js,
+                    minijinja: set_header.minijinja,
                     context: "set_header_if_absent",
                 },
                 script_ctx,
@@ -2378,6 +2412,8 @@ fn parse_predicate_block(
             rhai: block.rhai.clone(),
             jsonpath: block.jsonpath.clone(),
             xpath: block.xpath.clone(),
+            js: block.js.clone(),
+            minijinja: block.minijinja.clone(),
             context,
         },
         script_ctx,
@@ -2400,6 +2436,8 @@ fn parse_loop_while_expr(
             rhai: expr.rhai.clone(),
             jsonpath: expr.jsonpath.clone(),
             xpath: expr.xpath.clone(),
+            js: expr.js.clone(),
+            minijinja: expr.minijinja.clone(),
             context,
         },
         script_ctx,
@@ -2408,12 +2446,11 @@ fn parse_loop_while_expr(
 
 /// The valid value-source alternatives, in the order the error messages list
 /// them. Shared by every rejection message so the wording cannot drift.
-const VALUE_SOURCE_ALTERNATIVES: &str =
-    "`value`, `language`+`source`, `source_file`, `simple`, `rhai`, `jsonpath`, `xpath`";
+const VALUE_SOURCE_ALTERNATIVES: &str = "`value`, `language`+`source`, `source_file`, `simple`, `rhai`, `jsonpath`, `xpath`, `js`, `minijinja`";
 
 /// The keys a value-source mapping accepts. Any other key makes the mapping an
 /// unknown-key rejection instead of an implicit literal object.
-const VALUE_SOURCE_CONFIG_KEYS: [&str; 8] = [
+const VALUE_SOURCE_CONFIG_KEYS: [&str; 10] = [
     "value",
     "language",
     "source",
@@ -2422,11 +2459,13 @@ const VALUE_SOURCE_CONFIG_KEYS: [&str; 8] = [
     "rhai",
     "jsonpath",
     "xpath",
+    "js",
+    "minijinja",
 ];
 
 /// Fixed declaration order for wrong-type diagnostics: the first present field
 /// whose value is neither a string nor null is the one reported.
-const VALUE_SOURCE_FIELD_ORDER: [&str; 7] = [
+const VALUE_SOURCE_FIELD_ORDER: [&str; 9] = [
     "language",
     "source",
     "source_file",
@@ -2434,6 +2473,8 @@ const VALUE_SOURCE_FIELD_ORDER: [&str; 7] = [
     "rhai",
     "jsonpath",
     "xpath",
+    "js",
+    "minijinja",
 ];
 
 /// Lower a `SetBodyData::Literal` into a value source. A JSON object is never a
@@ -2588,6 +2629,8 @@ struct ExprSourceArgs<'a> {
     rhai: Option<String>,
     jsonpath: Option<String>,
     xpath: Option<String>,
+    js: Option<String>,
+    minijinja: Option<String>,
     context: &'a str,
 }
 
@@ -2595,7 +2638,7 @@ struct ExprSourceArgs<'a> {
 /// `source_file` as an accepted form.
 fn exactly_one_source_error(context: &str) -> CamelError {
     CamelError::RouteError(format!(
-        "{context} must define exactly one source form: `language`+`source`, `source_file`, `simple`, `rhai`, `jsonpath`, or `xpath`"
+        "{context} must define exactly one source form: `language`+`source`, `source_file`, `simple`, `rhai`, `jsonpath`, `xpath`, `js`, or `minijinja`"
     ))
 }
 
@@ -2603,7 +2646,7 @@ fn exactly_one_source_error(context: &str) -> CamelError {
 /// expression alternatives.
 fn value_source_exactly_one_error(context: &str) -> CamelError {
     CamelError::RouteError(format!(
-        "{context} must define exactly one value source: `value`, `language+source`, `source_file`, `simple`, `rhai`, `jsonpath`, or `xpath`"
+        "{context} must define exactly one value source: `value`, `language+source`, `source_file`, `simple`, `rhai`, `jsonpath`, `xpath`, `js`, or `minijinja`"
     ))
 }
 
@@ -2615,14 +2658,14 @@ fn value_source_exactly_one_error(context: &str) -> CamelError {
 ///   both field names, and the absolute resolved path) raised BEFORE any
 ///   file IO;
 /// - `source_file` together with a shorthand (`simple`/`rhai`/`jsonpath`/
-///   `xpath`) fails the exactly-one rule;
+///   `xpath`/`js`/`minijinja`) fails the exactly-one rule;
 /// - `source_file` alone or with `language` resolves to the ABSOLUTE path
 ///   first (diagnostics stay ready when the file is missing), infers the
 ///   language from the extension unless `language` is set (explicit wins),
 ///   reads the file verbatim, records it in `script_ctx`, and inlines the
 ///   contents as the expression source;
 /// - otherwise exactly one of `language`+`source`, `simple`, `rhai`,
-///   `jsonpath`, `xpath` must be set.
+///   `jsonpath`, `xpath`, `js`, `minijinja` must be set.
 fn resolve_script_expression(
     args: ExprSourceArgs<'_>,
     script_ctx: &ScriptLoadContext,
@@ -2635,6 +2678,8 @@ fn resolve_script_expression(
         rhai,
         jsonpath,
         xpath,
+        js,
+        minijinja,
         context,
     } = args;
 
@@ -2648,7 +2693,13 @@ fn resolve_script_expression(
                 resolved.display()
             )));
         }
-        if simple.is_some() || rhai.is_some() || jsonpath.is_some() || xpath.is_some() {
+        if simple.is_some()
+            || rhai.is_some()
+            || jsonpath.is_some()
+            || xpath.is_some()
+            || js.is_some()
+            || minijinja.is_some()
+        {
             return Err(exactly_one_source_error(context));
         }
         let resolved = script_ctx.resolve(&raw)?;
@@ -2692,6 +2743,18 @@ fn resolve_script_expression(
     if let Some(source) = xpath {
         selected.push(LanguageExpressionDef {
             language: "xpath".to_string(),
+            source,
+        });
+    }
+    if let Some(source) = js {
+        selected.push(LanguageExpressionDef {
+            language: "js".to_string(),
+            source,
+        });
+    }
+    if let Some(source) = minijinja {
+        selected.push(LanguageExpressionDef {
+            language: "minijinja".to_string(),
             source,
         });
     }
@@ -2745,6 +2808,12 @@ fn parse_value_source(
         count += 1;
     }
     if args.xpath.is_some() {
+        count += 1;
+    }
+    if args.js.is_some() {
+        count += 1;
+    }
+    if args.minijinja.is_some() {
         count += 1;
     }
 
@@ -4227,6 +4296,8 @@ routes:
                 rhai: None,
                 jsonpath: None,
                 xpath: None,
+                js: None,
+                minijinja: None,
                 context: "set_header_if_absent",
             },
             &ScriptLoadContext::new(None),
@@ -7791,6 +7862,469 @@ routes:
         let routes = parse_yaml(&yaml).unwrap();
         let expression = first_script_expression(&routes);
         assert_eq!(expression.source, "7 * 6");
+    }
+
+    // ── `js` / `minijinja` language shorthands ──
+
+    fn declarative_steps(yaml: &str) -> Vec<DeclarativeStep> {
+        let mut routes = parse_yaml_to_declarative(yaml).expect("yaml must parse to declarative");
+        assert_eq!(routes.len(), 1, "expected exactly one route");
+        routes.remove(0).steps
+    }
+
+    #[test]
+    fn script_js_shorthand_lowers_to_js() {
+        let yaml = r#"
+routes:
+  - id: "script-js"
+    from: "direct:start"
+    steps:
+      - script:
+          js: "exchange.id"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::Script(def) => {
+                assert_eq!(def.expression.language, "js");
+                assert_eq!(def.expression.source, "exchange.id");
+            }
+            other => panic!("expected Script step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn script_minijinja_shorthand_lowers_to_minijinja() {
+        let yaml = r#"
+routes:
+  - id: "script-minijinja"
+    from: "direct:start"
+    steps:
+      - script:
+          minijinja: "{{ body }}"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::Script(def) => {
+                assert_eq!(def.expression.language, "minijinja");
+                assert_eq!(def.expression.source, "{{ body }}");
+            }
+            other => panic!("expected Script step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transform_js_and_minijinja_shorthands_lower() {
+        let yaml = r#"
+routes:
+  - id: "transform-shorthands"
+    from: "direct:start"
+    steps:
+      - transform:
+          js: "body + '_p'"
+      - transform:
+          minijinja: "{{ body }}-out"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::SetBody(def) => assert_eq!(
+                def.value,
+                ValueSourceDef::Expression(LanguageExpressionDef {
+                    language: "js".to_string(),
+                    source: "body + '_p'".to_string(),
+                }),
+                "transform js shorthand must lower to a js expression"
+            ),
+            other => panic!("expected SetBody step, got {other:?}"),
+        }
+        match &steps[1] {
+            DeclarativeStep::SetBody(def) => assert_eq!(
+                def.value,
+                ValueSourceDef::Expression(LanguageExpressionDef {
+                    language: "minijinja".to_string(),
+                    source: "{{ body }}-out".to_string(),
+                }),
+                "transform minijinja shorthand must lower to a minijinja expression"
+            ),
+            other => panic!("expected SetBody step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_header_js_shorthand_lowers() {
+        let yaml = r#"
+routes:
+  - id: "set-header-shorthands"
+    from: "direct:start"
+    steps:
+      - set_header:
+          key: k
+          js: "exchange.id"
+      - set_header:
+          key: k
+          minijinja: "{{ body }}"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::SetHeader(def) => {
+                assert_eq!(def.key, "k");
+                assert_eq!(
+                    def.value,
+                    ValueSourceDef::Expression(LanguageExpressionDef {
+                        language: "js".to_string(),
+                        source: "exchange.id".to_string(),
+                    })
+                );
+            }
+            other => panic!("expected SetHeader step, got {other:?}"),
+        }
+        match &steps[1] {
+            DeclarativeStep::SetHeader(def) => {
+                assert_eq!(def.key, "k");
+                assert_eq!(
+                    def.value,
+                    ValueSourceDef::Expression(LanguageExpressionDef {
+                        language: "minijinja".to_string(),
+                        source: "{{ body }}".to_string(),
+                    })
+                );
+            }
+            other => panic!("expected SetHeader step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_body_js_shorthand_lowers() {
+        let yaml = r#"
+routes:
+  - id: "set-body-js"
+    from: "direct:start"
+    steps:
+      - set_body:
+          js: "exchange.id"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::SetBody(def) => assert_eq!(
+                def.value,
+                ValueSourceDef::Expression(LanguageExpressionDef {
+                    language: "js".to_string(),
+                    source: "exchange.id".to_string(),
+                })
+            ),
+            other => panic!("expected SetBody step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn predicate_js_shorthand_lowers() {
+        let yaml = r#"
+routes:
+  - id: "filter-shorthands"
+    from: "direct:start"
+    steps:
+      - filter:
+          js: "exchange.id != null"
+          steps:
+            - stop: true
+      - filter:
+          minijinja: "{{ body == 'x' }}"
+          steps:
+            - stop: true
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::Filter(def) => {
+                assert_eq!(def.predicate.language, "js");
+                assert_eq!(def.predicate.source, "exchange.id != null");
+            }
+            other => panic!("expected Filter step, got {other:?}"),
+        }
+        match &steps[1] {
+            DeclarativeStep::Filter(def) => {
+                assert_eq!(def.predicate.language, "minijinja");
+                assert_eq!(def.predicate.source, "{{ body == 'x' }}");
+            }
+            other => panic!("expected Filter step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loop_while_minijinja_shorthand_lowers() {
+        let yaml = r#"
+routes:
+  - id: "loop-while-minijinja"
+    from: "direct:start"
+    steps:
+      - loop:
+          while:
+            minijinja: "{{ body }}"
+          steps:
+            - stop: true
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::Loop(def) => {
+                let predicate = def
+                    .while_predicate
+                    .as_ref()
+                    .expect("loop while predicate must be present");
+                assert_eq!(predicate.language, "minijinja");
+                assert_eq!(predicate.source, "{{ body }}");
+            }
+            other => panic!("expected Loop step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_expression_js_shorthand_lowers() {
+        let yaml = r#"
+routes:
+  - id: "split-js"
+    from: "direct:start"
+    steps:
+      - split:
+          expression:
+            js: "body.split(',').length"
+          aggregation: last_wins
+          steps:
+            - stop: true
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::Split(def) => match &def.expression {
+                SplitExpressionDef::Language(expr) => {
+                    assert_eq!(expr.language, "js");
+                    assert_eq!(expr.source, "body.split(',').length");
+                }
+                other => panic!("expected Language split expression, got {other:?}"),
+            },
+            other => panic!("expected Split step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_message_js_shorthand_lowers() {
+        let yaml = r#"
+routes:
+  - id: "log-shorthands"
+    from: "direct:start"
+    steps:
+      - log:
+          message:
+            js: "exchange.id"
+      - log:
+          message:
+            minijinja: "{{ body }}"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::Log(def) => assert_eq!(
+                def.message,
+                ValueSourceDef::Expression(LanguageExpressionDef {
+                    language: "js".to_string(),
+                    source: "exchange.id".to_string(),
+                })
+            ),
+            other => panic!("expected Log step, got {other:?}"),
+        }
+        match &steps[1] {
+            DeclarativeStep::Log(def) => assert_eq!(
+                def.message,
+                ValueSourceDef::Expression(LanguageExpressionDef {
+                    language: "minijinja".to_string(),
+                    source: "{{ body }}".to_string(),
+                })
+            ),
+            other => panic!("expected Log step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_entry_point_js_shorthand_lowers() {
+        let cases = [("js", "exchange.id"), ("minijinja", "{{ body }}")];
+        for (key, source) in cases {
+            let expected = ValueSourceDef::Expression(LanguageExpressionDef {
+                language: key.to_string(),
+                source: source.to_string(),
+            });
+
+            let yaml = format!(
+                "routes:\n  - id: r\n    from: \"direct:start\"\n    steps:\n      - log:\n          message:\n            {key}: \"{source}\"\n"
+            );
+            let yaml_steps = declarative_steps(&yaml);
+            match &yaml_steps[0] {
+                DeclarativeStep::Log(def) => assert_eq!(
+                    def.message, expected,
+                    "YAML `{key}` shorthand must lower to its language"
+                ),
+                other => panic!("expected Log step, got {other:?}"),
+            }
+
+            let source_json = serde_json::to_string(source).expect("serialize source");
+            let json = format!(
+                r#"{{"routes":[{{"id":"r","from":"direct:start","steps":[{{"log":{{"message":{{"{key}":{source_json}}}}}}}]}}]}}"#
+            );
+            let mut json_routes = crate::json::parse_json_to_declarative(&json)
+                .expect("JSON doc must parse to declarative");
+            assert_eq!(json_routes.len(), 1, "expected exactly one JSON route");
+            let json_step = json_routes.remove(0).steps.remove(0);
+            match &json_step {
+                DeclarativeStep::Log(def) => assert_eq!(
+                    def.message, expected,
+                    "JSON `{key}` shorthand must lower to its language"
+                ),
+                other => panic!("expected Log step, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn js_and_minijinja_together_rejected() {
+        let yaml = r#"
+routes:
+  - id: "both-shorthands"
+    from: "direct:start"
+    steps:
+      - set_body: { js: "a", minijinja: "b" }
+"#;
+        let err = parse_yaml_to_declarative(yaml)
+            .expect_err("both shorthand sources must be rejected")
+            .to_string();
+        assert!(
+            err.contains("must define exactly one value source"),
+            "expected exactly-one value-source error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn js_with_source_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        // `missing.js` does NOT exist: the conflict guard must reject before
+        // any file IO, so no file-not-found diagnostic may appear.
+        let path = write_route_file(
+            &dir,
+            "doc.yaml",
+            "routes:\n  - id: r\n    from: \"direct:start\"\n    steps:\n      - set_body: { js: \"a\", source_file: \"missing.js\" }\n",
+        );
+        let err = load_from_file(&path)
+            .err()
+            .expect("load must fail")
+            .to_string();
+        assert!(
+            err.contains("set_body must define exactly one source form"),
+            "expected shared exactly-one source-form error, got: {err}"
+        );
+        assert!(
+            !err.contains("cannot read script file"),
+            "conflict must be rejected before any file IO, got: {err}"
+        );
+    }
+
+    #[test]
+    fn minijinja_with_source_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        // `missing.jinja` does NOT exist: the conflict guard must reject
+        // before any file IO, so no file-not-found diagnostic may appear.
+        let path = write_route_file(
+            &dir,
+            "doc.yaml",
+            "routes:\n  - id: r\n    from: \"direct:start\"\n    steps:\n      - set_body: { minijinja: \"b\", source_file: \"missing.jinja\" }\n",
+        );
+        let err = load_from_file(&path)
+            .err()
+            .expect("load must fail")
+            .to_string();
+        assert!(
+            err.contains("set_body must define exactly one source form"),
+            "expected shared exactly-one source-form error, got: {err}"
+        );
+        assert!(
+            !err.contains("cannot read script file"),
+            "conflict must be rejected before any file IO, got: {err}"
+        );
+    }
+
+    #[test]
+    fn js_with_source_rejected() {
+        let yaml = r#"
+routes:
+  - id: "js-plus-language-source"
+    from: "direct:start"
+    steps:
+      - set_body:
+          language: "js"
+          source: "b"
+          js: "a"
+"#;
+        let err = parse_yaml_to_declarative(yaml)
+            .expect_err("js shorthand plus language+source must be rejected")
+            .to_string();
+        assert!(
+            err.contains("must define exactly one value source"),
+            "expected exactly-one value-source error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn unknown_language_passes_parse() {
+        let yaml = r#"
+routes:
+  - id: "unknown-language"
+    from: "direct:start"
+    steps:
+      - set_body:
+          language: "no-such-language"
+          source: "x"
+"#;
+        let steps = declarative_steps(yaml);
+        match &steps[0] {
+            DeclarativeStep::SetBody(def) => assert_eq!(
+                def.value,
+                ValueSourceDef::Expression(LanguageExpressionDef {
+                    language: "no-such-language".to_string(),
+                    source: "x".to_string(),
+                }),
+                "parse carries an unknown language string through verbatim"
+            ),
+            other => panic!("expected SetBody step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_header_if_absent_js_shorthand_lowers() {
+        // `SetHeaderIfAbsent` is `#[serde(skip_deserializing)]` and cannot be
+        // authored in YAML; exercise the lowering seam directly with the
+        // parse-tree shape REST lowering produces.
+        let step = RouteDslStep::SetHeaderIfAbsent(SetHeaderStep {
+            set_header: SetHeaderData {
+                key: "k".to_string(),
+                value: None,
+                language: None,
+                source: None,
+                source_file: None,
+                simple: None,
+                rhai: None,
+                jsonpath: None,
+                xpath: None,
+                js: Some("exchange.id".to_string()),
+                minijinja: None,
+            },
+        });
+        let lowered = route_step_to_declarative_step(step, &ScriptLoadContext::new(None))
+            .expect("set_header_if_absent js shorthand must lower");
+        match lowered {
+            DeclarativeStep::SetHeaderIfAbsent(def) => {
+                assert_eq!(def.key, "k");
+                assert_eq!(
+                    def.value,
+                    ValueSourceDef::Expression(LanguageExpressionDef {
+                        language: "js".to_string(),
+                        source: "exchange.id".to_string(),
+                    })
+                );
+            }
+            other => panic!("expected SetHeaderIfAbsent step, got {other:?}"),
+        }
     }
 }
 

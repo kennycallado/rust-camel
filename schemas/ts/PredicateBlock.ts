@@ -6,4 +6,12 @@ export type PredicateBlock = { language: string | null, source: string | null,
  * Path to a script file, resolved relative to the route file and read at
  * load time; the extension picks the language unless `language` is set.
  */
-source_file: string | null, simple: string | null, rhai: string | null, jsonpath: string | null, xpath: string | null, steps: Array<RouteDslStep>, };
+source_file: string | null, simple: string | null, rhai: string | null, jsonpath: string | null, xpath: string | null, 
+/**
+ * Inline JavaScript expression shorthand; lowers to language `js`.
+ */
+js: string | null, 
+/**
+ * Inline MiniJinja template shorthand; lowers to language `minijinja`.
+ */
+minijinja: string | null, steps: Array<RouteDslStep>, };

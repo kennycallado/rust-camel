@@ -1,0 +1,27 @@
+{
+  "kind": "holistic-review",
+  "change": "dsl-language-shorthands",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d6c2cc45fffepQLBWNDgNFQ6Dx",
+  "impl_hash": "sha256:e04eca01236feb3d84d1db080881fddf5daaf44c695254e9022cdb26915ecd0d",
+  "impl_hash_note": "bless-hash.sh over this change dir at HEAD 3f2f6d260 (post-fix commit) — checkbox-normalized, identical to the blessed plan hash recorded in .bless.json; the fix commit touched only docs/routing.md, docs/transformation.md, and a test const, never the blessed artifact contract.",
+  "history": [
+    {
+      "round": 0,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "important: docs/src/yaml-dsl/step-verbs/routing.md — four stale field tables (filter, recipient_list, routing_slip, dynamic_router) missing js/minijinja rows while index.md (updated in this change) claims family pages list every field",
+        "minor: docs/src/yaml-dsl/step-verbs/transformation.md — script table lacked js/minijinja (and pre-existing source_file staleness)",
+        "minor: openspec/specs/language-value-boundary/spec.md value-source alternatives enumeration now a stale subset (no normative violation; resolved out-of-tree as bd rc-afjqi archive-time follow-up)",
+        "minor: crates/camel-dsl/tests/value_source_map_rejection_test.rs ALTERNATIVES const stale 7-item subset weakened the negative-conformance guard"
+      ]
+    },
+    {
+      "round": 1,
+      "verdict": "CLEAN",
+      "fix": "commit 3f2f6d260: routing.md 4 tables +8 rows (recipient_list/routing_slip/dynamic_router correctly gained NO jsonpath/xpath), transformation.md script table +3 rows (js/minijinja/source_file), ALTERNATIVES const byte-identical to yaml.rs VALUE_SOURCE_ALTERNATIVES; scoped gates green (value_source_map_rejection_test 9 passed, fmt, clippy)"
+    }
+  ],
+  "scope_verified": "28-file diff confined to camel-dsl (yaml.rs/route_ast.rs/compile.rs + 3 test files), regenerated schema artifacts (route-schema.json byte-identical between schemas/dsl and crates/camel-lint/schema; 11 TS bindings), 5 docs files, openspec change dir. All delta scenarios walked to owning tests; all 7 canon scenario headers preserved; canonical log boundary {simple} with allowed-set error; v1 path unrestricted; ScriptData gained only the two new keys; URI producers gained no jsonpath/xpath."
+}

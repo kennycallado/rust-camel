@@ -16,7 +16,7 @@ use std::fs;
 
 const NULL_ERROR: &str = "log.message: `value: null` is not a valid log message value; set `value` to a string or remove it";
 
-const EXACTLY_ONE_ERROR: &str = "log.message must define exactly one value source: `value`, `language+source`, `source_file`, `simple`, `rhai`, `jsonpath`, or `xpath`";
+const EXACTLY_ONE_ERROR: &str = "log.message must define exactly one value source: `value`, `language+source`, `source_file`, `simple`, `rhai`, `jsonpath`, `xpath`, `js`, or `minijinja`";
 
 fn yaml_doc(steps: &str) -> String {
     format!("routes:\n  - id: \"r\"\n    from: \"direct:start\"\n    steps:\n{steps}")
@@ -105,6 +105,8 @@ fn log_explicit_null_rejected() {
         (r#"rhai: "1 + 1""#, r#""rhai":"1 + 1""#),
         (r#"jsonpath: "$.a""#, r#""jsonpath":"$.a""#),
         (r#"xpath: "/a/b""#, r#""xpath":"/a/b""#),
+        (r#"js: "exchange.id""#, r#""js":"exchange.id""#),
+        (r#"minijinja: "{{ body }}""#, r#""minijinja":"{{ body }}""#),
     ];
 
     let mut cells = Vec::new();

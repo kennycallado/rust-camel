@@ -598,6 +598,8 @@ fn lower_operation(
             rhai: None,
             jsonpath: None,
             xpath: None,
+            js: None,
+            minijinja: None,
         },
     }));
 
@@ -619,6 +621,8 @@ fn lower_operation(
             rhai: None,
             jsonpath: None,
             xpath: None,
+            js: None,
+            minijinja: None,
         },
     }));
 
@@ -1024,6 +1028,8 @@ mod tests {
                             rhai: None,
                             jsonpath: None,
                             xpath: None,
+                            js: None,
+                            minijinja: None,
                         },
                     }),
                     RouteDslStep::To(ToStep {
