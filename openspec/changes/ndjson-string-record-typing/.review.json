@@ -1,0 +1,9 @@
+{
+  "change": "ndjson-string-record-typing",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "impl_hash": "8361fa70f66a5dc869ff134b4186a3b496e6e438",
+  "base": "d5a201968321e801da15b245c115d0d3bd5bdcbf",
+  "findings": "1 informational minor (camel-processor/CONTEXT.md:148 glossary sentence loose-but-not-wrong; explicitly pre-dispositioned by blessed design Docs disposition; fold into the future canon-promotion decision on rc-rit6f)",
+  "date": "2026-12-20"
+}

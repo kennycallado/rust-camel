@@ -1,0 +1,13 @@
+{
+  "change": "ndjson-string-record-typing",
+  "kind": "plan",
+  "verdict": "APPROVED",
+  "expert": "@experts/e_gpt",
+  "hash": "sha256:425c7fe8b69493444e9f73d3f6ddc6a268acbf542bd95025ae258bc2f5bb24bf",
+  "rounds": {
+    "spec": ["APPROVED-WITH-FIXES (bfc85d7d)", "APPROVED-WITH-FIXES (f43447fc)", "APPROVED (8ddc7724)"],
+    "plan": ["APPROVED (425c7fe8)"]
+  },
+  "plan_review": "r_glm FINDINGS 1 minor (gates-local acceptance) — applied verbatim; reviewer assessed PROCEED",
+  "date": "2026-12-20"
+}

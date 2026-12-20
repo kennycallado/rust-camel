@@ -36,7 +36,14 @@ impl StreamSplitCodec for NdjsonCodec {
                         let values = std::mem::take(&mut batch);
                         let batch_offset = offset - (values.len() as u64);
                         let body = if values.len() == 1 {
-                            Body::Json(values.into_iter().next().unwrap()) // allow-unwrap: len==1 guaranteed by enclosing if
+                            match values
+                                .into_iter()
+                                .next()
+                                .expect("len==1 checked by enclosing if") // allow-unwrap: len==1 guaranteed by enclosing if
+                            {
+                                Value::String(s) => Body::Text(s),
+                                other => Body::Json(other),
+                            }
                         } else {
                             Body::Json(serde_json::Value::Array(values))
                         };
@@ -359,6 +366,89 @@ mod tests {
                 matches!(&ex.input.body, Body::Json(serde_json::Value::Array(arr)) if arr.len() == 2)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ndjson_string_record_is_text() {
+        let input = make_stream_input(vec![r#""hello""#]);
+        let config = StreamSplitConfig::default();
+        let codec = NdjsonCodec;
+        let ex = codec
+            .split(input, config)
+            .next()
+            .await
+            .unwrap()
+            .expect("ok");
+        match &ex.input.body {
+            Body::Text(s) => assert_eq!(s, "hello"),
+            other => panic!("expected Body::Text(\"hello\"), got {other:?}"),
+        }
+        let bytes = ex
+            .input
+            .body
+            .clone()
+            .into_bytes(128)
+            .await
+            .expect("into_bytes ok");
+        assert_eq!(bytes.as_ref(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn ndjson_non_string_records_stay_json() {
+        let cases = [
+            (r#"42"#, serde_json::json!(42)),
+            (r#"{}"#, serde_json::json!({})),
+            (r#"true"#, serde_json::json!(true)),
+            (r#"["nested"]"#, serde_json::json!(["nested"])),
+            (r#"null"#, Value::Null),
+        ];
+        for (line, expected) in cases {
+            let input = make_stream_input(vec![line]);
+            let config = StreamSplitConfig::default();
+            let codec = NdjsonCodec;
+            let ex = codec
+                .split(input, config)
+                .next()
+                .await
+                .unwrap()
+                .expect("ok");
+            assert_eq!(ex.input.body, Body::Json(expected), "record {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ndjson_batch_preserves_array_and_types_singleton_tail() {
+        let input = make_stream_input(vec![r#""hello""#, r#"{"id":1}"#, r#""tail""#]);
+        let config = StreamSplitConfig {
+            batch_size: 2,
+            ..Default::default()
+        };
+        let codec = NdjsonCodec;
+        let fragments: Vec<_> = codec.split(input, config).collect::<Vec<_>>().await;
+        assert_eq!(fragments.len(), 2);
+        let first = fragments[0].as_ref().expect("should be ok");
+        let second = fragments[1].as_ref().expect("should be ok");
+        assert_eq!(
+            first.input.body,
+            Body::Json(serde_json::json!(["hello", {"id": 1}]))
+        );
+        assert_eq!(second.input.body, Body::Text("tail".to_string()));
+        assert_eq!(
+            first.property(CAMEL_STREAM_OFFSET),
+            Some(&Value::from(0i64))
+        );
+        assert_eq!(
+            second.property(CAMEL_STREAM_OFFSET),
+            Some(&Value::from(2i64))
+        );
+        assert_eq!(
+            first.property(CAMEL_STREAM_BATCH_SIZE),
+            Some(&Value::from(2i64))
+        );
+        assert_eq!(
+            second.property(CAMEL_STREAM_BATCH_SIZE),
+            Some(&Value::from(1i64))
+        );
     }
 
     #[tokio::test]
