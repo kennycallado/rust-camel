@@ -231,10 +231,13 @@ slot.
 ### Literal `${...}` workaround
 
 Preserving an authored or substituted literal `${...}` is deferred to rc-luew6.
-Until then, emit the literal through an explicit `language:` and `source:`
-value with a quoted rhai or js string. Escape environment and argument tokens
-as `$$`, because interpolation walks every string in the route. A non-env token
-needs no escape.
+Authored non-env tokens can use the template-mode `\${` escape (e.g.
+`\${header.x}` renders literal `${header.x}`); preserving a substituted literal
+(env/arg values, or tokens the env pass would consume) remains deferred to
+rc-luew6. Until then, emit the literal through an explicit `language:` and
+`source:` value with a quoted rhai or js string. Escape environment and
+argument tokens as `$$`, because interpolation walks every string in the route.
+A non-env token needs no escape.
 
 ```yaml
 # '"$${env:X}"' -> literal ${env:X}

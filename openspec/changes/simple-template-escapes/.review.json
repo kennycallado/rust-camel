@@ -1,0 +1,34 @@
+{
+  "kind": "holistic-review",
+  "change": "simple-template-escapes",
+  "status": "APPROVE",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d6b944789ffe0VFfZs6WwrSLI7",
+  "impl_hash": "sha256:06ed2ea4c4b3f30e6c0f347fb1980550982229c4a66805771acbd52172fd97e2",
+  "reviewed_head": "96867ce3fc24fefbd34d6a3f96ef778c1bcb8ffa",
+  "date": "2026-12-20",
+  "findings_resolved": [
+    "Important: env-interpolation.md Literal-workaround section contradicted simple.md — interim sentence added (authored non-env tokens use template-mode \\${; substituted literals deferred to rc-luew6)",
+    "Minor: parser.rs lone-backslash comment stated an unreachable case as reachable — reworded to design.md ruling (comment-only)",
+    "Minor: crates/languages/CONTEXT.md + crates/languages/camel-language-simple/CONTEXT.md verbatim overclaims — qualified '(except the two backslash escapes)', crate-level names both escapes"
+  ],
+  "confirmation": "r_glm re-review APPROVE (same session): 5 files only, comment-only parser diff, validate --strict valid, lint-doc-links OK; one residual absurd-minor (old blanket sentence in workaround paragraph) explicitly non-blocking",
+  "spec_gate": "CLOSED-BY-RULING (e_opus ruling-eopus-775-2026-12-20); spec text byte-unchanged since d3a00e8f0",
+  "gate_table": {
+    "gates-local.sh": "exit 0 (15m49s) via systemd-run --user --wait --same-dir unit inside nix develop, run at eedf01790; crates/** byte-identical at final HEAD (only docs/comments after); unit journal corroborated by reviewer (PASS lane camel-language-simple 277/0)",
+    "cargo build --workspace": "exit 0 (conductor addition)",
+    "cargo test --workspace --lib": "exit 0 (conductor addition)",
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test": "33 passed / 0 failed, exit 0 (registry lane)",
+    "cargo test -p camel-language-simple": "exit 0 — 277 lib + 35 scalar_expressions + 32 template_mode (registry lane)",
+    "clippy workspace rows": "inside gates-local sweep, exit 0",
+    "cargo fmt --check --all": "exit 0",
+    "openspec validate --strict": "valid: true",
+    "lint-commits": "SKIPPED per conductor-light deviation (CI owns branch-diff checks; no fetch from mission session)",
+    "doc-guide-test": "skipped by gates-local default (docs/src changed → CI owns mdbook test); noted as integration-verification-deferred-to-CI",
+    "cargo-audit": "skipped by gates-local default (CI owns)",
+    "na_gates": "none — every Rust gate in the AGENTS.md registry ran inside the sweep; the three default-skipped gates are CI-owned, not N/A"
+  },
+  "audit_re_scan": "final HEAD eedf01790 (design.md 'final HEAD re-scan' section): rs 2-bs 248/70, rs 4-bs 26/9, non-Rust 2-bs 12/7, non-Rust 4-bs 0, \\${ 17 lines/3 files (all allowlist), \\\\${ 12 lines/2 files (all allowlist) — zero affected PRE-EXISTING Simple-template fixtures, no unexplained new hits",
+  "test_evidence": "14 new tests (8 changed-behavior red-first at 8-red/6-green baseline vs unmodified parser, 6 invariant canaries green throughout); fail-first recorded in tasks.md + .bless.json; all 8 delta scenarios owned; regression corpus green"
+}

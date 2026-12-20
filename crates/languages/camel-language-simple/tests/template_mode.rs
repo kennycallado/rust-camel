@@ -293,3 +293,200 @@ async fn exception_lookups_in_catch_context() {
         "exception must render Display, never Debug"
     );
 }
+
+#[tokio::test]
+async fn escaped_dollar_brace_renders_literal() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("\\${header.h}")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&empty_exchange())
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("${header.h}".to_string()));
+}
+
+#[tokio::test]
+async fn escaped_dollar_brace_never_unclosed_or_slot() {
+    let cases = [
+        ("\\${", "${"),
+        ("\\${}", "${}"),
+        ("pre \\${ post", "pre ${ post"),
+    ];
+    for (src, expected) in cases {
+        let expr = SimpleLanguage::new()
+            .create_expression(src)
+            .unwrap_or_else(|e| panic!("source {src:?} must compile, got: {e}"));
+        let val = expr
+            .evaluate(&empty_exchange())
+            .await
+            .unwrap_or_else(|e| panic!("source {src:?} must evaluate, got: {e}"));
+        assert_eq!(val, Value::String(expected.to_string()), "source {src:?}");
+    }
+}
+
+#[tokio::test]
+async fn triple_backslash_composes_two_escapes() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("\\\\\\${x")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&empty_exchange())
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("\\${x".to_string()));
+}
+
+#[tokio::test]
+async fn four_backslash_two_pairs_then_live_slot() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("\\\\\\\\${header.h}")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&exchange_with_header("h", "B"))
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("\\\\B".to_string()));
+}
+
+#[tokio::test]
+async fn lone_backslash_stays_verbatim() {
+    let cases = ["\\x", "\\$", "\\{", "a\\ b", "x\\"];
+    for src in cases {
+        let expr = SimpleLanguage::new()
+            .create_expression(src)
+            .unwrap_or_else(|e| panic!("source {src:?} must compile, got: {e}"));
+        let val = expr
+            .evaluate(&empty_exchange())
+            .await
+            .unwrap_or_else(|e| panic!("source {src:?} must evaluate, got: {e}"));
+        assert_eq!(
+            val,
+            Value::String(src.to_string()),
+            "source {src:?} must render verbatim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unclosed_offset_in_trimmed_undecoded_source() {
+    let err = match SimpleLanguage::new().create_expression("é\\\\${") {
+        Ok(_) => panic!("malformed source must fail at creation"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unclosed interpolation"),
+        "message must contain unclosed interpolation, got: {msg}"
+    );
+    assert!(
+        msg.contains("byte offset 4"),
+        "message must contain byte offset 4, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn double_backslash_collapses_to_one() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("C:\\\\tmp\\\\out")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&empty_exchange())
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("C:\\tmp\\out".to_string()));
+}
+
+#[tokio::test]
+async fn dollar_brace_escape_replaces_live_slot() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("\\${header.h}")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&exchange_with_header("h", "B"))
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("${header.h}".to_string()));
+}
+
+#[tokio::test]
+async fn doubled_backslash_keeps_slot_live() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("\\\\${header.h}")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&exchange_with_header("h", "B"))
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("\\B".to_string()));
+}
+
+#[tokio::test]
+async fn escaped_literal_between_live_slots() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("${header.a} \\${b} ${header.c}")
+        .expect("source must compile");
+    let mut msg = Message::default();
+    msg.set_header("a", Value::String("1".to_string()));
+    msg.set_header("c", Value::String("2".to_string()));
+    let ex = Exchange::new(msg);
+    let val = expr.evaluate(&ex).await.expect("must evaluate");
+    assert_eq!(val, Value::String("1 ${b} 2".to_string()));
+}
+
+#[tokio::test]
+async fn number_word_is_raw_text() {
+    let lang = SimpleLanguage::new();
+    let expr = lang.create_expression("42").expect("source must compile");
+    let val = expr
+        .evaluate(&empty_exchange())
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("42".to_string()));
+}
+
+#[tokio::test]
+async fn double_dollar_is_not_an_escape() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("$${header.h}")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&exchange_with_header("h", "B"))
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("$B".to_string()));
+}
+
+#[tokio::test]
+async fn predicate_mode_byte_identical() {
+    let lang = SimpleLanguage::new();
+    let pred = lang
+        .create_predicate("header.x == \"a\\\\b\"")
+        .expect("predicate must compile");
+    let matched = pred
+        .matches(&exchange_with_header("x", "a\\b"))
+        .await
+        .expect("predicate must evaluate");
+    assert!(matched);
+}
+
+#[tokio::test]
+async fn quoted_escape_is_raw_text() {
+    let lang = SimpleLanguage::new();
+    let expr = lang
+        .create_expression("\"a\\n\"")
+        .expect("source must compile");
+    let val = expr
+        .evaluate(&empty_exchange())
+        .await
+        .expect("must evaluate");
+    assert_eq!(val, Value::String("\"a\\n\"".to_string()));
+}

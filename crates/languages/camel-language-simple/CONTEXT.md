@@ -26,7 +26,8 @@ comparison grammar plus the bounded scalar expression grammar. Predicate mode is
 template mode.
 
 **Template mode**: source is literal text plus `${...}` slots. Text outside a slot stays verbatim
-(`=`, `<`, `null`, `true`, quotes, whitespace); a slot-free source is raw text. A slot accepts
+(except the two backslash escapes: `\${` → literal `${`; `\\` → `\`). Verbatim text includes
+`=`, `<`, `null`, `true`, quotes, and whitespace; a slot-free source is raw text. A slot accepts
 atom lookups and the bounded scalar grammar, with no nested slots. Exactly one whole `${...}`
 source returns its native value; `${body}` alone serializes a JSON body; other sources return a
 string. An unclosed `${` is a compile-time parse error naming its byte offset; an empty `${}` and

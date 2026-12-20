@@ -54,25 +54,36 @@ The language evaluates `${header.x}`, `${body}`, and `${exchangeProperty.y}` aga
 
 ## Expression and predicate modes
 
-Simple has two parsing modes. `create_expression` uses **template mode**. In template mode the source is literal text plus `${...}` slots. Text outside a slot stays verbatim, so `=`, `<`, `null`, `true`, quotes, and whitespace are never re-parsed as predicate grammar. `create_predicate` uses **predicate mode**, the comparison grammar (`==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`, `&&`, `||`) plus bounded scalar expressions. Predicate mode is unchanged by template mode.
+Simple has two parsing modes. `create_expression` uses **template mode**. In template mode the source is literal text plus `${...}` slots. Text outside a slot stays verbatim except the two escapes described below, so `=`, `<`, `null`, `true`, quotes, and whitespace are never re-parsed as predicate grammar. `create_predicate` uses **predicate mode**, the comparison grammar (`==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`, `&&`, `||`) plus bounded scalar expressions. Predicate mode is unchanged by template mode.
 
 A predicate must evaluate to a real boolean. Any other result is a `type mismatch: expected bool` error. This includes `null`, an empty string, and the string `"true"`. Simple does not apply truthiness at the predicate boundary. Inside `&&` and `||` it does apply a truthiness rule to the operands: null and empty strings are false. That rule never changes the final predicate result.
 
 `==` compares by value and coerces between a string and a number. It parses the string as a strict integer, so `${header.count} == 10` matches when the header is the string `"10"`. It does not coerce a string to a boolean. `${header.approved} == true` is false when the header is the string `"true"`. Compare against `'true'` or store a boolean header instead.
 
-In template mode a source that is exactly one `${...}` slot returns the slot's existing value. Numbers, arrays, or `null` from a header or body-field slot stay native. A whole `${body}` slot returns the native body value: `Json` as the structured value, not serialized text; `Text` and `Xml` as a string; `Bytes` as a JSON array of integers 0-255; and `Empty` as `null`. Any other source returns a string. A source with no slot is raw text: `'abc'`, `true`, `42`, and `null` evaluate to the strings `'abc'`, `true`, `42`, and `null`. A missing slot in a mixed template renders as an empty string. A whole missing slot returns `null`.
+In template mode a source that is exactly one `${...}` slot returns the slot's existing value. Numbers, arrays, or `null` from a header or body-field slot stay native. A whole `${body}` slot returns the native body value: `Json` as the structured value, not serialized text; `Text` and `Xml` as a string; `Bytes` as a JSON array of integers 0-255; and `Empty` as `null`. Any other source returns a string. A source with no slot is raw text: the value is the source after template-mode escape processing, so `'abc'`, `true`, `42`, and `null` evaluate to the strings `'abc'`, `true`, `42`, and `null`. A missing slot in a mixed template renders as an empty string. A whole missing slot returns `null`.
 
 Inside a larger template string (any interpolation with more than one part), a `Bytes` body read as a direct `${body}` slot renders as UTF-8 text instead; bytes that are not valid UTF-8 fail the evaluation with a `conversion` error — never a byte list, never lossy decoding. A bare `${body}` source keeps the byte array.
 
 A `Body::Stream` is never materialized. A whole `${body}` slot or a `body.<path>` read fails with a `conversion` error naming `Body::Stream`; this replaces the old silent `null`. A `body.<path>` read refuses only on a stream: on any other body variant a path that is not a JSON field returns `null`. An expression that never reads `body`, such as a header-only filter, evaluates normally and leaves the stream unconsumed.
 
-A `${` that is never closed is a compile-time parse error, never literal text: `Got ${name` fails at creation with a message naming `unclosed interpolation` and the byte offset of the `${` in the trimmed source. An empty `${}` slot and a `${` nested inside slot content are parse errors too. A lone `$`, `{`, or `}` outside a `${` stays verbatim literal text.
+An unescaped `${` that is never closed is a compile-time parse error, never literal text: `Got ${name` fails at creation with a message naming `unclosed interpolation` and the byte offset of the `${` in the trimmed, undecoded source. Unclosed means an unescaped `${` recognized by the scan; an escaped `\${` never opens a slot and never triggers that error. An empty `${}` slot and a `${` nested inside slot content are parse errors too. A lone `$`, `{`, or `}` outside a `${` stays verbatim literal text.
+
+Template mode has two backslash escapes in literal text. Both are compatibility breaks:
+
+| Escape | Result | Before this change |
+| --- | --- | --- |
+| `\${` | literal `${` | a backslash plus a live slot, so `\${header.h}` rendered `\B` for `h=B` |
+| `\\` | one `\` | two backslashes |
+
+A backslash before any other character stays verbatim: `\x` stays `\x`, and a trailing `\` stays. Predicate mode and the content inside a `${...}` slot do not gain these two template escapes; their existing quoted-string lexing is unchanged. `$$` remains the DSL-level escape and is not a Simple-template escape.
+
+Route files run the environment pass before Simple. That pass still substitutes a plain `\${env:X}` in a route file, leaving the `\` in front of the substituted value. In a single-quoted YAML scalar, write `\$${env:X}`: the env pass turns `$${env:X}` into `${env:X}`, so Simple receives `\${env:X}` and renders the literal text `${env:X}`.
 
 Simple template mode is Simple's own literal-plus-`${}` grammar. It is not the [MiniJinja](minijinja.md) template engine (ADR-0047) and not route-template `{{...}}` substitution (ADR-0008).
 
 A bare top-level string value in a route file that contains `${...}` compiles to a Simple template. Only a top-level string is gated. A string nested inside an object or array literal stays literal. See [Basic steps](../yaml-dsl/step-verbs/basic.md) and [Environment variable interpolation](../configuration/env-interpolation.md).
 
-`$$` is not a Simple-template escape. At the Simple source level, `$${header.h}` is a literal `$` followed by the live `${header.h}` slot. The route file's environment pass turns each `$$` into `$` before Simple sees the source. Therefore `$${header.h}` in a route file reaches Simple as the whole slot `${header.h}` and keeps its native value. To render `$` plus a slot, write `$$$${header.h}`. To emit a literal `${...}` that must not be evaluated, use an explicit `language:` and `source:` value with a quoted rhai or js string, and escape environment or argument tokens as `$$` (see [Environment variable interpolation](../configuration/env-interpolation.md)).
+`$$` is not a Simple-template escape. At the Simple source level, `$${header.h}` is a literal `$` followed by the live `${header.h}` slot. The route file's environment pass turns each `$$` into `$` before Simple sees the source. Therefore `$${header.h}` in a route file reaches Simple as the whole slot `${header.h}` and keeps its native value. To render `$` plus a slot, write `$$$${header.h}`. To emit a literal `${...}` that must not be evaluated, a non-env token in a route file can use the template-mode `\${` escape: `\${header.x}` renders the literal text `${header.x}`. Environment and argument tokens still need the `$$` escaping because the env pass runs before Simple. For tokens the env pass would substitute, the explicit `language:` and `source:` workaround remains until rc-luew6 lands the DSL encoder: use a quoted rhai or js string, and escape environment or argument tokens as `$$` (see [Environment variable interpolation](../configuration/env-interpolation.md)).
 
 ## Bounded scalar expressions
 

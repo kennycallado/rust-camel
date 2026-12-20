@@ -1,0 +1,19 @@
+{
+  "kind": "plan",
+  "change": "simple-template-escapes",
+  "status": "BLESSED",
+  "verdict": "BLESS",
+  "hash": "sha256:846f523249f60f84d11cc5cf725fab38244578f6cc77c4736a00c410dfe05235",
+  "expert": "experts/e_gpt",
+  "session": "ses_d6bdfaf9cffekUMV03dGduPk9U",
+  "dispatches": 3,
+  "cap": "first pass + 3 re-blesses (used 2 re-blesses)",
+  "history": [
+    {"round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:424e235262420563c0089492184cd7ace597d974402b4943d0427efbdec568a1", "commit": "f524565de"},
+    {"round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:f142df6828f2557906b54163a4a3ad0d07545b93257414451dfee26e81938a31", "commit": "b251c1886"},
+    {"round": 3, "verdict": "BLESS", "hash": "sha256:846f523249f60f84d11cc5cf725fab38244578f6cc77c4736a00c410dfe05235", "commit": "05a9bca25"}
+  ],
+  "spec_gate": "CLOSED-BY-RULING (see .bless.json history in ruling-eopus-775-2026-12-20; specs/ byte-unchanged since d3a00e8f0)",
+  "reviewer_loop": "r_glm APPROVE-WITH-FINDINGS (3 findings) -> fixed -> r_glm APPROVE (ses_d6be8c888ffeZFsJEQSJEbJkbC)",
+  "notes": "14 new tests (8 changed-behavior red-first, 6 invariant canaries green-first); 4-backslash composition case; Predicate::matches API canary; audit re-scan at final HEAD with JSON rows (non-Rust 2-bs baseline 11 lines/6 files); gates-local via observable systemd-run --wait --same-dir unit inside nix develop."
+}

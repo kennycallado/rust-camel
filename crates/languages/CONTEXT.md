@@ -26,9 +26,9 @@ _Avoid_: mutating condition, side-effecting predicate
 
 **Simple template mode**:
 The parsing mode of `SimpleLanguage::create_expression`: literal text plus `${...}` slots, with text
-outside a slot preserved verbatim. Exactly one whole slot returns the slot's native value. Simple's
-own grammar, NOT the MiniJinja template engine (ADR-0047) and NOT route-template `{{...}}`
-substitution (ADR-0008).
+outside a slot preserved verbatim (except the two backslash escapes). Exactly one whole slot
+returns the slot's native value. Simple's own grammar, NOT the MiniJinja template engine
+(ADR-0047) and NOT route-template `{{...}}` substitution (ADR-0008).
 _Avoid_: MiniJinja, Jinja, route templates, `{{...}}`
 
 **Simple predicate mode**:

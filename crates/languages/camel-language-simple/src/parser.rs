@@ -242,11 +242,14 @@ pub fn parse(input: &str) -> Result<Expr, LanguageError> {
 ///
 /// Characters and words outside a slot (`=`, `<`, `>`, quotes, `null`,
 /// `true`, `contains`, whitespace, …) stay verbatim and are never interpreted
-/// as predicate grammar. A whole `${...}` slot spanning the outer-trimmed
-/// source returns its atom unchanged (native value); a source with no slot is
-/// a raw [`Expr::StringLit`] of the trimmed text. A `${` that is never closed
-/// is always a compile-time parse error — it is never treated as literal
-/// text (rc-84p3k). See mission359 design §A.
+/// as predicate grammar. Two backslash escapes apply in literal text: `\${`
+/// renders a literal `${` (never opening a slot) and `\\` renders one literal
+/// `\`; a backslash before any other character stays verbatim. A whole `${...}`
+/// slot spanning the outer-trimmed source returns its atom unchanged (native
+/// value); a source with no slot is a raw [`Expr::StringLit`] of the trimmed
+/// text with the two escapes already applied (byte-identical when no escape
+/// occurs). A `${` that is never closed is always a compile-time parse error —
+/// it is never treated as literal text (rc-84p3k). See mission359 design §A.
 pub fn parse_template(input: &str) -> Result<Expr, LanguageError> {
     check_source_len(input)?;
     let src = input.trim();
@@ -276,6 +279,25 @@ pub fn parse_template(input: &str) -> Result<Expr, LanguageError> {
     while i < src.len() {
         let rest = &src[i..];
 
+        if rest.starts_with("\\${") {
+            literal.push_str("${");
+            i += 3;
+            continue;
+        }
+        if rest.starts_with("\\\\") {
+            literal.push('\\');
+            i += 2;
+            continue;
+        }
+        if rest.starts_with('\\') {
+            // A lone backslash stays literal; the next character is processed
+            // normally. A following `${` cannot occur here because the `\${`
+            // check above consumes that sequence first.
+            literal.push('\\');
+            i += 1;
+            continue;
+        }
+
         if rest.starts_with("${") {
             let start = i + 2;
             let Some(rel_end) = src[start..].find('}') else {
@@ -300,8 +322,8 @@ pub fn parse_template(input: &str) -> Result<Expr, LanguageError> {
     }
 
     let expr = if !completed_slot {
-        // No `${}` slot: the whole trimmed source is a raw string literal.
-        Expr::StringLit(src.to_string())
+        // No `${}` slot: the accumulated, escape-collapsed literal.
+        Expr::StringLit(literal)
     } else {
         if !literal.is_empty() {
             parts.push(InterpolatedPart::Literal(literal));
