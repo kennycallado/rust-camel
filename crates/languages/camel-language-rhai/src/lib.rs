@@ -3,8 +3,10 @@
 //! Main types: `RhaiLanguage`, `RhaiExpression`, `RhaiPredicate`, `RhaiMutatingExpression`.
 //! Read-only scripts access `body`, `headers`, `properties`, `header()`,
 //! `property()`, `has_header()`, and `has_property()`; `set_header()`/
-//! `set_property()` calls are rejected at create time — use a mutating script
-//! expression (`headers["k"] = ...`) instead.
+//! `set_property()` calls and mutating method calls on those roots (e.g.
+//! `headers.clear()` — the diagnostic names the method and the root) are
+//! rejected at create time — use a mutating script expression
+//! (`headers["k"] = ...`) instead.
 //!
 //! # Resource Limits
 //!
@@ -114,7 +116,7 @@ use camel_language_api::{
     Predicate, PredicateGroup, RhaiLimitsConfig, Value,
 };
 use rhai::{
-    AST, Engine, OptimizationLevel, Scope,
+    AST, ASTFlags, Engine, OptimizationLevel, Scope,
     packages::{Package, StandardPackage},
 };
 use std::collections::HashMap;
@@ -462,16 +464,50 @@ const READ_ONLY_MUTATION_FNS: [&str; 2] = ["set_property", "set_header"];
 /// false positive is documented and keeps the walk simple.
 const READ_ONLY_MUTATION_ROOTS: [&str; 3] = ["body", "headers", "properties"];
 
+/// Method names that mutate their receiver and are forbidden on read-only
+/// roots (`headers.clear()`, `body.append("x")`).
+///
+/// These are the mutating (non-`pure`, `&mut`-receiver) method names rhai
+/// 1.27 registers for `Map` (`set`, `clear`, `remove`, `mixin`, `fill_with`,
+/// `drain`, `retain`) and string (`append`, `clear`, `remove`, `truncate`,
+/// `pop`, `make_upper`, `make_lower`, `set`, `crop`, `replace`,
+/// `pad`). Array/blob-exclusive names (`push`, `insert`, `splice`) are out
+/// of scope (a `body` can bind as an array or blob — keeps current
+/// behavior). Shared names are rejected regardless of the receiver's
+/// runtime type; `+=` aliases already parse as assignments covered by the
+/// `Stmt::Assignment` arm. `trim` is excluded: the engine shadows `trim` to
+/// a pure by-value function (`string_shadow`, task 3.2), so `body.trim()`
+/// is a pure read and stays accepted.
+const READ_ONLY_MUTATION_METHODS: [&str; 15] = [
+    "append",
+    "clear",
+    "crop",
+    "drain",
+    "fill_with",
+    "make_lower",
+    "make_upper",
+    "mixin",
+    "pad",
+    "pop",
+    "remove",
+    "replace",
+    "retain",
+    "set",
+    "truncate",
+];
+
 /// A read-only-surface mutation found by [`find_read_only_mutation`].
 ///
-/// The two shapes carry distinct diagnostics: a forbidden callee and a
-/// forbidden assignment must not share wording.
+/// The three shapes carry distinct diagnostics: a forbidden callee, a
+/// forbidden assignment, and a mutating method call must not share wording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadOnlyMutation {
     /// A forbidden setter callee (`set_property`/`set_header`).
     Callee(&'static str),
     /// An assignment whose root variable is a read-only container.
     Assignment(&'static str),
+    /// A mutating method call on a read-only container, e.g. `headers.clear()`.
+    Method(&'static str, &'static str),
 }
 
 /// Look up a forbidden read-only callee by name, if any.
@@ -480,6 +516,77 @@ enum ReadOnlyMutation {
 /// and the bare-statement `Stmt::FnCall`), so the denylist is checked once.
 fn forbidden_callee(name: &str) -> Option<&'static str> {
     READ_ONLY_MUTATION_FNS.iter().copied().find(|f| *f == name)
+}
+
+/// Look up a mutating read-only method by name, if any.
+fn mutating_method(name: &str) -> Option<&'static str> {
+    READ_ONLY_MUTATION_METHODS
+        .iter()
+        .copied()
+        .find(|m| *m == name)
+}
+
+/// Scan a chain link's spine for a mutating method call.
+///
+/// The parent's kind decides what a child's `lhs` means: when the parent is a
+/// `Dot`, `lhs` is the previous chain link; when the parent is an `Index`,
+/// `lhs` is the bracket operand. `ASTFlags::BREAK` bounds a node's right
+/// side only — a BREAK-flagged node's `rhs` is the bracket operand and is not
+/// scanned, but its `lhs` is still scanned when `parent_is_dot`.
+fn spine_mutating_method(expr: &rhai::Expr, parent_is_dot: bool) -> Option<&'static str> {
+    match expr {
+        rhai::Expr::MethodCall(call, ..) => mutating_method(call.name.as_str()),
+        rhai::Expr::Dot(x, opts, ..) | rhai::Expr::Index(x, opts, ..) => {
+            let lhs_scan = if parent_is_dot {
+                spine_mutating_method(&x.lhs, true)
+            } else {
+                None
+            };
+            let rhs_scan = if opts.contains(ASTFlags::BREAK) {
+                None
+            } else {
+                spine_mutating_method(&x.rhs, matches!(expr, rhai::Expr::Dot(..)))
+            };
+            lhs_scan.or(rhs_scan)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a read-only method mutation rooted at a read-only container.
+///
+/// A dot/index node that is the right-hand side of a non-BREAK dot/index
+/// parent is a merged operand+method node: its `lhs` is the parent's bracket
+/// operand, not a receiver, and the parent's spine scan covers its method.
+/// A node that itself carries `ASTFlags::BREAK` is a terminal bracket link —
+/// its `rhs` is the bracket operand.
+fn read_only_method_mutation(
+    expr: &rhai::Expr,
+    parent: Option<&rhai::ASTNode>,
+) -> Option<(&'static str, &'static str)> {
+    let (x, opts, expr_is_dot) = match expr {
+        rhai::Expr::Dot(x, opts, ..) => (x, opts, true),
+        rhai::Expr::Index(x, opts, ..) => (x, opts, false),
+        _ => return None,
+    };
+    if let Some(rhai::ASTNode::Expr(
+        rhai::Expr::Dot(parent, opts, ..) | rhai::Expr::Index(parent, opts, ..),
+    )) = parent
+        && !opts.contains(ASTFlags::BREAK)
+        && std::ptr::eq(expr, &parent.rhs)
+    {
+        return None;
+    }
+    let root = assignment_root(&x.lhs)?;
+    let root = READ_ONLY_MUTATION_ROOTS
+        .iter()
+        .copied()
+        .find(|r| *r == root)?;
+    if opts.contains(ASTFlags::BREAK) {
+        return None;
+    }
+    let method = spine_mutating_method(&x.rhs, expr_is_dot)?;
+    Some((root, method))
 }
 
 /// Resolve the root variable name of an assignment target.
@@ -506,14 +613,10 @@ fn assignment_root(expr: &rhai::Expr) -> Option<&str> {
 ///
 /// Uses the rhai `internals` walker (`AST::walk`), which recurses through
 /// every `Stmt`/`Expr` shape including dotted chains and method calls.
-///
-/// Method-call mutations on these roots (`headers.clear()`,
-/// `headers.remove(x)`) are the known remaining gap rc-qpjps, not covered
-/// here.
 fn find_read_only_mutation(ast: &AST) -> Option<ReadOnlyMutation> {
     let mut found: Option<ReadOnlyMutation> = None;
     ast.walk(&mut |path: &[rhai::ASTNode]| {
-        for node in path {
+        for (idx, node) in path.iter().enumerate() {
             match node {
                 rhai::ASTNode::Expr(
                     rhai::Expr::FnCall(call, ..) | rhai::Expr::MethodCall(call, ..),
@@ -538,6 +641,13 @@ fn find_read_only_mutation(ast: &AST) -> Option<ReadOnlyMutation> {
                         return false;
                     }
                 }
+                rhai::ASTNode::Expr(expr @ (rhai::Expr::Dot(..) | rhai::Expr::Index(..))) => {
+                    let parent = if idx == 0 { None } else { path.get(idx - 1) };
+                    if let Some((root, method)) = read_only_method_mutation(expr, parent) {
+                        found = Some(ReadOnlyMutation::Method(root, method));
+                        return false;
+                    }
+                }
                 _ => {}
             }
         }
@@ -548,9 +658,10 @@ fn find_read_only_mutation(ast: &AST) -> Option<ReadOnlyMutation> {
 
 /// Build the create-time rejection reason for a read-only mutation.
 ///
-/// Two distinct shapes, two distinct texts: a callee rejection names the
-/// `set_*()` call, an assignment rejection names the container assignment.
-/// Both keep the `script:` hint that points at the mutating surface.
+/// Three distinct shapes, three distinct texts: a callee rejection names the
+/// `set_*()` call, an assignment rejection names the container assignment,
+/// and a method rejection names both the method and the mutated root. All
+/// keep the `script:` hint that points at the mutating surface.
 fn read_only_mutation_reason(mutation: ReadOnlyMutation) -> String {
     match mutation {
         ReadOnlyMutation::Callee(callee) => format!(
@@ -561,6 +672,11 @@ fn read_only_mutation_reason(mutation: ReadOnlyMutation) -> String {
             "assignment to `{root}` is not allowed in a read-only expression; use a script: step \
              and assign with headers[\"k\"] = value, properties[\"k\"] = value, or body = value \
              instead"
+        ),
+        ReadOnlyMutation::Method(root, method) => format!(
+            "`{method}()` mutates `{root}` and is not allowed in a read-only expression; use a \
+             script: step and assign with headers[\"k\"] = value, properties[\"k\"] = value, or \
+             body = value instead"
         ),
     }
 }
@@ -587,7 +703,9 @@ struct ExchangeSnapshot {
 ///
 /// `set_header()` and `set_property()` are **rejected at create time** for
 /// read-only expressions (parse error); they are also never registered on
-/// the eval engine, so dynamic calls cannot slip through. To mutate the
+/// the eval engine, so dynamic calls cannot slip through. Mutating method
+/// calls on `body`/`headers`/`properties` (such as `headers.clear()`) are
+/// rejected at create time too, naming the method and the root. To mutate the
 /// exchange, use a mutating script expression with map assignment syntax
 /// (see `RhaiMutatingExpression`).
 ///
@@ -938,8 +1056,9 @@ impl RhaiLanguage {
     ///    compile-scoped engine so no constant folding can hide or reorder a
     ///    forbidden setter call. The AST is walked
     ///    ([`find_read_only_mutation`]) and any `set_property`/`set_header`
-    ///    call — or assignment whose root variable is `body`, `headers`, or
-    ///    `properties` — is rejected at create time.
+    ///    call — an assignment whose root variable is `body`, `headers`, or
+    ///    `properties`, or a mutating method call on one of those roots
+    ///    (naming the method and the root) — is rejected at create time.
     /// 2. **Exec-AST** — a SECOND compilation at `OptimizationLevel::Simple`
     ///    (explicit Simple). This
     ///    is the AST that is cached and evaluated; task 2.2's
@@ -2869,16 +2988,18 @@ mod tests {
         );
     }
 
-    /// Expression form (FOOTGUN): `.replace(...)` evaluates to `()`
-    /// because the method returns unit. Using it as a value yields Null.
+    /// Expression form (FOOTGUN): `.replace(...)` evaluates to `()` because
+    /// the method returns unit. In a read-only expression the call is now
+    /// rejected at create time; in a mutating script using it as a value
+    /// yields Null.
     #[tokio::test]
     async fn rhai_replace_expression_returns_unit_not_a_string() {
         let lang = RhaiLanguage::new();
         let expr = lang
-            .create_expression(r#"body.replace(",", "%2C")"#)
+            .create_mutating_expression(r#"body.replace(",", "%2C")"#)
             .expect("replace must compile");
-        let ex = exchange_with_body("bbox=1,2,3,4");
-        let val = expr.evaluate(&ex).await.expect("replace must eval");
+        let mut ex = exchange_with_body("bbox=1,2,3,4");
+        let val = expr.evaluate(&mut ex).await.expect("replace must eval");
         assert_eq!(
             val,
             Value::Null,
@@ -3060,6 +3181,145 @@ mod tests {
             matches!(&err, LanguageError::ParseError { .. }),
             "expected ParseError, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_method_call_is_compile_error() {
+        let lang = RhaiLanguage::new();
+        let cases = [
+            ("headers.clear()", "`clear()` mutates `headers`"),
+            (r#"headers.remove("x")"#, "`remove()` mutates `headers`"),
+            ("properties.clear()", "`clear()` mutates `properties`"),
+            (r#"body.append("x")"#, "`append()` mutates `body`"),
+            (r#"headers.get("a").clear()"#, "`clear()` mutates `headers`"),
+            (r#"headers["a"].clear()"#, "`clear()` mutates `headers`"),
+            (
+                r#"headers.remove("x").len()"#,
+                "`remove()` mutates `headers`",
+            ),
+            (
+                r#"headers.remove("a")["b"]"#,
+                "`remove()` mutates `headers`",
+            ),
+            (
+                r#"headers.remove("a")["b"].len()"#,
+                "`remove()` mutates `headers`",
+            ),
+            (
+                r#"let k = 0; headers[k].remove("x")"#,
+                "`remove()` mutates `headers`",
+            ),
+            (
+                r#"headers[0].get("b").clear()"#,
+                "`clear()` mutates `headers`",
+            ),
+            (
+                "let k = 0; headers[k][0].clear()",
+                "`clear()` mutates `headers`",
+            ),
+            (
+                r#"headers.get("a")[0][1].clear()"#,
+                "`clear()` mutates `headers`",
+            ),
+            (
+                "properties.keys().clear()",
+                "`clear()` mutates `properties`",
+            ),
+            ("if true { headers.clear() }", "`clear()` mutates `headers`"),
+            (
+                "headers.clear(); headers.len()",
+                "`clear()` mutates `headers`",
+            ),
+        ];
+        for (script, fragment) in cases {
+            let Err(err) = lang.create_expression(script) else {
+                panic!("read-only method mutation must be rejected at create time: {script}");
+            };
+            assert!(
+                matches!(
+                    &err,
+                    LanguageError::ParseError { reason, .. }
+                        if reason.contains(fragment) && reason.contains("script:")
+                ),
+                "expected ParseError naming `{fragment}` and `script:` for {script}, got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_method_call_predicate_is_compile_error() {
+        let lang = RhaiLanguage::new();
+        let cases = [
+            ("headers.clear()", "`clear()` mutates `headers`"),
+            (r#"headers.remove("x")"#, "`remove()` mutates `headers`"),
+        ];
+        for (script, fragment) in cases {
+            let Err(err) = lang.create_predicate(script) else {
+                panic!("read-only predicate method mutation must be rejected: {script}");
+            };
+            assert!(
+                matches!(
+                    &err,
+                    LanguageError::ParseError { reason, .. }
+                        if reason.contains(fragment) && reason.contains("script:")
+                ),
+                "expected ParseError naming `{fragment}` and `script:` for {script}, got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_operand_mutation_names_operand_root() {
+        let lang = RhaiLanguage::new();
+        let Err(err) = lang.create_expression(r#"headers[properties.remove("key")]"#) else {
+            panic!("operand method mutation on a root must be rejected");
+        };
+        let LanguageError::ParseError { reason, .. } = &err else {
+            panic!("expected ParseError, got: {err:?}");
+        };
+        assert!(
+            reason.contains("`remove()` mutates `properties`"),
+            "diagnostic must name the operand root, got: {reason}"
+        );
+        assert!(
+            !reason.contains("mutates `headers`"),
+            "diagnostic must not name the receiver root, got: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_computed_index_on_local_accepted() {
+        let lang = RhaiLanguage::new();
+        lang.create_expression(r#"let keys = #{a: "x"}; headers[keys.remove("a")]"#)
+            .expect("computed index on a local must compile");
+        lang.create_expression("let local = #{a: #{}}; local[body].clear()")
+            .expect("local receiver with a body bracket operand must compile");
+    }
+
+    #[tokio::test]
+    async fn read_only_pure_method_calls_accepted() {
+        let lang = RhaiLanguage::new();
+        for script in [
+            "headers.len()",
+            r#"headers.get("a")"#,
+            "properties.keys()",
+            "properties.is_empty()",
+            "body.len",
+            "body.trim()",
+            "headers.len().to_string()",
+            r#"headers["k"]"#,
+            "headers.filter(|k, v| true)",
+        ] {
+            lang.create_expression(script)
+                .expect("pure read-only method call must compile");
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_mode_accepts_method_calls() {
+        let lang = RhaiLanguage::new();
+        lang.create_mutating_expression("headers.clear()")
+            .expect("mutating mode must accept method calls");
     }
 
     #[tokio::test]

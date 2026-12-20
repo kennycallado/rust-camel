@@ -1,0 +1,42 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "9adbe7d49",
+  "reviewed_range": "31881ef2f...HEAD",
+  "finding_1": {
+    "severity": "important",
+    "summary": "trim denylist premise false: string_shadow.rs (mission 359) shadows trim to a pure by-value function; body.trim() was a pure read falsely rejected with a 'mutates' diagnostic",
+    "disposition": "RESOLVED per reviewer option (a): trim removed from READ_ONLY_MUTATION_METHODS (16->15), body.trim() pinned accepted in read_only_pure_method_calls_accepted, delta-spec enumeration + exclusion sentence, docs enumeration + shadow-purity sentence, tasks.md test bullets + const enumeration aligned; verified by focused re-review APPROVE and full lane green (lib 321, read_only_surface 24, string_shadow 5)"
+  },
+  "finding_2": {
+    "severity": "nit",
+    "summary": "commit fdc685430 body exceeds 72-char wrap and restates diff",
+    "disposition": "NOT blocking per reviewer; local-only history, collapsed by squash-merge"
+  },
+  "carried_findings": "bd rc-qgbie (design.md prose: .len()-form dump line + trim stock-vs-shadow premise; post-bless corrections deferred, blessed hashes preserved)",
+  "gates": {
+    "sweep": "bash scripts/gates-local.sh via transient systemd unit on 9adbe7d49",
+    "exit": 0,
+    "passed": 31,
+    "details": "fmt check, clippy (workspace incl. camel-language-rhai --all-targets -D warnings), 25 xtask lint gates, lint-gates-lanes (56 cases), schema-check, doc-build, lane camel-language-rhai :: cargo test -p camel-language-rhai",
+    "skipped_by_default": "lint-commits (conductor rule: remote fetch), doc-guide-test + cargo-audit (gates-local.sh default skips, CI-owned; docs/src changed so CI runs mdbook test)",
+    "na_gates": "none \u2014 diff contains .rs files, all Rust gates ran"
+  },
+  "date": "2026-12-20",
+  "post_bless_drift": {
+    "spec_delta": {
+      "from_commit": "fd259a11c",
+      "to_commit": "9adbe7d49",
+      "lines": "2 replaced",
+      "summary": "`trim` removed from the method denylist enumeration and the exclusion sentence added (engine shadows trim to a pure by-value function, so body.trim() stays accepted)",
+      "reason": "holistic IMPORTANT finding resolved via reviewer option (a)",
+      "scenario_headers": "identical at fd259a11c and HEAD (21: 6 canonical + 15 added)",
+      "design_proposal": "unchanged"
+    },
+    "tasks_md": {
+      "change": "16 lines of enumeration/test-bullet alignment after the trim exclusion"
+    },
+    "accepted_by": "master per ruling-eopus-772-2026-12-20"
+  }
+}

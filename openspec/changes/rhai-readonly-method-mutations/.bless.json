@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:fd636a974efd94c8b49ed29e6804bb659cfa5b5a815a3956c3ff79691836a309",
+  "expert": "experts/e_gpt",
+  "supersedes_spec_hash": "sha256:2f3e0e2d2a860e4da5e19be487b452e0112ec01ab89455494c4cd023d1bd9bfa",
+  "rounds": [
+    { "round": 1, "verdict": "BLESS-WITH-FIXES", "findings": "pin exact `{method}()` mutates `{root}` fragment for every rejection incl. predicates + operand case; spine_mutating_method self-reference + _ => None arm; exact create_mutating_expression call; Task 1.2 diff scope" },
+    { "round": 2, "verdict": "BLESSED", "findings": "all resolved" }
+  ],
+  "reviewer_loop": "r_glm APPROVE-WITH-FINDINGS (5 findings, all applied before bless)",
+  "date": "2026-12-20"
+}

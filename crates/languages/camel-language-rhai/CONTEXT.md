@@ -138,8 +138,13 @@ containers unbound. JavaScript differs: `camel.headers.get` observes the live
 mutated map.
 
 `has_header()`/`has_property()` are implemented as JSON-backed presence readers
-over the pre-run map (rc-w1mds). Method-call mutations on the read-only roots
-(rc-qpjps) are deferred.
+over the pre-run map (rc-w1mds). Mutating method calls on the read-only roots
+(`headers.clear()`, `headers.remove("x")`, …) are rejected at create time
+(rc-qpjps) using rhai's chain AST: a chain whose root is
+`body`/`headers`/`properties` and whose links contain a mutating method (denylist
+over rhai's registered Map/string mutators) fails compilation; bracket operands
+resolve at their own root, so `headers[properties.remove("key")]` names
+`properties` while operand chains on locals are accepted.
 
 ## Literal `${...}`
 
