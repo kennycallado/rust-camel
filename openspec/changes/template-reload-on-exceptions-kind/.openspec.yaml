@@ -1,0 +1,11 @@
+schema: expert-gated
+created: 2026-12-20
+# skip_specs: no delta — canon openspec/specs/dsl/spec.md governs the vocabulary
+# ("on_exceptions exception-kind vocabulary coverage" ~:795-809 requires total
+# classification; scenario "intentionally unmatchable kinds stay rejected"
+# ~:889-895 explicitly pins kind: "TemplateReload" as rejected). This change
+# preserves that behavior exactly (ensure_known_exception_kind rejection,
+# vocabulary, and matcher unchanged; TemplateReload moves between two
+# intentionally-unmatchable test buckets), so every canon scenario stays true.
+# See design.md "Spec disposition".
+skip_specs: true

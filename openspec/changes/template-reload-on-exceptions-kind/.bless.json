@@ -1,0 +1,44 @@
+{
+  "kind": "plan",
+  "change": "template-reload-on-exceptions-kind",
+  "verdict": "APPROVE",
+  "expert": "experts/e_gpt",
+  "session": "ses_d6ced1eb0ffe86cSqAzlyTndXv",
+  "hash": "sha256:3683be841cfc0e5db2b76dee34af2adea6160002994a5bca419ef02b724c9679",
+  "rounds": 4,
+  "history": [
+    {
+      "round": 0,
+      "verdict": "APPROVE-WITH-FIXES",
+      "hash": "sha256:70401f2bb942225a3fb2b40b0d45f90d8246f3d117bebf06f7180c2dfb2c1b41",
+      "findings": [
+        "important: test specs promised assertions the steps did not add (diagnostic name + parsed supported-list absence; variant-exact Config pin)",
+        "important: git diff --stat cannot prove production code untouched; 'reads coherently' not machine-checkable",
+        "minor: keep 'no built-in handler receives it unchanged' wording (not 'all built-in raises are control-plane')"
+      ]
+    },
+    {
+      "round": 1,
+      "verdict": "APPROVE-WITH-FIXES",
+      "hash": "sha256:7348622a6d8ecddbbc18a4de10e0d7664bc8c77f673d3ab98e3fefac5b1e4a7e",
+      "findings": [
+        "important: scope-check grep found no match (two #[cfg(test)] markers, one mod tests); bound writable regions to the doc-comment block and the real test module; check full hunk ranges",
+        "minor: trim supported-list entries; end guide scan at next same-level heading; path-scope the changed-files check"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "APPROVE-WITH-FIXES",
+      "hash": "sha256:74f4130180cf64ebb4bd2641eb66a9f697af7845d1ef50f1c87777ea7fba17ca",
+      "findings": [
+        "important: checker compared old+new hunk coordinates against edited-file boundaries only; reproduced false pass (3 doc insertions + vocab deletion at old line 1383); require dual-side boundaries (baseline vs edited)"
+      ]
+    },
+    {
+      "round": 3,
+      "verdict": "APPROVE",
+      "hash": "sha256:3683be841cfc0e5db2b76dee34af2adea6160002994a5bca419ef02b724c9679",
+      "note": "dual-side scope check verified by expert read-only replay (SCOPE-OK for doc growth, rejection for growth+vocab deletion)"
+    }
+  ]
+}

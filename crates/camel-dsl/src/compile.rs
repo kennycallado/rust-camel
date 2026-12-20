@@ -1344,11 +1344,12 @@ fn ensure_known_exception_kind(kind: &str) -> Result<(), CamelError> {
 /// Kind vocabulary accepted by `error_handler.on_exceptions` clauses.
 ///
 /// Intentionally unmatchable (rejected as unknown kinds, rc-5u8co): the
-/// startup fail-fast variants — they abort route compilation/creation and
-/// never reach the route error handler, so an `on_exceptions` clause could
-/// never fire for them. `STARTUP_UNMATCHABLE_VARIANTS` (in the test module
-/// below) is the full inventory of that set; this function's vocabulary is
-/// its complement, minus the sets described next.
+/// startup fail-fast variants plus audited control-plane-only raises
+/// (`TemplateReload`) — they abort route compilation/creation or never
+/// reach the route error handler, so an `on_exceptions` clause could never
+/// fire for them. `STARTUP_UNMATCHABLE_VARIANTS` (in the test module below)
+/// is the full inventory of that set; this function's vocabulary is its
+/// complement, minus the sets described next.
 ///
 /// `InvalidUri` is deliberately NOT in the startup-unmatchable set: besides
 /// the startup-window URI/parameter parse sites (camel-endpoint `uri.rs`
@@ -1367,11 +1368,32 @@ fn ensure_known_exception_kind(kind: &str) -> Result<(), CamelError> {
 /// the audited built-in example, not an exclusive source. `EndpointUri`
 /// stays unmatchable because its raises are construction/merge-time only
 /// (YAML parse duplicate-key, canonical-URI merge at route assembly).
-/// Deferred (pending bd decision, rc-5u8co): `TemplateReload` is raised on
-/// the lifecycle-command path, which bypasses route error handlers; it is
-/// rejected until an in-pipeline raise path (if any) is decided on.
-/// `Transaction` was moved OUT of `DEFERRED_VARIANTS` by sqltrans-exec
-/// step 3: the kind value is decided (`CamelError::Transaction`, any
+/// `TemplateReload` is excluded (audited rc-u5wt1): no BUILT-IN route error
+/// handler receives it as `TemplateReload`. Its surviving raise sites are
+/// control-plane — endpoint creation (`camel-template/src/component.rs:103`
+/// limits resolve), the route-start lifecycle build
+/// (`camel-template/src/lifecycle.rs:85-109`: `root.rs:74,79,146` entry
+/// resolve, then `open_root`/`build_snapshot`/`TemplateSet::compile`
+/// `.map_err(CamelError::from)`), and registry reload via the
+/// `ReloadTemplates` lifecycle-command path
+/// (`camel-component-api/src/template_reload.rs:237,249` through the
+/// runtime-bus intercept `runtime_bus.rs:286-303`, also fed by the
+/// hot-reload watcher `reload_watcher.rs:412`, whose `bounded_dispatch`
+/// timeout at `reload_watcher.rs:612-624` is logged and continues). The
+/// per-exchange render path deliberately maps `TemplateReloadError::Render`
+/// to `CamelError::ProcessorError` (`camel-template/src/producer.rs:162`,
+/// pinned by `producer_leaves_body_on_render_error`); exchange-time
+/// dynamic-endpoint creation drops the construction error
+/// (`endpoint_resolver_factory.rs:46-59`) and WASM host endpoint creation
+/// translates it (`host_functions.rs:115-120,191-196`) rather than
+/// delivering it. Custom processors may surface any variant per the public
+/// `Processor` contract, so the claim is scoped to built-in paths. This
+/// classification satisfies the canon inventory rule
+/// (`openspec/specs/dsl/spec.md` "on_exceptions exception-kind vocabulary
+/// coverage"; scenario "intentionally unmatchable kinds stay rejected" pins
+/// this kind as rejected).
+/// `Transaction` was promoted into the vocabulary by sqltrans-exec step 3:
+/// the kind value is decided (`CamelError::Transaction`, any
 /// `TransactionError` variant); its runtime raise path lands with the
 /// session runtime (S2b), which does not reopen the kind decision.
 ///
@@ -3559,9 +3581,11 @@ mod tests {
         "WithCleanup",
     ];
 
-    /// Variants raised only at startup fail-fast: they abort route
-    /// compilation/creation and never reach the route error handler, so an
-    /// `on_exceptions` clause could never fire for them (rc-5u8co).
+    /// Intentionally unmatchable variants: startup fail-fast variants AND
+    /// audited control-plane-only variants (raised outside the data-plane
+    /// pipeline, so an `on_exceptions` clause could never fire for them on a
+    /// built-in path; rc-5u8co, rc-u5wt1). They abort route
+    /// compilation/creation or never reach the route error handler.
     /// `InvalidUri` is deliberately absent from this set (runtime
     /// producer-side raise path; see the vocabulary doc comment above), so
     /// classifying it here would break the disjoint-union guard.
@@ -3570,16 +3594,9 @@ mod tests {
         "ConfigValidation",
         "EndpointUri",
         "HostCapability",
+        "TemplateReload",
         "UserMetric",
     ];
-
-    /// Variants deferred pending a bd decision (rc-5u8co): raised outside the
-    /// data-plane pipeline, so rejected as unknown kinds until an in-pipeline
-    /// raise path is decided on. `Transaction` left this set in sqltrans-exec
-    /// step 3: the kind value is decided and the vocabulary carries a live
-    /// `exception_kind_matches` arm; only the RUNTIME raise path is still
-    /// ahead of it (S2b), which does not defer the kind.
-    const DEFERRED_VARIANTS: &[&str] = &["TemplateReload"];
 
     /// Variants grouped under an existing kind value (sedamatch dsl delta):
     /// the kind value matches the whole failure family via
@@ -3621,19 +3638,19 @@ mod tests {
         }
 
         // Disjoint union: every variant is classified in exactly one of the
-        // vocabulary, the startup-unmatchable set, the deferred set, the
-        // grouped-under-kind set, or the transparent-wrapper set, and no
-        // classification set contains a non-variant.
+        // vocabulary, the intentionally-unmatchable set
+        // (STARTUP_UNMATCHABLE_VARIANTS), the grouped-under-kind set, or the
+        // transparent-wrapper set, and no classification set contains a
+        // non-variant.
         for variant in ALL_CAMEL_ERROR_VARIANTS {
             let hits = usize::from(vocab.contains(variant))
                 + usize::from(STARTUP_UNMATCHABLE_VARIANTS.contains(variant))
-                + usize::from(DEFERRED_VARIANTS.contains(variant))
                 + usize::from(GROUPED_UNDER_KIND.iter().any(|(name, _)| *name == *variant))
                 + usize::from(TRANSPARENT_WRAPPER_VARIANTS.contains(variant));
             assert_eq!(
                 hits, 1,
                 "CamelError variant '{variant}' must be classified in exactly one \
-                 of: the vocabulary, STARTUP_UNMATCHABLE_VARIANTS, DEFERRED_VARIANTS, \
+                 of: the vocabulary, STARTUP_UNMATCHABLE_VARIANTS, \
                  GROUPED_UNDER_KIND, TRANSPARENT_WRAPPER_VARIANTS"
             );
         }
@@ -3657,7 +3674,6 @@ mod tests {
         }
         for entry in STARTUP_UNMATCHABLE_VARIANTS
             .iter()
-            .chain(DEFERRED_VARIANTS)
             .chain(TRANSPARENT_WRAPPER_VARIANTS)
         {
             assert!(
@@ -3679,7 +3695,6 @@ mod tests {
         );
         assert!(supported_exception_kinds().contains(&"Business"));
         assert!(!STARTUP_UNMATCHABLE_VARIANTS.contains(&"Business"));
-        assert!(!DEFERRED_VARIANTS.contains(&"Business"));
         assert!(
             !GROUPED_UNDER_KIND
                 .iter()
@@ -3697,8 +3712,9 @@ mod tests {
     fn transaction_kind_is_supported_and_matches() {
         // sqltrans-exec step 3: the Transaction kind is decided — the
         // vocabulary accepts it, every `TransactionError` variant matches it,
-        // and the deferral list no longer carries it. The runtime raise path
-        // lands with the session runtime (S2b) without reopening the decision.
+        // and it is promoted out of the intentionally-unmatchable set. The
+        // runtime raise path lands with the session runtime (S2b) without
+        // reopening the decision.
         let err = CamelError::Transaction(camel_api::transaction::TransactionError::CommitFailed {
             datasource: "pg".into(),
             reason: "deferred fk".into(),
@@ -3708,7 +3724,7 @@ mod tests {
             "Transaction kind must match its representative error"
         );
         assert!(supported_exception_kinds().contains(&"Transaction"));
-        assert!(!DEFERRED_VARIANTS.contains(&"Transaction"));
+        assert!(!STARTUP_UNMATCHABLE_VARIANTS.contains(&"Transaction"));
         // ManagerMissing is raised at route build; the same kind must match it too.
         let load_err =
             CamelError::Transaction(camel_api::transaction::TransactionError::ManagerMissing {
@@ -3734,7 +3750,6 @@ mod tests {
         // other classification bucket claims it.
         assert!(!supported_exception_kinds().contains(&"WithCleanup"));
         assert!(!STARTUP_UNMATCHABLE_VARIANTS.contains(&"WithCleanup"));
-        assert!(!DEFERRED_VARIANTS.contains(&"WithCleanup"));
         assert!(
             !GROUPED_UNDER_KIND
                 .iter()
@@ -4252,9 +4267,9 @@ mod tests {
         }
 
         // Intentionally unmatchable, rejected as unknown kinds (rc-5u8co):
-        // startup fail-fast (ConfigValidation, EndpointUri) and deferred
-        // (TemplateReload) variants. Named literals stay explicit so a
-        // vocabulary promotion cannot slip through silently.
+        // startup fail-fast (ConfigValidation, EndpointUri) and audited
+        // control-plane-only (TemplateReload) variants. Named literals stay
+        // explicit so a vocabulary promotion cannot slip through silently.
         assert!(!supported_exception_kinds().contains(&"ConfigValidation"));
         assert!(!exception_kind_matches(
             "ConfigValidation",
@@ -4563,12 +4578,13 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_error_handler_startup_and_deferred_kinds_still_rejected() {
-        // rc-5u8co: the startup fail-fast kinds (ConfigValidation,
+    fn test_compile_error_handler_unmatchable_kinds_still_rejected() {
+        // rc-5u8co / rc-u5wt1: the startup fail-fast kinds (ConfigValidation,
         // EndpointUri, HostCapability) never reach the route error handler,
         // so they stay rejected as on_exceptions kinds. TemplateReload is
-        // deferred: lifecycle-command paths bypass handlers (pending bd). The
-        // unknown-kind error must list the supported vocabulary.
+        // excluded by audit (control-plane-only raise sites), not deferred.
+        // The unknown-kind error must name the rejected kind and list the
+        // supported vocabulary.
         for kind in [
             "ConfigValidation",
             "EndpointUri",
@@ -4595,16 +4611,26 @@ mod tests {
             // ErrorHandlerConfig is not Debug, so expect_err is unavailable.
             let err = match result {
                 Err(e) => e,
-                Ok(_) => panic!("kind {kind}: startup/deferred kinds must stay rejected"),
+                Ok(_) => panic!("kind {kind}: unmatchable kinds must stay rejected"),
             };
             let display = err.to_string();
             assert!(
-                display.contains("unknown exception kind"),
-                "kind {kind}: error must name the unknown kind, got: {display}"
+                display.contains(&format!("unknown exception kind '{kind}'")),
+                "kind {kind}: error must name the rejected kind, got: {display}"
             );
             assert!(
                 display.contains("supported kinds:"),
                 "kind {kind}: error must list supported kinds, got: {display}"
+            );
+            let supported = display
+                .split_once("supported kinds:")
+                .map(|(_, list)| list)
+                .unwrap_or("");
+            assert!(
+                supported
+                    .split(", ")
+                    .all(|entry| entry.trim_start() != kind),
+                "kind {kind}: rejected kind must be absent from the supported list, got: {supported}"
             );
         }
     }
@@ -6094,6 +6120,12 @@ rest:
     #[test]
     fn ensure_known_exception_kind_invalid() {
         assert!(ensure_known_exception_kind("NoSuchError").is_err());
+        // TemplateReload is excluded by audit (rc-u5wt1): control-plane-only
+        // raise sites, so it stays rejected with a Config error.
+        assert!(matches!(
+            ensure_known_exception_kind("TemplateReload"),
+            Err(CamelError::Config(_))
+        ));
     }
 
     #[test]

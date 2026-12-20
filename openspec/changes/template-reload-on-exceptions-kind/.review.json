@@ -1,0 +1,22 @@
+{
+  "kind": "holistic-review",
+  "change": "template-reload-on-exceptions-kind",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d6cb64d0affe904kH3r6zKS4xN",
+  "impl_hash": "sha256:631ff59268419d100bec0ea4571712cb1ebe4c778f5b7dad4fe28eda6dae96d2",
+  "impl_hash_note": "bless-hash.sh over this change dir AFTER the post-review citation erratum fix (component.rs:102 -> :103 in design.md x2 + tasks.md x1); .bless.json keeps the at-bless-time hashes (spec c3e214ba…, plan 3683be84…) as history — the plan bless predates the erratum, which touched only artifact prose, never the code contract.",
+  "history": [
+    {
+      "round": 0,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "finding": "legitimate-minor: blessed artifacts cited camel-template/src/component.rs:102 while the actual limits.resolve()? raise is at :103; shipped compile.rs already said :103 (implementation corrected the blessed text in the right direction)"
+    },
+    {
+      "round": 1,
+      "verdict": "APPROVE",
+      "fix": "design.md + tasks.md citations updated to :103; zero :102 residue; openspec validate valid; no code drift"
+    }
+  ],
+  "scope_verified": "vocabulary array + exception_kind_matches + ensure_known_exception_kind bodies byte-identical to main; all diff hunks inside supported_exception_kinds doc-comment block or mod tests (dual-side bounds re-derived by reviewer); classification guard total over 33 variants; canon dsl/spec.md:795-809,889-895,910-921,822-824 all still true with skip_specs: true"
+}

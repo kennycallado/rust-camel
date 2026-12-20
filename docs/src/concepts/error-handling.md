@@ -314,7 +314,12 @@ Startup fail-fast errors abort route compilation or creation. They never reach
 the route error handler, so their `CamelError` variants are rejected as unknown
 `on_exceptions` kinds: `EndpointUri` (endpoint-URI construction or merge at
 YAML parse and route assembly) and `ConfigValidation` are the built-in
-examples. `TemplateReload` is deferred pending a lifecycle-path decision.
+examples. `TemplateReload` is likewise unmatchable (audited): no built-in
+route error handler receives it as `TemplateReload` — the surviving raise
+sites are control-plane (endpoint creation, the route-start lifecycle build,
+the reload lifecycle command), while the exchange-time paths that construct it
+(dynamic endpoint creation, WASM host calls) discard or translate it, and the
+per-exchange render path surfaces `CamelError::ProcessorError`.
 
 `InvalidUri` is the deliberate exception that stays matchable. Besides
 URI/parameter parsing at endpoint build (startup), the Redis component raises
