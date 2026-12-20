@@ -10,27 +10,26 @@ closed (`camel-dsl/src/env_interpolation.rs`,
 ...)`), so an unescaped `${arg:NAME}` in a route source SHALL fail to load. Job
 arguments SHALL be substituted only on the `camel-cli` job execution/send path
 (`crates/camel-cli/src/commands/job/document.rs`, `interpolate_with_args`).
-Substituted text is trusted operator configuration (ADR-0032); at
-UNPROTECTED positions (destination URIs, ids, selectors, the legacy
-whole-text splice, the job path, route-template materialization) a
-`${...}` token it introduces MAY be interpreted as a template slot. At
-PROTECTED route-value positions (the value-source gate positions named by
-the dsl requirement "Route-value positions preserve substituted literal
-`${...}`"), a `${...}` token introduced by substitution, or produced by the
-`$${...}` escape form, SHALL be rendered as literal text via the
-per-span escape; an escape-forming join boundary SHALL fail the load per
-the join rule. The `$${...}` escape form (`$${env:X}` / `$${arg:X}`) at a
-protected position emits the literal text `${...}` on the wire.
+Substituted text is trusted operator configuration (ADR-0032); a `${...}` token
+it introduces MAY be interpreted as a template slot at UNPROTECTED positions.
+At PROTECTED route-value positions, a whole-scalar `${env:…}` / `${arg:…}`
+token SHALL lower to a literal carrying the raw resolved value (never a
+slot), and a joined span whose resolved value contains `$`, `{` or `}` or
+ends in `\` SHALL fail the load per the dsl requirement "Substituted
+whole-span values stay literal data". The `$${...}` escape form
+(`$${env:X}` / `$${arg:X}`) emits the literal text `${...}`, which the template
+gate then treats as a `lang:` slot; preserving that escape product is
+deferred to a follow-up.
 
 #### Scenario: env value equal to a slot becomes a slot
 
 - **GIVEN** an environment variable `NAME` whose value is `${header.h}`, and a
-  step `set_body: "Hello ${env:NAME}"` with header `h` equal to `B`
+  step `set_body: ${env:NAME}` (whole scalar) with header `h` equal to `B`
 - **WHEN** the route is compiled and the step runs
-- **THEN** the body SHALL be the literal text `Hello ${header.h}` — data
-  never assembles a live slot at a protected route-value position
+- **THEN** the body SHALL be the literal text `${header.h}` — the
+  whole-scalar value is pure data and never compiles as a slot
   (SUPERSEDED by this change; the pre-change behavior — a live slot,
-  wire `Hello B` — is pinned by `probe_4f_whole_scalar_slot_value` in
+  wire `B` — is pinned by `probe_4f_whole_scalar_slot_value` in
   `probe-log.md`)
 
 #### Scenario: plain env value stays literal
@@ -53,11 +52,10 @@ protected position emits the literal text `${...}` on the wire.
 - **GIVEN** a route source containing `set_body: "$${env:NAME}"` with `NAME`
   set to `B`
 - **WHEN** the route is compiled and the step runs
-- **THEN** the body SHALL be the literal text `${env:NAME}` — the escape
-  product no longer compiles as a `lang:` slot at a protected route-value
-  position (SUPERSEDED by this change; the pre-change behavior — compile
-  success, runtime failure `Language 'env' not found` — is pinned by
-  `probe_4a_dollar_dollar_env_token` in `probe-log.md`)
+- **THEN** the escape SHALL yield the literal text `${env:NAME}`, the template
+  gate SHALL treat it as a `lang:expr` slot, the route SHALL compile, and at
+  runtime the step SHALL fail with `Language 'env' not found` (no literal
+  `${...}` path until rc-luew6)
 
 ### Requirement: Bare top-level string value sources interpolate consistently
 
@@ -66,9 +64,9 @@ contains an AUTHORED `${...}` slot SHALL be compiled as a Simple template
 expression, whichever verb carries it (`log:`, `set_body:`, `set_header.value`,
 `set_header_if_absent.value`, `set_property.value`, `transform:`). An
 AUTHORED `${...}` in such a bare string SHALL NOT reach the Exchange as
-literal text (a `${...}` inserted by env/arg substitution is governed by
-the dsl requirement "Route-value positions preserve substituted literal
-`${...}`" and DOES reach the wire as literal text at protected positions).
+literal text (a whole-scalar substituted value is governed by the dsl
+requirement "Substituted whole-span values stay literal data" and DOES
+reach the wire as literal text).
 `set_header_if_absent` shares `SetHeaderStep` and
 `parse_value_source` but is produced by REST lowering, not authored directly
 (`#[serde(skip_deserializing)]`); its `value` is gated through the same helper. This covers both the bare scalar form

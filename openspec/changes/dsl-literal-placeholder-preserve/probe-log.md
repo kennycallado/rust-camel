@@ -1,4 +1,9 @@
-# Probe log — dsl-literal-placeholder-preserve (rc-luew6, part B v1, mission 778)
+# Probe log — dsl-literal-placeholder-preserve (rc-luew6, mission 778)
+
+> Ruling 778 (option c) superseded the escape-codec "design consequence"
+> paragraphs that used to follow the outcome tables below; the OUTCOMES
+> themselves are runtime facts from the probe commit and stand unchanged.
+> The v1-c design cites only the outcome rows.
 
 Runtime probe per e_opus ruling 777: every claim in `design.md` cites a
 passing test below. The tests live in
@@ -98,15 +103,6 @@ canonical tree walk produce the identical product (`$$` → `$`).
 | `probe_8_over_length_slot_bearing_scalar_fails_today` | 16384-byte scalar + `${header.h}` (16395 bytes substituted) | fails to load TODAY via Simple's `check_source_len` — an over-length slot-bearing scalar is already a load error |
 | `probe_8b_over_length_plain_literal_loads_today` | >16 KiB scalar, env token substituted to a non-slot value | loads TODAY as `Literal` — the cap guards Simple sources only |
 
-Design consequence (r1 finding fix): an escaped protected scalar whose
-form exceeds the cap reaches the SAME guard and fails the same way — no
-raw re-run fallback exists (a raw re-run would re-create the data slot
-that `probe_4f` pins). Scope correction (r3 finding): at GATED positions
-the only flipped class is documents that today load ONLY by compiling a
-data slot; at ALWAYS-SIMPLE positions the tier rule (design.md, Length
-cap) keeps slot-free cap-boundary documents loading with today's exact
-backslash rendering (`probe_9c` pins the today-doc), so no slot-free
-today-loading document is newly rejected anywhere.
 
 ## Q7 — the always-Simple log forms (added after spec-bless round 2)
 
@@ -115,15 +111,8 @@ today-loading document is newly rejected anywhere.
 | `probe_9_bare_log_double_backslash_today` | bare `log:` string (always Simple) | wire `a\b` — the always-Simple lowering COLLAPSES the doubled backslash today |
 | `probe_9b_log_message_value_double_backslash_today` | `log.message` VALUE mapping (gated) | `Literal("a\\b")` — never reaches Simple, both backslashes verbatim |
 
-| `probe_9c_bare_log_cap_boundary_with_backslash_loads_today` | bare `log:`, raw substituted form exactly 16384 bytes, interior `\`, no `${` | LOADS today — the r3 tier rule keeps this class loading under v1 with today's exact backslash rendering |
+| `probe_9c_bare_log_cap_boundary_with_backslash_loads_today` | bare `log:`, raw substituted form exactly 16384 bytes, interior `\`, no `${` | LOADS today (16384 bytes raw, interior backslash, no ${) |
 
-Design consequence (r2 finding fix): the always-Simple positions are their
-own decode class (`ProtectedAlwaysSimple`) — the walk never decode-decodes
-them; the encoded form is final and Simple renders it under the tier rule.
-Tier 1 (fits) changes the bare log class's substituted-`\\` rendering from
-collapsed (`a\b`) to verbatim (`a\\b`) — a declared fidelity improvement,
-pinned by a delta scenario. Tier 2 (cap boundary) keeps today's exact
-rendering. The gated value-mapping form is unchanged.
 
 ## Indirect parse paths that reach the same gate (structural, no separate test)
 

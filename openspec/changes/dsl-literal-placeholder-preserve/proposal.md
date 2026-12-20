@@ -1,58 +1,60 @@
 # Proposal: dsl-literal-placeholder-preserve
 
-bd: rc-luew6 (part B of the e_opus 773 split; narrowed v1 per ruling 777).
-Affected crates: **camel-dsl only** (plus spec/docs deltas). No new
-dependencies (two workspace dev-dependencies for the probe harness only).
+bd: rc-luew6 (part B of the e_opus 773 split; v1-c per ruling 778 — the
+escape codec is dropped). Affected crates: **camel-dsl only** (plus
+spec/docs deltas). No new dependencies.
 
 ## Why
 
 Environment and job-argument interpolation runs before route parsing and is
-trusted (ADR-0032), so a `${...}` token inside an env/arg value — or produced
-by the `$${env:X}` escape — is compiled as a LIVE Simple slot in route value
-positions. The runtime probe (first commit, `probe-log.md`) proves the damage
-today: the prefix-join attack `$$${env:NAME}` with `NAME={header.h}` reads the
-header and puts its value on the wire (`probe_4e_prefix_join_attack`), a
-whole-scalar env value equal to a slot does the same
-(`probe_4f_whole_scalar_slot_value`), and the escape product `$${env:NAME}`
-loads and then fails at runtime (`probe_4a_dollar_dollar_env_token`). Data
-must never assemble a live `${...}` slot.
+trusted (ADR-0032), so a whole-scalar `${env:…}` token whose value holds
+`${...}` compiles as a LIVE Simple slot in route value positions. The
+runtime probe (first commit, `probe-log.md`) proves the damage today: a
+whole-scalar env value equal to a slot puts the header value on the wire
+(`probe_4f_whole_scalar_slot_value`), the prefix join
+`$$${env:NAME}` with `NAME={header.h}` does the same
+(`probe_4e_prefix_join_attack`), and the split opener
+`${env:S}${env:D}{unknown}` assembles a data-built escape
+(`probe_2_split_opener_inserted_slash_and_dollar`). Data must never
+assemble a live slot.
 
 ## What Changes
 
-- The env/arg interpolation walk escapes every inserted span on its own at
-  protected route-value positions (double `\`, `${` → `\${`), so substituted
-  text stays literal on the wire; the landed part-A Simple decoder consumes
-  the escapes on the Simple branch.
-- A fail-closed join rule rejects (clear load error) escape-forming
-  boundaries: an inserted span ending in `\` or `$`, starting with `{` or
-  `$`, or following an authored `\`/`$` run. This covers the split opener
-  and the prefix-join attack.
-- The literal-branch decode runs only at gate-state-machine positions over
-  the 19 step-container owner structs; every other caller of
-  `bare_string_value_source` stays byte-identical. The 16 KiB length guard
-  stays. Unprotected positions (URIs, ids, selectors), the legacy splice,
-  the job path, and route-template materialization are unchanged.
-- Explicitly excluded (moved out to bd): env defaults containing `\${`
-  (token-aware mask) and rendering ambiguous joins — rc-seeu7; job-path and
-  splice protection — rc-xn23m.
+- **Whole-scalar span = pure data:** at protected route-value positions a
+  scalar that is exactly one `${env:…}` / `${arg:…}` token lowers to a
+  literal carrying the raw resolved value — it never compiles with
+  Simple, and nothing is escaped or decoded. For the always-Simple log
+  forms the literal keeps the value's backslashes (declared fidelity
+  change vs today's collapse).
+- **Joined span = value check:** an inserted span next to authored text
+  or another span fails the load when its value contains `$`, `{`, `}`
+  or ends in `\` (the error names position and span, never the value);
+  otherwise today's bytes stay exactly. No adjacency or parity analysis.
+- **Cap unchanged:** `check_source_len` sees the same bytes as today;
+  the load/fail boundary does not move.
+- **Unchanged:** authored escape products (`$${env:X}` keeps today's
+  behavior), authored-escape defaults (rc-seeu7), nested leaves,
+  unprotected positions, splice, job path (rc-xn23m), materialization.
+- **Declared compat break:** joined values containing `$`, `{`, `}` or
+  ending in `\` now fail the load; migration: make the span the whole
+  scalar. Recorded in the delta.
 
 ## Acceptance criteria
 
-- The seven ruling-773 proofs pass (probe log §Q4 maps each to its probe
-  test): escape product literal on the wire; env `${x}` stays literal;
-  `C:\tmp` single `\`; `${env:NAME:-C:\}` resolves; prefix-join is a load
-  error; unprotected positions byte-identical; fixtures single-quoted.
-- Join-rule rejections (trailing `\`/`$`, leading `{`/`$`, after authored
-  run) are load errors, never silent rewrites or live slots.
-- Position table test pins the protected set field-for-field with the gate;
-  one byte-identity test per non-gated caller; JSON twin parity.
-- Probe 1 confirms canon: route-file `$${header.h}` evaluates the whole slot
-  (`probe_1_route_file_dollar_dollar_header`, wire `B`); canon stays.
+- The ruling-778 proof set passes, each test naming its probe:
+  probe1/1b canon pins; probe4f whole-scalar literal; probe4e and probe2
+  load errors; probe4c joined interior backslash; the 16384-byte
+  whole-scalar cap boundary; the bare-log whole-scalar backslash delta.
+- One test per rule; tests committed before code.
+- Position table over the 19 step-container owner structs; unprotected
+  rows byte-identical; error messages never contain the value.
+- Lanes: `cargo test -p camel-dsl`, `cargo test -p camel-core --lib
+  --features test-support`, fmt, clippy `-D warnings`, gates-local exit 0.
 
 ## Risk budget
 
-Single-crate change, no grammar change in camel-language-simple (landed,
-read-only). Accepted breaks are declared and superseded in the lvb delta:
-data-assembled slots become literal or load errors (probe-pinned before/after).
-Out of bounds: any behavior change at unprotected positions, the splice/job
-path, or route-template materialization; any new dependency.
+Single-crate change; the Simple decoder is untouched. The declared break
+(joined dirty values fail the load) replaces an unsafe today-behavior and
+carries a migration note. Out of bounds: any escaping/decoding of
+inserted bytes, any adjacency analysis, changes at unprotected positions,
+the splice/job paths, materialization, or new dependencies.
