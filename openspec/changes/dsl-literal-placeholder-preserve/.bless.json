@@ -1,0 +1,48 @@
+{
+  "kind": "spec",
+  "change": "dsl-literal-placeholder-preserve",
+  "mission": 778,
+  "bd": "rc-luew6",
+  "expert": "e_gpt",
+  "final_verdict": "REJECTED",
+  "final_hash": "sha256:462916750918ef2be904d538ca4201e272df94feb265c530a8f714ab9a3af1cc",
+  "budget": {
+    "mechanism": "fresh 3-round budget per ruling 778 option (c); .bless.json reset (no prior verdicts carried)",
+    "rounds_used": 2,
+    "stop_rule": "ruling 778: 'if the gate's round 2 still rejects on mechanism, switch to option (b) without asking' — round 2 (this verdict) rejected on mechanism (occurrence binding misroutes; cap rules contradict the log branch) → option (b): park."
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "hash": "sha256:6fe440a5b7ac1236231685716581e78e2ab4b341cdf6639801b77a24a0671a5d",
+      "verdict": "REJECTED",
+      "session": "ses_d6b1eef87ffesyDe0iQfd5sgUp (fresh gate session)",
+      "findings": [
+        "F1 (mechanism): value matching unsound — authored slot can consume a data record and the data slot compiles; bind provenance to the scalar occurrence.",
+        "F2: rule 2 empty-value case assembles an authored slot; probe_3b conflicts with the dirty-joined rejection; narrow the guarantee and state default precedence.",
+        "F3: cap rules contradicted the log branch; over-cap plain gated values stay literal; empty/whitespace log deltas undeclared; define raw as sanitized output.",
+        "F4: scope conflicts — arg claim vs job-path exclusion; JSON successful loads are splice-first; if_absent generated, not authored.",
+        "F5: proofs did not close the gaps (whole-scalar probes cited for joined shapes); four-dollar fixture typo; stale probe targets."
+      ],
+      "fix_commit": "69e8d7585"
+    },
+    {
+      "round": 2,
+      "hash": "sha256:462916750918ef2be904d538ca4201e272df94feb265c530a8f714ab9a3af1cc",
+      "verdict": "REJECTED",
+      "session": "ses_d6b1eef87ffesyDe0iQfd5sgUp",
+      "findings": [
+        "F1 (MECHANISM — stop-rule trigger): occurrence binding misroutes classifications — the lowering visits error_handler.on_exceptions and circuit-breaker fallback before main steps regardless of source order (yaml.rs:530-599, 782-786), so a whole-span substitution in main steps first and an authored slot in the handler second makes the handler take WholeSpan and the substituted slot compile as a live slot; REST/MCP expansion imposes its own order (yaml.rs:160-181). Requires structural-occurrence binding or a proven identical canonical traversal, reversed-key-order tests, and cursor resets on typed-parse retries.",
+        "F2 (mechanism-adjacent): the default exemption does not cover probe_3b — the lookup supplies ${header.h} (dirty joined lookup span → rule 2 rejects) while the delta requires B} unchanged; needs an exact authored-default exception; for permitted clean joins, promise byte identity, not authored-only slot contents.",
+        "F3 (MECHANISM — stop-rule trigger): cap rules contradict the log branch — an over-cap plain bare log or string-form log.message still reaches Simple and fails (yaml.rs:1082-1113, parser.rs:253-255) while the SHALL lists both as loading; state branch-specific outcomes and test both log forms at 16384/16385 bytes.",
+        "F4 (spec hygiene): proposal.md and the lvb delta still promise ${arg:…} protection; the lvb delta omits the YAML-tree-walk/lookup-only/cap qualifications; reconcile test names; add an exact close-brace fixture; remove stale probe-log targets; define redaction as never deriving diagnostics from resolved values (a blanket substring ban conflicts with naming ${env:D} when D resolves to $)."
+      ]
+    }
+  ],
+  "probe_baseline": {
+    "commit": "717fb6597",
+    "tests": 19,
+    "command": "cargo test -p camel-dsl --lib literal_placeholder_probe",
+    "log": "openspec/changes/dsl-literal-placeholder-preserve/probe-log.md"
+  }
+}
