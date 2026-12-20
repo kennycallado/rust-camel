@@ -1,0 +1,24 @@
+{
+  "kind": "holistic review",
+  "change": "compiled-artifact-drain-flake",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "impl_hash": "sha256:883f9db3b1ef19762658b526ecce16f41d096bb6fa85e6a23eefa003309b53ae",
+  "impl_hash_note": "bless-hash at review time; checkbox flips normalize (xtask artifact_hash), so the blessed plan hash is unchanged by task completion",
+  "head": "ec07b73d7 + uncommitted working tree (Task 1.2 fix in crates/camel-cli/tests/compiled_artifact_test.rs + tasks.md checkboxes)",
+  "findings": [
+    "MINOR (park must record): Task 1.3 co-load harness deviates from the blessed tasks.md snippet — range(2000) fns, 0.2 s sampler, session-scoped RUSTC_WRAPPER= override — a disclosed measurement-instrument adaptation (ambient sccache wrapper would have absorbed rustc spawns out of COLPGID, making the mandated formula count 0); the mandated acceptance rule coload-rustc>=1 AND testbin=1 inside the pass interval is preserved and measured 20/20 with 153 qualifying samples",
+    "MINOR (park must record): two archived sub-10-overlap attempts exist (run1 6/20, run2 8/20) — rerun-until-instrument-works, NOT rerun-until-pass: the test passed 20/20 in every attempt; only the overlap instrument under-counted",
+    "MINOR (park must record): df-floor deviation — sweep started at 41G free vs the mission's 55G floor (concurrent sessions consumed 17G since dispatch); monitored with an abort threshold, GATES_EXIT=0; post-sweep pressure 16G free; prune gates-local.log (749 MB) after merge",
+    "MINOR (park must record): the `command -v time` smoke line in step4-harness.log is ambiguous noise (bash keyword resolution + failed --version); the wall evidence stands — 20 GNU-time-format wall lines summing 176.38 s vs a 176.96 s measured window"
+  ],
+  "verified": [
+    "test-file diff matches design.md §3 + tasks.md Task 1.2 step-for-step; citations spot-checked against source (camel-direct lib.rs:357, consumer_management.rs:785-840/927, context_ext.rs:961, camel-http lib.rs:1537, poll_logic.rs:264-265)",
+    "scope: only crates/camel-cli/tests/compiled_artifact_test.rs + the change dir; no src/, examples/, CONTEXT-MAP.md, GLOSSARY.md; WS twin + backpressure flow untouched",
+    "assertions byte-identical (three diffs vs 42f85fa9b empty)",
+    "evidence non-vacuous: both old-code mechanisms reproduced (EXIT 101, 200-empty at :2601), both pass on new code (p1-new 1.45 s, p2-new 25.38 s inside the 30 s consumer wall), 20/20 load passes, full binary 98 passed, lane row exit 0",
+    "bless-hash drift check recomputed to 883f9db3 at review time",
+    "gates-local full sweep: 88 gates PASS, 0 failures, GATES_EXIT=0; conductor additions cargo build --workspace / cargo test --workspace --lib (74 ok) / hexagonal test (33 ok) all exit 0"
+  ],
+  "date": "2026-12-20"
+}

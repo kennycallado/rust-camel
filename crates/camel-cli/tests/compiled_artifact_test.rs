@@ -2649,10 +2649,17 @@ fn compile_and_deploy_listener(doc: &str) -> Result<(tempfile::TempDir, PathBuf)
     compile_and_deploy_listener_files(&[("rest.yaml", doc)])
 }
 
-/// Embedded config for [`drain_inflight_flow`]: an 8 s drain budget,
-/// below the 10 s default so the mission bound `20 s gate timeout +
-/// drain budget < 30 s consumer timeout` holds (20 + 8 = 28 < 30).
-const DRAIN_CONFIG_TOML: &str = "drain_timeout_ms = 8000\n";
+/// Embedded config for [`drain_inflight_flow`]: the two-clock drain
+/// model. `drain_timeout_ms = 25000` bounds EACH route stop (`StopRoute`
+/// `stop_budget`, camel-core
+/// `lifecycle/application/context_lifecycle.rs:264-273`) AND, separately,
+/// the listener settlement (`settle_all`, camel-cli
+/// `src/commands/run.rs:655-665`) as sequential failure-guard windows.
+/// The pass path completes well inside the hard 30 s consumer wall
+/// (`CONSUMER_REQUEST_TIMEOUT`, camel-http `lib.rs:1537` — bounds the HTTP
+/// handler, not socket egress; egress completes under the listeners'
+/// graceful shutdown).
+const DRAIN_CONFIG_TOML: &str = "drain_timeout_ms = 25000\n";
 
 /// Compile+deploy one `rest.yaml` with an optional embedded
 /// `Camel.toml`: write both into a fresh source tempdir on the fixture
@@ -3071,10 +3078,13 @@ const WS_DRAIN_TEST: &str = "route_server_drains_inflight_ws_exchange";
 /// [`rest_listener_doc`] but the back route is `direct:slow` with the
 /// steps `log: "slow-enter"` (the observable request-entry marker),
 /// `poll_enrich` on the gate file `<gate_dir>/gate` (a 100 ms poll
-/// delay and 20 s timeout, so the exchange blocks until the parent
-/// writes the gate), `convert_body_to: text` (the request body becomes
-/// the gate value), then `log: "slow-exit"`; the operation is
-/// `GET /slow` under the same `/api` base, targeting `direct:slow`.
+/// delay and 60 s timeout, so the exchange blocks until the parent
+/// publishes the gate), `convert_body_to: text` (the request body
+/// becomes the gate value), then `log: "slow-exit"`; the operation is
+/// `GET /slow` under the same `/api` base, targeting `direct:slow`. The
+/// 60 s deadline is unreachable before the process exits or the 30 s
+/// consumer wall fires, so a timing breach surfaces loudly (408 /
+/// dropped connection / 503-class), never as a silent empty-200 reply.
 fn gate_rest_doc(port: u16, gate_dir: &Path) -> String {
     format!(
         "\
@@ -3085,7 +3095,7 @@ routes:
       - log: \"slow-enter\"
       - poll_enrich:
           uri: \"file:{}?fileName=gate&delay=100\"
-          timeout: 20000
+          timeout: 60000
       - convert_body_to: text
       - log: \"slow-exit\"
 rest:
@@ -3156,11 +3166,13 @@ fn wait_for_drained_marker(drained: &Drained, marker: &str, timeout: Duration) -
 /// deploy → spawn with `--report` → boot → GET `/api/slow` on a thread
 /// → `slow-enter` observed (the exchange is PROVABLY blocked in the
 /// `poll_enrich` gate step) → SIGTERM → `Received SIGTERM` ack observed
-/// → a deterministic 2.5 s wait → gate file written → the in-flight
-/// response carries the gate value → exit 0 → the exact completed
-/// report. `Err` carries the failure text; the [`BIND_RACE_MARK`]
-/// signature inside it makes the caller retry the whole flow once (see
-/// [`with_bind_race_retry`]).
+/// → `direct consumer stopped` barrier observed (route-intake
+/// cancellation completed) → atomic gate publish (`gate.tmp` renamed
+/// onto `gate`) → the in-flight response carries the gate value → exit
+/// 0 → the exact completed report. Drain budget 25000 ms (two-clock
+/// model); the 60 s poll deadline is unreachable. `Err` carries the
+/// failure text; the [`BIND_RACE_MARK`] signature inside it makes the
+/// caller retry the whole flow once (see [`with_bind_race_retry`]).
 fn drain_inflight_flow() -> Result<(), String> {
     let port = free_port();
     let gate_dir = tempfile::Builder::new()
@@ -3171,22 +3183,30 @@ fn drain_inflight_flow() -> Result<(), String> {
         &gate_rest_doc(port, gate_dir.path()),
         Some(DRAIN_CONFIG_TOML),
     )?;
+    // Enable the `camel_component_direct` debug target so the
+    // `direct consumer stopped` marker is captured: the emitting `debug!`
+    // lives in camel-direct `lib.rs:357` (crate `camel-component-direct`,
+    // default tracing target `camel_component_direct`), `RUST_LOG` reaches
+    // the artifact's EnvFilter (camel-config `src/context_ext.rs:961`),
+    // and `scrub_camel_env` strips only `CAMEL_*`.
     let mut child = spawn_child(
         DRAIN_TEST,
         deploy.path(),
         &artifact,
         &["--report", "drain.json"],
-        &[],
+        &[("RUST_LOG", "info,camel_component_direct=debug")],
     );
     let drained = spawn_drained(&mut child);
     if !wait_for_marker(&drained, "context started", Duration::from_secs(60)) {
         let captured = drained.captured();
         return Err(format!("artifact never booted:\n{captured}"));
     }
-    // Fire the request on a thread with a read timeout longer than the
-    // gate timeout + drain budget; the flow waits for the request-entry
-    // log, so the signal below lands while the exchange is blocked in
-    // the gate step, not merely queued at the listener.
+    // Fire the request on a thread with a 35 s client read timeout: a
+    // failure guard sized above the 30 s consumer wall that now bounds
+    // handler completion. The 60 s gate deadline is deliberately beyond
+    // any reachable path. The flow waits for the request-entry log, so
+    // the signal below lands while the exchange is blocked in the gate
+    // step, not merely queued at the listener.
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(http_get_with_read_timeout(
@@ -3205,12 +3225,27 @@ fn drain_inflight_flow() -> Result<(), String> {
     // step; the artifact must acknowledge it (`Received SIGTERM`) while
     // draining, then the gate file is written post-ack.
     send_signal(&child.0, "-TERM");
-    if !wait_for_drained_marker(&drained, "Received SIGTERM", Duration::from_secs(20)) {
+    if !wait_for_drained_marker(&drained, "Received SIGTERM", Duration::from_secs(30)) {
         let captured = drained.captured();
         return Err(format!("artifact never acknowledged SIGTERM:\n{captured}"));
     }
-    // allow-test-sleep: M2-determinism gate delay (mission 731 / bd rc-t1x40): drain_timeout_ms=1000 must find the exchange still in flight when the 1 s budget expires
-    thread::sleep(Duration::from_millis(2500));
+    // Post-ack barrier: the `direct:slow` consumer task observed the
+    // route-stop cancellation (camel-direct lib.rs:357), so the reply, if
+    // produced, completes after intake cancellation, inside the shutdown
+    // sequence. This does NOT prove the drain counter observed the
+    // exchange: the marker logs before the consumer join returns
+    // (consumer_management.rs:804-835). `Route stopped` (:927) would be
+    // circular (it logs after the drain wait).
+    if !wait_for_drained_marker(&drained, "direct consumer stopped", Duration::from_secs(30)) {
+        let captured = drained.captured();
+        return Err(format!(
+            "artifact never confirmed route-intake cancellation (`direct consumer stopped`):\n{captured}"
+        ));
+    }
+    // The gate is published only after the post-ack barrier, so the
+    // ordering proof is the marker wait, not a fixed delay (rc-t1x40
+    // intent: exchange in flight at SIGTERM, reply after intake
+    // cancellation).
     let gate_value = format!(
         "drain-gate-{}",
         std::time::SystemTime::now()
@@ -3218,8 +3253,15 @@ fn drain_inflight_flow() -> Result<(), String> {
             .expect("clock before epoch")
             .as_nanos()
     );
-    std::fs::write(gate_dir.path().join("gate"), &gate_value)
-        .map_err(|e| format!("write gate: {e}\nARTIFACT LOG:\n{}", drained.captured()))?;
+    // Atomic publish (P1): write a same-directory temp file, then rename.
+    // The `fileName=gate` filter never matches `gate.tmp`, so the unlocked
+    // poller can only ever observe the complete file (POSIX rename is
+    // atomic).
+    let gate_tmp = gate_dir.path().join("gate.tmp");
+    std::fs::write(&gate_tmp, &gate_value)
+        .map_err(|e| format!("write gate.tmp: {e}\nARTIFACT LOG:\n{}", drained.captured()))?;
+    std::fs::rename(&gate_tmp, gate_dir.path().join("gate"))
+        .map_err(|e| format!("publish gate: {e}\nARTIFACT LOG:\n{}", drained.captured()))?;
     match rx.recv_timeout(Duration::from_secs(35)) {
         Ok(Some((200, body))) if body == gate_value => {}
         Ok(other) => {
@@ -3261,11 +3303,12 @@ fn drain_inflight_flow() -> Result<(), String> {
 /// The serving artifact with an event-gated listener route (exchange
 /// blocked in `poll_enrich` on a gate file), request provably in flight
 /// (the `slow-enter` marker fired) → SIGTERM immediately after the
-/// marker, acknowledged by `Received SIGTERM` → a post-ack gate write
-/// releases the exchange → the in-flight response carries the gate
-/// value inside the embedded 8 s drain budget, and the process exits 0
-/// (openspec r5routesrv, cli-compile "First signal drains gracefully
-/// and exits 0").
+/// marker, acknowledged by `Received SIGTERM` → `direct consumer stopped`
+/// barrier → atomic gate publish releases the exchange → the in-flight
+/// response carries the gate value inside the embedded 25000 ms drain
+/// budget (two-clock model), the 60 s poll deadline unreachable, and the
+/// process exits 0 (openspec r5routesrv, cli-compile "First signal
+/// drains gracefully and exits 0").
 #[test]
 fn route_server_drains_inflight_request() {
     child_guard();

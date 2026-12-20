@@ -1,0 +1,64 @@
+{
+  "kind": "two-gate record",
+  "change": "compiled-artifact-drain-flake",
+  "date": "2026-12-19",
+
+  "spec_gate": {
+    "verdict": "REJECTED",
+    "verdict_note": "r4 expert verdict recorded honestly; the gate is CLOSED by owner-channel ruling, not by an APPROVED dispatch. Never record this as BLESS.",
+    "reviewed_hash": "sha256:77397951f7b144d707cb95893c86ce2061bde3cb966d71a918649ea42561a4c1",
+    "closed_hash": "sha256:460880df2fbca0cfc6a0a096f3461cf6f168aee32d88647d4517829450ccab83",
+    "closed_by": "ruling-eopus-762-2026-12-19",
+    "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-762-2026-12-19.md",
+    "dispatches": 4,
+    "cap": 4,
+    "dispatch_history": [
+      { "round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:ca0f5a4f2221455eb05a2a42d796076091b8f14a021582e862225b3becf0cfde" },
+      { "round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:01d4b67c684581ba7fe3510b5bd28ebb04489a3f07efe12193cde6a356059c43" },
+      { "round": 3, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:70625e987b2f69d0b081c7654158366ef6fd2d80543b02c9049cc6bcbc6be40f" },
+      { "round": 4, "verdict": "REJECTED", "hash": "sha256:77397951f7b144d707cb95893c86ce2061bde3cb966d71a918649ea42561a4c1" }
+    ],
+    "hash_proof": {
+      "revert_matches_reviewed": true,
+      "revert_proof": "reverting ONLY the design.md §3.4 row recomputed to sha256:77397951f7b144d707cb95893c86ce2061bde3cb966d71a918649ea42561a4c1 (the r4-reviewed state)",
+      "restore_proof": "restoring the corrected row recomputed to sha256:460880df2fbca0cfc6a0a096f3461cf6f168aee32d88647d4517829450ccab83",
+      "diff_scope": "design.md §3.4 row only (bidirectional exact-hash equality)",
+      "validate": "ok"
+    },
+    "r4_rejection_reason": "§3.4 completion-window row: consumer join carries ~500 ms CONSUMER_STOP_JOIN_GRACE, so deadline is a shared budget, not a hard 25 s cutoff; corrected row (460880df) states the shared-deadline mechanics",
+    "non_blocking_nit": "§3.4 cites consumer_management.rs:789-796 for the grace; grace applied at :802-803, const at :82 — fix only if design.md is touched again",
+    "skip_specs": true,
+    "expert": "e_gpt (4 dispatches) closed by e_opus ruling"
+  },
+
+  "plan_gate": {
+    "verdict": "REJECTED",
+    "verdict_note": "cap reached; recorded honestly. Plan gate NOT closed — blocks STAGE 3 execution until a ruling or a fresh window closes it.",
+    "reviewed_hash": "sha256:fa7cad11cfced0f8df19c10810bd399adfd728618efdc15d283e1b61598b8172",
+    "dispatches": 4,
+    "cap": 4,
+    "dispatch_history": [
+      { "round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:d83547f7ccd6f532d0575df7ae789d016c97fc1770a0adaf0b620c8fc76a9e81", "findings": "lane-row + gates-local missing from evidence; cause-unproven contingency; co-load shape" },
+      { "round": 2, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:342c23600ffad334df40be25a6990bce6501200439427dce352402d0c59dbd24", "findings": "false timeout comment; non-vacuous evidence; fixed-baseline snapshot; P1 hook E0308 (as_bytes); overlap proof" },
+      { "round": 3, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:927927e155ab302cc115b1a28c9c38ba265c77a200b4365337e7f5ebf93612e4", "findings": "one-test rule scope; baseline before git-diff; overlap inside named test + active compiler work; /usr/bin/time absent; setsid PGID + fresh logs" },
+      { "round": 4, "verdict": "REJECTED", "hash": "sha256:fa7cad11cfced0f8df19c10810bd399adfd728618efdc15d283e1b61598b8172", "findings": "MECHANICAL ONLY, all in the Task 1.3 harness snippet: (1) generated Rust invalid (bare j, no literal type) — verified via rustc; (2) ps -eo pgid,comm filter reversed (needs $1==g && $2==\"rustc\"); (3) pass interval brackets the whole cargo invocation, not the test; (4) stopfile relative-vs-absolute mismatch + wait on detached setsid leaders is impossible" }
+    ],
+    "r4_nature": "rounds 1-3 substantive findings all resolved; r4 narrowed to four mechanical one-liners in the evidence-harness snippet — no design defect",
+    "post_reject_fix": "all four mechanical findings applied (valid literal-typed generated Rust in loop.sh heredoc; corrected awk column order; warm-up --no-run + sampler testbin flag + coload-rustc>=1 AND testbin=1 overlap rule; absolute stopfile + poll-based group reaping, no wait on detached leaders)",
+    "closed_hash": "sha256:883f9db3b1ef19762658b526ecce16f41d096bb6fa85e6a23eefa003309b53ae",
+    "closed_by": "ruling-eopus-762-plan-2026-12-19",
+    "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-762-plan-2026-12-19.md",
+    "hash_proof": {
+      "revert_matches_reviewed": true,
+      "revert_proof": "reverting ONLY the four r4 mechanical fixes in tasks.md recomputed to sha256:fa7cad11cfced0f8df19c10810bd399adfd728618efdc15d283e1b61598b8172 (the r4-reviewed state; revert-state tasks.md recovered byte-exact from git object 919d94ddd824b11a1ea455da518b3f7afb57d746 and preserved at /home/shared/tmp/compiled-artifact-drain-flake/evidence/hashproof/)",
+      "restore_proof": "restoring the fixes recomputed to sha256:883f9db3b1ef19762658b526ecce16f41d096bb6fa85e6a23eefa003309b53ae",
+      "diff_scope": "tasks.md Task 1.3 harness: 4 r4 mechanical fixes only",
+      "validate": "ok"
+    },
+    "validate": "ok"
+  },
+
+  "state": "plan gate closed by ruling; STAGE 3 cleared",
+  "branch": "feature/compiled-artifact-drain-flake (kept parked, unmerged — carries the spec-closure commit)",
+  "next_step_for_master": "review this record; close the plan gate by ruling on sha256:883f9db3b1ef19762658b526ecce16f41d096bb6fa85e6a23eefa003309b53ae (the four mechanical findings are addressed) or dispatch a fresh window; then STAGE 3 proceeds"
+}
