@@ -420,6 +420,69 @@ mod tests {
         assert_eq!(tree, "${header.h}");
     }
 
+    // ── Probe 8: the 16 KiB Simple source cap (added for the spec-bless r1
+    //    finding: the over-length fallback must not re-create a data slot).
+
+    /// A slot-bearing scalar past Simple's 16 KiB cap fails to load TODAY
+    /// (`check_source_len` at expression creation), so a protected scalar
+    /// whose ESCAPED form exceeds the cap reaching the same guard is the
+    /// same failure class, not a new rejection shape.
+    #[tokio::test]
+    async fn probe_8_over_length_slot_bearing_scalar_fails_today() {
+        let filler = "x".repeat(16 * 1024);
+        let input = format!("{filler}${{header.h}}");
+        let interpolated = interpolate(&doc(&format!("set_body: '{input}'")), &|_| None);
+        let source = body_scalar(&interpolated);
+        println!(
+            "PROBE probe_8_over_length_slot_bearing_scalar_fails_today\n  input:      <{} bytes of x>${{header.h}}\n  substituted: {} bytes\n  lowered source: {} bytes",
+            filler.len(),
+            input.len(),
+            source.len()
+        );
+        let outcome = simple_wire(&source, Some("B")).await;
+        match outcome {
+            Ok(wire) => panic!(
+                "probe 8: a {}-byte slot-bearing scalar loaded with wire {wire:?} — update the probe log",
+                source.len()
+            ),
+            Err(err) => assert!(
+                err.contains("too large") || err.contains("16 KiB") || err.contains("source"),
+                "expected Simple's over-length rejection for a >16 KiB slot-bearing scalar, got: {err}"
+            ),
+        }
+    }
+
+    /// A plain (no slot) scalar past 16 KiB loads TODAY as a Literal — the
+    /// cap guards Simple SOURCES only, and the literal branch never reaches
+    /// Simple. v1 must keep loading these (walk-side decode, no cap).
+    #[test]
+    fn probe_8b_over_length_plain_literal_loads_today() {
+        let filler = "y".repeat(17 * 1024);
+        let input = format!("set_body: '{filler}${{env:NAME}}'");
+        let lookup = |name: &str| (name == "NAME").then(|| "z".to_string());
+        let interpolated = interpolate(&doc(&input), &lookup);
+        let routes = parse_yaml_for_probe(&interpolated, &ScriptLoadContext::new(None))
+            .expect("a >16 KiB plain literal must load today");
+        match &routes[0].steps()[0] {
+            BuilderStep::DeclarativeSetBody { value } => match value {
+                ValueSourceDef::Literal(camel_api::value::Value::String(s)) => {
+                    println!(
+                        "PROBE probe_8b_over_length_plain_literal_loads_today\n  substituted scalar: {} bytes, class Literal, ends with: {:?}",
+                        s.len(),
+                        &s[s.len() - 8..]
+                    );
+                    assert_eq!(s.len(), 17 * 1024 + 1, "filler plus the substituted value");
+                    assert!(
+                        s.ends_with('z'),
+                        "the substituted value survives in the literal"
+                    );
+                }
+                other => panic!("expected Literal, got {other:?}"),
+            },
+            other => panic!("expected DeclarativeSetBody, got {other:?}"),
+        }
+    }
+
     // ── Probe 5: which callers of `bare_string_value_source` reach the
     //    literal branch. Two call sites exist (yaml.rs `literal_value_source`
     //    for bare set_body/transform values; the `parse_value_source` literal

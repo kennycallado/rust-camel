@@ -91,6 +91,20 @@ the v1 position table needs no Sequence branch under set_body/transform.
 `probe_7_splice_and_tree_walk_agree`: the legacy whole-text splice and the
 canonical tree walk produce the identical product (`$$` → `$`).
 
+## Q6 — the 16 KiB Simple source cap (added after spec-bless round 1)
+
+| test | input | outcome |
+|---|---|---|
+| `probe_8_over_length_slot_bearing_scalar_fails_today` | 16384-byte scalar + `${header.h}` (16395 bytes substituted) | fails to load TODAY via Simple's `check_source_len` — an over-length slot-bearing scalar is already a load error |
+| `probe_8b_over_length_plain_literal_loads_today` | >16 KiB scalar, env token substituted to a non-slot value | loads TODAY as `Literal` — the cap guards Simple sources only |
+
+Design consequence (r1 finding fix): an escaped protected scalar whose
+form exceeds the cap reaches the SAME guard and fails the same way — no
+raw re-run fallback exists (a raw re-run would re-create the data slot
+that `probe_4f` pins). The only flipped class: documents that today load
+ONLY by compiling a data slot (declared hardening, same class as the
+prefix-join rejection).
+
 ## Indirect parse paths that reach the same gate (structural, no separate test)
 
 JSON parse (`parse_json_to_declarative_inner` → same lowering), REST
