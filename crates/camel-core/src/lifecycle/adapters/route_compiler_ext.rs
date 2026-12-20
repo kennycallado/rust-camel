@@ -588,6 +588,7 @@ impl RouteCompilerExt<'_> {
                     pre_pipeline,
                     agg_config,
                     post_pipeline,
+                    step_index: idx,
                 }),
                 vec![],
             ));

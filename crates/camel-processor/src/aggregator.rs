@@ -23,7 +23,7 @@ use camel_api::{
     message::Message,
 };
 use camel_component_api::InFlightClaim;
-use camel_language_api::{Expression, Language, Predicate};
+use camel_language_api::{EvalMeta, Expression, Language, Predicate};
 
 /// The engine languages the processor crate can name.
 ///
@@ -156,10 +156,27 @@ enum CompiledCorrelation {
 struct CompiledAggregatorConfig {
     correlation: CompiledCorrelation,
     /// Every `PredicateExpr` completion condition compiled once, in config
-    /// order. Evaluation OR-combines them; an empty slice means the mode has
-    /// no predicate condition (Size/Predicate/Timeout only). Sync completion
-    /// still reads the original [`AggregatorConfig::completion`].
-    completion_predicates: Arc<[Arc<dyn Predicate>]>,
+    /// order, each paired with its condition's `language` (a
+    /// `CompletionMode::Any` may mix languages). Evaluation OR-combines them;
+    /// an empty slice means the mode has no predicate condition
+    /// (Size/Predicate/Timeout only). Sync completion still reads the original
+    /// [`AggregatorConfig::completion`].
+    completion_predicates: Arc<[(Arc<dyn Predicate>, String)]>,
+}
+
+/// Trusted compile-time route provenance (ADR-0032 operator config, never
+/// runtime exchange data) set by the camel-core construction sites via
+/// [`AggregatorService::with_eval_meta`]. Composed into a full [`EvalMeta`]
+/// per condition at evaluation time (`language` from the stored condition
+/// language, `step_id = format!("{verb}#{step_index}")`, `target: None`).
+#[derive(Clone, Debug)]
+pub struct AggregatorRouteMeta {
+    /// Id of the route owning the aggregator step.
+    pub route_id: String,
+    /// DSL verb naming the evaluating step (`aggregate`).
+    pub verb: String,
+    /// Ordinal of the aggregator step within the route.
+    pub step_index: usize,
 }
 
 /// A bucket emission delivered outside the submitting call (timeout
@@ -289,6 +306,9 @@ pub struct AggregatorService {
     /// tests; compiles out of non-test builds.
     #[cfg(test)]
     key_serializations: Arc<std::sync::atomic::AtomicUsize>,
+    /// Trusted compile-time route provenance for completion-predicate
+    /// evaluation errors. `None` keeps the legacy `ProcessorError` mapping.
+    route_meta: Option<AggregatorRouteMeta>,
 }
 
 impl std::fmt::Debug for AggregatorService {
@@ -399,6 +419,7 @@ impl AggregatorService {
             cached_key: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             key_serializations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            route_meta: None,
         })
     }
 
@@ -439,6 +460,28 @@ impl AggregatorService {
         label: impl Into<String>,
     ) -> Self {
         self.queue_metrics = Some((metrics, label.into()));
+        self
+    }
+
+    /// Attach trusted compile-time route provenance (ADR-0032 operator config,
+    /// never runtime exchange data) used to map completion-predicate
+    /// evaluation failures to [`CamelError::ExpressionFailed`] via
+    /// `camel_language_api::to_expression_failed`.
+    ///
+    /// Fallback contract: callers that never call this (benches/tests, direct
+    /// [`Self::new`]/[`Self::try_new`]) keep the legacy
+    /// `CamelError::ProcessorError(e.to_string())` evaluation-failure mapping.
+    pub fn with_eval_meta(
+        mut self,
+        route_id: impl Into<String>,
+        verb: impl Into<String>,
+        step_index: usize,
+    ) -> Self {
+        self.route_meta = Some(AggregatorRouteMeta {
+            route_id: route_id.into(),
+            verb: verb.into(),
+            step_index,
+        });
         self
     }
 
@@ -807,8 +850,12 @@ impl AggregatorService {
             // cannot run under the !Send buckets MutexGuard. The predicate was
             // compiled at construction, so this no longer touches the language
             // registry.
-            let predicate_satisfied =
-                evaluate_completion_predicate(&compiled.completion_predicates, &exchange).await?;
+            let predicate_satisfied = evaluate_completion_predicate(
+                &compiled.completion_predicates,
+                &exchange,
+                self.route_meta.as_ref(),
+            )
+            .await?;
 
             let completed_bucket = {
                 let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -1010,17 +1057,18 @@ fn compile_correlation(
 /// order. `Single`/`Any` both yield their predicates in order; Size/Predicate/
 /// Timeout conditions have no compiled predicate and are evaluated by the
 /// synchronous path from the original config.
+#[allow(clippy::type_complexity)]
 fn compile_completion_predicates(
     mode: &CompletionMode,
     languages: &HashMap<String, Arc<dyn Language>>,
-) -> Result<Arc<[Arc<dyn Predicate>]>, CamelError> {
+) -> Result<Arc<[(Arc<dyn Predicate>, String)]>, CamelError> {
     let conditions: &[CompletionCondition] = match mode {
         CompletionMode::Single(cond) => std::slice::from_ref(cond),
         CompletionMode::Any(conditions) => conditions.as_slice(),
         // Future completion modes have no synchronous/predicate completion.
         _ => &[],
     };
-    let mut predicates: Vec<Arc<dyn Predicate>> = Vec::new();
+    let mut predicates: Vec<(Arc<dyn Predicate>, String)> = Vec::new();
     for cond in conditions {
         if let CompletionCondition::PredicateExpr { expr, language } = cond {
             let lang = languages.get(language).ok_or_else(|| {
@@ -1035,7 +1083,7 @@ fn compile_completion_predicates(
             let predicate = lang
                 .create_predicate(expr)
                 .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
-            predicates.push(Arc::from(predicate));
+            predicates.push((Arc::from(predicate), language.clone()));
         }
     }
     Ok(Arc::from(predicates))
@@ -1082,15 +1130,28 @@ async fn extract_correlation_key(
 /// run under the `!Send` `buckets` MutexGuard. Expressions are compiled at
 /// construction, so no registry lookup happens here.
 async fn evaluate_completion_predicate(
-    predicates: &[Arc<dyn Predicate>],
+    predicates: &[(Arc<dyn Predicate>, String)],
     incoming: &Exchange,
+    route_meta: Option<&AggregatorRouteMeta>,
 ) -> Result<bool, CamelError> {
     let mut satisfied = false;
-    for predicate in predicates {
+    for (predicate, language) in predicates {
         let matched = predicate
             .matches(incoming)
             .await
-            .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
+            .map_err(|err| match route_meta {
+                Some(m) => camel_language_api::to_expression_failed(
+                    err,
+                    &EvalMeta {
+                        language: language.clone(),
+                        route_id: m.route_id.clone(),
+                        step_id: format!("{}#{}", m.verb, m.step_index),
+                        verb: m.verb.clone(),
+                        target: None,
+                    },
+                ),
+                None => CamelError::ProcessorError(err.to_string()),
+            })?;
         if matched {
             satisfied = true;
         }
@@ -1325,7 +1386,7 @@ mod tests {
     use std::collections::HashMap;
 
     use camel_api::{
-        StepLifecycle, StepShutdownReason,
+        ExpressionErrorClass, StepLifecycle, StepShutdownReason,
         aggregator::{AggregationStrategy, AggregatorConfig},
         body::Body,
         exchange::Exchange,
@@ -1383,10 +1444,11 @@ mod tests {
     }
 
     /// Compile a completion mode via the same internal helper `try_new` uses.
+    #[allow(clippy::type_complexity)]
     fn compile_test_completion(
         mode: &CompletionMode,
         registry: &SharedLanguageRegistry,
-    ) -> Result<Arc<[Arc<dyn Predicate>]>, CamelError> {
+    ) -> Result<Arc<[(Arc<dyn Predicate>, String)]>, CamelError> {
         compile_completion_predicates(mode, &snapshot_languages(registry))
     }
 
@@ -2896,7 +2958,7 @@ mod tests {
         ]);
 
         let compiled = compile_test_completion(&mode, &registry).expect("compile must succeed");
-        let satisfied = evaluate_completion_predicate(&compiled, &incoming)
+        let satisfied = evaluate_completion_predicate(&compiled, &incoming, None)
             .await
             .expect("eval must succeed");
         assert!(satisfied, "second predicate matches → OR true");
@@ -2912,7 +2974,7 @@ mod tests {
         let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let incoming = make_exchange("k", "X", "hello");
         let compiled = compile_test_completion(&mode, &registry).expect("compile must succeed");
-        let result = evaluate_completion_predicate(&compiled, &incoming).await;
+        let result = evaluate_completion_predicate(&compiled, &incoming, None).await;
         assert!(result.is_ok(), "fast path must not error: {:?}", result);
         assert!(!result.unwrap(), "no predicate → not satisfied");
     }
@@ -2946,7 +3008,7 @@ mod tests {
         });
         let incoming = make_exchange("k", "X", "hello");
         let compiled = compile_test_completion(&mode, &registry).expect("compile must succeed");
-        let result = evaluate_completion_predicate(&compiled, &incoming).await;
+        let result = evaluate_completion_predicate(&compiled, &incoming, None).await;
         assert!(result.is_ok(), "eval must succeed: {:?}", result);
         assert!(!result.unwrap(), "predicate does not match");
     }
@@ -2955,25 +3017,83 @@ mod tests {
     async fn completion_predicate_non_bool_is_error() {
         use camel_api::aggregator::{CompletionCondition, CompletionMode};
 
-        let registry = registry_with_simple();
-
         // A bare slot is a value, not a boolean. Completion predicates are
         // strict: the Simple predicate reports a type mismatch (expected bool)
         // instead of coercing the string to false.
-        let mode = CompletionMode::Single(CompletionCondition::PredicateExpr {
-            expr: "${body}".to_string(),
-            language: "simple".to_string(),
+        let mut config = AggregatorConfig::correlate_by("k")
+            .complete_when_size(1)
+            .build()
+            .expect("valid aggregator config");
+        config.completion = CompletionMode::Single(CompletionCondition::PredicateExpr {
+            expr: "${body}".into(),
+            language: "simple".into(),
         });
-        let incoming = make_exchange("k", "X", "x");
-        let compiled = compile_test_completion(&mode, &registry).expect("compile must succeed");
-        let err = evaluate_completion_predicate(&compiled, &incoming)
+        let (tx, _rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let mut svc = AggregatorService::try_new(config, tx, registry_with_simple(), cancel)
+            .expect("valid config")
+            .with_eval_meta("r1", "aggregate", 3);
+        let err = svc
+            .ready()
             .await
-            .expect_err("non-bool predicate must error, not coerce to false");
-        // Redacted diagnostic: type names only, asserted via the "bool" text,
-        // never the runtime body value. The aggregator has no `EvalMeta`, so
-        // there is no `ExpressionFailed` class to assert.
+            .unwrap()
+            .call(make_exchange("k", "X", "nonbool-body-value"))
+            .await
+            .unwrap_err();
+        let CamelError::ExpressionFailed {
+            language,
+            route_id,
+            step_id,
+            verb,
+            class,
+            ..
+        } = &err
+        else {
+            panic!("wrong variant: {err:?}")
+        };
+        assert_eq!(language, "simple");
+        assert_eq!(route_id, "r1");
+        assert_eq!(step_id, "aggregate#3");
+        assert_eq!(verb, "aggregate");
+        assert_eq!(class, &ExpressionErrorClass::TypeMismatch);
         assert!(
-            matches!(&err, CamelError::ProcessorError(msg) if msg.contains("bool")),
+            !format!("{err}").contains("nonbool-body-value"),
+            "rendered error must not leak the body value: {err}"
+        );
+        assert!(
+            !format!("{err:?}").contains("nonbool-body-value"),
+            "debug error must not leak the body value: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_predicate_without_eval_meta_is_processor_error() {
+        use camel_api::aggregator::{CompletionCondition, CompletionMode};
+
+        let mut config = AggregatorConfig::correlate_by("k")
+            .complete_when_size(1)
+            .build()
+            .expect("valid aggregator config");
+        config.completion = CompletionMode::Single(CompletionCondition::PredicateExpr {
+            expr: "${body}".into(),
+            language: "simple".into(),
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let mut svc = AggregatorService::try_new(config, tx, registry_with_simple(), cancel)
+            .expect("valid config");
+        let err = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(make_exchange("k", "X", "x"))
+            .await
+            .unwrap_err();
+        let CamelError::ProcessorError(msg) = &err else {
+            panic!("wrong variant: {err:?}")
+        };
+        assert!(
+            msg.contains("bool"),
             "error must carry the type-mismatch text naming bool: {err:?}"
         );
     }
@@ -2985,7 +3105,7 @@ mod tests {
         let registry = registry_with_simple();
 
         // `${body} > 1` over a non-numeric body is an evaluation error. The
-        // aggregator has no `EvalMeta`, so it surfaces as `ProcessorError`.
+        // direct evaluator has no route meta, so it surfaces as `ProcessorError`.
         // Compilation succeeds; the error still surfaces per exchange.
         let mode = CompletionMode::Single(CompletionCondition::PredicateExpr {
             expr: "${body} > 1".to_string(),
@@ -2993,7 +3113,7 @@ mod tests {
         });
         let incoming = make_exchange("k", "X", "hello");
         let compiled = compile_test_completion(&mode, &registry).expect("compile must succeed");
-        let err = evaluate_completion_predicate(&compiled, &incoming)
+        let err = evaluate_completion_predicate(&compiled, &incoming, None)
             .await
             .expect_err("evaluation error must propagate, not coerce to false");
         assert!(

@@ -571,6 +571,11 @@ impl StepCompiler for SplittingCompiler {
                     svc =
                         svc.with_queue_metrics(ctx.rt.metrics(), format!("aggregator:{route_id}"));
                 }
+                svc = svc.with_eval_meta(
+                    ctx.route_id.unwrap_or("(unassigned)"),
+                    "aggregate",
+                    step_index,
+                );
                 let lifecycle: Arc<dyn StepLifecycle> = Arc::new(svc.clone());
                 Ok(CompileOutcome::Matched(CompiledStep::Process {
                     kind_hint: SpanKindHint::Internal,
@@ -630,6 +635,10 @@ mod tests {
     use crate::lifecycle::adapters::step_compilers::build_registry;
     use crate::lifecycle::adapters::step_resolution::FunctionStagingMode;
     use crate::lifecycle::application::route_definition::LanguageExpressionDef;
+    use camel_api::ExpressionErrorClass;
+    use camel_api::Message;
+    use camel_api::aggregator::CompletionCondition;
+    use camel_api::aggregator::CompletionMode;
     use camel_api::{BoxProcessorExt, OpaqueProcessor, PipelineOutcome};
     use camel_processor::aggregator::LanguageEntry;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -820,6 +829,78 @@ mod tests {
             matches!(&err, CamelError::ProcessorError(msg) if msg.contains("unclosed interpolation")),
             "malformed completion predicate must fail in the Simple parser: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn aggregate_completion_predicate_error_carries_route_meta() {
+        let pc = ProducerContext::default();
+        let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+        let languages = languages_with_simple();
+        let beans: Arc<Mutex<BeanRegistry>> = Arc::new(Mutex::new(BeanRegistry::new()));
+        let component_ctx: Arc<dyn ComponentContext> = Arc::new(NoOpComponentContext);
+        let staging = FunctionStagingMode::DirectAdd;
+        let idempotent_repositories = crate::IdempotentRegistry::new();
+        let claim_check_repositories = crate::ClaimCheckRegistry::new();
+        let cache_repositories = crate::CacheRegistry::new();
+
+        let mut ctx = test_ctx(
+            &pc,
+            rt,
+            &languages,
+            &beans,
+            component_ctx,
+            &staging,
+            &idempotent_repositories,
+            &claim_check_repositories,
+            &cache_repositories,
+        );
+        ctx.route_id = Some("r9");
+
+        let mut config = AggregatorConfig::correlate_by("id")
+            .complete_when_size(1)
+            .build()
+            .expect("valid aggregator config");
+        config.completion = CompletionMode::Single(CompletionCondition::PredicateExpr {
+            expr: "${body}".into(),
+            language: "simple".into(),
+        });
+
+        let mut reg = StepCompilerRegistry::new();
+        reg.register(Box::new(super::SplittingCompiler));
+
+        let compiled = reg
+            .compile_step(BuilderStep::Aggregate { config }, 4, &ctx)
+            .expect("compilation should succeed")
+            .expect("should match Aggregate");
+        let processor = match compiled {
+            CompiledStep::Process { processor, .. } => processor,
+            other => panic!("Expected CompiledStep::Process, got {other:?}"),
+        };
+
+        let mut msg = Message::new("nonbool-body-value");
+        msg.headers
+            .insert("id".to_string(), serde_json::json!("k1"));
+
+        let err = tower::ServiceExt::oneshot(processor, Exchange::new(msg))
+            .await
+            .expect_err("predicate evaluation must fail");
+
+        let CamelError::ExpressionFailed {
+            language,
+            route_id,
+            step_id,
+            verb,
+            class,
+            ..
+        } = &err
+        else {
+            panic!("wrong variant: {err:?}")
+        };
+        assert_eq!(route_id, "r9");
+        assert_eq!(step_id, "aggregate#4");
+        assert_eq!(verb, "aggregate");
+        assert_eq!(language, "simple");
+        assert_eq!(*class, ExpressionErrorClass::TypeMismatch);
     }
 
     #[tokio::test]

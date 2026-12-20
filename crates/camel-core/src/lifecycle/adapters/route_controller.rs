@@ -52,6 +52,7 @@ use crate::lifecycle::adapters::step_compilers::CompiledStep;
 use crate::lifecycle::application::route_definition::{BuilderStep, RouteDefinition};
 pub(crate) use crate::lifecycle::domain::CompiledPipeline;
 use crate::shared::components::domain::Registry;
+use crate::shared::observability::adapters::tracer::record_language_eval_failure;
 use crate::shared::observability::domain::{DetailLevel, TracerConfig};
 use camel_bean::BeanRegistry;
 
@@ -1237,6 +1238,7 @@ impl DefaultRouteController {
             Arc::clone(&self.languages),
             route_cancel_clone,
         )?;
+        svc = svc.with_eval_meta(route_id, "aggregate", split.step_index);
         // Queue-depth visibility: the TTL-sweep pass reports the buffered
         // group count as camel_queue_depth{queue="aggregator:<route>"}.
         if let Some(metrics) = self.tracer_metrics.clone() {
@@ -1451,6 +1453,13 @@ impl DefaultRouteController {
                                         }
                                     }
                                     Err(e) => {
+                                        if let Some(m) = metrics_for_reply_drop.as_deref() {
+                                            record_language_eval_failure(
+                                                m,
+                                                &route_id_for_metrics,
+                                                &e,
+                                            );
+                                        }
                                         send_reply_or_b_prime(
                                             reply_tx,
                                             Err(e),

@@ -5,7 +5,10 @@ use crate::lifecycle::application::route_definition::{BuilderStep, RouteDefiniti
 use crate::shared::components::domain::Registry;
 use arc_swap::ArcSwap;
 use camel_api::BranchConcurrency;
+use camel_api::ExpressionErrorClass;
 use camel_api::SpanKindHint;
+use camel_api::aggregator::CompletionCondition;
+use camel_api::aggregator::CompletionMode;
 use camel_api::function::PrepareToken;
 use camel_api::security_policy::{
     AuthContext, AuthorizationDecision, CredentialSource, Principal, SecurityPolicy,
@@ -1798,6 +1801,152 @@ async fn direct_entry_aggregate_delivers_single_aggregated_reply() {
             "aggregated reply missing body of frag-{i}: {aggregated:?}"
         );
     }
+}
+
+// ── aggregator-predicate-evalmeta (Task 1.3): split-pipeline runtime proof ──
+
+/// Captures every `record_counter` call as `"name:k=v:..."` (labels in call
+/// order); the other six required `MetricsCollector` methods are no-ops.
+/// `RecordingCollector` discards labels, so the
+/// `language_eval_failures_total` label assertion needs this variant.
+#[derive(Default)]
+struct LabelCaptureCollector {
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl MetricsCollector for LabelCaptureCollector {
+    fn record_exchange_duration(&self, _route_id: &str, _duration: Duration) {}
+    fn increment_errors(&self, _route_id: &str, _error_type: &str) {}
+    fn increment_exchanges(&self, _route_id: &str) {}
+    fn set_queue_depth(&self, _route_id: &str, _depth: usize) {}
+    fn record_circuit_breaker_change(&self, _route_id: &str, _from: &str, _to: &str) {}
+    fn record_histogram(&self, _name: &str, _value: f64, _labels: &[(&str, &str)]) {}
+    fn record_counter(&self, name: &str, _value: f64, labels: &[(&str, &str)]) {
+        let rendered = labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push(format!("{name}:{rendered}"));
+    }
+}
+
+#[tokio::test]
+async fn split_aggregate_predicate_failure_delivers_typed_reply_and_counts_once() {
+    let registry = Arc::new(std::sync::Mutex::new(Registry::new()));
+    {
+        let mut guard = registry.lock().expect("registry lock");
+        guard.register(Arc::new(camel_component_direct::DirectComponent::new()));
+        guard.register(Arc::new(camel_component_timer::TimerComponent::new()));
+        guard.register(Arc::new(camel_component_mock::MockComponent::new()));
+        guard.register(Arc::new(camel_component_log::LogComponent::new()));
+    }
+    let mut controller =
+        DefaultRouteController::new(registry, Arc::new(NoopPlatformService::default()));
+    register_simple_language(&mut controller);
+    let collector = Arc::new(LabelCaptureCollector::default());
+    controller.set_tracer_metrics(collector.clone());
+
+    // Timeout in completion policy materializes the pre/agg/post split; the
+    // completion predicate is evaluated for the single "abandoned" exchange.
+    let mut config = camel_api::AggregatorConfig::correlate_by("key")
+        .complete_on_timeout(Duration::from_secs(2))
+        .build()
+        .expect("valid aggregator config");
+    config.completion = CompletionMode::Any(vec![
+        CompletionCondition::PredicateExpr {
+            expr: "${body}".into(),
+            language: "simple".into(),
+        },
+        CompletionCondition::Timeout(Duration::from_secs(2)),
+    ]);
+
+    let route = RouteDefinition::new(
+        "direct:agg-in",
+        vec![
+            // Leading step so the Aggregate's original ordinal is 1.
+            BuilderStep::DeclarativeSetHeader {
+                key: "key".into(),
+                value: ValueSourceDef::Literal(Value::String("order-1".into())),
+            },
+            BuilderStep::Aggregate { config },
+            BuilderStep::To("mock:out".into()),
+        ],
+    )
+    .with_route_id("agg-evalmeta");
+    controller.add_route(route).await.expect("route adds");
+    controller
+        .start_route("agg-evalmeta")
+        .await
+        .expect("route starts");
+    controller.cohort.open();
+
+    let sender = controller
+        .routes
+        .get("agg-evalmeta")
+        .and_then(|r| r.channel_sender.clone())
+        .expect("channel sender should exist after start");
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    sender
+        .send(ExchangeEnvelope {
+            exchange: Exchange::new(Message::new("abandoned")),
+            reply_tx: Some(reply_tx),
+            in_flight_claim: None,
+        })
+        .await
+        .expect("envelope dispatch");
+    let reply = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+        .await
+        .expect("aggregate reply must not time out")
+        .expect("reply channel must not close");
+    let err = reply.expect_err("a non-bool completion predicate must reply Err");
+    let CamelError::ExpressionFailed {
+        language,
+        route_id,
+        step_id,
+        verb,
+        class,
+        ..
+    } = &err
+    else {
+        panic!("wrong variant: {err:?}");
+    };
+    assert_eq!(language, "simple");
+    assert_eq!(route_id, "agg-evalmeta");
+    assert_eq!(step_id, "aggregate#1");
+    assert_eq!(verb, "aggregate");
+    assert_eq!(*class, ExpressionErrorClass::TypeMismatch);
+
+    let expected = "language_eval_failures_total:language=simple:route=agg-evalmeta:verb=aggregate:class=type-mismatch";
+    {
+        let calls = collector.calls.lock().expect("calls lock");
+        let failures: Vec<&String> = calls
+            .iter()
+            .filter(|c| c.starts_with("language_eval_failures_total"))
+            .collect();
+        assert_eq!(
+            failures.len(),
+            1,
+            "the failure must be counted exactly once, got {failures:?}"
+        );
+        assert_eq!(
+            failures[0].as_str(),
+            expected,
+            "counter labels must carry all four config-derived values"
+        );
+    }
+
+    controller
+        .stop_route("agg-evalmeta")
+        .await
+        .expect("route stops");
+    controller
+        .remove_route("agg-evalmeta")
+        .await
+        .expect("route removes");
 }
 
 #[tokio::test]

@@ -1,0 +1,24 @@
+{
+  "kind": "holistic-review",
+  "change": "aggregator-predicate-evalmeta",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "session": "ses_d6db0724cffeMlHajw5VeULUyH",
+  "date": "2026-12-20",
+  "reviewed_head": "d1e064447",
+  "merge_base": "bf78a00c8",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "(Arc<dyn Predicate>, String) tuple vs ADR-0091 named-fields norm at aggregator.rs:362,447,1447",
+      "disposition": "deferred via bd follow-up (discovered-from:rc-dhppc): the tuple shape is the explicitly blessed plan decision (plan hash 1643317b); reviewer adjudicated as optional cleanup-PR work, not a defect. No behavioral change proposed."
+    }
+  ],
+  "cross_cutting_verified": [
+    "no double-mapping: two construction sites (splitting.rs:574 embedded, route_controller.rs:1241 split on a fresh service); split detector consumes the step so the embedded arm never also fires",
+    "no double-counting: step-loop site (route_compiler.rs:662-665) embedded-only; forward-loop Err arm (route_controller.rs:1456-1462) split-only; record precedes reply send",
+    "spec fidelity: to_expression_failed typed path, verbatim fallback, verbatim split delivery, compile arm untouched",
+    "coverage: all delta scenarios owned; doTry-before-arm clause transitively covered per blessed disposition",
+    "hygiene: tasks.md 3/3 checked; scope clean (camel-processor + camel-core + openspec artifacts only)"
+  ]
+}

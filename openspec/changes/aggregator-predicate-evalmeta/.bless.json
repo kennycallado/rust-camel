@@ -1,0 +1,15 @@
+{
+  "kind": "plan",
+  "change": "aggregator-predicate-evalmeta",
+  "verdict": "BLESSED",
+  "hash": "sha256:1643317bbe911afc0e48fcc319f2299e19cdd700b850476342fc5330c7a7b18e",
+  "expert": "e_gpt",
+  "session": "ses_d6e01ec97ffexaym1hSl89hG7m",
+  "date": "2026-12-20",
+  "supersedes": "spec blessing sha256:b5df945009b5d282d1ba3aac708ede8965a19ae614d925e4bea6ebec21ba5a5f (ses_d6e179868ffe2dfCkRfbzRpLbY)",
+  "re_bless_rounds": [
+    "ses_d6e01ec97ffexaym1hSl89hG7m BLESS-WITH-FIXES (3 blocking fixture fixes: completion bound, correlation header, DirectComponent)",
+    "ses_d6e01ec97ffexaym1hSl89hG7m BLESS-WITH-FIXES (E0382 borrow-match + import discipline; stale fixture text)",
+    "ses_d6e01ec97ffexaym1hSl89hG7m BLESS-WITH-FIXES (one-line err binding)"
+  ]
+}

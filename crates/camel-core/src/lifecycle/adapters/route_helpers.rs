@@ -99,6 +99,10 @@ pub(crate) struct AggregateSplitInfo {
     pub(super) pre_pipeline: SharedPipeline,
     pub(super) agg_config: AggregatorConfig,
     pub(super) post_pipeline: SharedPipeline,
+    /// Top-level ordinal of the Aggregate step (from
+    /// `find_top_level_aggregate_requiring_split`), threaded so the
+    /// split-pipeline construction can build `aggregate#{index}` step ids.
+    pub(super) step_index: usize,
 }
 
 /// A route that has been compiled and registered with the controller.
