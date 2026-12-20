@@ -67,7 +67,7 @@ use super::CompileError;
 use super::manifest;
 use super::signature;
 use super::store::{
-    SubstitutionContext, SubstitutionEntry, SubstitutionSpan, VirtualDocumentStore,
+    StoreEntry, SubstitutionContext, SubstitutionEntry, SubstitutionSpan, VirtualDocumentStore,
 };
 use super::trailer::{self, TrailerKind};
 use super::trust;
@@ -462,6 +462,19 @@ impl std::error::Error for PrepareError {
     }
 }
 
+/// Renders a store logical path for boot diagnostics: secret-class
+/// entries ([`super::policy::is_secret_asset_class`]) render the opaque
+/// [`camel_bundles::SECRET_ASSET_LABEL`], public entries and paths
+/// naming no store entry render verbatim.
+pub(crate) fn asset_diagnostic_path(entries: &[StoreEntry], path: &str) -> String {
+    if let Some(entry) = entries.iter().find(|entry| entry.path == path)
+        && super::policy::is_secret_asset_class(entry.asset_class.as_deref())
+    {
+        return camel_bundles::SECRET_ASSET_LABEL.to_string();
+    }
+    path.to_string()
+}
+
 /// Populates the process-global asset registry from the decoded store's
 /// entries, positionally paired with the manifest's `embedded_files`
 /// (same canonical order), verifying every entry's kind, length, and
@@ -480,13 +493,14 @@ fn populate_asset_registry(
         let Some(bytes) = store.read(&entry.path) else {
             return Err(PrepareError::StoreInconsistent(format!(
                 "store entry {} is unreadable",
-                entry.path
+                asset_diagnostic_path(std::slice::from_ref(entry), &entry.path)
             )));
         };
         assets.push(camel_bundles::RegistryAsset {
             logical_path: entry.path.clone(),
             kind: entry.kind.as_str().to_string(),
             bytes: bytes.to_vec(),
+            secret: super::policy::is_secret_asset_class(entry.asset_class.as_deref()),
         });
     }
     let declared: Vec<camel_bundles::RegistryManifestEntry> = manifest
@@ -604,7 +618,7 @@ fn rewrite_store_entries(
         if start > end || end > old.len() {
             return Err(CompileError::InvalidDocument(format!(
                 "store entry {} has an out-of-bounds range",
-                entry.path
+                asset_diagnostic_path(std::slice::from_ref(&*entry), &entry.path)
             )));
         }
         if start > cursor {
@@ -732,9 +746,16 @@ pub(crate) fn prepare_embedded_assets_with_candidates(
     let mut targets: Vec<(&SubstitutionEntry, String, String)> = Vec::new();
     for entry in &store.index.substitutions {
         let Some(rel) = entry.asset.strip_prefix("assets/") else {
+            // A hand-routed store index passes decode with a substitution
+            // whose `asset` field names the secret asset entry WITHOUT the
+            // `assets/` prefix (`StoreIndex::decode` checks path validity and
+            // reference kind but does not enforce the prefix,
+            // `embedded_store.rs:418-435`, `:626-639`); this arm then prints
+            // that path, so the uniform lookup is load-bearing here, not
+            // decorative.
             return Err(PrepareError::StoreInconsistent(format!(
                 "substitution target {} is not an asset entry",
-                entry.asset
+                asset_diagnostic_path(&store.index.entries, &entry.asset)
             )));
         };
         let Some(class) = store
@@ -746,7 +767,7 @@ pub(crate) fn prepare_embedded_assets_with_candidates(
         else {
             return Err(PrepareError::StoreInconsistent(format!(
                 "substitution target {} is not a store asset entry",
-                entry.asset
+                asset_diagnostic_path(&store.index.entries, &entry.asset)
             )));
         };
         targets.push((entry, rel.to_string(), class));
@@ -777,11 +798,15 @@ pub(crate) fn prepare_embedded_assets_with_candidates(
             // Every in-memory class reads its bytes from the verified
             // store: the `StoreInconsistent` guard applies to all four,
             // so an unreadable substitution target never reaches a
-            // registry or a rewritten site.
+            // registry or a rewritten site. This branch serves the
+            // in-memory partition only: `is_in_memory_class`
+            // (`policy.rs:162-166`) admits exactly the proto, xslt, xsd,
+            // and sql classes — never `SECRET_ASSET_CLASS` — so a secret
+            // target always partitions to the disk branch and site 6.
             let Some(bytes) = store.read(&entry.asset) else {
                 return Err(PrepareError::StoreInconsistent(format!(
                     "substitution target {} is unreadable",
-                    entry.asset
+                    asset_diagnostic_path(&store.index.entries, &entry.asset)
                 )));
             };
             camel_component_api::embedded_assets::register(&entry.asset, bytes.to_vec());
@@ -844,7 +869,7 @@ pub(crate) fn prepare_embedded_assets_with_candidates(
             let Some(bytes) = store.read(&entry.asset) else {
                 return Err(PrepareError::StoreInconsistent(format!(
                     "substitution target {} is unreadable",
-                    entry.asset
+                    asset_diagnostic_path(&store.index.entries, &entry.asset)
                 )));
             };
             materialization
@@ -2681,6 +2706,533 @@ mod tests {
         assert_eq!(
             camel_component_api::embedded_assets::EMBEDDED_REF_PREFIX,
             "camel-embedded:"
+        );
+    }
+
+    // ── Asset store path redaction (asset-store-path-redaction Task 2.1) ──
+
+    /// Corrupt one store entry's range post-derive with a bounded
+    /// out-of-bounds offset: `read` returns `None` without overflow.
+    fn corrupt_entry_range(store: &mut VirtualDocumentStore, entry_path: &str) {
+        let offset = store.content.len() as u64 + 1;
+        let entry = store
+            .index
+            .entries
+            .iter_mut()
+            .find(|entry| entry.path == entry_path)
+            .expect("corrupted store entry present");
+        entry.offset = offset;
+    }
+
+    /// Seed the process-global asset registry with an empty map.
+    fn seed_registry() {
+        let _ = camel_bundles::AssetRegistry::global().populate(vec![], &[]);
+        assert!(camel_bundles::AssetRegistry::global().is_populated());
+    }
+
+    /// Hand-routed schema-2 store whose asset entries carry no `assets/`
+    /// prefix and whose single substitution names one of them directly.
+    fn non_prefixed_hand_routed_fixture(
+        substitution_asset: &str,
+    ) -> (VirtualDocumentStore, String) {
+        let route_bytes = b"routes: []\n";
+        let cert_bytes = b"fixture-cert-763";
+        let key_bytes = b"fixture-secret-material-763\n";
+        let mut content = Vec::new();
+        let route_offset = content.len() as u64;
+        content.extend_from_slice(route_bytes);
+        let cert_offset = content.len() as u64;
+        content.extend_from_slice(cert_bytes);
+        let key_offset = content.len() as u64;
+        content.extend_from_slice(key_bytes);
+        let entries = format!(
+            "{{\"asset_class\":null,\"kind\":\"route\",\"length\":{},\"offset\":{},\
+              \"path\":\"app.yaml\"}},\
+             {{\"asset_class\":\"certificate\",\"kind\":\"asset\",\"length\":{},\"offset\":{},\
+              \"path\":\"grpc/svc763.crt\"}},\
+             {{\"asset_class\":\"private key\",\"kind\":\"asset\",\"length\":{},\"offset\":{},\
+              \"path\":\"tls/server.key\"}}",
+            route_bytes.len(),
+            route_offset,
+            cert_bytes.len(),
+            cert_offset,
+            key_bytes.len(),
+            key_offset,
+        );
+        let substitutions = format!(
+            "[{{\"asset\":\"{substitution_asset}\",\"context\":\"uri\",\
+              \"declared\":\"declared-763\",\"document\":\"app.yaml\",\
+              \"spans\":[{{\"end\":1,\"start\":0}}]}}]"
+        );
+        let index_json = format!(
+            "{{\"config_references\":[],\"entry_point\":\"app.yaml\",\
+             \"entries\":[{entries}],\
+             \"source_plan\":{{\"references\":[\"app.yaml\"]}},\
+             \"store_schema\":{},\"substitutions\":{substitutions}}}",
+            super::super::store::STORE_SCHEMA
+        );
+        let store = VirtualDocumentStore::decode(content, index_json.as_bytes())
+            .expect("hand-routed store decodes");
+        let manifest = super::manifest::derive_for_store(&store, TrailerKind::Route, &[])
+            .expect("manifest derives");
+        (store, manifest.to_canonical_json())
+    }
+
+    #[test]
+    fn site6_substitution_target_unreadable_seeded() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+
+        let doc = "routes:\n  - id: grpc-serve\n    from: \
+                   'grpc://127.0.0.1:50051/p763.Svc/M?serverKeyPath=tls/server.key&transport=tls'\n    \
+                   steps:\n      - log: req\n";
+        let (mut store, manifest_json) = build_in_memory_fixture(
+            doc,
+            "tls/server.key",
+            "private key",
+            "tls/server.key",
+            b"fixture-secret-material-763\n",
+        );
+        seed_registry();
+        corrupt_entry_range(&mut store, "assets/tls/server.key");
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        let err = super::prepare_embedded_assets_with_candidates(
+            &mut store,
+            &manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("corrupted secret substitution target must fail closed");
+        let super::PrepareError::StoreInconsistent(reason) = &err else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        assert!(
+            reason.contains("substitution target"),
+            "site-6 wording expected: {reason}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "secret path must render the label: {display}"
+        );
+        assert!(
+            !display.contains("tls/server.key"),
+            "secret path must not leak: {display}"
+        );
+        assert!(
+            !display.contains("fixture-secret-material-763"),
+            "fixture bytes must not leak: {display}"
+        );
+    }
+
+    #[test]
+    fn site1_store_entry_unreadable_fresh_process() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        // (a) secret: private-key-class asset.
+        let secret_doc = "routes:\n  - id: grpc-serve\n    from: \
+                          'grpc://127.0.0.1:50051/p763.Svc/M?serverKeyPath=tls/server.key&transport=tls'\n    \
+                          steps:\n      - log: req\n";
+        let (mut secret_store, secret_manifest_json) = build_in_memory_fixture(
+            secret_doc,
+            "tls/server.key",
+            "private key",
+            "tls/server.key",
+            b"fixture-secret-material-763\n",
+        );
+        corrupt_entry_range(&mut secret_store, "assets/tls/server.key");
+        let populated_before_secret = camel_bundles::AssetRegistry::global().is_populated();
+        let secret_err = super::prepare_embedded_assets_with_candidates(
+            &mut secret_store,
+            &secret_manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("corrupted secret store entry must fail closed");
+        let super::PrepareError::StoreInconsistent(secret_reason) = &secret_err else {
+            panic!("unexpected prepare error: {secret_err:?}");
+        };
+        let secret_display = secret_err.to_string();
+        if populated_before_secret {
+            assert!(
+                secret_reason.contains("substitution target"),
+                "seeded arm expects site-6 wording: {secret_reason}"
+            );
+        } else {
+            assert!(
+                secret_reason.contains("store entry"),
+                "fresh-process arm expects site-1 wording: {secret_reason}"
+            );
+        }
+        assert!(
+            secret_display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "secret path must render the label: {secret_display}"
+        );
+        assert!(
+            !secret_display.contains("tls/server.key"),
+            "secret path must not leak: {secret_display}"
+        );
+
+        // (b) public control: certificate-class asset.
+        let public_doc = "routes:\n  - id: grpc-serve\n    from: \
+                          'grpc://127.0.0.1:50051/p763.Svc/M?serverCertPath=grpc/svc763.crt&transport=tls'\n    \
+                          steps:\n      - log: req\n";
+        let (mut public_store, public_manifest_json) = build_in_memory_fixture(
+            public_doc,
+            "grpc/svc763.crt",
+            "certificate",
+            "grpc/svc763.crt",
+            b"fixture-cert-763",
+        );
+        corrupt_entry_range(&mut public_store, "assets/grpc/svc763.crt");
+        let populated_before_public = camel_bundles::AssetRegistry::global().is_populated();
+        let public_err = super::prepare_embedded_assets_with_candidates(
+            &mut public_store,
+            &public_manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("corrupted public store entry must fail closed");
+        let super::PrepareError::StoreInconsistent(public_reason) = &public_err else {
+            panic!("unexpected prepare error: {public_err:?}");
+        };
+        let public_display = public_err.to_string();
+        if populated_before_public {
+            assert!(
+                public_reason.contains("substitution target"),
+                "seeded arm expects site-6 wording: {public_reason}"
+            );
+        } else {
+            assert!(
+                public_reason.contains("store entry"),
+                "fresh-process arm expects site-1 wording: {public_reason}"
+            );
+        }
+        assert!(
+            public_display.contains("grpc/svc763.crt"),
+            "public path must stay visible: {public_display}"
+        );
+        assert!(
+            !public_display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "public control must not render the label: {public_display}"
+        );
+    }
+
+    #[test]
+    fn public_corrupted_entry_control_keeps_path() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+
+        let doc = "routes:\n  - id: grpc-serve\n    from: \
+                   'grpc://127.0.0.1:50051/p763.Svc/M?serverCertPath=grpc/svc763.crt&transport=tls'\n    \
+                   steps:\n      - log: req\n";
+        let (mut store, manifest_json) = build_in_memory_fixture(
+            doc,
+            "grpc/svc763.crt",
+            "certificate",
+            "grpc/svc763.crt",
+            b"fixture-cert-763",
+        );
+        seed_registry();
+        corrupt_entry_range(&mut store, "assets/grpc/svc763.crt");
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        let err = super::prepare_embedded_assets_with_candidates(
+            &mut store,
+            &manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("corrupted public substitution target must fail closed");
+        let super::PrepareError::StoreInconsistent(_) = &err else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("grpc/svc763.crt"),
+            "public path must stay visible: {display}"
+        );
+        assert!(
+            !display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "public control must not render the label: {display}"
+        );
+    }
+
+    #[test]
+    fn site2_rewrite_rejects_out_of_bounds_secret_entry() {
+        let doc = "routes:\n  - id: grpc-serve\n    from: \
+                   'grpc://127.0.0.1:50051/p763.Svc/M?serverCertPath=grpc/svc763.crt&transport=tls'\n    \
+                   steps:\n      - log: req\n";
+        let store = VirtualDocumentStore::build_with_assets(
+            "app.yaml",
+            &[StoreDocument {
+                path: "app.yaml".to_string(),
+                kind: StoreEntryKind::Route,
+                bytes: doc.as_bytes().to_vec(),
+            }],
+            &[
+                StoreAsset {
+                    path: "tls/server.key".to_string(),
+                    class: Some("private key".to_string()),
+                    bytes: b"fixture-secret-material-763\n".to_vec(),
+                },
+                StoreAsset {
+                    path: "grpc/svc763.crt".to_string(),
+                    class: Some("certificate".to_string()),
+                    bytes: b"fixture-cert-763".to_vec(),
+                },
+            ],
+            &[],
+            &["app.yaml".to_string()],
+            &[SubstitutionEntry {
+                asset: "assets/grpc/svc763.crt".to_string(),
+                context: SubstitutionContext::Uri,
+                declared: "grpc/svc763.crt".to_string(),
+                document: "app.yaml".to_string(),
+                spans: vec![declared_span(doc, "grpc/svc763.crt")],
+            }],
+        )
+        .expect("store builds");
+        let manifest =
+            super::manifest::derive_for_store(&store, TrailerKind::Route, &[]).expect("manifest");
+        let _ = manifest.to_canonical_json();
+        let mut store = store;
+        corrupt_entry_range(&mut store, "assets/tls/server.key");
+
+        let mut sites: std::collections::BTreeMap<String, Vec<(SubstitutionSpan, Vec<u8>)>> =
+            std::collections::BTreeMap::new();
+        sites.insert(
+            "app.yaml".to_string(),
+            vec![(SubstitutionSpan { start: 0, end: 1 }, b"X".to_vec())],
+        );
+
+        let err = super::rewrite_store_entries(&mut store, &sites)
+            .expect_err("out-of-bounds secret entry must fail the rewrite");
+        let super::super::CompileError::InvalidDocument(message) = err else {
+            panic!("unexpected rewrite error variant");
+        };
+        assert!(
+            message.contains("has an out-of-bounds range"),
+            "out-of-bounds wording expected: {message}"
+        );
+        assert!(
+            message.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "secret path must render the label: {message}"
+        );
+        assert!(
+            !message.contains("tls/server.key"),
+            "secret path must not leak: {message}"
+        );
+    }
+
+    #[test]
+    fn site2_rewrite_public_control() {
+        let doc = "routes:\n  - id: grpc-serve\n    from: \
+                   'grpc://127.0.0.1:50051/p763.Svc/M?serverCertPath=grpc/svc763.crt&transport=tls'\n    \
+                   steps:\n      - log: req\n";
+        let store = VirtualDocumentStore::build_with_assets(
+            "app.yaml",
+            &[StoreDocument {
+                path: "app.yaml".to_string(),
+                kind: StoreEntryKind::Route,
+                bytes: doc.as_bytes().to_vec(),
+            }],
+            &[
+                StoreAsset {
+                    path: "grpc/svc763.crt".to_string(),
+                    class: Some("certificate".to_string()),
+                    bytes: b"fixture-cert-763".to_vec(),
+                },
+                StoreAsset {
+                    path: "grpc/svc763.ca".to_string(),
+                    class: Some("certificate".to_string()),
+                    bytes: b"fixture-ca-763".to_vec(),
+                },
+            ],
+            &[],
+            &["app.yaml".to_string()],
+            &[SubstitutionEntry {
+                asset: "assets/grpc/svc763.crt".to_string(),
+                context: SubstitutionContext::Uri,
+                declared: "grpc/svc763.crt".to_string(),
+                document: "app.yaml".to_string(),
+                spans: vec![declared_span(doc, "grpc/svc763.crt")],
+            }],
+        )
+        .expect("store builds");
+        let manifest =
+            super::manifest::derive_for_store(&store, TrailerKind::Route, &[]).expect("manifest");
+        let _ = manifest.to_canonical_json();
+        let mut store = store;
+        corrupt_entry_range(&mut store, "assets/grpc/svc763.ca");
+
+        let mut sites: std::collections::BTreeMap<String, Vec<(SubstitutionSpan, Vec<u8>)>> =
+            std::collections::BTreeMap::new();
+        sites.insert(
+            "app.yaml".to_string(),
+            vec![(SubstitutionSpan { start: 0, end: 1 }, b"X".to_vec())],
+        );
+
+        let err = super::rewrite_store_entries(&mut store, &sites)
+            .expect_err("out-of-bounds public entry must fail the rewrite");
+        let super::super::CompileError::InvalidDocument(message) = err else {
+            panic!("unexpected rewrite error variant");
+        };
+        assert!(
+            message.contains("has an out-of-bounds range"),
+            "out-of-bounds wording expected: {message}"
+        );
+        assert!(
+            message.contains("grpc/svc763.ca"),
+            "public path must stay visible: {message}"
+        );
+        assert!(
+            !message.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "public control must not render the label: {message}"
+        );
+    }
+
+    #[test]
+    fn non_store_substitution_target_renders_raw() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+
+        let doc = "routes:\n  - id: grpc-serve\n    from: \
+                   'grpc://127.0.0.1:50051/p763.Svc/M?serverCertPath=grpc/svc763.crt&transport=tls'\n    \
+                   steps:\n      - log: req\n";
+        let (mut store, manifest_json) = build_in_memory_fixture(
+            doc,
+            "grpc/svc763.crt",
+            "certificate",
+            "grpc/svc763.crt",
+            b"fixture-cert-763",
+        );
+        store.index.substitutions[0].asset = "assets/absent/x.crt".to_string();
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        let err = super::prepare_embedded_assets_with_candidates(
+            &mut store,
+            &manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("missing store asset entry must fail closed");
+        let super::PrepareError::StoreInconsistent(reason) = &err else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        assert!(
+            reason.contains("is not a store asset entry"),
+            "site-4 wording expected: {reason}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("assets/absent/x.crt"),
+            "non-store target must render raw: {display}"
+        );
+    }
+
+    #[test]
+    fn site3_non_prefixed_secret_target_renders_label() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+        let (mut store, manifest_json) = non_prefixed_hand_routed_fixture("tls/server.key");
+        let populated_before = camel_bundles::AssetRegistry::global().is_populated();
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        let err = super::prepare_embedded_assets_with_candidates(
+            &mut store,
+            &manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("non-prefixed substitution target must fail closed");
+        let super::PrepareError::StoreInconsistent(reason) = &err else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        assert!(
+            reason.contains("is not an asset entry"),
+            "site-3 wording expected (populated_before={populated_before}): {reason}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "secret operand must render the label (populated_before={populated_before}): {display}"
+        );
+        assert!(
+            !display.contains("tls/server.key"),
+            "secret operand must not leak: {display}"
+        );
+    }
+
+    #[test]
+    fn site3_non_prefixed_public_target_renders_raw() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+        let (mut store, manifest_json) = non_prefixed_hand_routed_fixture("grpc/svc763.crt");
+        let populated_before = camel_bundles::AssetRegistry::global().is_populated();
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        let err = super::prepare_embedded_assets_with_candidates(
+            &mut store,
+            &manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("non-prefixed public substitution target must fail closed");
+        let super::PrepareError::StoreInconsistent(reason) = &err else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        assert!(
+            reason.contains("is not an asset entry"),
+            "site-3 wording expected (populated_before={populated_before}): {reason}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("grpc/svc763.crt"),
+            "public operand must render raw (populated_before={populated_before}): {display}"
+        );
+        assert!(
+            !display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "public control must not render the label: {display}"
+        );
+    }
+
+    #[test]
+    fn in_memory_unreadable_target_renders_raw() {
+        let _serial = PREPARE_LOCK.lock().expect("prepare lock");
+
+        let asset_path = "styles/x763.xslt";
+        let doc = "routes:\n  - id: xslt763\n    from: timer:t\n    steps:\n      - to: \
+                   'xslt:styles/x763.xslt'\n";
+        let (mut store, manifest_json) = build_in_memory_fixture(
+            doc,
+            asset_path,
+            super::super::policy::XSLT_ASSET_CLASS,
+            asset_path,
+            b"<xsl:stylesheet version=\"1.0\">fixture-x763</xsl:stylesheet>",
+        );
+        let populated_before = camel_bundles::AssetRegistry::global().is_populated();
+        corrupt_entry_range(&mut store, "assets/styles/x763.xslt");
+        let writable = tempfile::tempdir().expect("test-owned writable candidate");
+
+        let err = super::prepare_embedded_assets_with_candidates(
+            &mut store,
+            &manifest_json,
+            &[writable.path().to_path_buf()],
+        )
+        .expect_err("corrupted xslt store entry must fail closed");
+        let super::PrepareError::StoreInconsistent(reason) = &err else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        if populated_before {
+            assert!(
+                reason.contains("substitution target"),
+                "seeded arm expects site-5 wording: {reason}"
+            );
+        } else {
+            assert!(
+                reason.contains("store entry"),
+                "fresh-registry arm expects site-1 wording: {reason}"
+            );
+        }
+        let display = err.to_string();
+        assert!(
+            display.contains("styles/x763.xslt"),
+            "in-memory class path must render raw: {display}"
+        );
+        assert!(
+            !display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "in-memory class is never secret-class: {display}"
         );
     }
 }

@@ -17,6 +17,7 @@ fn asset(logical_path: &str, bytes: &[u8]) -> RegistryAsset {
         logical_path: logical_path.to_string(),
         kind: "asset".to_string(),
         bytes: bytes.to_vec(),
+        secret: false,
     }
 }
 

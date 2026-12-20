@@ -485,9 +485,14 @@ fn validate_manifest_store_agreement(
     }
     for (file, entry) in parsed.embedded_files.iter().zip(&index.entries) {
         if file.kind != entry.kind || file.length != entry.length {
+            let displayed = if super::policy::is_secret_asset_class(entry.asset_class.as_deref()) {
+                camel_bundles::SECRET_ASSET_LABEL.to_string()
+            } else {
+                entry.path.clone()
+            };
             return Err(TrailerError::InvalidManifestFields(format!(
                 "embedded_files entry for {:?} disagrees with the store entry kind/length",
-                entry.path
+                displayed
             )));
         }
         match file.class {
@@ -506,7 +511,8 @@ fn validate_manifest_store_agreement(
                 Some(path) => {
                     return Err(TrailerError::InvalidManifestFields(format!(
                         "embedded_files path {:?} disagrees with the store entry path {:?}",
-                        path, entry.path
+                        super::runtime::asset_diagnostic_path(&index.entries, path),
+                        super::runtime::asset_diagnostic_path(&index.entries, &entry.path)
                     )));
                 }
                 None => {
@@ -525,9 +531,14 @@ fn validate_manifest_store_agreement(
             ));
         };
         if file.digest != blake3::hash(bytes).to_hex().to_string() {
+            let displayed = if super::policy::is_secret_asset_class(entry.asset_class.as_deref()) {
+                camel_bundles::SECRET_ASSET_LABEL.to_string()
+            } else {
+                entry.path.clone()
+            };
             return Err(TrailerError::InvalidManifestFields(format!(
                 "embedded_files digest for {:?} does not match the store content",
-                entry.path
+                displayed
             )));
         }
     }
@@ -1064,7 +1075,299 @@ fn probe_tail_short_marked_window_between_v1_footer_and_v2_footer() {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store::{StoreAsset, StoreDocument};
     use super::*;
+
+    /// Fixture route document shared by the trailer-redaction tests.
+    const ROUTE_FIXTURE: &str = "routes:\n- id: a\n  from: timer:a\n  steps:\n    - to: direct:a\n";
+
+    /// Fixed 64-char lowercase hex digest that differs from any fixture
+    /// content digest.
+    const WRONG_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Private-key-class fixture asset (`tls/server.key`).
+    fn secret_asset() -> StoreAsset {
+        StoreAsset {
+            path: "tls/server.key".to_string(),
+            class: Some("private key".to_string()),
+            bytes: b"fixture-secret-material-763\n".to_vec(),
+        }
+    }
+
+    /// Certificate-class fixture asset (`grpc/svc763.crt`).
+    fn certificate_asset() -> StoreAsset {
+        StoreAsset {
+            path: "grpc/svc763.crt".to_string(),
+            class: Some("certificate".to_string()),
+            bytes: b"fixture-certificate-material-763\n".to_vec(),
+        }
+    }
+
+    /// Parses the derived manifest through its canonical JSON form so the
+    /// redaction tests patch only schema-visible fields.
+    fn parsed_manifest(derived: &manifest::Manifest) -> manifest::Manifest {
+        manifest::Manifest::from_canonical_json(&derived.to_canonical_json().into_bytes())
+            .expect("derived manifest must parse")
+    }
+
+    /// Builds a route store embedding the given assets and derives its
+    /// unsigned manifest.
+    fn asset_store(assets: &[StoreAsset]) -> (VirtualDocumentStore, manifest::Manifest) {
+        let documents = [StoreDocument {
+            path: "routes/app.yaml".to_string(),
+            kind: StoreEntryKind::Route,
+            bytes: ROUTE_FIXTURE.as_bytes().to_vec(),
+        }];
+        let store = VirtualDocumentStore::build_with_assets(
+            "routes/app.yaml",
+            &documents,
+            assets,
+            &[],
+            &["routes/app.yaml".to_string()],
+            &[],
+        )
+        .expect("store must build");
+        let manifest = manifest::derive_for_store(
+            &store,
+            TrailerKind::Route,
+            &[("routes/app.yaml".to_string(), ROUTE_FIXTURE.to_string())],
+        )
+        .expect("manifest must derive");
+        (store, manifest)
+    }
+
+    /// Encodes a v2 route image for the store and manifest (checksum
+    /// recomputed by `encode_v2`).
+    fn encoded_image(
+        store: &VirtualDocumentStore,
+        manifest_struct: &manifest::Manifest,
+    ) -> Vec<u8> {
+        encode_v2(&TrailerV2 {
+            kind: TrailerKind::Route,
+            content: store.content.clone(),
+            index: store.index.encode_canonical().expect("index encodes"),
+            manifest: manifest_struct.to_canonical_json().into_bytes(),
+        })
+    }
+
+    /// D2 secret digest mismatch: the paired secret entry decides, so the
+    /// diagnostic renders the opaque label instead of the store path.
+    #[test]
+    fn decode_secret_digest_mismatch_withholds_path() {
+        let (store, derived) = asset_store(&[secret_asset()]);
+        let mut manifest_struct = parsed_manifest(&derived);
+        let secret = manifest_struct
+            .embedded_files
+            .iter_mut()
+            .find(|f| f.kind == StoreEntryKind::Asset)
+            .expect("the private-key asset must be listed");
+        secret.digest = WRONG_DIGEST.to_string();
+
+        let err = decode_artifact(&encoded_image(&store, &manifest_struct))
+            .expect_err("a digest mismatch must fail closed");
+        assert!(
+            matches!(&err, TrailerError::InvalidManifestFields(_)),
+            "unexpected error variant: {err:?}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("manifest does not satisfy its schema:"),
+            "the diagnostic must carry the schema prefix: {display}"
+        );
+        assert!(
+            display.contains("does not match the store content"),
+            "the diagnostic must name the digest mismatch: {display}"
+        );
+        assert!(
+            display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "secret path must render the label: {display}"
+        );
+        assert!(
+            !display.contains("tls/server.key"),
+            "secret path must not leak: {display}"
+        );
+        assert!(
+            !display.contains("fixture-secret-material-763"),
+            "secret bytes must not leak: {display}"
+        );
+    }
+
+    /// D2 public control: a public entry's digest mismatch keeps the path.
+    #[test]
+    fn decode_public_digest_control_keeps_path() {
+        let (store, derived) = asset_store(&[certificate_asset()]);
+        let mut manifest_struct = parsed_manifest(&derived);
+        let public = manifest_struct
+            .embedded_files
+            .iter_mut()
+            .find(|f| f.kind == StoreEntryKind::Asset)
+            .expect("the certificate asset must be listed");
+        public.digest = WRONG_DIGEST.to_string();
+
+        let err = decode_artifact(&encoded_image(&store, &manifest_struct))
+            .expect_err("a digest mismatch must fail closed");
+        assert!(
+            matches!(&err, TrailerError::InvalidManifestFields(_)),
+            "unexpected error variant: {err:?}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("grpc/svc763.crt"),
+            "public path must stay visible: {display}"
+        );
+        assert!(
+            !display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "public control must not render the label: {display}"
+        );
+    }
+
+    /// D4 manifest operand: the declared public path names the secret
+    /// store entry, which resolves through the full-index lookup to the
+    /// opaque label while the public store operand keeps its path.
+    #[test]
+    fn decode_disagreement_labels_manifest_operand() {
+        let (store, derived) = asset_store(&[secret_asset(), certificate_asset()]);
+        let mut manifest_struct = parsed_manifest(&derived);
+        let row = manifest_struct
+            .embedded_files
+            .iter_mut()
+            .find(|f| f.path.as_deref() == Some("assets/grpc/svc763.crt"))
+            .expect("the public certificate row must be listed");
+        row.path = Some("assets/tls/server.key".to_string());
+
+        let err = decode_artifact(&encoded_image(&store, &manifest_struct))
+            .expect_err("a path disagreement must fail closed");
+        assert!(
+            matches!(&err, TrailerError::InvalidManifestFields(_)),
+            "unexpected error variant: {err:?}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("disagrees with the store entry path"),
+            "the diagnostic must name the path disagreement: {display}"
+        );
+        assert!(
+            display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "the secret manifest operand must render the label: {display}"
+        );
+        assert!(
+            display.contains("grpc/svc763.crt"),
+            "the public store operand must stay visible: {display}"
+        );
+        assert!(
+            !display.contains("tls/server.key"),
+            "secret path must not leak: {display}"
+        );
+    }
+
+    /// D4 paired store operand: the row paired with the secret store entry
+    /// is schema-valid public naming the certificate path; the paired
+    /// secret entry resolves through the full-index lookup to the label.
+    #[test]
+    fn decode_disagreement_labels_paired_store_operand() {
+        let (store, derived) = asset_store(&[secret_asset(), certificate_asset()]);
+        let mut manifest_struct = parsed_manifest(&derived);
+        let secret_pos = store
+            .index
+            .entries
+            .iter()
+            .position(|entry| entry.path == "assets/tls/server.key")
+            .expect("the secret entry must be in the store index");
+        let row = &mut manifest_struct.embedded_files[secret_pos];
+        row.class = manifest::ManifestClass::Public;
+        row.asset_class = Some("certificate".to_string());
+        row.path = Some("assets/grpc/svc763.crt".to_string());
+
+        let err = decode_artifact(&encoded_image(&store, &manifest_struct))
+            .expect_err("a path disagreement must fail closed");
+        assert!(
+            matches!(&err, TrailerError::InvalidManifestFields(_)),
+            "unexpected error variant: {err:?}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("disagrees with the store entry path"),
+            "the diagnostic must name the path disagreement: {display}"
+        );
+        assert!(
+            display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "the paired secret store operand must render the label: {display}"
+        );
+        assert!(
+            display.contains("assets/grpc/svc763.crt"),
+            "the declared public operand must stay visible: {display}"
+        );
+        assert!(
+            !display.contains("tls/server.key"),
+            "secret path must not leak: {display}"
+        );
+    }
+
+    /// D1 secret length disagreement: the paired entry decides, so the
+    /// diagnostic withholds the secret store path.
+    #[test]
+    fn decode_length_disagreement_withholds_secret_path() {
+        let (store, derived) = asset_store(&[secret_asset()]);
+        let mut manifest_struct = parsed_manifest(&derived);
+        let secret = manifest_struct
+            .embedded_files
+            .iter_mut()
+            .find(|f| f.kind == StoreEntryKind::Asset)
+            .expect("the private-key asset must be listed");
+        secret.length += 1;
+        manifest_struct.total_embedded_bytes += 1;
+
+        let err = decode_artifact(&encoded_image(&store, &manifest_struct))
+            .expect_err("a kind/length disagreement must fail closed");
+        assert!(
+            matches!(&err, TrailerError::InvalidManifestFields(_)),
+            "unexpected error variant: {err:?}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("disagrees with the store entry kind/length"),
+            "the diagnostic must name the kind/length disagreement: {display}"
+        );
+        assert!(
+            display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "secret path must render the label: {display}"
+        );
+        assert!(
+            !display.contains("tls/server.key"),
+            "secret path must not leak: {display}"
+        );
+    }
+
+    /// D1 public control: a length disagreement on the certificate row
+    /// keeps its path visible.
+    #[test]
+    fn decode_length_disagreement_public_control() {
+        let (store, derived) = asset_store(&[certificate_asset()]);
+        let mut manifest_struct = parsed_manifest(&derived);
+        let public = manifest_struct
+            .embedded_files
+            .iter_mut()
+            .find(|f| f.kind == StoreEntryKind::Asset)
+            .expect("the certificate asset must be listed");
+        public.length += 1;
+        manifest_struct.total_embedded_bytes += 1;
+
+        let err = decode_artifact(&encoded_image(&store, &manifest_struct))
+            .expect_err("a kind/length disagreement must fail closed");
+        assert!(
+            matches!(&err, TrailerError::InvalidManifestFields(_)),
+            "unexpected error variant: {err:?}"
+        );
+        let display = err.to_string();
+        assert!(
+            display.contains("grpc/svc763.crt"),
+            "public path must stay visible: {display}"
+        );
+        assert!(
+            !display.contains(camel_bundles::SECRET_ASSET_LABEL),
+            "public control must not render the label: {display}"
+        );
+    }
 
     /// A v1-shaped footer: magic, the declared version, kind 1 (route),
     /// zero reserved/lengths/checksum, terminal magic. v1 framing is

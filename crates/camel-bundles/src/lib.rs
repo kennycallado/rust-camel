@@ -33,7 +33,9 @@ pub mod stream_collision;
 
 // Process-global read-only asset registry (r2embed task 3.1), doc-visible
 // at the crate root for the artifact runtime population in camel-cli.
-pub use asset_registry::{AssetRegistry, AssetRegistryError, RegistryAsset, RegistryManifestEntry};
+pub use asset_registry::{
+    AssetRegistry, AssetRegistryError, RegistryAsset, RegistryManifestEntry, SECRET_ASSET_LABEL,
+};
 
 // Shared security compile-context builder (task 2.2), doc-visible at the
 // crate root for boot consumers.

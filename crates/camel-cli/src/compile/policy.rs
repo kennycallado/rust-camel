@@ -121,6 +121,13 @@ fn forbidden_field(key: &str, allow_route_sources: bool) -> Option<&'static str>
 /// compare against this constant, never a literal.
 pub(crate) const SECRET_ASSET_CLASS: &str = "private key";
 
+/// Whether `asset_class` names the secret family
+/// ([`SECRET_ASSET_CLASS`]): the single secretness predicate every
+/// diagnostic-redaction site uses.
+pub(crate) fn is_secret_asset_class(asset_class: Option<&str>) -> bool {
+    asset_class == Some(SECRET_ASSET_CLASS)
+}
+
 /// Asset class of the gRPC `protoFile` descriptor. The boot partition
 /// ([`super::runtime`] `prepare_embedded_assets`) keys on
 /// [`is_in_memory_class`]: the class resolves IN MEMORY through the

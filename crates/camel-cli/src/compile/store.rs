@@ -63,7 +63,7 @@ pub(crate) fn validate_typed_references(
         |path: &str, expected: &'static str, got: StoreEntryKind| StoreError::KindMismatch {
             expected,
             got: got.as_str(),
-            path: path.to_string(),
+            path: super::runtime::asset_diagnostic_path(&index.entries, path),
         };
 
     let artifact_kind = StoreEntryKind::from(kind);
@@ -116,6 +116,21 @@ fn index_json(entries: &str, store_schema: u64, entry_point: &str, plan: &str) -
 #[cfg(test)]
 fn entry_json(kind: &str, offset: u64, length: u64, path: &str) -> String {
     format!("{{\"kind\":\"{kind}\",\"length\":{length},\"offset\":{offset},\"path\":\"{path}\"}}")
+}
+
+/// One canonical JSON asset entry object carrying its asset class.
+#[cfg(test)]
+fn entry_json_with_class(
+    kind: &str,
+    offset: u64,
+    length: u64,
+    path: &str,
+    asset_class: &str,
+) -> String {
+    format!(
+        "{{\"asset_class\":\"{asset_class}\",\"kind\":\"{kind}\",\"length\":{length},\
+         \"offset\":{offset},\"path\":\"{path}\"}}"
+    )
 }
 
 /// Schema-2 index JSON (the [`STORE_SCHEMA`] shape): the current layout,
@@ -373,5 +388,61 @@ fn store_decoder_rejects_schema1_store() {
     assert!(
         display.contains("recompile from source with this version"),
         "the rejection must carry the remedy: {display}"
+    );
+}
+
+/// Site 7: a typed-reference kind mismatch against a secret-class asset
+/// entry renders the opaque label, never the store path.
+#[test]
+fn typed_reference_kind_mismatch_redacts_secret_path() {
+    let entries = format!(
+        "{},{}",
+        entry_json("route", 0, 5, "app.yaml"),
+        entry_json_with_class("asset", 5, 10, "assets/tls/server.key", "private key")
+    );
+    let json = index_json_v2(&entries, "app.yaml", "\"assets/tls/server.key\"");
+    let index = StoreIndex::decode(json.as_bytes(), CONTENT_LEN).expect("index decodes");
+    let err = validate_typed_references(&index, TrailerKind::Route)
+        .expect_err("an asset entry cannot satisfy a source-plan route reference");
+    assert!(
+        matches!(err, StoreError::KindMismatch { .. }),
+        "unexpected error variant: {err:?}"
+    );
+    let display = err.to_string();
+    assert!(
+        display.contains(camel_bundles::SECRET_ASSET_LABEL),
+        "secret path must render the label: {display}"
+    );
+    assert!(
+        !display.contains("assets/tls/server.key"),
+        "secret path must not leak: {display}"
+    );
+}
+
+/// Public control for site 7: the kind-mismatch diagnostic keeps naming
+/// a public asset's path.
+#[test]
+fn typed_reference_kind_mismatch_public_control() {
+    let entries = format!(
+        "{},{}",
+        entry_json("route", 0, 5, "app.yaml"),
+        entry_json_with_class("asset", 5, 10, "assets/grpc/svc763.crt", "certificate")
+    );
+    let json = index_json_v2(&entries, "app.yaml", "\"assets/grpc/svc763.crt\"");
+    let index = StoreIndex::decode(json.as_bytes(), CONTENT_LEN).expect("index decodes");
+    let err = validate_typed_references(&index, TrailerKind::Route)
+        .expect_err("an asset entry cannot satisfy a source-plan route reference");
+    assert!(
+        matches!(err, StoreError::KindMismatch { .. }),
+        "unexpected error variant: {err:?}"
+    );
+    let display = err.to_string();
+    assert!(
+        display.contains("assets/grpc/svc763.crt"),
+        "public path must stay visible: {display}"
+    );
+    assert!(
+        !display.contains(camel_bundles::SECRET_ASSET_LABEL),
+        "public control must not render the label: {display}"
     );
 }

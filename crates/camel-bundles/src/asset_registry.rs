@@ -27,17 +27,29 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
+/// The single opaque diagnostic label rendered in place of a secret-class
+/// asset's logical store path. The CLI reuses this const so no second
+/// literal exists anywhere.
+pub const SECRET_ASSET_LABEL: &str = "<secret asset>";
+
 /// Store-side asset entry offered to [`AssetRegistry::populate`], in the
 /// canonical store-index order.
 #[derive(Debug, Clone)]
 pub struct RegistryAsset {
     /// Store logical path of the asset (`assets/<normalized-relative-path>`).
-    /// Secret entries keep their path here: only the manifest redacts it.
+    /// Secret entries keep their path here; diagnostics render
+    /// [`SECRET_ASSET_LABEL`] for them (only the manifest withholds it
+    /// entirely).
     pub logical_path: String,
     /// Canonical store-entry kind name (`StoreEntryKind::as_str`).
     pub kind: String,
     /// Embedded asset bytes, embedded verbatim by the compiler.
     pub bytes: Vec<u8>,
+    /// Store-side secretness verdict supplied by the caller from
+    /// `SECRET_ASSET_CLASS` only (via
+    /// `camel_cli::compile::policy::is_secret_asset_class`). Used solely for
+    /// diagnostic redaction; never affects map keys or lookup.
+    pub secret: bool,
 }
 
 /// Manifest-side positional counterpart of one [`RegistryAsset`].
@@ -63,7 +75,9 @@ pub enum AssetRegistryError {
     MissingManifestCounterpart {
         /// Store position lacking a manifest pair.
         position: usize,
-        /// Logical path of the unpaired store entry.
+        /// Rendered identifier of the unpaired store entry: the real store
+        /// path, or [`SECRET_ASSET_LABEL`] when the entry is secret-class
+        /// (mirrors the manifest's null-path withholding, bd rc-p823t).
         logical_path: String,
     },
     /// A manifest entry has no positional store counterpart.
@@ -75,7 +89,9 @@ pub enum AssetRegistryError {
     KindMismatch {
         /// Paired position.
         position: usize,
-        /// Logical path of the store entry.
+        /// Rendered identifier of the store entry: the real store path, or
+        /// [`SECRET_ASSET_LABEL`] when the entry is secret-class (mirrors
+        /// the manifest's null-path withholding, bd rc-p823t).
         logical_path: String,
         /// Kind from the store index.
         store_kind: String,
@@ -86,7 +102,9 @@ pub enum AssetRegistryError {
     LengthMismatch {
         /// Paired position.
         position: usize,
-        /// Logical path of the store entry.
+        /// Rendered identifier of the store entry: the real store path, or
+        /// [`SECRET_ASSET_LABEL`] when the entry is secret-class (mirrors
+        /// the manifest's null-path withholding, bd rc-p823t).
         logical_path: String,
         /// Length declared by the manifest.
         declared: u64,
@@ -97,7 +115,9 @@ pub enum AssetRegistryError {
     DigestMismatch {
         /// Paired position.
         position: usize,
-        /// Logical path of the store entry.
+        /// Rendered identifier of the store entry: the real store path, or
+        /// [`SECRET_ASSET_LABEL`] when the entry is secret-class (mirrors
+        /// the manifest's null-path withholding, bd rc-p823t).
         logical_path: String,
         /// Digest declared by the manifest.
         declared: String,
@@ -108,7 +128,10 @@ pub enum AssetRegistryError {
     /// digest is NOT this error: identical bytes under distinct paths are
     /// legitimate.
     DuplicateLogicalPath {
-        /// Repeated logical path.
+        /// Rendered identifier of the repeated logical path: the real path,
+        /// or [`SECRET_ASSET_LABEL`] when the duplicate entry is
+        /// secret-class (mirrors the manifest's null-path withholding, bd
+        /// rc-p823t).
         logical_path: String,
         /// Position of the duplicate occurrence.
         duplicate_position: usize,
@@ -219,6 +242,17 @@ impl AssetRegistry {
         }
     }
 
+    /// Renders a store logical path for diagnostics: secret-class entries
+    /// render the opaque [`SECRET_ASSET_LABEL`], public entries keep the real
+    /// path.
+    fn diagnostic_path(path: String, secret: bool) -> String {
+        if secret {
+            SECRET_ASSET_LABEL.to_string()
+        } else {
+            path
+        }
+    }
+
     /// Verifies every positional pair and builds the read-only map. Static
     /// so a failed verification cannot half-touch the singleton: the map is
     /// built locally and only handed to the [`OnceLock`] after it is whole.
@@ -232,13 +266,13 @@ impl AssetRegistry {
             let Some(declared) = manifest.get(position) else {
                 return Err(AssetRegistryError::MissingManifestCounterpart {
                     position,
-                    logical_path: entry.logical_path,
+                    logical_path: Self::diagnostic_path(entry.logical_path, entry.secret),
                 });
             };
             if entry.kind != declared.kind {
                 return Err(AssetRegistryError::KindMismatch {
                     position,
-                    logical_path: entry.logical_path,
+                    logical_path: Self::diagnostic_path(entry.logical_path, entry.secret),
                     store_kind: entry.kind,
                     manifest_kind: declared.kind.clone(),
                 });
@@ -246,7 +280,7 @@ impl AssetRegistry {
             if declared.length as usize != entry.bytes.len() {
                 return Err(AssetRegistryError::LengthMismatch {
                     position,
-                    logical_path: entry.logical_path,
+                    logical_path: Self::diagnostic_path(entry.logical_path, entry.secret),
                     declared: declared.length,
                     actual: entry.bytes.len(),
                 });
@@ -255,7 +289,7 @@ impl AssetRegistry {
             if computed.as_str() != declared.digest {
                 return Err(AssetRegistryError::DigestMismatch {
                     position,
-                    logical_path: entry.logical_path,
+                    logical_path: Self::diagnostic_path(entry.logical_path, entry.secret),
                     declared: declared.digest.clone(),
                     actual: computed.to_string(),
                 });
@@ -268,7 +302,7 @@ impl AssetRegistry {
                 .is_some()
             {
                 return Err(AssetRegistryError::DuplicateLogicalPath {
-                    logical_path: entry.logical_path,
+                    logical_path: Self::diagnostic_path(entry.logical_path, entry.secret),
                     duplicate_position: position,
                 });
             }
@@ -311,4 +345,243 @@ fn asset_registry_stays_empty_outside_artifacts() {
     let registry = AssetRegistry::global();
     assert!(!registry.is_populated());
     assert_eq!(registry.lookup("assets/anything/at/all"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn secret_entry_errors_render_the_label() {
+    let path = "assets/tls/server.key";
+    let bytes: &[u8] = b"secret key bytes";
+    let secret_asset = || RegistryAsset {
+        logical_path: path.to_string(),
+        kind: "asset".to_string(),
+        bytes: bytes.to_vec(),
+        secret: true,
+    };
+    let matching = || RegistryManifestEntry {
+        kind: "asset".to_string(),
+        length: bytes.len() as u64,
+        digest: blake3::hash(bytes).to_hex().to_string(),
+    };
+
+    let result = AssetRegistry::verify(vec![secret_asset()], &[]);
+    assert!(
+        matches!(
+            result,
+            Err(AssetRegistryError::MissingManifestCounterpart { .. })
+        ),
+        "expected MissingManifestCounterpart, got {result:?}"
+    );
+    let message = result
+        .expect_err("missing manifest counterpart must fail")
+        .to_string();
+    assert!(message.contains(SECRET_ASSET_LABEL), "message: {message}");
+    assert!(
+        message.contains("no positional manifest counterpart"),
+        "message: {message}"
+    );
+    assert!(!message.contains(path), "message: {message}");
+
+    let mismatched_kind = vec![RegistryManifestEntry {
+        kind: "wasm".to_string(),
+        ..matching()
+    }];
+    let result = AssetRegistry::verify(vec![secret_asset()], &mismatched_kind);
+    assert!(
+        matches!(result, Err(AssetRegistryError::KindMismatch { .. })),
+        "expected KindMismatch, got {result:?}"
+    );
+    let message = result.expect_err("kind mismatch must fail").to_string();
+    assert!(message.contains(SECRET_ASSET_LABEL), "message: {message}");
+    assert!(
+        message.contains("does not match manifest kind"),
+        "message: {message}"
+    );
+    assert!(!message.contains(path), "message: {message}");
+
+    let mismatched_length = vec![RegistryManifestEntry {
+        length: bytes.len() as u64 + 1,
+        ..matching()
+    }];
+    let result = AssetRegistry::verify(vec![secret_asset()], &mismatched_length);
+    assert!(
+        matches!(result, Err(AssetRegistryError::LengthMismatch { .. })),
+        "expected LengthMismatch, got {result:?}"
+    );
+    let message = result.expect_err("length mismatch must fail").to_string();
+    assert!(message.contains(SECRET_ASSET_LABEL), "message: {message}");
+    assert!(message.contains("declared length"), "message: {message}");
+    assert!(!message.contains(path), "message: {message}");
+
+    let mismatched_digest = vec![RegistryManifestEntry {
+        digest: blake3::hash(b"tampered").to_hex().to_string(),
+        ..matching()
+    }];
+    let result = AssetRegistry::verify(vec![secret_asset()], &mismatched_digest);
+    assert!(
+        matches!(result, Err(AssetRegistryError::DigestMismatch { .. })),
+        "expected DigestMismatch, got {result:?}"
+    );
+    let message = result.expect_err("digest mismatch must fail").to_string();
+    assert!(message.contains(SECRET_ASSET_LABEL), "message: {message}");
+    assert!(
+        message.contains("BLAKE3 digest mismatch"),
+        "message: {message}"
+    );
+    assert!(!message.contains(path), "message: {message}");
+
+    let duplicate_store = vec![
+        RegistryAsset {
+            logical_path: path.to_string(),
+            kind: "asset".to_string(),
+            bytes: bytes.to_vec(),
+            secret: false,
+        },
+        secret_asset(),
+    ];
+    let duplicate_manifest = vec![matching(), matching()];
+    let result = AssetRegistry::verify(duplicate_store, &duplicate_manifest);
+    assert!(
+        matches!(result, Err(AssetRegistryError::DuplicateLogicalPath { .. })),
+        "expected DuplicateLogicalPath, got {result:?}"
+    );
+    let message = result
+        .expect_err("duplicate logical path must fail")
+        .to_string();
+    assert!(message.contains(SECRET_ASSET_LABEL), "message: {message}");
+    assert!(
+        message.contains("duplicate asset logical path"),
+        "message: {message}"
+    );
+    assert!(!message.contains(path), "message: {message}");
+}
+
+#[cfg(test)]
+#[test]
+fn public_entry_errors_keep_the_path() {
+    let path = "assets/tls/server.key";
+    let bytes: &[u8] = b"secret key bytes";
+    let public_asset = || RegistryAsset {
+        logical_path: path.to_string(),
+        kind: "asset".to_string(),
+        bytes: bytes.to_vec(),
+        secret: false,
+    };
+    let matching = || RegistryManifestEntry {
+        kind: "asset".to_string(),
+        length: bytes.len() as u64,
+        digest: blake3::hash(bytes).to_hex().to_string(),
+    };
+
+    let result = AssetRegistry::verify(vec![public_asset()], &[]);
+    assert!(
+        matches!(
+            result,
+            Err(AssetRegistryError::MissingManifestCounterpart { .. })
+        ),
+        "expected MissingManifestCounterpart, got {result:?}"
+    );
+    let message = result
+        .expect_err("missing manifest counterpart must fail")
+        .to_string();
+    assert!(message.contains(path), "message: {message}");
+    assert!(!message.contains(SECRET_ASSET_LABEL), "message: {message}");
+
+    let mismatched_kind = vec![RegistryManifestEntry {
+        kind: "wasm".to_string(),
+        ..matching()
+    }];
+    let result = AssetRegistry::verify(vec![public_asset()], &mismatched_kind);
+    assert!(
+        matches!(result, Err(AssetRegistryError::KindMismatch { .. })),
+        "expected KindMismatch, got {result:?}"
+    );
+    let message = result.expect_err("kind mismatch must fail").to_string();
+    assert!(message.contains(path), "message: {message}");
+    assert!(!message.contains(SECRET_ASSET_LABEL), "message: {message}");
+
+    let mismatched_length = vec![RegistryManifestEntry {
+        length: bytes.len() as u64 + 1,
+        ..matching()
+    }];
+    let result = AssetRegistry::verify(vec![public_asset()], &mismatched_length);
+    assert!(
+        matches!(result, Err(AssetRegistryError::LengthMismatch { .. })),
+        "expected LengthMismatch, got {result:?}"
+    );
+    let message = result.expect_err("length mismatch must fail").to_string();
+    assert!(message.contains(path), "message: {message}");
+    assert!(!message.contains(SECRET_ASSET_LABEL), "message: {message}");
+
+    let mismatched_digest = vec![RegistryManifestEntry {
+        digest: blake3::hash(b"tampered").to_hex().to_string(),
+        ..matching()
+    }];
+    let result = AssetRegistry::verify(vec![public_asset()], &mismatched_digest);
+    assert!(
+        matches!(result, Err(AssetRegistryError::DigestMismatch { .. })),
+        "expected DigestMismatch, got {result:?}"
+    );
+    let message = result.expect_err("digest mismatch must fail").to_string();
+    assert!(message.contains(path), "message: {message}");
+    assert!(!message.contains(SECRET_ASSET_LABEL), "message: {message}");
+
+    let duplicate_store = vec![public_asset(), public_asset()];
+    let duplicate_manifest = vec![matching(), matching()];
+    let result = AssetRegistry::verify(duplicate_store, &duplicate_manifest);
+    assert!(
+        matches!(result, Err(AssetRegistryError::DuplicateLogicalPath { .. })),
+        "expected DuplicateLogicalPath, got {result:?}"
+    );
+    let message = result
+        .expect_err("duplicate logical path must fail")
+        .to_string();
+    assert!(message.contains(path), "message: {message}");
+    assert!(!message.contains(SECRET_ASSET_LABEL), "message: {message}");
+}
+
+#[cfg(test)]
+#[test]
+fn verify_success_keeps_real_keys() {
+    let public_path = "assets/certs/ca.pem";
+    let secret_path = "assets/tls/server.key";
+    let public_bytes: &[u8] = b"public cert bytes";
+    let secret_bytes: &[u8] = b"secret key bytes";
+    let store = vec![
+        RegistryAsset {
+            logical_path: public_path.to_string(),
+            kind: "asset".to_string(),
+            bytes: public_bytes.to_vec(),
+            secret: false,
+        },
+        RegistryAsset {
+            logical_path: secret_path.to_string(),
+            kind: "asset".to_string(),
+            bytes: secret_bytes.to_vec(),
+            secret: true,
+        },
+    ];
+    let manifest = vec![
+        RegistryManifestEntry {
+            kind: "asset".to_string(),
+            length: public_bytes.len() as u64,
+            digest: blake3::hash(public_bytes).to_hex().to_string(),
+        },
+        RegistryManifestEntry {
+            kind: "asset".to_string(),
+            length: secret_bytes.len() as u64,
+            digest: blake3::hash(secret_bytes).to_hex().to_string(),
+        },
+    ];
+
+    let assets = AssetRegistry::verify(store, &manifest).expect("matching pairs must verify");
+    assert_eq!(assets.len(), 2);
+    assert_eq!(
+        assets.get(public_path).map(Vec::as_slice),
+        Some(public_bytes)
+    );
+    assert_eq!(
+        assets.get(secret_path).map(Vec::as_slice),
+        Some(secret_bytes)
+    );
 }

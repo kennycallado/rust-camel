@@ -1,0 +1,19 @@
+{
+  "kind": "holistic",
+  "change": "asset-store-path-redaction",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_head": "b79042dca",
+  "impl_scope": "full diff d94a55d45 + cdb8daf69 + b79042dca (bundles registry, cli prepare sites 1-7, cli decode D1-D4), 2265-line diff read in full",
+  "findings": [],
+  "key_verifications": [
+    "asset_diagnostic_path is the single lookup rule; no double-redaction; from_ref vs full-index split matches the design table row-for-row",
+    "exactly ONE '<secret asset>' literal (camel-bundles const); every consumer uses camel_bundles::SECRET_ASSET_LABEL",
+    "store-side asset_class is the sole authority (is_secret_asset_class: policy.rs/runtime.rs/trailer.rs, never manifest.rs/store.rs); no manifest-class decision in any rendering path",
+    "D3, public-missing-path arm, manifest.rs, camel-dsl byte-identical (spec exclusions honored); substitution path-safety and span-rewrite prints probed — carry no asset store paths",
+    "all 3 spec scenarios walked against owning tests; public controls exist at every layer; failure-class wording and exit-2 wiring unchanged",
+    "docs disposition holds: additive public surface only (SECRET_ASSET_LABEL, RegistryAsset.secret); ADR-0075/CONTEXT-MAP semantics unchanged; no canon scenario pins the redacted texts",
+    "non-blocking notes: DuplicateLogicalPath renders by the duplicate entry's verdict (deliberate, structurally rejected upstream); agreeing-public-row decode acceptance is pre-existing and documented in design.md"
+  ],
+  "gate_note": "STAGE 4 sweep (gates-local.sh + workspace build/lib tests + lanes) NOT run: /home/shared at 3.7G free < 55G precondition at review time. Per-task gate evidence (bundles test+security, clippy -D warnings both crates, fmt, 123 compile:: tests, fresh-process site-1 pin, rg confinements, workspace check --exclude camel-cli) recorded in .bless.json tasks history and the fleet park report. Sweep is the merge-gate precondition on resume."
+}

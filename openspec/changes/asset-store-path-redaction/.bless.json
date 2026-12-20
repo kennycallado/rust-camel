@@ -1,0 +1,23 @@
+{
+  "kind": "plan",
+  "change": "asset-store-path-redaction",
+  "expert": "experts/e_gpt",
+  "status": "BLESSED",
+  "verdict": "BLESS",
+  "plan_hash": "sha256:5dd38f1e7d852d82d1e11de323e12d0f4f58dd51ebc337af3087be45ab65381b",
+  "plan_gate_rounds": [
+    {"dispatch": 1, "hash": "sha256:09d47c2e8956d43c0644dbda4772e655391f5bcc8ac4cea1d1a6002c262adfac", "verdict": "BLESS-WITH-FIXES", "findings": "authority split (paired entry vs full index), site-2 double-borrow, coverage gaps (sites 2/7/D1/D4-operand), executability (candidates/offsets/encode_v2/expected lines), acceptance scans"},
+    {"dispatch": 2, "hash": "sha256:ad713d3e693168098ef30b55c0c36471c9e8ae630b8418a6d6367128e4ea4cfc", "verdict": "BLESS-WITH-FIXES", "findings": "site-2 fixtures stop early (derive-then-corrupt, untargeted public control), registry-state branching not guaranteed (seed + fresh-process pin), site 3 CAN receive secret input (decode does not enforce prefix), decode fixtures schema-valid (class+asset_class patch, length+total_embedded_bytes), restore shared helper at site 7"},
+    {"dispatch": 3, "hash": "sha256:aa0a78b72a76b3f7c3e6c2871ff54240d583520af00754eea2ce8766780e5512", "verdict": "BLESS-WITH-FIXES", "findings": "site-2 empty-map early return (one valid rewrite), site-3 decode path resolution + single substitutions field, site-1 fresh-process covers both classes + exact-one-test acceptance, scan/store.rs contradiction"},
+    {"dispatch": 4, "hash": "sha256:5dd38f1e7d852d82d1e11de323e12d0f4f58dd51ebc337af3087be45ab65381b", "verdict": "BLESS", "findings": "none — all fixes verified against source"}
+  ],
+  "spec_gate_history": {
+    "status": "CLOSED-BY-RULING",
+    "verdict": "BLESS-WITH-FIXES",
+    "closed_hash": "sha256:1756047b643655b3a275c4415846c13594b4fc1fe1174b7dfe3595694b2e342a",
+    "closed_by": "experts/e_opus ruling-eopus-763-2026-12-19",
+    "hash_proof": "r4 rebuild unavailable — pre-fix text uncommitted (single commit ade33d539, no reflog or stash); NO match claimed. bless-hash recompute = 1756047b exact; openspec validate valid; D4 fix at design.md:32/:78-82/:119-123 and spec.md:15-18",
+    "dispatch_count_reconciliation": "3 subagent dispatches on the spec gate (initial + 2 re-blesses); dispatch prompts were labeled off-by-one; the D4-finding dispatch reviewed ededbfb0; the ruling closed the gate as the 4th gate event"
+  },
+  "resume_path": "STAGE 3: Task 1.1 camel-bundles -> 2.1 cli prepare -> 3.1 cli decode (w_fast workers, r_glm per task) -> STAGE 4 gates in worktree -> holistic r_glm -> park at merge gate"
+}
