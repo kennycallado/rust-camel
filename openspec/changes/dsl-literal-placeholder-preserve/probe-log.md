@@ -105,6 +105,20 @@ that `probe_4f` pins). The only flipped class: documents that today load
 ONLY by compiling a data slot (declared hardening, same class as the
 prefix-join rejection).
 
+## Q7 — the always-Simple log forms (added after spec-bless round 2)
+
+| test | position | value `a\\b` (two backslashes, no `${`) |
+|---|---|---|
+| `probe_9_bare_log_double_backslash_today` | bare `log:` string (always Simple) | wire `a\b` — the always-Simple lowering COLLAPSES the doubled backslash today |
+| `probe_9b_log_message_value_double_backslash_today` | `log.message` VALUE mapping (gated) | `Literal("a\\b")` — never reaches Simple, both backslashes verbatim |
+
+Design consequence (r2 finding fix): the always-Simple positions are their
+own decode class (`ProtectedAlwaysSimple`) — the walk never decode-decodes
+them; the escaped form is final and Simple renders it. v1 changes the bare
+log class's substituted-`\\` rendering from collapsed (`a\b`) to verbatim
+(`a\\b`) — a declared fidelity improvement, pinned by a delta scenario.
+The gated value-mapping form is unchanged.
+
 ## Indirect parse paths that reach the same gate (structural, no separate test)
 
 JSON parse (`parse_json_to_declarative_inner` → same lowering), REST

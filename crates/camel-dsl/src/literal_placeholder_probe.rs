@@ -483,6 +483,80 @@ mod tests {
         }
     }
 
+    // ── Probe 9: the always-Simple log forms (added for the spec-bless r2
+    //    finding: bare `log:` strings and string-form `log.message` never
+    //    take the literal branch, so the walk decode rule must carve them
+    //    out explicitly).
+
+    /// A substituted value with two consecutive backslashes and no `${`
+    /// through the BARE log string: always lowered to Simple, whose landed
+    /// decoder collapses `\\` to one `\`. Pins today's rendered text for
+    /// the always-Simple class.
+    #[tokio::test]
+    async fn probe_9_bare_log_double_backslash_today() {
+        let input = "${env:NAME}";
+        let lookup = |name: &str| (name == "NAME").then(|| "a\\\\b".to_string());
+        let interpolated = interpolate(&doc("log: '${env:NAME}'"), &lookup);
+        let routes = parse_yaml_for_probe(&interpolated, &ScriptLoadContext::new(None))
+            .expect("quiet parse");
+        let source = match &routes[0].steps()[0] {
+            BuilderStep::DeclarativeLog { message, .. } => match message {
+                ValueSourceDef::Expression(expr) => {
+                    println!(
+                        "    lowered: DeclarativeLog(Expression(simple, {:?}))",
+                        expr.source
+                    );
+                    expr.source.clone()
+                }
+                ValueSourceDef::Literal(camel_api::value::Value::String(s)) => {
+                    println!("    lowered: DeclarativeLog(Literal({s:?}))");
+                    s.clone()
+                }
+                other => panic!("unexpected log message source {other:?}"),
+            },
+            ref other => panic!("expected DeclarativeLog, got {other:?}"),
+        };
+        let wire = simple_wire(&source, Some("B"))
+            .await
+            .expect("probe 9: Simple must compile and evaluate");
+        println!(
+            "PROBE probe_9_bare_log_double_backslash_today\n  input:       {input:?} with value a-double-backslash-b\n  substituted: {source:?}\n  wire:        {wire:?}"
+        );
+        assert_eq!(
+            wire, "a\\b",
+            "today the always-Simple bare log collapses the substituted double backslash to ONE"
+        );
+    }
+
+    /// The same value through the `log.message` VALUE mapping: the
+    /// parse_value_source literal arm (no `${` after substitution), so the
+    /// text NEVER reaches Simple and the backslashes survive verbatim.
+    #[test]
+    fn probe_9b_log_message_value_double_backslash_today() {
+        let lookup = |name: &str| (name == "NAME").then(|| "a\\\\b".to_string());
+        let interpolated = interpolate(
+            &doc("log:\n          message:\n            value: '${env:NAME}'"),
+            &lookup,
+        );
+        let routes =
+            crate::yaml::parse_yaml_to_declarative(&interpolated).expect("declarative parse");
+        match &routes[0].steps[0] {
+            crate::model::DeclarativeStep::Log(def) => match &def.message {
+                ValueSourceDef::Literal(camel_api::value::Value::String(s)) => {
+                    println!(
+                        "PROBE probe_9b_log_message_value_double_backslash_today\n  substituted: Literal({s:?}) (never reaches Simple)"
+                    );
+                    assert_eq!(
+                        s, "a\\\\b",
+                        "the literal-branch log.message keeps BOTH backslashes verbatim"
+                    );
+                }
+                other => panic!("expected Literal string, got {other:?}"),
+            },
+            other => panic!("expected Log step, got {other:?}"),
+        }
+    }
+
     // ── Probe 5: which callers of `bare_string_value_source` reach the
     //    literal branch. Two call sites exist (yaml.rs `literal_value_source`
     //    for bare set_body/transform values; the `parse_value_source` literal

@@ -80,8 +80,9 @@ Literal. v1 exploits this determinism instead of adding a gate-side decode.
 ### Protection scope — the gate state machine (protected positions)
 
 Threaded through `interpolate_value` (YAML) and `interpolate_json_value`
-(JSON) identically. State ∈ {Off, Protected, VerbBody, VerbValue, VerbLog,
-VerbLogMessage, ProtectedNested} plus per-mapping `step_scope: bool`. A
+(JSON) identically. State ∈ {Off, Protected, ProtectedAlwaysSimple,
+ProtectedNested, VerbBody, VerbValue, VerbLog, VerbLogMessage} plus
+per-mapping `step_scope: bool`. A
 step-list key triggers step scoping ONLY when the mapping containing it was
 entered as a recognized step container. The exhaustive owner table (19
 `Vec<RouteDslStep>` fields; grep-verified at HEAD):
@@ -124,13 +125,16 @@ State transitions (gated positions = the strings the gate lowers):
   validation, so there is no gate position to protect).
 - step_scope AND key `set_header`/`set_property`: MAPPING child →
   VerbValue; other shapes → Off.
-- step_scope AND key `log`: STRING child → Protected (bare log is always
-  Simple); MAPPING child → VerbLog.
+- step_scope AND key `log`: STRING child → ProtectedAlwaysSimple (the bare
+  log string is ALWAYS lowered to Simple — never the literal branch);
+  MAPPING child → VerbLog.
 - VerbBody / VerbValue: key `value` → Protected; every other key → Off.
 - VerbLog: key `message` → VerbLogMessage; every other key → Off.
-- VerbLogMessage: STRING child → Protected; MAPPING child: key `value` →
-  Protected; the selector keys (`source_file`, `simple`, `source`,
-  `language`, `rhai`, `js`, `jsonpath`, `xpath`, `minijinja`) → Off.
+- VerbLogMessage: STRING child → ProtectedAlwaysSimple (string-form
+  `log.message` is always Simple, same as the bare log string); MAPPING
+  child: key `value` → Protected; the selector keys (`source_file`,
+  `simple`, `source`, `language`, `rhai`, `js`, `jsonpath`, `xpath`,
+  `minijinja`) → Off.
 - Protected: the GATED string position (bare or `value:` wrapper).
   ProtectedNested: any string deeper inside a Protected position's value
   (object/array literal leaves — never gated, always Literal).
@@ -188,23 +192,37 @@ carries a token; all other scalars pass through byte-identical:
 3. **Encoding** — arm-1 spans: prefix the product with `\` (`${env:X}` →
    `\${env:X}`; the product never contains `\`). Arm-3 spans: double every
    interior `\` and turn every `${` into `\${`. Everything else verbatim.
-4. **Decode** — deterministic from the assembled text and the position:
-   - Protected (gated) and the assembled scalar contains `${`: the gate
-     takes the Simple branch; the LANDED decoder consumes `\${` and `\\` in
-     literal runs. No yaml.rs change.
-   - Protected (gated) and the assembled scalar contains NO `${`: the gate
-     takes the Literal branch; the walk decodes its own insertions
+4. **Decode (position-precise — three classes):**
+   - **Protected (gated; the `bare_string_value_source` positions)** and
+     the assembled scalar contains `${`: the gate takes the Simple branch;
+     the LANDED decoder consumes `\${` and `\\` in literal runs. No
+     yaml.rs change.
+   - **Protected (gated)** and the assembled scalar contains NO `${`: the
+     gate takes the Literal branch; the walk decodes its own insertions
      (`\\` → `\` within encoded spans) before writing the leaf. (With no
      `${` in the assembled text, no `\${` can exist — only backslash
      doublings need undoing.)
-   - ProtectedNested (never gated): the walk decodes its own insertions
-     fully (`\${` → `${`, `\\` → `\` within encoded spans) regardless of
-     `${` presence.
+   - **ProtectedAlwaysSimple (bare `log:` string and string-form
+     `log.message` — r2 finding carve-out):** these positions NEVER take
+     the literal branch (`yaml.rs:1083-1113`: bare log strings always
+     lower to Simple), so the walk NEVER decode-decodes them; the escaped
+     assembled text is FINAL and Simple's decoder renders it. Substituted
+     `${x}` renders literal (escaped opener decoded); substituted `\\`
+     renders VERBATIM (two backslashes) — a DECLARED fidelity improvement
+     over today, where the always-Simple lowering collapses the doubled
+     backslash to one on the wire (`probe_9_bare_log_double_backslash_today`:
+     wire `a\b` today, `a\\b` under v1; strictly more preserving, never a
+     live slot, pinned by a delta scenario).
+   - **ProtectedNested** (never gated): the walk decodes its own
+     insertions fully (`\${` → `${`, `\\` → `\` within encoded spans)
+     regardless of `${` presence.
    The walk knows exactly which characters it encoded, so authored `\`
    runs and authored `\\` are untouched — no compat break at any
    unprotected or authored position (the -b design's unconditional
    literal-branch decode, and its recorded `\\` decode break, do NOT
-   exist in v1).
+   exist in v1). The gated log.message VALUE mapping keeps today's exact
+   behavior (`probe_9b_log_message_value_double_backslash_today`: Literal,
+   both backslashes verbatim — unchanged).
 5. **Length cap (r1 finding fix — NO raw re-run):** the escaped protected
    scalar that exceeds the 16 KiB Simple source cap reaches Simple's
    UNCHANGED `check_source_len` and fails to load there, exactly as an
@@ -255,6 +273,12 @@ subsets are unaffected; escaped values are never clean-integer candidates.
 - `${env:S}${env:D}{unknown}`: the S span's trailing `\` is immediately
   followed by the D span's `$` (join-forming) → LOAD ERROR (v1 target of
   `probe_2`).
+- bare `log: '${env:N}'` with N=`a\\b` (two backslashes, no `${`):
+  ProtectedAlwaysSimple → escaped form final → Simple renders `a\\b`
+  verbatim; today's always-Simple lowering collapses it to `a\b`
+  (`probe_9_bare_log_double_backslash_today` — declared fidelity change).
+  The `log: {message: {value: ...}}` mapping form keeps today's Literal
+  behavior byte-identical (`probe_9b_...`).
 
 ### Join-rule precision (boundary-conditioned, still fail-closed)
 
@@ -341,7 +365,8 @@ load. The legacy splice path keeps its existing error shape (unprotected).
   pins (window path single `\`, default `C:\`, nested object decode),
   byte-identity rows (selectors/URIs/ids, splice, materialization), JSON
   twin parity, over-length pins (slot-bearing rejection at the unchanged
-  cap; plain literal keeps loading).
+  cap; plain literal keeps loading), always-Simple log pins (bare log
+  verbatim `\\`; `log.message` value mapping byte-identical).
 - Position table test over all 19 owner structs (each container → step →
   `set_body` with a substituted token → protected literal; plus the
   unprotected rows: `to`/`from` URIs, ids, `throw.data`, endpoint and

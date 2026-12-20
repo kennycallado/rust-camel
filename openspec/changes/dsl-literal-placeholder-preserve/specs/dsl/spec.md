@@ -22,6 +22,11 @@ or `$`, or when a data span ends with `$` and the next emitted character
 is `{`. A protected scalar whose escaped form exceeds the 16 KiB Simple
 source cap SHALL fail to load at Simple's unchanged `check_source_len`
 (no raw-substitution fallback: a raw re-run would compile a data slot).
+The always-Simple log positions (the bare `log:` string and string-form
+`log.message`) SHALL keep the escaped assembled text as the final Simple
+source: the walk SHALL NOT decode its insertions there, so substituted
+`\\` renders verbatim (a declared fidelity change over today's collapse,
+pinned by scenario) and a substituted `${...}` still renders literal.
 Route-file `$${header.h}` SHALL keep evaluating the whole
 `${header.h}` slot (canon), and `$$$${header.h}` SHALL keep rendering `$`
 plus the live slot. Protected positions SHALL match the value-source gate
@@ -223,6 +228,20 @@ materialization SHALL stay byte-identical. A bare sequence under
 - **THEN** loading SHALL fail with the `SetBodyConfig` language/source
   validation error, exactly as today (pre-change evidence:
   `probe_5_gate_caller_inventory`)
+
+#### Scenario: always-Simple log positions keep the escaped form as final source
+
+- **GIVEN** an environment variable `NAME` whose value is `a\\b` (two
+  consecutive backslashes, no `${`), a step `log: '${env:NAME}'`, and a
+  step `log: {message: {value: '${env:NAME}'}}`
+- **WHEN** both routes are loaded and run
+- **THEN** the bare log string SHALL render `a\\b` verbatim (two
+  backslashes — declared fidelity change; today the always-Simple
+  lowering collapses it to `a\b`, pinned by
+  `probe_9_bare_log_double_backslash_today`), while the
+  `log.message` VALUE mapping SHALL keep the literal `a\\b` byte-identical
+  to today (pinned by `probe_9b_log_message_value_double_backslash_today`);
+  no log form may compile a data slot
 
 #### Scenario: route-template materialization keeps today's semantics
 
