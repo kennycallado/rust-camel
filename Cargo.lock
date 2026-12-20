@@ -2544,6 +2544,8 @@ dependencies = [
  "camel-core",
  "camel-dataformat-protobuf",
  "camel-endpoint",
+ "camel-language-api",
+ "camel-language-simple",
  "camel-processor",
  "camel-proto-compiler",
  "criterion",

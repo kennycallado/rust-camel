@@ -13,6 +13,8 @@ mod env_int_probe;
 pub mod env_interpolation;
 mod input_format;
 pub mod json;
+#[cfg(test)]
+mod literal_placeholder_probe;
 pub mod mcp;
 pub mod media;
 pub mod model;

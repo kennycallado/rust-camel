@@ -255,7 +255,7 @@ pub(crate) fn interpolate_json_source_with_provenance(
 /// dispatch happens BEFORE lookup: `env:` consults `env_lookup` only,
 /// `arg:` consults `arg_lookup` only — an argument name never falls
 /// through to the environment.
-fn interpolate_string(
+pub(crate) fn interpolate_string(
     s: &str,
     env_lookup: &dyn Fn(&str) -> Option<String>,
     arg_lookup: &dyn Fn(&str) -> Option<String>,
