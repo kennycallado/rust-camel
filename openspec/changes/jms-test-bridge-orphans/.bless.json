@@ -1,0 +1,108 @@
+{
+ "kind": "spec",
+ "change": "jms-test-bridge-orphans",
+ "status": "CLOSED-BY-RULING",
+ "verdict": "BLESS-WITH-FIXES",
+ "verdict_note": "honest r3/r4 verdict of the fresh gate (all 4 dispatches BLESS-WITH-FIXES; cap reached); the gate is CLOSED by e_opus ruling 779-b after the post-cap fixes and erratum were hash-proofed - never recorded as BLESS",
+ "reviewed_hash": "sha256:e11c3d6c5439ba2fd72b7cc39db35dbee1e13855de3c474288a290bc3188f876",
+ "closed_hash": "sha256:a1b647dcfb052f2d7ca6198a9953a2616c03cbe8d95c1b70d744a3af545de1f8",
+ "closed_by": "ruling-eopus-779-b-2026-12-20",
+ "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-779-b-2026-12-20.md",
+ "dispatches": 4,
+ "cap": 4,
+ "history": [
+  {
+   "round": 0,
+   "verdict": "BLESS-WITH-FIXES",
+   "hash": "sha256:595251e788d9bc680aa1cffda232976587764078a216eee05015c0a20a25ed37"
+  },
+  {
+   "round": 1,
+   "verdict": "BLESS-WITH-FIXES",
+   "hash": "sha256:8564627f18b5396ef63b8343ef303e43b6a24802714758120fd243ea386e01e0"
+  },
+  {
+   "round": 2,
+   "verdict": "BLESS-WITH-FIXES",
+   "hash": "sha256:e11c3d6c5439ba2fd72b7cc39db35dbee1e13855de3c474288a290bc3188f876"
+  },
+  {
+   "round": 3,
+   "verdict": "BLESS-WITH-FIXES",
+   "hash": "sha256:e11c3d6c5439ba2fd72b7cc39db35dbee1e13855de3c474288a290bc3188f876"
+  }
+ ],
+ "fixed_post_cap": {
+  "commit": "0039d656d",
+  "scope": "r3/r4 mechanical fixes: kill-then-reap ordering (signal while ownership pinned/census-verified; empty group never signaled - reused-ID guard); all kills before all bounded waits; census-based waits (probe error counts as failure); handoff published BEFORE mem::forget; plain-mode wording",
+  "verified": "suite jms_bridge_orphan_census_test 3/3 PASS; clippy -D warnings clean; lint-unbounded-wait 0; lint-test-sleep OK; openspec validate valid"
+ },
+ "master_erratum": "design.md 'Bounded fallback cleanup' bullet still said guard-mode pidfile written AFTER mem::forget, contradicting the fixed child-modes bullet and the code (write-before-forget); corrected to publish BEFORE mem::forget consistent with the r3 fix - included in the revert-proof scope and disclosed here",
+ "hash_proof": {
+  "revert_matches_reviewed": true,
+  "revert_proof": "reverting the 0039d656d hunks (design.md + tests/jms_bridge_orphan_census_test.rs) AND the master erratum recomputed to sha256:e11c3d6c5439ba2fd72b7cc39db35dbee1e13855de3c474288a290bc3188f876 (the r3/r4-reviewed state)",
+  "restore_proof": "restoring the post-cap fixes + erratum recomputed to sha256:a1b647dcfb052f2d7ca6198a9953a2616c03cbe8d95c1b70d744a3af545de1f8",
+  "validate": "openspec validate --strict valid (passed 1, failed 0)"
+ },
+ "verified_grep": {
+  "signal_before_reap": true,
+  "empty_group_never_signaled": true,
+  "all_kills_before_all_waits": true,
+  "census_waits_probe_error_fails": true,
+  "handoff_published_before_forget": true
+ },
+ "plan_gate": {
+  "kind": "plan",
+  "gate": "plan",
+  "change": "jms-test-bridge-orphans",
+  "status": "CLOSED-BY-RULING",
+  "verdict": "BLESS-WITH-FIXES",
+  "verdict_note": "honest r3 verdict (all 4 plan dispatches BLESS-WITH-FIXES; cap reached); closed by e_opus ruling 779-plan after the post-cap fixes were hash-proofed - never recorded as BLESS; the r4 verdict routed to the conductor and did not authorize implementation; this ruling authorizes STAGE 3",
+  "reviewed_hash": "sha256:cd7bac6a7dbe18c0513eb2cd440160dfe6e1d2334caad808fe1ea270742a5f15",
+  "closed_hash": "sha256:9815bd992adf1b5230a5128751391fccf4648055ab0eddf30fc92f352cc2cf41",
+  "closed_by": "ruling-eopus-779-plan-2026-12-20",
+  "ruling_path": ".opencode/fleet/inbox/reference/ruling-eopus-779-plan-2026-12-20.md",
+  "dispatches": 4,
+  "cap": 4,
+  "history": [
+   {
+    "round": 0,
+    "verdict": "BLESS-WITH-FIXES",
+    "hash": "sha256:e11688e985394131e1e190ec1e475e60ff2a233a210f6ca28e7c7a200557ddcb"
+   },
+   {
+    "round": 1,
+    "verdict": "BLESS-WITH-FIXES",
+    "hash": "sha256:a9d59118f90f77185a5aeb068d2bbfd41952be104cf0319fef0450a6cf55a9f9"
+   },
+   {
+    "round": 2,
+    "verdict": "BLESS-WITH-FIXES",
+    "hash": "sha256:bb7b35b6bb259bd4aa2d2ee8cbda93a52948c0fbefb529e480f6964279991ba3"
+   },
+   {
+    "round": 3,
+    "verdict": "BLESS-WITH-FIXES",
+    "hash": "sha256:cd7bac6a7dbe18c0513eb2cd440160dfe6e1d2334caad808fe1ea270742a5f15"
+   }
+  ],
+  "fixed_post_cap": {
+   "commit": "22930ccd6",
+   "scope": "(1) reaped-leader kill branch DELETED - non-reaping waitid(P_PID, WNOWAIT|WEXITED|WNOHANG) status distinguishes success/failure; ECHILD evidence-unavailable never authorizes a signal; failure path signals the still-pinned group first then bounded reap+census waits; (2) regression test failure-capable: MODE_FAIL_AFTER_SPAWN spawns the real unguarded marker-tagged stand-in, publishes tag/pid, fails after, asserts signal-precedes-reap + leader reaped + zero tagged survivors; (3) post-sweep census scoped to invocation JMS_ORPHAN_CENSUS_RUN_MARKER exact-line scans (steps 3 and 8 in both tasks)",
+   "verified": "openspec validate --strict valid"
+  },
+  "hash_proof": {
+   "revert_matches_reviewed": true,
+   "revert_proof": "reverting the 22930ccd6 hunks (tasks.md only) recomputed to sha256:cd7bac6a7dbe18c0513eb2cd440160dfe6e1d2334caad808fe1ea270742a5f15 (the r3-reviewed hash)",
+   "restore_proof": "restoring the post-cap fixes recomputed to sha256:9815bd992adf1b5230a5128751391fccf4648055ab0eddf30fc92f352cc2cf41",
+   "validate": "openspec validate --strict valid (passed 1, failed 0)"
+  },
+  "verified_grep": {
+   "reaped-leader kill branch": 1,
+   "ECHILD": 3,
+   "WNOWAIT": 2,
+   "MODE_FAIL_AFTER_SPAWN": 3,
+   "JMS_ORPHAN_CENSUS_RUN_MARKER": 7
+  }
+ }
+}

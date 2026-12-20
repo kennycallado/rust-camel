@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-20
+# skip_specs: this change adds NO normative behaviour and NO harness behaviour change. It is a
+# regression TEST that verifies the EXISTING canon requirement openspec/specs/test-determinism/
+# spec.md "Runner pollution hygiene in test execution" (lines 815-831): zero orphans after a run
+# is the pass condition. The deterministic mechanism (GroupGuard, camel-bridge/src/group.rs,
+# fix 8aee52fb8) already exists and already holds on main (mission-779 probe: killed 50 ms after
+# parent exit; real-suite census: zero survivors). Nothing under openspec/specs/** is edited.
+skip_specs: true

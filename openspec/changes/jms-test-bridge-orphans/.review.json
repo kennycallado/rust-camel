@@ -1,0 +1,33 @@
+{
+  "change": "jms-test-bridge-orphans",
+  "bd": "rc-57lfh",
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "verdict_rounds": [
+    {"round": 1, "verdict": "APPROVE-WITH-FINDINGS", "findings": "5 minors (tasks.md step-9 exemption note; no-op mem::forget(journal_root); TMPDIR fixture litter; fix-B wording overstates helper call site; design.md citation drift)"},
+    {"round": 2, "verdict": "APPROVE", "note": "all 5 minors resolved in c048d6469; kill-site inventory unchanged (no signal-after-reap path); suite 4/4 re-run by reviewer; clippy/fmt green"}
+  ],
+  "reviewer": "r_glm",
+  "reviewed_base": "0f768fabf",
+  "reviewed_head": "c048d6469",
+  "scope": "crates/camel-test/tests/jms_bridge_orphan_census_test.rs (884+ lines, the entire deliverable) + openspec/changes/jms-test-bridge-orphans/** — test-only diff, camel-test ONLY per ruling guardrails",
+  "spec_conformance": "all design.md Isolation-contract + proof-suite bullets traced PASS: real BridgeProcess::start shared-pool shape (mem::forget, write-before-forget); process_group(0) isolation disjoint from runner group; census kill(-pgrp,0) ESRCH-only absence + /proc stat exclude-only Z/X + unreadable=evidence-unavailable=failure; negative control exact recorded pid + blind-census failure + verified cleanup; MODE_FAIL_AFTER_SPAWN failure-capable regression (negative proof: breaking signal/reap order fails the test, task1.1-ordering-break-proof.txt); invocation-scoped JMS_ORPHAN_CENSUS_RUN_MARKER environ census; all waits bounded; no free-port; sleeps within lint ratchet",
+  "mandatory_check": "NO code path signals a group after its leader was reaped — kill-site walk (6 sites) PASS in both review rounds",
+  "gates": {
+    "openspec_validate": "PASS (valid: true; skip_specs INFO)",
+    "no_run_compile": "exit 0",
+    "camel_test_lib": "17 passed",
+    "suite": "4/4 pass",
+    "clippy_feature_gated": "exit 0 (-p camel-test --all-targets --features integration-tests -- -D warnings)",
+    "fmt": "exit 0",
+    "gates_local": "exit 0 (36m48s transient unit, lanes 4 passed / 0 failed / 2 skipped docker opt-in; network gates skipped by script default = CI-owned)",
+    "lint_unbounded_wait": "OK (0 findings)",
+    "lint_test_sleep": "OK (471 = ratchet)",
+    "docker_jms_test_lane": "run+red(61/73 passed; 12 failed 'jms-bridge binary not found' in dedicated-spawn tests) — PRE-EXISTING-FAILURE EXEMPTION per conductor protocol: helper + all 12 failing tests byte-identical on main (git diff 0f768fabf HEAD over tests/support/ + jms_test.rs empty), environmental precondition (require_jms_bridge_binary skips the cache tier by design), bd follow-up rc-7i86x filed, lane is CI-owned docker mode. All pool-backed tests (the surface this change pins) passed. Required-infra outcome stated: run+red(exempted).",
+    "post_lane_census": "ZERO JMS_ORPHAN_LANE_MARKER matches (zero orphans attributable to this lane run)",
+    "post_sweep_stray_scan": "ZERO JMS_ORPHAN_CENSUS_RUN_MARKER matches"
+  },
+  "skip_specs_rationale": "canon test-determinism/spec.md:815-831 'Runner pollution hygiene in test execution' already requires bounded teardown + zero-orphan pass condition; this change pins the existing requirement with an executable suite; no normative behavior added; no harness/production behavior changed",
+  "blessing_discipline": ".bless.json carries honest CLOSED-BY-RULING records for both gates (spec: e_opus 779-b; plan: e_opus 779-plan), verdicts BLESS-WITH-FIXES (never BLESS), hash proofs, ruling paths",
+  "residual_risks_disclosed": "kill_group_verified skip-if-gone can leave a lone watchdog in already-failing paths (matches design bullet, census surfaces pid); MODE_FAIL_AFTER_SPAWN asserts pre-exit liveness transitively via the negative control; SurvivorCleanup::drop panic-during-unwind aborts on narrow already-failing paths"
+}
