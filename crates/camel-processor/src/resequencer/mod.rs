@@ -574,6 +574,7 @@ impl ResequencePolicy for PassthroughPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camel_api::test_support::RecordingMetricsCollector;
     use std::time::Duration;
     use tokio::time::timeout;
     use tower::ServiceExt;
@@ -948,35 +949,6 @@ mod tests {
     // silently: the remaining flush drain was dropped with no log and no
     // metric. The panic must stay observable while the drain survives.
 
-    /// Metrics double recording `(route, error_type)` from `increment_errors`;
-    /// every other hook is a no-op.
-    #[derive(Clone, Default)]
-    struct ErrorRecorder {
-        events: Arc<Mutex<Vec<(String, String)>>>,
-    }
-
-    impl ErrorRecorder {
-        fn recorded(&self) -> Vec<(String, String)> {
-            self.events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        }
-    }
-
-    impl MetricsCollector for ErrorRecorder {
-        fn record_exchange_duration(&self, _: &str, _: Duration) {}
-        fn increment_errors(&self, route: &str, error_type: &str) {
-            self.events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((route.to_string(), error_type.to_string()));
-        }
-        fn increment_exchanges(&self, _: &str) {}
-        fn set_queue_depth(&self, _: &str, _: usize) {}
-        fn record_circuit_breaker_change(&self, _: &str, _: &str, _: &str) {}
-    }
-
     fn marker(text: &str) -> Exchange {
         Exchange::new(Message::new(camel_api::body::Body::Text(text.into())))
     }
@@ -1040,7 +1012,7 @@ mod tests {
 
     #[tokio::test]
     async fn panicking_post_continuation_is_observable_at_shutdown() {
-        let recorder = ErrorRecorder::default();
+        let recorder = RecordingMetricsCollector::default();
         let policy: Arc<dyn ResequencePolicy> = Arc::new(FlushTwoPolicy);
         let (capture_tx, mut capture_rx) = mpsc::unbounded_channel::<Exchange>();
         let post: BoxProcessor = BoxProcessor::new(PanicFirstPost { tx: capture_tx });
@@ -1084,7 +1056,7 @@ mod tests {
         );
 
         assert_eq!(
-            recorder.recorded(),
+            recorder.errors(),
             vec![(
                 "test-route".to_string(),
                 "resequencer:post_continuation_panic".to_string()

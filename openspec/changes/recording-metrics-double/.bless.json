@@ -1,0 +1,13 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:bd630f712f1446ec76a0d5fa3a6df7b37f1eff8a950b9be49edf79b99007937d",
+  "expert": "experts/e_gpt",
+  "kind": "plan",
+  "session": "ses_d67d4df63ffeJGT2D2KJD67G5s",
+  "date": "2026-12-21",
+  "spec_blessing": {
+    "hash": "sha256:5c128c5f4d06d33ce663983367f855f9c32df000a8e84c86a9e57b1f259b48b9",
+    "session": "ses_d67dda8efffeoESScK0hUP1l5I",
+    "verdict": "BLESSED"
+  }
+}

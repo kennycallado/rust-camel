@@ -2,6 +2,7 @@ use super::*;
 use async_trait::async_trait;
 use camel_api::metrics::MetricsCollector;
 use camel_api::test_support::FencedMapRepository;
+use camel_api::test_support::RecordingMetricsCollector;
 use camel_api::{
     CamelError, ClaimOutcome, CommitOutcome, Exchange, Message, ReleaseOutcome, ReservationToken,
     TakeOverOutcome, Value, validate_reservation_ttl,
@@ -851,48 +852,8 @@ fn build_segment_namespaced_with_registry(
     (segment, invoked)
 }
 
-// ── Metrics test double ──
-
-/// Records every `record_counter` call for test assertions.
-type CounterRecording = Vec<(String, f64, Vec<(String, String)>)>;
-
-#[derive(Clone, Default)]
-struct RecordingMetrics {
-    counters: Arc<std::sync::Mutex<CounterRecording>>,
-}
-
-impl RecordingMetrics {
-    fn counters(&self) -> CounterRecording {
-        self.counters
-            .lock()
-            .expect("metrics sink lock poisoned")
-            .clone()
-    }
-}
-
-impl MetricsCollector for RecordingMetrics {
-    fn record_exchange_duration(&self, _route_id: &str, _duration: std::time::Duration) {}
-    fn increment_errors(&self, _route_id: &str, _error_type: &str) {}
-    fn increment_exchanges(&self, _route_id: &str) {}
-    fn set_queue_depth(&self, _route_id: &str, _depth: usize) {}
-    fn record_circuit_breaker_change(&self, _route_id: &str, _from: &str, _to: &str) {}
-    fn record_counter(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
-        self.counters
-            .lock()
-            .expect("metrics sink lock poisoned")
-            .push((
-                name.to_string(),
-                value,
-                labels
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-            ));
-    }
-}
-
 struct RecordingRt {
-    collector: Arc<RecordingMetrics>,
+    collector: Arc<RecordingMetricsCollector>,
 }
 
 impl RuntimeObservability for RecordingRt {
@@ -1508,8 +1469,11 @@ async fn missing_key_process_forwards_with_warning() {
 
 // ── Duplicate / bookkeeping observability (task 1.2) ────────────────
 
-fn recording_rt() -> (Arc<dyn RuntimeObservability>, Arc<RecordingMetrics>) {
-    let collector = Arc::new(RecordingMetrics::default());
+fn recording_rt() -> (
+    Arc<dyn RuntimeObservability>,
+    Arc<RecordingMetricsCollector>,
+) {
+    let collector = Arc::new(RecordingMetricsCollector::default());
     let rt = Arc::new(RecordingRt {
         collector: Arc::clone(&collector),
     });

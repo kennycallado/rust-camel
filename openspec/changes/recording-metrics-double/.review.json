@@ -1,0 +1,41 @@
+{
+  "change": "recording-metrics-double",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "review_session": "ses_d67c1310dffe7CCNzHnzIRpgjz",
+  "impl_hash": "5849f66e87b2fce3a9422d2c6ab624810b8bb6ec",
+  "implementation_diff_sha256": "430765f6c3921c6183233a2b239bff8c805e7b0aae766f196532a8cc4464913d",
+  "implementation_diff_scope": "git diff main(25911b9bd)...5849f66e8",
+  "base": "25911b9bda752e1da31a598f1370dea5ce07455f",
+  "date": "2026-12-21",
+  "reviewer_substitution": "Mission order named r_gpt, but gpt_5h quota exhausted at 11:44Z; fleet resume directive returned conductor to glm. r_glm performed the same complete holistic review (order model-policy channel, inverted substitution).",
+  "spec_blessing": "sha256:5c128c5f4d06d33ce663983367f855f9c32df000a8e84c86a9e57b1f259b48b9 (e_gpt ses_d67dda8efffeoESScK0hUP1l5I)",
+  "plan_blessing": "sha256:bd630f712f1446ec76a0d5fa3a6df7b37f1eff8a950b9be49edf79b99007937d (e_gpt ses_d67d4df63ffeJGT2D2KJD67G5s)",
+  "findings": [
+    {
+      "severity": "minor",
+      "path": "crates/camel-api/src/test_support/metrics.rs:261",
+      "description": "wait_for_error clones the full event log on each wake/check (O(n) per wake). None at test scale today.",
+      "disposition": "Reviewer disposition: do not change in this slice — blessed public/private surface is exact and adding a private scan helper would violate the blessed plan. Revisit only if a future migration feels it (private has_error_kind).",
+      "follow_up": null
+    },
+    {
+      "severity": "minor",
+      "path": "crates/camel-api/CONTEXT.md:273",
+      "description": "Pre-existing docs drift on main: MetricsCollector domain entry enumerates ~15 of 22 trait methods. Not introduced by this change; mission order bars docs edits.",
+      "disposition": "Out of scope. Fold CONTEXT.md refresh into first follow-up migration.",
+      "follow_up": "rc-4wf49"
+    }
+  ],
+  "per_task_reviews": {
+    "1.1": "APPROVE r_gpt ses_d67cfc1b8ffeiCMN2c0On1pFBu (pre-quota-exhaustion)",
+    "1.2": "APPROVE r_glm ses_d67cb3b55ffepFwMlOuZxn0h9o",
+    "1.3": "APPROVE r_glm ses_d67c4c6bbffemZuL54ie4UhIPu"
+  },
+  "verification": {
+    "scope": "exactly 6 code files + 5 openspec artifacts, no Cargo.toml edits",
+    "blessing_hashes": "independently verified by reviewer",
+    "assertion_preservation": "all baseline assertions/messages verified intact (at-most-once trace, 5 cache tuple checks, 2 name-only absence predicates, paused-time waits)",
+    "quality_gates": "running in parallel at review time; gate table recorded in park report"
+  }
+}

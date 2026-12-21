@@ -1224,6 +1224,7 @@ mod tests {
     use camel_api::body::{StreamBody, StreamMetadata};
     use camel_api::cache::CacheStats;
     use camel_api::metrics::NoOpMetrics;
+    use camel_api::test_support::RecordingMetricsCollector;
     use camel_api::{Message, Value};
     use camel_component_api::health_registry::NoOpHealthCheckRegistry;
     use futures::stream;
@@ -2123,40 +2124,6 @@ mod tests {
 
     // ── OTel metrics tests ──
 
-    /// Records every `record_counter` call for test assertions.
-    type CounterRecording = Vec<(String, f64, Vec<(String, String)>)>;
-
-    #[derive(Clone)]
-    struct RecordingMetricsCollector {
-        counters: Arc<Mutex<CounterRecording>>,
-    }
-
-    impl RecordingMetricsCollector {
-        fn new() -> Self {
-            Self {
-                counters: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-    }
-
-    impl camel_api::metrics::MetricsCollector for RecordingMetricsCollector {
-        fn record_exchange_duration(&self, _route_id: &str, _duration: Duration) {}
-        fn increment_errors(&self, _route_id: &str, _error_type: &str) {}
-        fn increment_exchanges(&self, _route_id: &str) {}
-        fn set_queue_depth(&self, _route_id: &str, _depth: usize) {}
-        fn record_circuit_breaker_change(&self, _route_id: &str, _from: &str, _to: &str) {}
-        fn record_counter(&self, name: &str, value: f64, labels: &[(&str, &str)]) {
-            self.counters.lock().unwrap().push((
-                name.to_string(),
-                value,
-                labels
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-            ));
-        }
-    }
-
     #[derive(Clone)]
     struct TestOtelmRt {
         collector: Arc<RecordingMetricsCollector>,
@@ -2189,9 +2156,8 @@ mod tests {
         )
         .await;
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let (mut svc, _invoked) = build_service(
             repo,
@@ -2206,7 +2172,7 @@ mod tests {
         let outcome = svc.run(exchange()).await;
         assert!(matches!(outcome, PipelineOutcome::Completed(_)));
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             recorded.contains(&(
                 "camel.cache.hits".to_string(),
@@ -2221,9 +2187,8 @@ mod tests {
     async fn cache_step_miss_increments_otel_counter() {
         let repo = Arc::new(MockCacheRepository::new("mock"));
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let (mut svc, _invoked) = build_service(
             repo.clone(),
@@ -2238,7 +2203,7 @@ mod tests {
         let outcome = svc.run(exchange()).await;
         assert!(matches!(outcome, PipelineOutcome::Completed(_)));
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             recorded.contains(&(
                 "camel.cache.misses".to_string(),
@@ -2377,16 +2342,15 @@ mod tests {
         )
         .await;
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let mut svc = CachePeekStaleService::new(repo, fixed_key(), PeekStaleMissPolicy::Stop, rt);
 
         let outcome = svc.run(exchange()).await;
         assert!(matches!(outcome, PipelineOutcome::Completed(_)));
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             recorded.contains(&(
                 "camel.cache.peek_stale_served".to_string(),
@@ -2411,9 +2375,8 @@ mod tests {
         )
         .await;
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let mut svc =
             CacheInvalidateService::new(repo, CacheInvalidateTarget::Key(fixed_key()), rt);
@@ -2421,7 +2384,7 @@ mod tests {
         let outcome = svc.run(exchange()).await;
         assert!(matches!(outcome, PipelineOutcome::Completed(_)));
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             recorded.contains(&(
                 "camel.cache.invalidations".to_string(),
@@ -2437,16 +2400,15 @@ mod tests {
         // Absent key -> MISS path must NOT emit camel.cache.peek_stale_served.
         let repo = Arc::new(MockCacheRepository::new("mock"));
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let mut svc = CachePeekStaleService::new(repo, fixed_key(), PeekStaleMissPolicy::Stop, rt);
 
         let outcome = svc.run(exchange()).await;
         assert!(matches!(outcome, PipelineOutcome::Stopped(_)));
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             !recorded
                 .iter()
@@ -2471,9 +2433,8 @@ mod tests {
         .await;
         repo.set_should_fail_invalidate(true);
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let mut svc =
             CacheInvalidateService::new(repo, CacheInvalidateTarget::Key(fixed_key()), rt);
@@ -2481,7 +2442,7 @@ mod tests {
         let outcome = svc.run(exchange()).await;
         assert!(matches!(outcome, PipelineOutcome::Failed(_)));
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             !recorded
                 .iter()
@@ -2509,9 +2470,8 @@ mod tests {
         }
 
         let collector = RecordingMetricsCollector::new();
-        let counters = collector.counters.clone();
         let rt = Arc::new(TestOtelmRt {
-            collector: Arc::new(collector),
+            collector: Arc::new(collector.clone()),
         });
         let mut svc = CacheInvalidateService::new(
             repo.clone(),
@@ -2543,7 +2503,7 @@ mod tests {
             "other:x must be preserved"
         );
 
-        let recorded = counters.lock().unwrap().clone();
+        let recorded = collector.counters();
         assert!(
             recorded.contains(&(
                 "camel.cache.invalidations".to_string(),

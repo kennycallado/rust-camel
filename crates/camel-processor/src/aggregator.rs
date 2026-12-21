@@ -1385,6 +1385,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use camel_api::test_support::RecordingMetricsCollector;
     use camel_api::{
         ExpressionErrorClass, StepLifecycle, StepShutdownReason,
         aggregator::{AggregationStrategy, AggregatorConfig},
@@ -2404,60 +2405,6 @@ mod tests {
     // used to kill the task with no log and no metric. The task must catch the
     // panic, report it, and end normally; `shutdown_inner` is the backstop.
 
-    /// Metrics double recording `(route, error_type)` from `increment_errors`.
-    /// Every recorded error wakes `wait_for_kind` through `Notify` (stored
-    /// permit: a notify landing between the check and the await is not lost).
-    #[derive(Clone, Default)]
-    struct ErrorRecorder {
-        events: Arc<Mutex<Vec<(String, String)>>>,
-        notify: Arc<tokio::sync::Notify>,
-    }
-
-    impl ErrorRecorder {
-        fn recorded(&self) -> Vec<(String, String)> {
-            self.events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        }
-
-        fn has_kind(&self, error_type: &str) -> bool {
-            self.events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|(_, kind)| kind == error_type)
-        }
-
-        /// Wait, event-driven on the Tokio clock only, until an entry with
-        /// `error_type` is recorded. No wall-clock deadline and no sleep
-        /// polling: mixing wall-clock time with paused Tokio time would make
-        /// a red run ambiguous between "timer never fired" and "reporting
-        /// missing".
-        async fn wait_for_kind(&self, error_type: &str) {
-            loop {
-                if self.has_kind(error_type) {
-                    return;
-                }
-                self.notify.notified().await;
-            }
-        }
-    }
-
-    impl MetricsCollector for ErrorRecorder {
-        fn record_exchange_duration(&self, _: &str, _: Duration) {}
-        fn increment_errors(&self, route: &str, error_type: &str) {
-            self.events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((route.to_string(), error_type.to_string()));
-            self.notify.notify_one();
-        }
-        fn increment_exchanges(&self, _: &str) {}
-        fn set_queue_depth(&self, _: &str, _: usize) {}
-        fn record_circuit_breaker_change(&self, _: &str, _: &str, _: &str) {}
-    }
-
     #[tokio::test(start_paused = true)]
     async fn panicking_timeout_task_is_observable_at_shutdown() {
         use camel_api::aggregator::AggregationFn;
@@ -2489,7 +2436,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let cancel = CancellationToken::new();
-        let recorder = Arc::new(ErrorRecorder::default());
+        let recorder = Arc::new(RecordingMetricsCollector::default());
         let mut svc = AggregatorService::new(config, tx, registry, cancel).with_queue_metrics(
             Arc::clone(&recorder) as Arc<dyn MetricsCollector>,
             "aggregator:test",
@@ -2526,7 +2473,7 @@ mod tests {
         // REPORTING proof: the panic must reach the metric hook.
         tokio::time::timeout(
             Duration::from_secs(2),
-            recorder.wait_for_kind("aggregator:timeout_task_panic"),
+            recorder.wait_for_error("aggregator:timeout_task_panic"),
         )
         .await
         .expect("timeout-task panic must be reported (red on main: missing reporting)");
@@ -2534,7 +2481,7 @@ mod tests {
         svc.shutdown_inner().await;
 
         assert_eq!(
-            recorder.recorded(),
+            recorder.errors(),
             vec![(
                 "aggregator:test".to_string(),
                 "aggregator:timeout_task_panic".to_string()
@@ -2623,35 +2570,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    /// Shared `MetricsCollector` double that logs every `set_queue_depth`
-    /// call (queue label, depth). Used by the queue-depth sampling tests.
-    struct QueueDepthRecorder(Mutex<Vec<(String, usize)>>);
-    impl MetricsCollector for QueueDepthRecorder {
-        fn record_exchange_duration(&self, _: &str, _: std::time::Duration) {}
-        fn increment_errors(&self, _: &str, _: &str) {}
-        fn increment_exchanges(&self, _: &str) {}
-        fn set_queue_depth(&self, queue: &str, depth: usize) {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((queue.to_string(), depth));
-        }
-        fn record_circuit_breaker_change(&self, _: &str, _: &str, _: &str) {}
-    }
-
     /// Poll the recorder until a sample for `label` matches `pred`, or fail
     /// after `deadline`. Keeps the sampling tests scheduling-tolerant.
     async fn await_depth_sample(
-        recorder: &QueueDepthRecorder,
+        recorder: &RecordingMetricsCollector,
         label: &str,
         pred: impl Fn(usize) -> bool,
     ) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             let matched = recorder
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .queue_depths()
                 .iter()
                 .any(|(q, d)| q == label && pred(*d));
             if matched {
@@ -2682,7 +2611,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(8);
         let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let recorder = Arc::new(QueueDepthRecorder(Mutex::new(Vec::new())));
+        let recorder = Arc::new(RecordingMetricsCollector::new());
         let mut svc = AggregatorService::new(config, tx, registry, cancel).with_queue_metrics(
             Arc::clone(&recorder) as Arc<dyn MetricsCollector>,
             "aggregator:t",
@@ -2731,7 +2660,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(8);
         let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let recorder = Arc::new(QueueDepthRecorder(Mutex::new(Vec::new())));
+        let recorder = Arc::new(RecordingMetricsCollector::new());
         let mut svc = AggregatorService::new(config, tx, registry, cancel).with_queue_metrics(
             Arc::clone(&recorder) as Arc<dyn MetricsCollector>,
             "aggregator:nottl",
@@ -2775,7 +2704,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(8);
         let registry: SharedLanguageRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let recorder = Arc::new(QueueDepthRecorder(Mutex::new(Vec::new())));
+        let recorder = Arc::new(RecordingMetricsCollector::new());
         let mut svc = AggregatorService::new(config, tx, registry, cancel).with_queue_metrics(
             Arc::clone(&recorder) as Arc<dyn MetricsCollector>,
             "aggregator:clone",
