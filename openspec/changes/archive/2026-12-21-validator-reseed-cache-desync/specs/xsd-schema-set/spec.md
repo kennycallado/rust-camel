@@ -114,6 +114,10 @@ successful-reseed semantics SHALL remain unchanged; a failed reseed SHALL
 clear the retained success cache as specified by the failed-reseed
 requirement.
 
+<!-- openspec-scenario-ops
+renamed: Restart clears the negative cache -> Successful generation publication clears the negative cache
+-->
+
 #### Scenario: First refusal costs one RPC, repeats cost none
 
 - **GIVEN** a schema set that the bridge deterministically refuses with kind
