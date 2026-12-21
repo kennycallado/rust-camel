@@ -276,10 +276,13 @@ The metrics emission contract (`metrics.rs`): five exchange-lifecycle methods
 (duration, errors, exchanges, queue depth, circuit-breaker transitions), two
 defaulted label-passing methods (histogram, counter), a defaulted
 histogram-bucket declaration (`declare_histogram`, applied by backends at
-family/provider construction), and seven defaulted
+family/provider construction), and fourteen defaulted
 observability-semantics methods — retry attempts, breaker rejections, route
-state (set/clear), build info, uptime, component operations — all defaulting
-to no-op so out-of-tree implementations keep compiling. Implementations
+state (set/clear), build info, uptime, component operations, pinned client
+cache (size, hit, miss), allocator memory, master leadership, and instrument
+declaration/query (`declare_instrument`, `declared_instrument`) — all
+defaulting to no-op (the query defaulting to `None`) so out-of-tree
+implementations keep compiling. Implementations
 integrate Prometheus, OpenTelemetry, or test recorders. Emission sites hold
 this trait object; they never hold a concrete backend. Ownership and
 double-count rules live in ADR-0066.
