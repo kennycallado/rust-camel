@@ -1,0 +1,21 @@
+{
+  "kind": "holistic-review",
+  "change": "llm-error-url-redaction",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "sessionID": "ses_d64fd23d7ffe9FGbOk9A9BWqLl",
+  "date": "2026-12-22",
+  "impl_hash": "sha256:712592179041b23fd1cc4e1c5708bb3f5911fa4bf3a60f43789dada47516d369",
+  "impl_hash_note": "bless-hash.sh recomputed on the post-implementation tree by the reviewer: exact match with the plan-bless hash",
+  "findings": [],
+  "evidence": {
+    "registry_sweep": "31 passed / 0 failed / 4 skipped (lint-commits conductor-skip; lint-bridge-releases + cargo-audit CI-default; doc-guide-test N/A — docs/** untouched)",
+    "lane": "cargo test -p camel-component-llm --features decisions: 392 passed / 0 failed / 14 ignored (baseline 388 + 4 new)",
+    "docker_lane": "ollama_live skipped — CI-owned per mission order (GATES_LANES=all not run)",
+    "workspace_build": "cargo build --workspace: Finished, exit 0",
+    "workspace_lib": "cargo test --workspace --lib: 74 suites ok, exit 0 (pipefail-captured)",
+    "hexagonal": "cargo test -p camel-core --test hexagonal_architecture_boundaries_test: 33 passed / 0 failed, exit 0",
+    "validate": "openspec validate llm-error-url-redaction --type change: valid, 0 failed"
+  },
+  "residual_risk": "genai_adapter.rs:268 opaque boxed-error fallback carries no redaction guarantee by design (unredactable without a known URL window); recorded in design.md audit, out of scope"
+}

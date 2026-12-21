@@ -18,6 +18,20 @@ pub(crate) fn truncate_body(body: &str) -> String {
     }
 }
 
+/// Render a reqwest transport error's display text with its attached URL
+/// redacted, failing closed when the appended URL suffix cannot be located.
+fn redacted_transport_text(display: &str, url: Option<&str>) -> String {
+    let Some(url_str) = url else {
+        return display.to_string();
+    };
+    let redacted = camel_api::redact::redact_url(url_str);
+    let suffix = format!(" for url ({url_str})");
+    match display.strip_suffix(&suffix) {
+        Some(kind) => format!("{kind} for url ({redacted})"),
+        None => format!("request to {redacted} failed"),
+    }
+}
+
 /// Map a reqwest transport error onto the Camel taxonomy.
 ///
 /// The reported duration must be the bound the transport actually enforced:
@@ -61,7 +75,10 @@ pub(crate) fn map_reqwest_error(
             after,
         };
     }
-    LlmError::Network(err.to_string())
+    LlmError::Network(redacted_transport_text(
+        &err.to_string(),
+        err.url().map(|u| u.as_str()),
+    ))
 }
 
 pub(crate) fn map_status(
@@ -310,6 +327,97 @@ mod tests {
         assert!(
             display.contains("90s"),
             "total display must report the configured 90s total: {display}"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_text_redacts_attached_url() {
+        let url = reqwest::Url::parse(
+            "http://user:secret@127.0.0.1:9/v1/models?markerkey=markervalue#markerfrag",
+        )
+        .expect("parse fixture url");
+        let raw_err = connect_error().await.with_url(url);
+        let raw_text = raw_err.to_string();
+        assert!(
+            raw_text.contains("user:secret")
+                && raw_text.contains("markervalue")
+                && raw_text.contains("markerfrag"),
+            "fixture must expose unredacted url content before mapping: {raw_text}"
+        );
+
+        let mapped = map_reqwest_error(&raw_err, crate::LlmHttpPolicy::chat(), None);
+        let LlmError::Network(text) = mapped else {
+            panic!("expected Network, got {mapped:?}");
+        };
+        assert_eq!(
+            text,
+            "error sending request for url (http://***@127.0.0.1:9/v1/models?[redacted]#[redacted])"
+        );
+        assert!(!text.contains("secret"), "userinfo secret leaked: {text}");
+        assert!(!text.contains("user:secret"), "userinfo leaked: {text}");
+        assert!(!text.contains("markerkey"), "query key leaked: {text}");
+        assert!(!text.contains("markervalue"), "query value leaked: {text}");
+        assert!(!text.contains("markerfrag"), "fragment leaked: {text}");
+        assert!(
+            text.contains("***@127.0.0.1:9"),
+            "redacted authority must remain: {text}"
+        );
+        assert!(
+            text.contains("?[redacted]#[redacted]"),
+            "redacted sentinels must be present: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_deadline_timeout_ignores_url_text() {
+        let url = reqwest::Url::parse(
+            "http://user:secret@127.0.0.1:9/v1/models?markerkey=markervalue#markerfrag",
+        )
+        .expect("parse fixture url");
+        let err = timeout_error().await.with_url(url);
+        let mapped = map_reqwest_error(
+            &err,
+            crate::LlmHttpPolicy::decision(),
+            Some(Duration::from_secs(90)),
+        );
+        assert!(
+            matches!(mapped, LlmError::Timeout(total) if total == Duration::from_secs(90)),
+            "decision deadline must map to Timeout(90s), got {mapped:?}"
+        );
+        let display = mapped.to_string();
+        assert!(
+            !display.contains("user:secret"),
+            "timeout display must not leak userinfo: {display}"
+        );
+        assert!(
+            !display.contains("127.0.0.1:9"),
+            "timeout display must not leak url host: {display}"
+        );
+    }
+
+    #[test]
+    fn network_text_suffix_mismatch_fails_closed() {
+        let url = "http://user:secret@h/p";
+        let out = redacted_transport_text("GET http://user:secret@h/p failed somehow", Some(url));
+        assert_eq!(
+            out,
+            format!("request to {} failed", camel_api::redact::redact_url(url))
+        );
+        assert!(!out.contains("user:secret"), "userinfo leaked: {out}");
+        assert!(!out.contains("somehow"), "raw display text leaked: {out}");
+    }
+
+    #[tokio::test]
+    async fn network_text_without_url_passthrough() {
+        let err = connect_error().await.without_url();
+        let mapped = map_reqwest_error(&err, crate::LlmHttpPolicy::chat(), None);
+        let LlmError::Network(text) = mapped else {
+            panic!("expected Network, got {mapped:?}");
+        };
+        assert_eq!(text, "error sending request");
+        assert_eq!(
+            LlmError::Network(text).to_string(),
+            "network error: error sending request"
         );
     }
 }

@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "change": "llm-error-url-redaction",
+  "verdict": "BLESSED",
+  "hash": "sha256:712592179041b23fd1cc4e1c5708bb3f5911fa4bf3a60f43789dada47516d369",
+  "expert": "experts/e_gpt",
+  "sessionID": "ses_d6539be22ffect4sKx5Du8LWMm",
+  "rounds": 2,
+  "dispatches": 3,
+  "date": "2026-12-21",
+  "note": "round-2 bless covers the post-r_glm-review amendment (vacuous --lib http_errors command fixed to --features decisions per rc-2co7z); code unchanged by the amendment",
+  "supersedes": {
+    "kind": "spec",
+    "hash": "sha256:24d534788221fb9a1459e8f49cd257fbcfffffe274adb30af7cbac891b710e46",
+    "sessionID": "ses_d6542d06effeQJolwT00FEJgwt"
+  }
+}
