@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-21
+# skip_specs: guard-hardening only. Canon openspec/specs/route-lint/spec.md states
+# the targeted permission value-source diagnostics abstractly and names no
+# substring mechanism, marker constant, or internal matching strategy (its
+# scenarios pin field context, found-set wording, and non-permission oneOf
+# shape, all unchanged here). Acceptance semantics unchanged; no delta specs.
+# Rationale + probe evidence in design.md ## Spec disposition.
+skip_specs: true

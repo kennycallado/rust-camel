@@ -1,0 +1,37 @@
+{
+  "kind": "holistic-review",
+  "change": "segment-anchor-oneof",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:5436dd5d8686498a8eafbb9b54b43ac53357ba136a1f90fa9f2ce3194eba0d0e",
+  "impl_commits": [
+    "b9448bec4 spec(segment-anchor-oneof): blessed",
+    "ae4b43060 plan(segment-anchor-oneof): blessed",
+    "a519506ce refactor(camel-lint): segment-anchor oneOf match"
+  ],
+  "base": "02f40dc1d",
+  "diff_scope": "crates/camel-lint/src/rules/rschema/permission.rs only (222 lines); rschema.rs + tests.rs byte-identical",
+  "findings": [
+    {
+      "severity": "minor",
+      "id": 1,
+      "finding": "bd rc-bu7gt description/acceptance carried the disproved Extended false-match claim",
+      "resolution": "RESOLVED before park: bd description corrected to the probe-confirmed suffix-named-def class (LegacyRouteDslPermissionValueSource); Extended pinned as never-false-matching; bd remains OPEN for the master to close after merge"
+    },
+    {
+      "severity": "minor",
+      "id": 2,
+      "finding": "design.md docs-disposition sentence imprecise (grep finds nothing in canon spec, not 'only the abstract requirement'); conclusion (no docs changes) independently confirmed correct",
+      "resolution": "RECORDED in park report — no artifact edit (blessed-spec integrity preserved; reviewer: none required pre-merge)"
+    },
+    {
+      "severity": "minor",
+      "id": 3,
+      "finding": "TDD red evidence lives in the mission park record, not in repo artifacts (workflow-inherent)",
+      "resolution": "RECORDED in park report with the worker's captured red output (test 2 FAILED [\"/resource\"] against untouched substring guard)"
+    }
+  ],
+  "date": "2026-12-21",
+  "mission": "785",
+  "bd": "rc-bu7gt"
+}
