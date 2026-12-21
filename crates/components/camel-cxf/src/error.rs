@@ -1,5 +1,19 @@
 use thiserror::Error;
 
+/// Typed transport evidence for slot recovery. Recovery evidence ONLY —
+/// never replay evidence. Source-less `Internal` is insufficient evidence,
+/// not proof of remote origin, and wire message text is never read.
+/// Remote `Unavailable` and truncation `Unknown` are documented residuals
+/// (change design.md §Safe retry semantics); the health monitor owns
+/// detection of a dead bridge.
+pub(crate) fn is_transport_status(status: &tonic::Status) -> bool {
+    match status.code() {
+        tonic::Code::Unavailable => true,
+        tonic::Code::Internal => std::error::Error::source(status).is_some(),
+        _ => false,
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum CxfError {
     #[error("SOAP fault: {code} — {message} (endpoint: {endpoint})")]
@@ -164,5 +178,66 @@ mod tests {
     fn error_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<CxfError>();
+    }
+
+    #[derive(Debug)]
+    struct StatusAsSource(tonic::Status);
+    impl std::fmt::Display for StatusAsSource {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "wrapped: {}", self.0)
+        }
+    }
+    impl std::error::Error for StatusAsSource {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    fn internal_with_source(msg: &str) -> tonic::Status {
+        tonic::Status::try_from_error(Box::new(StatusAsSource(tonic::Status::internal(
+            msg.to_string(),
+        ))))
+        .expect("wrapped-status construction must classify as Internal")
+    }
+
+    #[test]
+    fn is_transport_status_unavailable_is_recovery_evidence() {
+        let status = tonic::Status::unavailable("connection dropped");
+        assert!(is_transport_status(&status));
+    }
+
+    #[test]
+    fn is_transport_status_internal_without_source_is_insufficient() {
+        let status = tonic::Status::internal("transport channel closed");
+        assert!(!is_transport_status(&status));
+    }
+
+    #[test]
+    fn is_transport_status_internal_with_source_is_recovery_evidence() {
+        let status = internal_with_source("h2 protocol error");
+        assert!(is_transport_status(&status));
+    }
+
+    #[test]
+    fn is_transport_status_unknown_fallback_with_source_is_not_evidence() {
+        let status = tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )));
+        assert!(
+            std::error::Error::source(&status).is_some(),
+            "fixture must yield Unknown WITH a source for this pin to hold"
+        );
+        assert!(!is_transport_status(&status));
+    }
+
+    #[test]
+    fn is_transport_status_other_codes_are_not_evidence() {
+        assert!(!is_transport_status(&tonic::Status::deadline_exceeded(
+            "deadline"
+        )));
+        assert!(!is_transport_status(&tonic::Status::cancelled("cancelled")));
+        assert!(!is_transport_status(&tonic::Status::invalid_argument(
+            "invalid"
+        )));
     }
 }

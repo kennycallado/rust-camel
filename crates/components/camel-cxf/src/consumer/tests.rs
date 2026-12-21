@@ -275,19 +275,54 @@ fn build_exchange_preserves_operation_header() {
 }
 
 #[test]
-fn is_bridge_transport_error_detects_transport() {
-    assert!(is_bridge_transport_error(&CamelError::ProcessorError(
-        "transport error".to_string()
-    )));
-    assert!(is_bridge_transport_error(&CamelError::ProcessorError(
-        "connection refused".to_string()
-    )));
-    assert!(is_bridge_transport_error(&CamelError::ProcessorError(
-        "UNAVAILABLE".to_string()
-    )));
-    assert!(!is_bridge_transport_error(&CamelError::ProcessorError(
-        "SOAP fault".to_string()
-    )));
+fn counter_action_success_resets() {
+    assert_eq!(
+        counter_action(StreamEvent::Opened, 1),
+        CounterAction::Reset,
+        "a successful stream open must reset the failure counter"
+    );
+}
+
+#[test]
+fn counter_action_non_qualifying_failure_resets() {
+    assert_eq!(
+        counter_action(
+            StreamEvent::Failed {
+                recovery_evidence: false
+            },
+            1
+        ),
+        CounterAction::Reset,
+        "a failure without typed transport evidence must reset, never advance"
+    );
+}
+
+#[test]
+fn counter_action_first_qualifying_failure_advances() {
+    assert_eq!(
+        counter_action(
+            StreamEvent::Failed {
+                recovery_evidence: true
+            },
+            0
+        ),
+        CounterAction::Advance(1),
+        "the first qualifying failure must advance the counter to 1"
+    );
+}
+
+#[test]
+fn counter_action_second_qualifying_failure_triggers_refresh() {
+    assert_eq!(
+        counter_action(
+            StreamEvent::Failed {
+                recovery_evidence: true
+            },
+            1
+        ),
+        CounterAction::TriggerRefresh,
+        "the second consecutive qualifying failure must trigger a channel refresh"
+    );
 }
 
 #[test]

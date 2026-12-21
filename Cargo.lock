@@ -1756,6 +1756,7 @@ dependencies = [
  "camel-core",
  "dashmap 6.2.1",
  "futures",
+ "hyper-util",
  "prost",
  "protox",
  "serde",

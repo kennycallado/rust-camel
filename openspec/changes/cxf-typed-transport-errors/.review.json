@@ -1,0 +1,38 @@
+{
+  "gate": "holistic-review",
+  "change": "cxf-typed-transport-errors",
+  "bd": "rc-esji8",
+  "reviewer": "r_glm",
+  "session": "ses_d65552e0cffeRjr92E1DczBZWl",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "blocking_findings": 0,
+  "minor_findings": [
+    {
+      "severity": "minor",
+      "site": "crates/components/camel-cxf/src/consumer.rs:62-68",
+      "summary": "Success-arm decision folds Advance/TriggerRefresh into counter=0 (unreachable for Opened; future counter_action changes on Opened would be silently absorbed). Spec-faithful (plan prescribed = 0); pure-fn reset semantics remain unit-owned by counter_action_success_resets. Fix deferred to a future refactor (assert == Reset or debug_assert).",
+      "disposition": "carried as advisory; non-blocking per reviewer"
+    },
+    {
+      "severity": "minor",
+      "site": "evidence locality",
+      "summary": "Workspace-wide gate transcripts (registry sweep, build --workspace, workspace --lib, hexagonal) live outside the change dir; carried into the park report per reviewer request.",
+      "disposition": "resolved by park report inlining the gate table"
+    }
+  ],
+  "impl_head": "dd987ebfd (plan/spec/bless chain below; full commit list in park report)",
+  "change_dir_hash_at_review": "sha256:566e4250e42f2b7c16675d064b6c1fd51363b68aef36ad7a187ecc70a0aeb89c (spec/plan bless hash; code verified by reviewer re-runs)",
+  "verified_by_reviewer": {
+    "truth_table": "single classifier, 3 production call sites, zero text reading",
+    "spec_drift": "none — 9 producer + 4 consumer scenarios 1:1 test-owned",
+    "no_replay": "intact (single client.invoke, no retry construct)",
+    "counts": "lib 216, producer_unit_test 27, consumer_profile_test 10 (re-ran)",
+    "clippy_fmt": "0 / 0",
+    "docs": "no classification-rule prose anywhere — zero doc changes needed"
+  },
+  "residuals_accepted": [
+    "live invoke-path refresh-then-restart sequence UNVERIFIED by any automated suite (recorded in design.md + .review-notes.md)",
+    "truncated-stream Unknown does not refresh; health monitor owns dead-bridge detection"
+  ],
+  "date": "2026-12-21"
+}

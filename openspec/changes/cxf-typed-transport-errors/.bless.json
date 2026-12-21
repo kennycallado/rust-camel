@@ -1,0 +1,88 @@
+{
+  "gate": "spec",
+  "change": "cxf-typed-transport-errors",
+  "expert": "e_gpt",
+  "final_verdict": "BLESSED (confirmation window dispatch 1, budget 2/2 unused)",
+  "rounds": [
+    {
+      "round": 0,
+      "hash": "sha256:546988825185af7a4f388098971796f0219801c496851872ecdb34f5a20d8909",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 4
+    },
+    {
+      "round": 1,
+      "hash": "sha256:1ffbec01db195b58ba486afb8b741b44d787be2611a9aa9666eb033102557891",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 4
+    },
+    {
+      "round": 2,
+      "hash": "sha256:94c33e6fab741e517eb40c70a0908177853a5493ebe7782bdb5b68aa15b4b033",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 3
+    },
+    {
+      "round": 3,
+      "hash_pre_fix": "sha256:94c33e6fab741e517eb40c70a0908177853a5493ebe7782bdb5b68aa15b4b033",
+      "hash_after_fixes": "sha256:831dfae64806f090d8c294e17811dcd5c93477559697f822fd6d3f2f0cd3c382",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 3,
+      "note": "Round-3 findings (source-chain hops corrected to hop2=CxfError/hop3=Status via probed chain; invoke-path recovery recorder seam; proposal.md bridges/cxf provenance fix) applied post-verdict; 4-dispatch cap reached, no further re-bless per mission order."
+    }
+  ],
+  "expert_probes_confirmed": [
+    "tonic 0.14.9 counting connector: one call, Unavailable, preserved source",
+    "OpaqueErrorSource chain: hop1 outer Arc, hop2 CxfError::Transport, hop3 tonic::Status (pinned thiserror)",
+    "removing the executor call leaves shape-only assertions green (motivated recorder seam)"
+  ],
+  "window": "confirmation-804",
+  "budget": 2,
+  "ruling": "e_opus 804 confirmation window (inbox/reference/ruling-eopus-804-2026-12-21.md)",
+  "delta_map": {
+    "fix1_source_chain_hops": "design.md edits 1+2 (OpaqueErrorSource wrapper rationale + hop2 CxfError / hop3 tonic::Status walk)",
+    "fix2_recorder_seam": "design.md edits 3+4 (Recovery observation seam recorded from INVOKE PATH; recovery wiring recorder assertions)",
+    "fix3_bridge_provenance": "proposal.md edit 5 (Java bridge in bridges/cxf, catch-all INTERNAL text)"
+  },
+  "frozen_contract": [
+    "classifier truth table",
+    "no-replay rule",
+    "OpaqueErrorSource chain",
+    "Java bridge change out of scope"
+  ],
+  "window_dispatches": [
+    {
+      "dispatch": 1,
+      "hash": "sha256:831dfae64806f090d8c294e17811dcd5c93477559697f822fd6d3f2f0cd3c382",
+      "verdict": "BLESSED",
+      "session": "ses_d65b2a9bcffeo1nKpYCzcEqkJR",
+      "blocking_defects": 0,
+      "advisory": "STAGE 2: negative wiring check removes ONLY the executor call, recorder push stays intact \u2014 proves execution wiring, not just recording."
+    }
+  ],
+  "plan_gate": {
+    "expert": "e_gpt",
+    "rounds": [
+      {
+        "round": 0,
+        "hash": "sha256:4086cecec9d1e386b23a41cd399ee87b7d0fc312ddd03c1fdf5f98cce42a39e5",
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": 4
+      },
+      {
+        "round": 1,
+        "hash": "sha256:726a1ebf36ab05ca4776af843ce648a5138a5a5fbc50bb11552b08733940e77f",
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": 3
+      },
+      {
+        "round": 2,
+        "hash": "sha256:566e4250e42f2b7c16675d064b6c1fd51363b68aef36ad7a187ecc70a0aeb89c",
+        "verdict": "BLESSED",
+        "findings": 0
+      }
+    ],
+    "final_verdict": "BLESSED",
+    "session": "ses_d65a3fa1bffeuU8x3Rjm3k3zQL"
+  }
+}

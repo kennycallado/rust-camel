@@ -394,6 +394,81 @@ async fn reply_ok(mut rx: mpsc::Receiver<ExchangeEnvelope>) {
 }
 
 #[tokio::test]
+async fn cxf_consumer_reopens_after_two_unavailable_opens() -> Result<(), BoxErr> {
+    let (pool, state) = mock_pool(vec![]).await?;
+    {
+        let mut rejections = acquire_deadline(
+            &state.open_stream_rejections,
+            "open_stream_rejections",
+            Duration::from_secs(5),
+        )
+        .await;
+        rejections.push_back(tonic::Code::Unavailable);
+        rejections.push_back(tonic::Code::Unavailable);
+    }
+
+    let mut consumer = v11_consumer(&pool);
+    let (ctx, rx, _token) = consumer_ctx("route-v11");
+    consumer.start(ctx).await?;
+
+    // Opens 1 and 2 are rejected; the counter refresh after the second
+    // rejection reconnects and open 3 is accepted.
+    let seen = wait_for_open_count(&state, 3, Duration::from_secs(5)).await?;
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen.iter().all(|p| p.as_deref() == Some("v11")), "{seen:?}");
+
+    // Open count alone does not imply sender availability: the mock
+    // publishes `consumer_requests_tx` after recording the open. Wait for
+    // it, then prove the third stream is live end-to-end.
+    let handler = tokio::spawn(reply_ok(rx));
+    let requests_tx = wait_for_consumer_request_sender(&state).await?;
+    let completion = state.expect_response_completion("liveness-1");
+    requests_tx
+        .send(Ok(ConsumerRequest {
+            request_id: "liveness-1".into(),
+            operation: String::new(),
+            payload: b"<hello/>".to_vec(),
+            headers: Default::default(),
+            soap_action: String::new(),
+            security_profile: "v11".into(),
+            signer: None,
+            soap_headers: vec![],
+        }))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), completion)
+        .await
+        .map_err(|_| "response completion not reached within timeout")?
+        .map_err(|_| "response completion signal dropped")?;
+    let () = tokio::time::timeout(Duration::from_secs(5), handler).await??;
+
+    stop_bounded(&mut consumer).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cxf_consumer_stream_read_error_reconnects() -> Result<(), BoxErr> {
+    let (pool, state) = mock_pool(vec![]).await?;
+
+    let mut consumer = v11_consumer(&pool);
+    let (ctx, _rx, _token) = consumer_ctx("route-v11");
+    consumer.start(ctx).await?;
+
+    wait_for_open_count(&state, 1, Duration::from_secs(5)).await?;
+    let requests_tx = wait_for_consumer_request_sender(&state).await?;
+    // Inject a read error into the consumer's `stream.message()` path.
+    requests_tx
+        .send(Err(tonic::Status::unavailable("stream reset")))
+        .await?;
+
+    // The consumer leaves the broken stream and reconnects.
+    let seen = wait_for_open_count(&state, 2, Duration::from_secs(5)).await?;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+
+    stop_bounded(&mut consumer).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn duplicate_profile_fails_at_start_and_first_keeps_receiving() -> Result<(), BoxErr> {
     let (pool, state) = mock_pool(vec![]).await?;
     let mut a = v11_consumer(&pool);

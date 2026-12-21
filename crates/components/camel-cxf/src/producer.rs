@@ -12,6 +12,7 @@ use tower::Service;
 use tracing::debug;
 
 use crate::error::CxfError;
+use crate::error::is_transport_status;
 use crate::pool::{BridgeState, CxfBridgePool, cxf_bridge_client};
 use crate::proto::SoapRequest;
 
@@ -31,21 +32,6 @@ fn apply_response_header_mapping(
     }
 }
 
-fn is_transport_error(status: &tonic::Status) -> bool {
-    match status.code() {
-        tonic::Code::Unavailable => true,
-        tonic::Code::Internal => {
-            let msg = status.message().to_lowercase();
-            msg.contains("transport")
-                || msg.contains("connection")
-                || msg.contains("channel")
-                || msg.contains("broken pipe")
-                || msg.contains("io error")
-        }
-        _ => false,
-    }
-}
-
 /// Redacted SOAP service address for logging (bd rc-emsvi): the address is
 /// URL-shaped, so it must go through the canonical
 /// [`camel_api::redact::redact_url`] — userinfo in every authority window
@@ -54,6 +40,68 @@ fn is_transport_error(status: &tonic::Status) -> bool {
 /// wrapper mirrors camel-jms (bd rc-eh49) for a unit-testable call site.
 fn redact_url(url: &str) -> String {
     camel_api::redact::redact_url(url)
+}
+
+/// Slot-recovery request computed from typed evidence. Recovery is
+/// bookkeeping for FUTURE explicit sends only; it is never replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryRequest {
+    None,
+    RefreshSlot,
+    RestartSlot,
+}
+
+/// Pure decision: non-qualifying failure → no request; qualifying
+/// failure with no prior outcome → exactly one refresh; restart only
+/// when that refresh fails.
+fn recovery_request(
+    is_recovery_evidence: bool,
+    refresh_outcome: Option<&Result<(), CxfError>>,
+) -> RecoveryRequest {
+    match (is_recovery_evidence, refresh_outcome) {
+        (false, _) => RecoveryRequest::None,
+        (true, None) => RecoveryRequest::RefreshSlot,
+        (true, Some(Ok(()))) => RecoveryRequest::None,
+        (true, Some(Err(_))) => RecoveryRequest::RestartSlot,
+    }
+}
+
+/// Execute a recovery request against the pool. RefreshSlot →
+/// `refresh_slot_channel`; RestartSlot → `restart_slot` (escalation).
+async fn apply_recovery(
+    pool: &CxfBridgePool,
+    key: &str,
+    request: RecoveryRequest,
+) -> Result<(), CxfError> {
+    match request {
+        RecoveryRequest::None => Ok(()),
+        RecoveryRequest::RefreshSlot => pool.refresh_slot_channel(key).await,
+        RecoveryRequest::RestartSlot => {
+            pool.restart_slot(key);
+            Ok(())
+        }
+    }
+}
+
+fn transport_failure_error(
+    status: tonic::Status,
+    endpoint: &str,
+    refresh_failure: Option<&CxfError>,
+) -> CamelError {
+    let mut message = format!("CXF gRPC invoke transport error: {status}");
+    if let Some(e) = refresh_failure {
+        message.push_str(&format!("; refresh failed: {e}"));
+    }
+    CamelError::ProcessorErrorWithSource(
+        message,
+        Arc::new(camel_api::OpaqueErrorSource::new(Arc::new(
+            CxfError::Transport {
+                message: "CXF gRPC invoke transport error".to_string(),
+                endpoint: redact_url(endpoint),
+                source: Some(status),
+            },
+        ))),
+    )
 }
 
 pub struct CxfProducer {
@@ -68,6 +116,7 @@ pub struct CxfProducer {
     mtom_enabled: bool,
     attachment_content_type: Option<String>,
     semaphore: Arc<Semaphore>,
+    recovery_recorder: Option<Arc<tokio::sync::Mutex<Vec<RecoveryRequest>>>>,
 }
 
 impl Clone for CxfProducer {
@@ -84,6 +133,7 @@ impl Clone for CxfProducer {
             mtom_enabled: self.mtom_enabled,
             attachment_content_type: self.attachment_content_type.clone(),
             semaphore: Arc::clone(&self.semaphore),
+            recovery_recorder: self.recovery_recorder.as_ref().map(Arc::clone),
         }
     }
 }
@@ -115,6 +165,7 @@ impl CxfProducer {
             mtom_enabled,
             attachment_content_type,
             semaphore: Arc::new(Semaphore::new(1)),
+            recovery_recorder: None,
         }
     }
 
@@ -197,6 +248,28 @@ impl CxfProducer {
             mtom_enabled: false,
             attachment_content_type: None,
             semaphore: Arc::new(Semaphore::new(1)),
+            recovery_recorder: Some(Arc::new(tokio::sync::Mutex::new(Vec::new()))),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    /// Type-erased view of the recovery request log for tests.
+    /// Deterministic because tests read it only after the call future
+    /// completed, when the mutex is free.
+    pub fn recovery_request_log(&self) -> Vec<&'static str> {
+        match &self.recovery_recorder {
+            None => Vec::new(),
+            Some(rec) => match rec.try_lock() {
+                Ok(guard) => guard
+                    .iter()
+                    .map(|r| match r {
+                        RecoveryRequest::None => "none",
+                        RecoveryRequest::RefreshSlot => "refresh_slot",
+                        RecoveryRequest::RestartSlot => "restart_slot",
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            },
         }
     }
 }
@@ -259,6 +332,7 @@ impl Service<Exchange> for CxfProducer {
         let configured_timeout_ms = self.default_timeout_ms;
         let mtom_enabled = self.mtom_enabled;
         let attachment_content_type = self.attachment_content_type.clone();
+        let recorder = self.recovery_recorder.clone();
 
         let correlation_id = exchange.correlation_id().to_string();
 
@@ -346,21 +420,31 @@ impl Service<Exchange> for CxfProducer {
             let mut client = cxf_bridge_client(channel);
             let response = match client.invoke(request).await {
                 Ok(r) => r.into_inner(),
-                Err(status) if is_transport_error(&status) => {
+                Err(status) if is_transport_status(&status) => {
                     // A transport error may follow a transmitted request, so this
-                    // send must never be replayed. Invalidate/recover the slot so
-                    // a later explicit send can acquire a fresh client, then
-                    // surface this failure unchanged.
+                    // send must never be replayed. Recovery is bookkeeping for
+                    // FUTURE explicit sends only: compute the request from typed
+                    // evidence, record it, execute it, and surface this failure.
                     let key = CxfBridgePool::slot_key();
-                    if let Err(refresh_err) = pool.refresh_slot_channel(&key).await {
-                        pool.restart_slot(&key);
-                        return Err(CamelError::ProcessorError(format!(
-                            "CXF gRPC invoke transport error: {status}; refresh failed: {refresh_err}"
-                        )));
+                    let first = recovery_request(true, None);
+                    if let Some(rec) = recorder.as_ref() {
+                        rec.lock().await.push(first);
                     }
-                    return Err(CamelError::ProcessorError(format!(
-                        "CXF gRPC invoke error: {status}"
-                    )));
+                    let refresh_result = apply_recovery(&pool, &key, first).await;
+                    let second = recovery_request(true, Some(&refresh_result));
+                    let mut refresh_failure = None;
+                    if second != RecoveryRequest::None {
+                        if let Some(rec) = recorder.as_ref() {
+                            rec.lock().await.push(second);
+                        }
+                        let _ = apply_recovery(&pool, &key, second).await;
+                        refresh_failure = refresh_result.as_ref().err();
+                    }
+                    return Err(transport_failure_error(
+                        status,
+                        &endpoint_addr,
+                        refresh_failure,
+                    ));
                 }
                 Err(status) => {
                     return Err(CamelError::ProcessorError(format!(
@@ -614,22 +698,131 @@ mod tests {
         assert!(err.to_string().contains("Stream"));
     }
 
+    // ── cxf-typed-transport-errors: recovery seam ───────────────────────────
+
     #[test]
-    fn is_transport_error_detects_unavailable() {
-        let status = tonic::Status::unavailable("connection dropped");
-        assert!(is_transport_error(&status));
+    fn recovery_request_no_request_for_non_qualifying() {
+        assert_eq!(recovery_request(false, None), RecoveryRequest::None);
+        assert_eq!(
+            recovery_request(false, Some(&Ok(()))),
+            RecoveryRequest::None
+        );
     }
 
     #[test]
-    fn is_transport_error_detects_internal_transport_text() {
-        let status = tonic::Status::internal("transport channel closed");
-        assert!(is_transport_error(&status));
+    fn recovery_request_exactly_one_refresh_for_qualifying() {
+        assert_eq!(recovery_request(true, None), RecoveryRequest::RefreshSlot);
+        assert_eq!(recovery_request(true, Some(&Ok(()))), RecoveryRequest::None);
     }
 
     #[test]
-    fn is_transport_error_ignores_non_transport_internal() {
-        let status = tonic::Status::internal("soap fault");
-        assert!(!is_transport_error(&status));
+    fn recovery_request_restart_only_on_refresh_failure() {
+        let refresh_err = Err(CxfError::Bridge {
+            message: "no slot".into(),
+            slot_key: "cxf".into(),
+            source: None,
+        });
+        assert_eq!(
+            recovery_request(true, Some(&refresh_err)),
+            RecoveryRequest::RestartSlot
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_recovery_restart_request_makes_slot_restarting() {
+        let channel =
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:50051").connect_lazy();
+        let producer = producer_with_bridge_state(BridgeState::Ready { channel });
+        let key = CxfBridgePool::slot_key();
+        let pool = Arc::clone(&producer.pool);
+
+        apply_recovery(&pool, &key, RecoveryRequest::RestartSlot)
+            .await
+            .expect("restart request must succeed");
+
+        let slot = pool.slots.get(&key).expect("slot inserted");
+        let state = slot.state_rx.borrow().clone();
+        assert!(
+            matches!(state, BridgeState::Restarting { attempt: 0, .. }),
+            "expected Restarting with attempt 0, got {state:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_recovery_refresh_without_process_is_ok_and_leaves_state() {
+        let channel =
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:50051").connect_lazy();
+        let producer = producer_with_bridge_state(BridgeState::Ready { channel });
+        let key = CxfBridgePool::slot_key();
+        let pool = Arc::clone(&producer.pool);
+
+        let result = apply_recovery(&pool, &key, RecoveryRequest::RefreshSlot).await;
+        assert!(
+            result.is_ok(),
+            "refresh with no process must be Ok, got: {result:?}"
+        );
+
+        let slot = pool.slots.get(&key).expect("slot inserted");
+        let state = slot.state_rx.borrow().clone();
+        assert!(
+            matches!(state, BridgeState::Ready { .. }),
+            "state must remain Ready, got {state:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_recovery_refresh_missing_slot_is_err() {
+        let pool = test_pool();
+        let key = CxfBridgePool::slot_key();
+
+        let err = apply_recovery(&pool, &key, RecoveryRequest::RefreshSlot)
+            .await
+            .expect_err("refresh without a slot must fail");
+
+        assert!(
+            err.to_string().contains("no slot for key"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn transport_failure_error_chain_reaches_typed_transport_then_status() {
+        let err = transport_failure_error(
+            tonic::Status::unavailable("connection dropped"),
+            "http://admin:s3cret@soap.example.com:9000/OrderService",
+            None,
+        );
+
+        let outer_message = match &err {
+            CamelError::ProcessorErrorWithSource(message, _) => message.clone(),
+            other => panic!("expected ProcessorErrorWithSource, got {other:?}"),
+        };
+        assert!(
+            outer_message.contains("transport error"),
+            "unexpected outer message: {outer_message}"
+        );
+        assert!(
+            !outer_message.contains("s3cret"),
+            "outer message must not leak userinfo: {outer_message}"
+        );
+
+        let hop1 = std::error::Error::source(&err).expect("hop 1 outer Arc node");
+        let hop2 = std::error::Error::source(hop1).expect("hop 2 CxfError::Transport");
+        let transport = hop2
+            .downcast_ref::<CxfError>()
+            .expect("hop 2 must downcast to CxfError");
+        match transport {
+            CxfError::Transport { endpoint, .. } => {
+                assert_eq!(endpoint, "http://***@soap.example.com:9000/OrderService");
+            }
+            other => panic!("expected CxfError::Transport, got {other:?}"),
+        }
+
+        let hop3 = std::error::Error::source(hop2).expect("hop 3 tonic::Status");
+        let status = hop3
+            .downcast_ref::<tonic::Status>()
+            .expect("hop 3 must downcast to tonic::Status");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
     // ── bd rc-emsvi: SOAP address redaction for safe logging ────────────────

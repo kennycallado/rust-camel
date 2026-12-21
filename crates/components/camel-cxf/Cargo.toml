@@ -43,6 +43,7 @@ camel-component-cxf = { path = ".", features = ["test-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
+hyper-util = { workspace = true, features = ["tokio"] }
 tracing-subscriber = { workspace = true }
 # Publish-order-safe only while camel-core does NOT depend back on camel-cxf (ADR-0055).
 camel-core = { workspace = true }

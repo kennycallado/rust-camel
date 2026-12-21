@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use tracing::{error, info, warn};
 
+use crate::error::is_transport_status;
 use crate::pool::{BridgeState, ConsumerProfileGuard, CxfBridgePool, cxf_bridge_client};
 use crate::proto::{ConsumerRequest, ConsumerResponse};
 
@@ -185,9 +186,41 @@ fn build_response_body(exchange: &Exchange) -> Result<Vec<u8>, CamelError> {
     }
 }
 
-fn is_bridge_transport_error(err: &CamelError) -> bool {
-    let msg = err.to_string().to_lowercase();
-    msg.contains("transport") || msg.contains("connection") || msg.contains("unavailable")
+/// One counter-input event for the consumer stream loop.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StreamEvent {
+    Opened,
+    Failed { recovery_evidence: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CounterAction {
+    Reset,
+    Advance(u32),
+    TriggerRefresh,
+}
+
+/// Pure: success resets; non-qualifying failure resets (text never
+/// advances the counter); qualifying failures advance and trigger the
+/// channel refresh at the 2nd consecutive failure.
+fn counter_action(event: StreamEvent, consecutive: u32) -> CounterAction {
+    const TRANSPORT_REFRESH_THRESHOLD: u32 = 2;
+    match event {
+        StreamEvent::Opened => CounterAction::Reset,
+        StreamEvent::Failed {
+            recovery_evidence: false,
+        } => CounterAction::Reset,
+        StreamEvent::Failed {
+            recovery_evidence: true,
+        } => {
+            let next = consecutive + 1;
+            if next >= TRANSPORT_REFRESH_THRESHOLD {
+                CounterAction::TriggerRefresh
+            } else {
+                CounterAction::Advance(next)
+            }
+        }
+    }
 }
 
 async fn await_ready_channel(pool: Arc<CxfBridgePool>) -> Result<Channel, CamelError> {
@@ -322,7 +355,12 @@ impl Consumer for CxfConsumer {
 
                 let mut stream = match stream_result {
                     Ok(resp) => {
-                        consecutive_transport_failures = 0;
+                        match counter_action(StreamEvent::Opened, consecutive_transport_failures) {
+                            CounterAction::Advance(next) => consecutive_transport_failures = next,
+                            CounterAction::Reset | CounterAction::TriggerRefresh => {
+                                consecutive_transport_failures = 0;
+                            }
+                        }
                         reconnect_attempt = 0;
                         // Readiness is signalled from start() (see ctx.mark_ready()
                         // after spawn), NOT here: open_consumer_stream is a
@@ -340,12 +378,17 @@ impl Consumer for CxfConsumer {
                             error!(profile = %profile_name, "CXF bridge rejected consumer profile with INVALID_ARGUMENT; consumer stops without reconnecting: {}", e.message());
                             return Ok(());
                         }
-                        let err = CamelError::ProcessorError(format!("CXF gRPC stream error: {e}"));
-                        if is_bridge_transport_error(&err) {
-                            consecutive_transport_failures += 1;
-                            if consecutive_transport_failures >= 2 {
+                        match counter_action(
+                            StreamEvent::Failed {
+                                recovery_evidence: is_transport_status(&e),
+                            },
+                            consecutive_transport_failures,
+                        ) {
+                            CounterAction::Reset => consecutive_transport_failures = 0,
+                            CounterAction::Advance(next) => consecutive_transport_failures = next,
+                            CounterAction::TriggerRefresh => {
                                 warn!(
-                                    failures = consecutive_transport_failures,
+                                    failures = consecutive_transport_failures + 1,
                                     "CXF stream transport failures exceeded threshold; refreshing channel"
                                 );
                                 let key = CxfBridgePool::slot_key();
@@ -355,8 +398,6 @@ impl Consumer for CxfConsumer {
                                 }
                                 consecutive_transport_failures = 0;
                             }
-                        } else {
-                            consecutive_transport_failures = 0;
                         }
                         warn!(error = %e, "CXF consumer stream open failed; retrying");
                         if pool.reconnect.should_retry(reconnect_attempt + 1) {
@@ -476,23 +517,30 @@ impl Consumer for CxfConsumer {
                                     break;
                                 }
                                 Err(e) => {
-                                    let err = CamelError::ProcessorError(format!("CXF gRPC stream error: {e}"));
-                                    if is_bridge_transport_error(&err) {
-                                        consecutive_transport_failures += 1;
-                                        if consecutive_transport_failures >= 2 {
+                                    match counter_action(
+                                        StreamEvent::Failed {
+                                            recovery_evidence: is_transport_status(&e),
+                                        },
+                                        consecutive_transport_failures,
+                                    ) {
+                                        CounterAction::Reset => consecutive_transport_failures = 0,
+                                        CounterAction::Advance(next) => {
+                                            consecutive_transport_failures = next
+                                        }
+                                        CounterAction::TriggerRefresh => {
                                             warn!(
-                                                failures = consecutive_transport_failures,
+                                                failures = consecutive_transport_failures + 1,
                                                 "CXF stream transport failures exceeded threshold; refreshing channel"
                                             );
                                             let key = CxfBridgePool::slot_key();
-                                            if let Err(refresh_err) = pool.refresh_slot_channel(&key).await {
+                                            if let Err(refresh_err) =
+                                                pool.refresh_slot_channel(&key).await
+                                            {
                                                 warn!(error = %refresh_err, "CXF channel refresh failed; requesting bridge restart");
                                                 pool.restart_slot(&key);
                                             }
                                             consecutive_transport_failures = 0;
                                         }
-                                    } else {
-                                        consecutive_transport_failures = 0;
                                     }
                                     warn!(error = %e, "CXF consumer stream error; reconnecting");
                                     break;
