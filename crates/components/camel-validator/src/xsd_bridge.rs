@@ -11,7 +11,6 @@ use camel_bridge::spec::XML_BRIDGE;
 use camel_component_api::RuntimeObservability;
 use dashmap::DashMap;
 use prost::Message;
-use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use tokio::sync::{Mutex, RwLock, watch};
 use tonic::transport::Channel;
@@ -338,12 +337,6 @@ impl XsdBridgeBackend {
 
     pub fn set_observability(&self, runtime: Arc<dyn RuntimeObservability>, route_id: String) {
         self.observability.set((runtime, route_id)).ok();
-    }
-
-    pub fn schema_id_for(xsd_bytes: &[u8]) -> SchemaId {
-        let mut hasher = Sha256::new();
-        hasher.update(xsd_bytes);
-        format!("xsd-{}", hex::encode(hasher.finalize()))
     }
 
     /// Update the maximum number of entries allowed in the schema cache.
@@ -721,6 +714,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
     use tonic::transport::Endpoint;
+
+    /// Legacy root-only cache key (retired by milestone 3.3 of 361-cxfsoap).
+    /// Kept test-private so the regression assertion can prove the full-set
+    /// cache key is not this retired root-only hash.
+    fn legacy_root_only_hash(xsd_bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(xsd_bytes);
+        format!("xsd-{}", hex::encode(hasher.finalize()))
+    }
 
     #[derive(Debug)]
     struct MockRpc {
@@ -2684,7 +2687,7 @@ mod tests {
         // Both ids are the full set cache keys, not the legacy root-only hash.
         assert_ne!(
             id1,
-            XsdBridgeBackend::schema_id_for(&root_bytes),
+            legacy_root_only_hash(&root_bytes),
             "the id must be the full-set cache key, not the root-only helper"
         );
 

@@ -1,0 +1,17 @@
+{
+  "kind": "holistic-review",
+  "change": "validator-dead-helper",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_session": "ses_d693d3ee3ffe3U1F7Uf7isgYRK",
+  "impl_hash": "sha256:9f9b4122631ac31c8ce2fcb0f77f539b3c32e68b1acc3b1a532dd481a43abf37",
+  "impl_diff_base": "a00eda78f",
+  "code_commit": "be8503207",
+  "spec_bless_hash": "sha256:2a9150954f126370bd3a881241a4a755212c0e13add12a8e86e4659e5b1f9548",
+  "plan_bless_hash": "sha256:c0c4f68939f8ff3ae71deb30b061c442e50eeea161946e1f0019b0dd53641ac0",
+  "findings": [
+    {"severity": "absurd", "note": "pre-existing repo drift: AGENTS.md commit-type list omits plan/spec while xtask changelog EXCLUDED_TYPES whitelists them; zero impact here"}
+  ],
+  "gate_table_exit": "all mission gates exit 0 (fmt, clippy validator, validator suite+lib, build --workspace, test --workspace --lib, hexagonal, gates-local.sh registry sweep, openspec validate)",
+  "date": "2026-12-21"
+}
