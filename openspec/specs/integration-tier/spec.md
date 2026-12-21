@@ -403,8 +403,17 @@ An entry MAY also declare:
 
 - `times: N` (integer >= 1, default 1): the entry serves its first N
   matching requests, then is spent.
+- `times: unbounded`: the entry serves every matching request and is
+  never spent; it stays in the script for the partner's whole lifetime.
+  The rule applies to `fault: close` entries too: every matching
+  request has its connection dropped, however many arrive.
 - `delay: <humantime>` (default none): hold before serving the response
   or committing the fault.
+
+Any other `times` value (a string other than `unbounded`, a float,
+zero, or an out-of-range integer) is a load error naming the partner
+key and `times`. An entry whose matchers are covered by an earlier
+`unbounded` entry for the same requests is never served.
 
 The `response.body` encoding SHALL mirror the client send path
 (`value_to_wire` semantics): a JSON string serves its exact bytes
@@ -414,8 +423,9 @@ empty body.
 
 The listener SHALL serve the first unspent entry whose matchers match, in
 declaration order; when no entry matches it SHALL serve the unmatched
-status (500 with an empty body, or the permissive default). Every request
-that reaches the wire SHALL be recorded before any scripting decision.
+status (500 with an empty body, or the permissive default). An
+`unbounded` entry is never spent. Every request that reaches the wire
+SHALL be recorded before any scripting decision.
 
 #### Scenario: scripted response serves the matching request
 
@@ -482,6 +492,29 @@ that reaches the wire SHALL be recorded before any scripting decision.
 #### Scenario: times below one is a load error
 
 - **GIVEN** a partner entry with `times: 0`
+- **WHEN** the document loads
+- **THEN** the run reports `doc-validation` naming the partner key and
+  `times`, and exits 2
+
+#### Scenario: times unbounded serves every matching request
+
+- **GIVEN** a partner entry with `times: unbounded` scripting a 204
+  response
+- **WHEN** the scenario sends the matching request five times
+- **THEN** all five sends observe 204, and none of them observes the
+  unmatched status
+
+#### Scenario: unbounded entry after a spent finite entry keeps serving
+
+- **GIVEN** a partner entry with `times: 1` scripting a 201 response,
+  followed by a `times: unbounded` entry matching the same request
+- **WHEN** the scenario sends the matching request three times
+- **THEN** the first send observes 201 and the second and third sends
+  observe the unbounded entry's response
+
+#### Scenario: times scalar that is neither integer nor unbounded is a load error
+
+- **GIVEN** a partner entry with `times: unboundedx`
 - **WHEN** the document loads
 - **THEN** the run reports `doc-validation` naming the partner key and
   `times`, and exits 2
