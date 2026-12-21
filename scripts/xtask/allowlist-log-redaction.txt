@@ -1,7 +1,7 @@
 # Allowlist for `cargo xtask lint-log-redaction`.
 # Format: <relative path>:<line>  (one entry per line; `#` comments ignored)
 # Inline alternative: append `// allow-log-redaction` to the offending line.
-# Use sparingly — each entry is an accepted unredacted url/uri/config log.
+# Use sparingly — each entry is an accepted unredacted sensitive-value log.
 
 # Empty since rc-c1qwn follow-up (mission 173 / rc-3y929): all seven
 # entries (camel-component-grpc tls_reload.rs 47/56, camel-http lib.rs

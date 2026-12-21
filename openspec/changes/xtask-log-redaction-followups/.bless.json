@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "experts/e_gpt",
+  "blessed_hash": "sha256:2c404df37c1bc3e06b0777671dfd49d542a6ac400603724c438b261abf34ab4e",
+  "hash_note": "Supersedes the spec blessing (spec BLESSED at 730455fb, nonblocking cleanups -> 72eb77b5). Plan gate: 3 dispatches (2 fix rounds: doc-string quoting/seam/multiline-fixture/sentinel/coverage-note; then rg-exit honesty + byte-comparison + regular-file guard + ordered asserts + evidence gates; then git-diff-invocation + Ok(_)-only out-of-range). r_glm plan review APPROVE-WITH-FINDINGS with all 5 findings applied pre-bless.",
+  "rounds": ["BLESS-WITH-FIXES r0 (5 findings)", "BLESS-WITH-FIXES r1 (git diff 128 + Ok(_)-only fallback)", "BLESSED r2"],
+  "date": "2026-12-21"
+}
