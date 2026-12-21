@@ -1,0 +1,15 @@
+{
+  "kind": "plan",
+  "change": "validator-schema-refusals",
+  "verdict": "BLESSED",
+  "hash": "sha256:9a85a2e8bd4f3e9116e4697ca090c31671711a1ab49c0244b856e905c5545fb5",
+  "expert": "experts/e_gpt",
+  "rounds": 2,
+  "date": "2026-12-21",
+  "spec_bless": {
+    "hash": "sha256:6d518ab2cd129a80ae6739af1b8fffabb49317a20a09fe55dfbcae8ab42d448c",
+    "rounds": 2
+  },
+  "reviewer_loop": "r_glm round 1 FINDINGS (per-row expected fragments, NTFS fixture hazard, alias-key boundary test) -> fixed -> round 2 CLEAN",
+  "notes": "Plan round 1 BLESS-WITH-FIXES: Task 1.2 fixtures must be complete documents (one XML declaration, xsd_with_refs emits its own) and assert 'schema document declares a DOCTYPE' specifically. Fixed and re-blessed round 2. Hash tool of record: scripts/bless-hash.sh (canonicalized serialization; raw-file sha differs, reconciled with reviewer)."
+}

@@ -38,7 +38,7 @@ reachable from the root schema file inside that file's parent directory (the can
 confined root), then transmits the resulting schema set in memory. Discovery enforces four caps:
 256 resource entries, 8 MiB total bytes, 128 aliases, and import depth 32. An `xs:import` or
 `xs:include` absolute URI must match a supplied `schemaAliases` entry; an absolute filesystem path
-is refused.
+is refused. A virtual path containing a backslash, a question mark, or a hash — literal, or produced by the single percent-decode applied to alias values and resolved import targets — is refused, as is any resource whose XML declares a DOCTYPE; both refusals happen at endpoint creation, before any bridge call (a fail-closed superset of the Java bridge, which re-checks only the backslash after decoding).
 
 The operator URI syntax is:
 

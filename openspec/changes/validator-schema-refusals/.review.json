@@ -1,0 +1,14 @@
+{
+  "kind": "holistic-review",
+  "change": "validator-schema-refusals",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d65e242eaffeCnm1GDMrWlfWaD",
+  "impl_commit": "4350d8aef",
+  "plan_bless_hash": "sha256:9a85a2e8bd4f3e9116e4697ca090c31671711a1ab49c0244b856e905c5545fb5",
+  "spec_bless_hash": "sha256:6d518ab2cd129a80ae6739af1b8fffabb49317a20a09fe55dfbcae8ab42d448c",
+  "date": "2026-12-21",
+  "scope": "full diff ee1f5d031...HEAD (spec+plan+impl commits); spec drift, cross-task interactions, scenario coverage, code quality, docs alignment all verified",
+  "findings": "none blocking; non-blocking residuals: no combined separator+DOCTYPE input test (not spec-required, ordering proven deterministic); 2 docker validator lanes CI-owned (DOCTYPE probes bypass discovery by design, cannot break)",
+  "gate_evidence_consistent": true
+}

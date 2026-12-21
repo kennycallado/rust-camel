@@ -588,9 +588,19 @@ fn resolve_ref(
 
 /// Normalizes a root-relative virtual path: drops `.`/empty segments, applies
 /// `..`, and refuses anything that escapes the virtual root or names no file.
+///
+/// Backslash, `?`, and `#` are refused anywhere in the received input — the
+/// literal root basename, or an alias value / resolved import target after
+/// its single percent-decode. This is a deliberate fail-closed superset of
+/// the bridge (Java re-checks only `\` post-decode).
 fn normalize_virtual(raw: &str) -> Result<String, ValidatorError> {
     if raw.is_empty() {
         return Err(ValidatorError::endpoint("schema path is empty".to_string()));
+    }
+    if raw.contains(['\\', '?', '#']) {
+        return Err(ValidatorError::endpoint(format!(
+            "schema path '{raw}' contains a refused separator (backslash, '?', '#') and is refused"
+        )));
     }
     if raw.starts_with('/') {
         return Err(ValidatorError::endpoint(format!(
@@ -685,7 +695,9 @@ fn canonicalize_candidate(
 ///
 /// Namespace-aware (`quick_xml::NsReader`): only elements resolved into the
 /// XML Schema namespace count, regardless of prefix or default-namespace form.
-/// No external DTD or entity is loaded and nothing is fetched.
+/// DOCTYPE-bearing resources are refused (mirror of the bridge
+/// `preparseForDoctype`); no DTD or entity is ever loaded and nothing is
+/// fetched.
 fn parse_schema_refs(bytes: &[u8]) -> Result<Vec<String>, ValidatorError> {
     let mut reader = NsReader::from_reader(bytes);
     reader.config_mut().trim_text(true);
@@ -695,6 +707,11 @@ fn parse_schema_refs(bytes: &[u8]) -> Result<Vec<String>, ValidatorError> {
         match reader.read_resolved_event_into(&mut buf) {
             Ok((resolve, Event::Start(start))) => collect_ref(&resolve, &start, &mut refs)?,
             Ok((resolve, Event::Empty(start))) => collect_ref(&resolve, &start, &mut refs)?,
+            Ok((_, Event::DocType(_))) => {
+                return Err(ValidatorError::endpoint(
+                    "schema document declares a DOCTYPE; DTD-bearing schema resources are refused",
+                ));
+            }
             Ok((_, Event::Eof)) => break,
             Ok(_) => {}
             Err(err) => {
@@ -758,7 +775,8 @@ mod tests {
 
     use super::{
         MAX_IMPORT_DEPTH, MAX_SCHEMA_BYTES, MAX_SCHEMA_RESOURCES, SchemaSet, checked_insert,
-        discover_schema_set, discover_schema_set_with, read_file_bounded,
+        discover_schema_set, discover_schema_set_with, normalize_virtual, parse_schema_refs,
+        read_file_bounded,
     };
 
     const XS: &str = "http://www.w3.org/2001/XMLSchema";
@@ -924,21 +942,21 @@ mod tests {
     // Native Windows filesystems do not support literal '?' filename data.
     #[cfg(unix)]
     #[test]
-    fn encoded_fragment_filename_is_discovered_once() {
-        assert_encoded_filename_discovered_once("child%23v1.xsd", "child#v1.xsd");
+    fn encoded_fragment_filename_is_refused() {
+        assert_encoded_filename_is_refused("child%23v1.xsd", "child#v1.xsd");
     }
 
     #[cfg(unix)]
     #[test]
-    fn encoded_query_filename_is_discovered_once() {
-        assert_encoded_filename_discovered_once("child%3Fv1.xsd", "child?v1.xsd");
+    fn encoded_query_filename_is_refused() {
+        assert_encoded_filename_is_refused("child%3Fv1.xsd", "child?v1.xsd");
     }
 
     /// Read-only override selects the fixture filesystem; Unix defaults to `/tmp` rather than
     /// a potentially NTFS-backed TMPDIR. The selected directory must be writable and support
     /// literal '#' and '?' filenames. Set CAMEL_TEST_SCHEMA_FIXTURE_DIR if `/tmp` does not.
     #[cfg(unix)]
-    fn assert_encoded_filename_discovered_once(reference: &str, child_name: &str) {
+    fn assert_encoded_filename_is_refused(reference: &str, child_name: &str) {
         let fixture_dir = std::env::var_os("CAMEL_TEST_SCHEMA_FIXTURE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -971,22 +989,12 @@ mod tests {
         }
         let root = tmp.path().join("root.xsd");
 
-        let mut reads = HashMap::<PathBuf, usize>::new();
-        let set = discover_schema_set_with(&root, &empty_aliases(), &mut |path| {
-            *reads.entry(path.to_path_buf()).or_default() += 1;
-            read_file_bounded(path)
-        })
-        .expect("encoded filename and its relative descendant must be discovered");
-
-        assert_eq!(set.root_system_id, "root.xsd");
-        assert_eq!(set.resources.len(), 3);
-        for key in ["root.xsd", &child_key, "nested/grandchild.xsd"] {
-            assert!(set.resources.contains_key(key), "missing literal key {key}");
-            let canonical = std::fs::canonicalize(tmp.path().join(key))
-                .unwrap_or_else(|error| panic!("{} (fixture '{key}')", setup_error(error)));
-            assert_eq!(reads.get(&canonical), Some(&1), "read once: {key}");
-        }
-        assert_eq!(reads.len(), 3, "only the expected closure is read");
+        let err = discover_schema_set_with(&root, &empty_aliases(), &mut read_file_bounded)
+            .expect_err("encoded separator must be refused even though the literal file exists");
+        assert!(
+            err.to_string().contains("refused separator"),
+            "refusal must name the refused separator, got: {err}"
+        );
     }
 
     #[test]
@@ -1402,23 +1410,140 @@ mod tests {
         assert!(!err.to_string().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn separator_root_filename_is_refused() {
+        // The refusal fires at the root-basename `normalize_virtual`, before
+        // any filesystem access, so no literal separator-named file is written.
+        for name in ["a\\b.xsd", "weird?.xsd", "c#d.xsd"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let err = discover_schema_set(&tmp.path().join(name), &empty_aliases())
+                .expect_err(&format!("{name}: expected refusal"));
+            assert!(
+                err.to_string().contains("refused separator"),
+                "{name}: refusal must name the refused separator, got: {err}"
+            );
+        }
+    }
+
     #[test]
     fn traversal_outside_root_is_rejected() {
         // Table: a `..` escape, a `..` escape hidden behind an in-root prefix,
-        // an alias value that escapes, and absolute filesystem paths — raw and
-        // percent-encoded, from the root importer and from a nested importer.
-        // An absolute location must be refused BEFORE it is joined onto the
-        // importing base: `/child.xsd` from `a/parent.xsd` would otherwise
-        // collapse to the in-root decoy `a/child.xsd`. In-root `..` stays valid
-        // (see the `custom` row of `reachable_imports_are_included`).
-        for (label, nested, location, alias_value) in [
-            ("dotdot", false, "../outside.xsd", None),
-            ("nested dotdot", false, "sub/../../outside.xsd", None),
-            ("alias escape", false, "child.xsd", Some("../outside.xsd")),
-            ("absolute from root", false, "/child.xsd", None),
-            ("encoded absolute from root", false, "%2Fchild.xsd", None),
-            ("absolute from nested", true, "/child.xsd", None),
-            ("encoded absolute from nested", true, "%2Fchild.xsd", None),
+        // an alias value that escapes, absolute filesystem paths — raw and
+        // percent-encoded, from the root importer and from a nested importer —
+        // and refused separators (`\`, `?`, `#`) in locations and alias values,
+        // direct and from a nested importer. An absolute location must be
+        // refused BEFORE it is joined onto the importing base: `/child.xsd`
+        // from `a/parent.xsd` would otherwise collapse to the in-root decoy
+        // `a/child.xsd`. In-root `..` stays valid (see the `custom` row of
+        // `reachable_imports_are_included`).
+        for (label, nested, location, alias_value, expected) in [
+            (
+                "dotdot",
+                false,
+                "../outside.xsd",
+                None,
+                "escapes the schema root",
+            ),
+            (
+                "nested dotdot",
+                false,
+                "sub/../../outside.xsd",
+                None,
+                "escapes the schema root",
+            ),
+            (
+                "alias escape",
+                false,
+                "child.xsd",
+                Some("../outside.xsd"),
+                "escapes the schema root",
+            ),
+            (
+                "absolute from root",
+                false,
+                "/child.xsd",
+                None,
+                "absolute filesystem path",
+            ),
+            (
+                "encoded absolute from root",
+                false,
+                "%2Fchild.xsd",
+                None,
+                "absolute filesystem path",
+            ),
+            (
+                "absolute from nested",
+                true,
+                "/child.xsd",
+                None,
+                "absolute filesystem path",
+            ),
+            (
+                "encoded absolute from nested",
+                true,
+                "%2Fchild.xsd",
+                None,
+                "absolute filesystem path",
+            ),
+            (
+                "backslash location",
+                false,
+                "a\\b.xsd",
+                None,
+                "refused separator",
+            ),
+            (
+                "query location",
+                false,
+                "weird?.xsd",
+                None,
+                "refused separator",
+            ),
+            ("hash location", false, "c#d.xsd", None, "refused separator"),
+            (
+                "backslash from nested",
+                true,
+                "a\\b.xsd",
+                None,
+                "refused separator",
+            ),
+            (
+                "query from nested",
+                true,
+                "weird?.xsd",
+                None,
+                "refused separator",
+            ),
+            (
+                "hash from nested",
+                true,
+                "c#d.xsd",
+                None,
+                "refused separator",
+            ),
+            (
+                "alias backslash",
+                false,
+                "child.xsd",
+                Some("a\\b.xsd"),
+                "refused separator",
+            ),
+            (
+                "alias query",
+                false,
+                "child.xsd",
+                Some("weird?.xsd"),
+                "refused separator",
+            ),
+            (
+                "alias hash",
+                false,
+                "child.xsd",
+                Some("c#d.xsd"),
+                "refused separator",
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let root_path = if nested {
@@ -1451,8 +1576,51 @@ mod tests {
             let err = discover_schema_set(&root_path, &aliases)
                 .expect_err(&format!("{label}: expected refusal"));
             assert!(
-                !err.to_string().is_empty(),
-                "{label}: refusal must be a bounded, actionable error"
+                err.to_string().contains(expected),
+                "{label}: refusal must contain '{expected}', got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_virtual_separator_refusals() {
+        for raw in [
+            "a\\b.xsd",
+            "weird?.xsd",
+            "c#d.xsd",
+            "a/b\\c.xsd",
+            "a?b/c#d.xsd",
+        ] {
+            let err = normalize_virtual(raw).expect_err(&format!("{raw}: expected refusal"));
+            assert!(
+                err.to_string().contains("refused separator"),
+                "{raw}: refusal must name the refused separator, got: {err}"
+            );
+        }
+
+        assert_eq!(
+            normalize_virtual("a/b.xsd").expect("plain root-relative path"),
+            "a/b.xsd"
+        );
+        assert_eq!(
+            normalize_virtual("a/../b.xsd").expect("in-root dotdot"),
+            "b.xsd"
+        );
+        assert_eq!(
+            normalize_virtual("./a/./b.xsd").expect("dot segments are dropped"),
+            "a/b.xsd"
+        );
+
+        let cases = [
+            ("", "schema path is empty"),
+            ("/a.xsd", "is absolute"),
+            ("../a.xsd", "escapes the schema root"),
+        ];
+        for (raw, expected) in cases {
+            let err = normalize_virtual(raw).expect_err(&format!("{raw:?}: expected refusal"));
+            assert!(
+                err.to_string().contains(expected),
+                "{raw:?}: refusal must contain '{expected}', got: {err}"
             );
         }
     }
@@ -1511,5 +1679,67 @@ mod tests {
             "the normalized alias map is retained"
         );
         assert_ne!(aliased.cache_key(), key, "an added alias rotates the key");
+    }
+
+    #[test]
+    fn alias_key_with_separators_is_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = write_file(tmp.path(), "root.xsd", &xsd_with_refs("xs", &[]));
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "http://example.com/p.xsd#frag".to_string(),
+            "root.xsd".to_string(),
+        );
+
+        let set = discover_schema_set(&root_path, &aliases)
+            .expect("alias keys are absolute URIs and are never separator-checked");
+        assert_eq!(
+            set.aliases
+                .get("http://example.com/p.xsd#frag")
+                .map(String::as_str),
+            Some("root.xsd"),
+            "separator-bearing alias key must be retained verbatim"
+        );
+    }
+
+    // ── DOCTYPE refusal ─────────────────────────────────────────────────
+
+    #[test]
+    fn doctype_resource_is_refused() {
+        let external = "<?xml version=\"1.0\"?><!DOCTYPE xs:schema SYSTEM \"http://example.com/evil.dtd\"><xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>";
+        let internal_subset = "<?xml version=\"1.0\"?><!DOCTYPE xs:schema [<!ENTITY x \"y\">]><xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>";
+
+        for (label, document) in [
+            ("external SYSTEM id", external),
+            ("internal subset", internal_subset),
+        ] {
+            let err = parse_schema_refs(document.as_bytes()).expect_err(&format!(
+                "{label}: DOCTYPE-bearing resource must be refused"
+            ));
+            assert!(
+                err.to_string()
+                    .contains("schema document declares a DOCTYPE"),
+                "{label}: refusal must name the DOCTYPE, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn doctype_root_is_refused_at_discovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = tmp.path().join("root.xsd");
+        std::fs::write(
+            &root_path,
+            "<?xml version=\"1.0\"?><!DOCTYPE xs:schema SYSTEM \"http://example.com/evil.dtd\"><xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>",
+        )
+        .unwrap();
+
+        let err = discover_schema_set(&root_path, &empty_aliases())
+            .expect_err("DOCTYPE-bearing root must be refused at discovery");
+        assert!(
+            err.to_string()
+                .contains("schema document declares a DOCTYPE"),
+            "refusal must name the DOCTYPE, got: {err}"
+        );
     }
 }
