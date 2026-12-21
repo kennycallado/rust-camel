@@ -1,0 +1,31 @@
+{
+  "kind": "holistic-review",
+  "change": "lazy-resource-readiness-canon",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_d658c3937ffeTwxLerHydcDWpV",
+  "impl_hash": "sha256:f07e5b5681d0720ffea188dfc30f22185de77191d67cad208837ae03e797cdb6",
+  "note_impl_hash": "matches the blessed plan hash in .bless.json (checkbox-normalized; the - [x] 1.1 flip does not drift it)",
+  "findings": [
+    {
+      "severity": "minor",
+      "finding": "tasks.md completion checkbox (- [x] 1.1) was uncommitted at review time",
+      "resolution": "committed in this change's final commit before parking",
+      "status": "resolved"
+    },
+    {
+      "severity": "minor-optional",
+      "finding": "proposal.md What-Changes/AC summary enumerates three rules, omitting the 3rd delta scenario (started + affirmative probe -> Healthy) and the aggregate-runtime-readiness qualification on HTTP 200",
+      "resolution": "accepted as summary-level imprecision per reviewer: the delta spec is the normative artifact; design.md (Four scenarios) and tasks.md step 2 carry the complete story; editing proposal post-bless would drift the blessed hash for zero evidentiary gain. Recorded here and in the park report.",
+      "status": "adjudicated-accepted"
+    }
+  ],
+  "review_highlights": [
+    "every cited file:line in design.md/tasks.md resolved exactly at HEAD (reviewer re-pinned all 30+ cites by direct read)",
+    "wasm engine_not_loaded probe-error path correctly distinct from module NotLoaded -> Degraded (checked ambiguity)",
+    "ADDED-not-MODIFIED confirmed against openspec/specs/** grep",
+    "diff scope: exactly 6 files, all under openspec/changes/lazy-resource-readiness-canon/, no Rust/docs/CI",
+    "openspec validate --type change --json: valid, 0 issues, exit 0"
+  ],
+  "validated": "openspec validate lazy-resource-readiness-canon --type change --json -> valid, 0 issues"
+}

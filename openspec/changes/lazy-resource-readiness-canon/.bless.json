@@ -1,0 +1,28 @@
+{
+  "kind": "plan",
+  "change": "lazy-resource-readiness-canon",
+  "verdict": "APPROVED",
+  "hash": "sha256:f07e5b5681d0720ffea188dfc30f22185de77191d67cad208837ae03e797cdb6",
+  "expert": "@experts/e_gpt",
+  "session": "ses_d6592781cffezJOMPDuIoUZc5E",
+  "rounds": 2,
+  "history": [
+    {"round": 0, "verdict": "APPROVED-WITH-FIXES", "hash": "sha256:5e93afdbc6594325f073659a1e003e9233b4006a1145ea312cf388b4a17d25d1", "findings": ["scope delta-structure TBD scan to delta spec with exact commands", "add cross-route precedence + readyz HTTP pins", "map each scenario to what cited tests actually assert"]},
+    {"round": 1, "verdict": "APPROVED-WITH-FIXES", "hash": "sha256:d1567e0059a55fc840e35ce2e5fa3c5399a03983e1892a9055a61a9fde44dccd", "findings": ["cxf Starting-slot error is :64-67 (:59-62 is Degraded branch)", "jms healthy=false claim qualifies to Unspecified legacy fallback :148-153; explicit Up -> Healthy :140-142"]},
+    {"round": 2, "verdict": "APPROVED", "hash": "sha256:f07e5b5681d0720ffea188dfc30f22185de77191d67cad208837ae03e797cdb6", "findings": []}
+  ],
+  "spec_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:8c7faa006484110dc8c58cc1d068b3ef9ddf69e3300f09cb690751badeae169e",
+    "expert": "@experts/e_gpt",
+    "session": "ses_d659aba4bffeIDCAdKaY1ilXCU",
+    "rounds": 3,
+    "note": "superseded by the plan bless hash above",
+    "post_bless_amendment": {
+      "reason": "r_glm plan review (ses_d65954751ffekZGTZG0gqDOTSl, APPROVE-WITH-FINDINGS) found one stale audit citation: docs/src/operations/health.md rule moved from line 62 to line 95 at HEAD (file shifted since f40d4183). Fixed in proposal.md + design.md; spec delta untouched. Recorded per archived language-error-classes precedent; covered by the plan bless, which supersedes.",
+      "amended_hash": "sha256:5e93afdbc6594325f073659a1e003e9233b4006a1145ea312cf388b4a17d25d1",
+      "reviewer": "@reviewers/r_glm"
+    }
+  },
+  "validated": "openspec validate lazy-resource-readiness-canon --type change --json -> valid, 0 issues"
+}
