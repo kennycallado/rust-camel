@@ -68,6 +68,25 @@ published-channel read guard, which spans the insert. `refusals` and `schemas` s
 entries yield to new successes, and a success cache already at capacity prevents caching new
 refusals (per-Exchange retry, unchanged behavior). No new configuration.
 
+## Failed reseed
+
+Any failed `reseed_with_channel` registration clears the entire `schemas` cache before
+returning the exact original error. The error preserves its variant, message, source, and
+retryability classification. The failure emits one `error!` log and, when observability is
+configured, increments the one `e:validator:reconnect-reseed` metric.
+
+Only `launch_and_seed` performs the launch-failure lifecycle: it stops the failed replacement
+process, sets `BridgeState::Degraded`, leaves the channel unpublished, and leaves the generation
+unchanged. Detached `on_reconnect` performs no lifecycle actions and creates no new generation.
+
+After a failed launch, the next generation starts with an empty cache and registers schemas on
+demand, including children, before validation. Fresh registrations after a detached failure may
+remain in the published generation and replay on a later restart.
+
+A failed reseed is not a refusal-cache lifecycle event: the refusal memo is untouched by a failed
+launch or publication. The existing refusal-cache clearing rules — successful generation
+publication, combined-bound eviction, and limit shrink — remain unchanged.
+
 ## `non_exhaustive` posture
 
 ADR-0049 limits the workspace `#[non_exhaustive]` policy to contract crates. This component is
@@ -81,7 +100,7 @@ Per ADR-0012, this component's `error!` sites are categorized as:
 
 ### Bridge reconnect (xsd_bridge)
 
-- **(e) outside-contract** (`XsdBridgeBackend::on_reconnect`, xsd_bridge.rs L372): re-seed schema failed after bridge reconnect
+- **(e) outside-contract** (`XsdBridgeBackend::reseed_with_channel`, xsd_bridge.rs L605): re-seed schema failed after bridge reconnect
   (transient recovery, NOT validation failure). Calls
   `metrics().increment_errors(route_id, "e:validator:reconnect-reseed")` BEFORE the `error!`.
   The metric is the operator signal; `error!` provides loud log visibility. Both stay.

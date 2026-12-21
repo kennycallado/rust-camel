@@ -560,7 +560,10 @@ impl XsdBridgeBackend {
     ///
     /// Returns only after every retained set is acknowledged by the bridge.
     /// The first failure is metered, logged, and returned, so a reseed is
-    /// never swallowed into a half-seeded bridge.
+    /// never swallowed into a half-seeded bridge. The first failure also
+    /// clears the retained schema cache before surfacing the original error:
+    /// the failed set and any acknowledged prefix belong to a stopped or
+    /// no-longer-fully-seeded process.
     async fn reseed_with_channel(&self, channel: &Channel) -> Result<(), ValidatorError> {
         // Snapshot full (SchemaId, Arc<SchemaSet>) pairs and release the
         // DashMap guards BEFORE any await, so a slow RPC cannot stall
@@ -591,6 +594,9 @@ impl XsdBridgeBackend {
             }
             .await;
             if let Err(e) = outcome {
+                // The failed set and any acknowledged prefix belong to a
+                // stopped or no-longer-fully-seeded process.
+                self.schemas.clear();
                 if let Some((ref rt, ref rid)) = observability {
                     rt.metrics()
                         .increment_errors(rid, "e:validator:reconnect-reseed");
@@ -731,6 +737,9 @@ mod tests {
         validate_ok: bool,
         captured: Arc<StdMutex<Vec<RegisterSchemaRequest>>>,
         signal: Arc<Notify>,
+        fail_on_call: Option<usize>,
+        state_aware: bool,
+        registered_ids: Arc<StdMutex<Vec<String>>>,
     }
 
     impl MockRpc {
@@ -740,7 +749,34 @@ mod tests {
                 validate_ok,
                 captured: Arc::new(StdMutex::new(Vec::new())),
                 signal: Arc::new(Notify::new()),
+                fail_on_call: None,
+                state_aware: false,
+                registered_ids: Arc::new(StdMutex::new(Vec::new())),
             }
+        }
+
+        fn with_ordinal_failure(mut self, call: usize) -> Self {
+            self.fail_on_call = Some(call);
+            self
+        }
+
+        fn with_state_aware(mut self) -> Self {
+            self.state_aware = true;
+            self
+        }
+
+        fn simulate_new_process(&self) {
+            self.registered_ids
+                .lock()
+                .expect("registered ids lock")
+                .clear();
+        }
+
+        fn registered_ids(&self) -> Vec<String> {
+            self.registered_ids
+                .lock()
+                .expect("registered ids lock")
+                .clone()
         }
     }
 
@@ -751,12 +787,22 @@ mod tests {
             _channel: Channel,
             request: RegisterSchemaRequest,
         ) -> Result<RegisterSchemaResponse, ValidatorError> {
-            self.register_calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.register_calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.captured
                 .lock()
                 .expect("capture lock")
                 .push(request.clone());
             self.signal.notify_one();
+            if self.fail_on_call == Some(call) {
+                return Err(ValidatorError::transport_with_source(
+                    "xml-bridge register_schema RPC failed",
+                    tonic::Status::unavailable("test connection lost"),
+                ));
+            }
+            self.registered_ids
+                .lock()
+                .expect("registered ids lock")
+                .push(request.schema_id.clone());
             Ok(RegisterSchemaResponse {
                 schema_id: request.schema_id,
                 error: None,
@@ -766,8 +812,23 @@ mod tests {
         async fn validate_with(
             &self,
             _channel: Channel,
-            _request: ValidateWithRequest,
+            request: ValidateWithRequest,
         ) -> Result<ValidateResponse, ValidatorError> {
+            if self.state_aware
+                && !self
+                    .registered_ids
+                    .lock()
+                    .expect("registered ids lock")
+                    .contains(&request.schema_id)
+            {
+                return Err(ValidatorError::transport_with_source(
+                    "xml-bridge validate_with RPC failed",
+                    tonic::Status::not_found(format!(
+                        "unregistered schema_id {}",
+                        request.schema_id
+                    )),
+                ));
+            }
             Ok(ValidateResponse {
                 valid: self.validate_ok,
                 errors: Vec::new(),
@@ -1484,18 +1545,81 @@ mod tests {
             .expect("restart/readiness must finish within deadline");
         }
 
+        #[allow(clippy::await_holding_lock)]
+        #[tracing_test::traced_test]
         #[tokio::test]
         async fn failed_reseed_unpublishes_and_next_call_reseeds() {
+            use camel_component_api::test_support::RecordingRuntimeObservability;
+            use camel_component_api::test_support::log_capture::traced::{
+                captured_records_containing, clear_captured_logs, lock_log_capture,
+            };
+
             tokio::time::timeout(Duration::from_secs(2), async {
-                let rpc = GatedRpc::new(vec![], 1);
+                let rpc = GatedRpc::new(vec![], 2);
                 let (backend, launcher) = fixture(&rpc);
-                retain(&backend, "xsd-a");
-                retain(&backend, "xsd-b");
+                retain(&backend, "xsd-launch-log-a");
+                retain(&backend, "xsd-launch-log-b");
+                let obs = RecordingRuntimeObservability::new(false);
+                backend.set_observability(obs.clone(), "launch-route".to_string());
+                let _guard = lock_log_capture();
+                clear_captured_logs();
+
                 let err = backend
                     .restart_bridge(1)
                     .await
-                    .expect_err("first reseed fails");
+                    .expect_err("first reseed fails at second call");
+                let events = rpc.events.lock().expect("events lock").clone();
+                let acked: Vec<&String> = events
+                    .iter()
+                    .filter(|event| event.starts_with("ack:"))
+                    .collect();
+                assert_eq!(acked.len(), 1);
+                let registered: Vec<&String> = events
+                    .iter()
+                    .filter(|event| event.starts_with("register:"))
+                    .collect();
+                assert_eq!(registered.len(), 2);
+                let acknowledged_id = acked[0]
+                    .rsplit(':')
+                    .next()
+                    .expect("event contains schema id");
+                let failed_id = registered
+                    .iter()
+                    .find(|event| event.starts_with("register:2:"))
+                    .expect("second call must be registered")
+                    .rsplit(':')
+                    .next()
+                    .expect("event contains schema id");
+                assert_ne!(acknowledged_id, failed_id);
+                assert!(events.iter().any(|event| event == "fail:2"));
+                assert_eq!(rpc.calls.load(Ordering::SeqCst), 2);
+                let mut retained_ids: Vec<&str> = registered
+                    .iter()
+                    .map(|event| event.rsplit(':').next().expect("event contains schema id"))
+                    .collect();
+                retained_ids.sort_unstable();
+                assert_eq!(retained_ids, ["xsd-launch-log-a", "xsd-launch-log-b"]);
+
                 assert!(XsdBridgeBackend::is_transport_retryable(&err));
+                match &err {
+                    ValidatorError::Transport {
+                        message,
+                        source: Some(source),
+                    } => {
+                        assert_eq!(message, "test reseed transport failure");
+                        let status = source
+                            .downcast_ref::<tonic::Status>()
+                            .expect("transport source must be the tonic status");
+                        assert_eq!(status.code(), tonic::Code::Unavailable);
+                        assert_eq!(status.message(), "test connection lost");
+                    }
+                    other => panic!("expected Transport with tonic source, got {other:?}"),
+                }
+                assert!(
+                    backend.schemas.is_empty(),
+                    "failed reseed must clear the retained schema cache"
+                );
+                assert_eq!(backend.generation.load(Ordering::SeqCst), 1);
                 assert!(matches!(
                     *backend.slot.state_rx.borrow(),
                     BridgeState::Degraded(_)
@@ -1511,33 +1635,62 @@ mod tests {
                     "old and failed replacement must be stopped"
                 );
                 assert_eq!(
-                    backend.schemas.len(),
-                    2,
-                    "failure must retain the full replay set"
+                    obs.errors(),
+                    vec![(
+                        "launch-route".to_string(),
+                        "e:validator:reconnect-reseed".to_string()
+                    )]
                 );
+                let records = captured_records_containing(&[
+                    " ERROR ",
+                    "re-seed schema failed after reconnect",
+                    failed_id,
+                ]);
+                assert_eq!(records.len(), 1);
+                assert!(records[0].contains(&format!("schema_id={failed_id}")));
+                assert!(records[0].contains("error="));
+                assert!(records[0].contains("test reseed transport failure"));
 
                 let ready = backend.ensure_bridge_ready().await.unwrap();
-                assert!(ready.generation > 1);
+                assert_eq!(ready.generation, 2);
                 assert_eq!(
-                    backend.channel.read().await.as_ref().unwrap().generation,
-                    ready.generation
+                    backend
+                        .channel
+                        .read()
+                        .await
+                        .as_ref()
+                        .expect("published generation 2")
+                        .generation,
+                    2
                 );
                 assert!(matches!(
                     *backend.slot.state_rx.borrow(),
                     BridgeState::Ready { .. }
                 ));
                 assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
-                assert_eq!(rpc.calls.load(Ordering::SeqCst), 3);
-                let mut acknowledged: Vec<_> = rpc
-                    .events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e.starts_with("ack:"))
-                    .map(|e| e.rsplit(':').next().unwrap().to_string())
-                    .collect();
-                acknowledged.sort();
-                assert_eq!(acknowledged, ["xsd-a", "xsd-b"]);
+                let events = rpc.events.lock().expect("events lock").clone();
+                assert_eq!(rpc.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.starts_with("ack:"))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.starts_with("register:"))
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.starts_with("fail:"))
+                        .count(),
+                    1
+                );
             })
             .await
             .expect("failed replay and subsequent startup must finish within deadline");
@@ -1685,12 +1838,31 @@ mod tests {
                     let mut cached = Box::pin(backend.register("xsd-cached", &set));
                     let observed = poll_once(cached.as_mut()).await;
                     let pending = observed.is_pending();
-                    if failed_reseed && pending {
+                    let (launches, registrations) = if failed_reseed {
+                        assert!(pending);
                         rpc.entered.notified().await;
-                    }
-                    let launches = launcher.launches.load(Ordering::SeqCst);
-                    let registrations = rpc.calls.load(Ordering::SeqCst);
-                    assert!(backend.channel.read().await.is_none());
+                        let launches = launcher.launches.load(Ordering::SeqCst);
+                        let registrations = rpc.calls.load(Ordering::SeqCst);
+                        let published = backend
+                            .channel
+                            .read()
+                            .await
+                            .clone()
+                            .expect("cleared empty reseed must publish generation 2 before the on-demand register");
+                        assert_eq!(published.generation, 2);
+                        assert!(matches!(
+                            *backend.slot.state_rx.borrow(),
+                            BridgeState::Ready { .. }
+                        ));
+                        assert_eq!(launches, 2);
+                        assert_eq!(registrations, 2);
+                        (launches, registrations)
+                    } else {
+                        let launches = launcher.launches.load(Ordering::SeqCst);
+                        let registrations = rpc.calls.load(Ordering::SeqCst);
+                        assert!(backend.channel.read().await.is_none());
+                        (launches, registrations)
+                    };
                     rpc.release.notify_one();
 
                     if !failed_reseed {
@@ -1727,6 +1899,204 @@ mod tests {
             })
             .await
             .expect("cached registration and recovery must finish within deadline");
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tracing_test::traced_test]
+        #[tokio::test]
+        async fn reconnect_reseed_failure_clears_without_lifecycle_or_generation_change() {
+            use camel_component_api::test_support::RecordingRuntimeObservability;
+            use camel_component_api::test_support::log_capture::traced::{
+                captured_records_containing, clear_captured_logs, lock_log_capture,
+            };
+
+            let rpc = Arc::new(MockRpc::new(true).with_ordinal_failure(2));
+            let mut backend = XsdBridgeBackend::for_test(rpc.clone(), lazy_channel());
+            let launcher = Arc::new(CountingLauncher {
+                launches: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                events: Arc::new(StdMutex::new(Vec::new())),
+            });
+            backend.launcher = launcher.clone();
+            backend.schemas.insert(
+                "xsd-reconnect-log-a".to_string(),
+                Arc::new(sample_set(b"<xsd:reconnect-a/>")),
+            );
+            backend.schemas.insert(
+                "xsd-reconnect-log-b".to_string(),
+                Arc::new(sample_set(b"<xsd:reconnect-b/>")),
+            );
+            assert_eq!(backend.generation.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                backend
+                    .channel
+                    .read()
+                    .await
+                    .as_ref()
+                    .expect("published generation 1")
+                    .generation,
+                1
+            );
+            assert!(matches!(
+                *backend.slot.state_rx.borrow(),
+                BridgeState::Ready { .. }
+            ));
+            let obs = RecordingRuntimeObservability::new(false);
+            backend.set_observability(obs.clone(), "reconnect-route".to_string());
+            let _guard = lock_log_capture();
+            clear_captured_logs();
+
+            backend
+                .on_reconnect(&lazy_channel())
+                .expect("reconnect hook must accept");
+            wait_for_register_calls(&rpc, 2).await;
+            let failed_id = rpc.captured.lock().expect("capture lock")[1]
+                .schema_id
+                .clone();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let cleared = backend.schemas.is_empty();
+                    let metered = !obs.errors().is_empty();
+                    let logged = !captured_records_containing(&[
+                        " ERROR ",
+                        "re-seed schema failed after reconnect",
+                        failed_id.as_str(),
+                    ])
+                    .is_empty();
+                    if cleared && metered && logged {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("detached reconnect reseed must clear the cache within the deadline");
+
+            assert_eq!(rpc.registered_ids().len(), 1);
+            assert!(!rpc.registered_ids().contains(&failed_id));
+            assert!(backend.schemas.is_empty());
+            assert_eq!(backend.generation.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                backend
+                    .channel
+                    .read()
+                    .await
+                    .as_ref()
+                    .expect("published generation 1 must stay published")
+                    .generation,
+                1
+            );
+            assert!(matches!(
+                *backend.slot.state_rx.borrow(),
+                BridgeState::Ready { .. }
+            ));
+            assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+            assert_eq!(launcher.stops.load(Ordering::SeqCst), 0);
+            assert!(launcher.events.lock().expect("events lock").is_empty());
+            assert_eq!(
+                obs.errors(),
+                vec![(
+                    "reconnect-route".to_string(),
+                    "e:validator:reconnect-reseed".to_string()
+                )]
+            );
+            let records = captured_records_containing(&[
+                " ERROR ",
+                "re-seed schema failed after reconnect",
+                failed_id.as_str(),
+            ]);
+            assert_eq!(records.len(), 1);
+            assert!(records[0].contains(&format!("schema_id={failed_id}")));
+            assert!(records[0].contains("error="));
+        }
+
+        #[tokio::test]
+        async fn cleared_reseed_registers_on_demand_before_validate() {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let rpc = Arc::new(
+                    MockRpc::new(true)
+                        .with_ordinal_failure(2)
+                        .with_state_aware(),
+                );
+                let mut backend = XsdBridgeBackend::for_test(rpc.clone(), lazy_channel());
+                let launcher = Arc::new(CountingLauncher {
+                    launches: AtomicUsize::new(0),
+                    stops: AtomicUsize::new(0),
+                    events: Arc::new(StdMutex::new(Vec::new())),
+                });
+                backend.launcher = launcher.clone();
+                let prefix = sample_set(b"<xsd:prefix/>");
+                let mut main = sample_set(b"<xsd:main/>");
+                main.resources
+                    .insert("a/child.xsd".to_string(), b"<xsd:child/>".to_vec());
+                let main_id = main.cache_key();
+                backend
+                    .schemas
+                    .insert("xsd-prefix".to_string(), Arc::new(prefix));
+                backend
+                    .schemas
+                    .insert(main_id.clone(), Arc::new(main.clone()));
+
+                let failed = backend
+                    .restart_bridge(1)
+                    .await
+                    .expect_err("retained reseed must fail at ordinal call 2");
+                assert!(XsdBridgeBackend::is_transport_retryable(&failed));
+                assert!(backend.schemas.is_empty());
+                assert_eq!(rpc.captured.lock().expect("capture lock").len(), 2);
+                assert_eq!(rpc.registered_ids().len(), 1);
+                rpc.simulate_new_process();
+                assert!(rpc.registered_ids().is_empty());
+                let ready = backend
+                    .ensure_bridge_ready()
+                    .await
+                    .expect("next generation must publish");
+                assert_eq!(ready.generation, 2);
+                assert_eq!(rpc.captured.lock().expect("capture lock").len(), 2);
+                assert!(rpc.registered_ids().is_empty());
+                let validation_err = backend
+                    .validate(&main_id, b"<doc/>".to_vec())
+                    .await
+                    .expect_err("state-aware mock must reject validation before registration");
+                assert!(matches!(
+                    validation_err,
+                    ValidatorError::Transport {
+                        source: Some(_),
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    backend
+                        .register(&main_id, &main)
+                        .await
+                        .expect("on-demand register must succeed"),
+                    main_id
+                );
+
+                {
+                    let captured = rpc.captured.lock().expect("capture lock");
+                    assert_eq!(captured.len(), 3);
+                    let req = &captured[2];
+                    assert_eq!(req.schema_id, main_id);
+                    assert_eq!(req.root_system_id, "root.xsd");
+                    assert_eq!(req.resources.len(), 2);
+                    assert_eq!(
+                        req.resources.get("root.xsd").map(Vec::as_slice),
+                        Some(main.root_bytes())
+                    );
+                    assert_eq!(
+                        req.resources.get("a/child.xsd").map(Vec::as_slice),
+                        Some(b"<xsd:child/>".as_slice())
+                    );
+                }
+                backend
+                    .validate(&main_id, b"<doc/>".to_vec())
+                    .await
+                    .expect("validation succeeds after on-demand registration");
+                assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+            })
+            .await
+            .expect("failed reseed recovery must finish within deadline");
         }
     }
 
@@ -2246,6 +2616,80 @@ mod tests {
             })
             .await
             .expect("restart cache clearing must finish within deadline");
+        }
+
+        #[tokio::test]
+        async fn failed_launch_preserves_refusal_memo_until_successful_publication() {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let schema_id = "xsd-refused-memo";
+                let set = sample_set(b"<xsd:refused-memo/>");
+                let retained = sample_set(b"<xsd:retained-memo/>");
+                let rpc = refusal_rpc(&[
+                    (schema_id, refusal_outcome("deterministic refusal")),
+                    ("xsd-retained-memo", Outcome::TransportUnavailable),
+                    (schema_id, Outcome::Acknowledged),
+                ]);
+                let (backend, launcher) = gated_fixture(&rpc);
+                let refused = backend
+                    .register(schema_id, &set)
+                    .await
+                    .expect_err("deterministic refusal must surface");
+                match &refused {
+                    ValidatorError::CompilationFailed { message, .. } => {
+                        assert_eq!(message, "deterministic refusal");
+                    }
+                    other => panic!("expected CompilationFailed, got {other:?}"),
+                }
+                assert_eq!(rpc.register_calls.load(Ordering::SeqCst), 1);
+                backend
+                    .schemas
+                    .insert("xsd-retained-memo".to_string(), Arc::new(retained));
+
+                let failed = backend
+                    .restart_bridge(1)
+                    .await
+                    .expect_err("restart reseed must fail before publication");
+                assert!(XsdBridgeBackend::is_transport_retryable(&failed));
+                assert_eq!(rpc.register_calls.load(Ordering::SeqCst), 2);
+                assert!(backend.schemas.is_empty());
+                assert_eq!(backend.refusals.len(), 1);
+                match backend.refusals.get(&(schema_id.to_string(), 1)) {
+                    Some(entry) => match entry.value() {
+                        ValidatorError::CompilationFailed { message, .. } => {
+                            assert_eq!(message, "deterministic refusal")
+                        }
+                        other => panic!("expected typed CompilationFailed refusal, got {other:?}"),
+                    },
+                    None => panic!("failed launch must preserve refusals[(schema_id, 1)]"),
+                };
+                let ready = backend
+                    .ensure_bridge_ready()
+                    .await
+                    .expect("next generation must publish");
+                assert_eq!(ready.generation, 2);
+                assert_eq!(rpc.register_calls.load(Ordering::SeqCst), 2);
+                assert!(backend.refusals.is_empty());
+
+                assert_eq!(
+                    backend
+                        .register(schema_id, &set)
+                        .await
+                        .expect("register after publication must send one RPC"),
+                    schema_id
+                );
+                assert_eq!(rpc.register_calls.load(Ordering::SeqCst), 3);
+                let captured = rpc.captured.lock().expect("capture lock").clone();
+                assert_eq!(
+                    captured
+                        .iter()
+                        .filter(|id| id.as_str() == schema_id)
+                        .count(),
+                    2
+                );
+                assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+            })
+            .await
+            .expect("refusal memo lifecycle must finish within deadline");
         }
 
         #[tokio::test]
@@ -3009,5 +3453,78 @@ mod tests {
             XsdBridgeBackend::is_transport_retryable(&err),
             "the surfaced error keeps its transport classification: {err}"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn reseed_partial_failure_clears_cache_keeps_error_logs_once() {
+        use camel_component_api::test_support::RecordingRuntimeObservability;
+        use camel_component_api::test_support::log_capture::traced::{
+            captured_records_containing, clear_captured_logs, lock_log_capture,
+        };
+
+        let rpc = Arc::new(MockRpc::new(true).with_ordinal_failure(2));
+        let backend = test_backend(&rpc);
+        let obs = RecordingRuntimeObservability::new(false);
+        backend.set_observability(obs.clone(), "reseed-route".to_string());
+        backend.schemas.insert(
+            "xsd-reseed-log-a".to_string(),
+            Arc::new(sample_set(b"<xsd:log-a/>")),
+        );
+        backend.schemas.insert(
+            "xsd-reseed-log-b".to_string(),
+            Arc::new(sample_set(b"<xsd:log-b/>")),
+        );
+        let _guard = lock_log_capture();
+        clear_captured_logs();
+
+        let err = backend
+            .reseed_with_channel(&lazy_channel())
+            .await
+            .expect_err("failed reseed must return the transport error");
+        let captured = rpc.captured.lock().expect("capture lock");
+        assert_eq!(captured.len(), 2);
+        let acknowledged_id = captured[0].schema_id.clone();
+        let failed_id = captured[1].schema_id.clone();
+        drop(captured);
+
+        assert_eq!(rpc.registered_ids(), vec![acknowledged_id]);
+        assert!(!rpc.registered_ids().contains(&failed_id));
+        assert!(XsdBridgeBackend::is_transport_retryable(&err));
+        match &err {
+            ValidatorError::Transport {
+                message,
+                source: Some(source),
+            } => {
+                assert_eq!(message, "xml-bridge register_schema RPC failed");
+                let status = source
+                    .downcast_ref::<tonic::Status>()
+                    .expect("transport source must be the tonic status");
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                assert_eq!(status.message(), "test connection lost");
+            }
+            other => panic!("expected Transport with tonic source, got {other:?}"),
+        }
+        assert!(
+            backend.schemas.is_empty(),
+            "failed reseed must clear both the acknowledged prefix and failing set"
+        );
+        assert_eq!(
+            obs.errors(),
+            vec![(
+                "reseed-route".to_string(),
+                "e:validator:reconnect-reseed".to_string()
+            )]
+        );
+        let records = captured_records_containing(&[
+            " ERROR ",
+            "re-seed schema failed after reconnect",
+            failed_id.as_str(),
+        ]);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].contains(&format!("schema_id={failed_id}")));
+        assert!(records[0].contains("error="));
+        assert!(records[0].contains("xml-bridge register_schema RPC failed"));
     }
 }

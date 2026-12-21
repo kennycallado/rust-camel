@@ -42,7 +42,8 @@ tonic-prost-build = { workspace = true }
 protox.workspace = true
 
 [dev-dependencies]
-camel-component-api = { workspace = true, features = ["test-support"] }
+camel-component-api = { workspace = true, features = ["test-support", "traced-test-capture"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }
 tempfile = { workspace = true }
 camel-core.workspace = true
 camel-dsl.workspace = true

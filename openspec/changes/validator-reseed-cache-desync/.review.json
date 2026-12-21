@@ -1,0 +1,19 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d67b0173effeiIuqdJP56TsPiq",
+  "impl_hash": "sha256:9b03c2e95",
+  "date": "2026-12-21",
+  "findings": [
+    {
+      "severity": "legitimate-minor",
+      "summary": "xsd_bridge.rs ~3,650 lines post-change; mod tests grows ~550 lines",
+      "action": "none for this change — plan-directed placement; tests need crate-private internals (refusals/slot/launcher/for_test); recorded as future-debt material"
+    }
+  ],
+  "spec_all_clauses_traced": true,
+  "coverage_table_verified": "3 requirements / 16 scenarios mapped",
+  "cargo_lock_delta": "single tracing-test line in camel-component-validator deps",
+  "evidence_commits": ["e91ff095a", "f4f5d7485", "9b03c2e95"]
+}
