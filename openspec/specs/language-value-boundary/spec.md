@@ -71,6 +71,25 @@ failure paths as: input-size failure → `limit`, body coercion failure →
 `conversion` (the `Conversion` class covers result conversion and input-body
 coercion), malformed XML body → `parse` (the `Parse` class covers expression
 and document sources), genuine evaluation failure → `runtime`.
+The jsonpath language SHALL classify its failure paths by input branch:
+an oversized `Body::Text` SHALL be refused before parsing with class `limit`
+and the fixed payload `input exceeds maximum allowed size`; a `Body::Text`
+that passes the size check but is not valid JSON SHALL carry class
+`conversion` with the fixed payload `body is not valid JSON`; a body that is
+neither JSON nor coercible to JSON (for example `Body::Empty`, or
+`Body::Bytes` holding non-UTF-8 or non-JSON data, which fail through the
+body converter) SHALL carry class `conversion` with the fixed payload
+`body is not JSON and cannot be coerced`; a coercion that yields a non-JSON
+body SHALL carry class `conversion` with the fixed payload `body coercion
+did not produce JSON`; and a genuine query evaluation failure SHALL carry
+class `runtime` with a payload-free static detail. A jsonpath query failure
+SHALL NOT embed the query text or the engine error text. Already-parsed
+`Body::Json` inputs keep their existing depth-check-only coverage, and the
+byte-limit and depth-check behavior itself SHALL stay unchanged; this
+requirement reclassifies only the error payloads. The minijinja language
+SHALL classify its wall-clock execution timeout as `timeout` with the fixed
+payload `minijinja execution timeout`, on both the inline
+`Expression::evaluate` path and the standalone `render` helper.
 When a language error carries a contractually redacted payload
 (`EvalFailure.detail`, or the type-name-only `TypeMismatch`/`ConversionError`
 payloads), `to_expression_failed` SHALL carry that fixed detail as the
@@ -132,6 +151,38 @@ untouched.
 - **GIVEN** an xpath expression that compiles but fails during sxd evaluation
 - **WHEN** the step evaluates against a valid XML body
 - **THEN** the mapped `ExpressionFailed` SHALL keep class `runtime`
+
+#### Scenario: jsonpath size failure classifies as limit with the xpath payload
+
+- **GIVEN** a jsonpath expression with `max_input_bytes` configured below the
+  body size
+- **WHEN** the step evaluates against an oversized text body
+- **THEN** the language error SHALL be an `EvalFailure` carrying class
+  `limit` with detail exactly `input exceeds maximum allowed size`, and no
+  byte-count or body fragment SHALL appear in the error text
+
+#### Scenario: jsonpath body coercion classifies as conversion without provider text
+
+- **GIVEN** a jsonpath expression and a `Body::Empty` body, which the body
+  converter refuses to coerce to JSON
+- **WHEN** the step evaluates
+- **THEN** the language error SHALL be an `EvalFailure` carrying class
+  `conversion` with detail exactly `body is not JSON and cannot be coerced`,
+  with no converter error text appended
+
+#### Scenario: minijinja timeout classifies as timeout
+
+- **GIVEN** a minijinja expression whose configured `execution_timeout_ms`
+  is shorter than the time its render takes to finish — on the standalone
+  `render` helper the caller-provided context parks the render past the
+  timeout (released at teardown); on the inline `Expression::evaluate` path
+  the calibrated CPU-bound fixture outlasts the timeout (that path has no
+  object-injection seam)
+- **WHEN** the step evaluates (inline path or the standalone `render`
+  helper)
+- **THEN** the language error SHALL be an `EvalFailure` carrying class
+  `timeout`, position `None`, and detail exactly `minijinja execution
+  timeout`
 
 #### Scenario: free-form error text keeps an empty cause
 
