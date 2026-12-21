@@ -297,6 +297,34 @@ fn map_render_error(e: &minijinja::Error) -> LanguageError {
     }
 }
 
+/// Structured failure for the wall-clock render timeout.
+fn timeout_failure_error() -> LanguageError {
+    LanguageError::EvalFailure {
+        class: ExpressionErrorClass::Timeout,
+        position: None,
+        detail: Some("minijinja execution timeout".to_string()),
+    }
+}
+
+/// Structured failure for a panicked or cancelled render task.
+fn join_failure_error() -> LanguageError {
+    LanguageError::EvalFailure {
+        class: ExpressionErrorClass::Runtime,
+        position: None,
+        detail: Some("minijinja render task failed".to_string()),
+    }
+}
+
+/// Convert rendered bytes to UTF-8, mapping invalid output to a structured
+/// conversion failure.
+fn rendered_output(buf: Vec<u8>) -> Result<String, LanguageError> {
+    String::from_utf8(buf).map_err(|_| LanguageError::EvalFailure {
+        class: ExpressionErrorClass::Conversion,
+        position: None,
+        detail: Some("rendered output is not valid UTF-8".to_string()),
+    })
+}
+
 #[async_trait]
 impl Expression for MinijinjaExpression {
     async fn evaluate(&self, exchange: &Exchange) -> Result<Value, LanguageError> {
@@ -327,9 +355,7 @@ impl Expression for MinijinjaExpression {
         let max_output = self.limits.max_output_size as u64;
         let timeout = std::time::Duration::from_millis(self.limits.execution_timeout_ms);
         let join = tokio::task::spawn_blocking(move || -> Result<String, LanguageError> {
-            let tmpl = env
-                .get_template(&name)
-                .map_err(|e| LanguageError::EvalError(format!("template lookup: {e}")))?;
+            let tmpl = env.get_template(&name).map_err(|e| map_render_error(&e))?;
             let mut buf = Vec::new();
             let mut writer = LimitedWriter::new(&mut buf, max_output);
             // render_captured_to is the non-deprecated equivalent of
@@ -338,20 +364,15 @@ impl Expression for MinijinjaExpression {
             // is dropped — we keep only the bytes already written to `buf`.
             tmpl.render_captured_to(&ctx, &mut writer)
                 .map_err(|e| map_render_error(&e))?;
-            String::from_utf8(buf)
-                .map_err(|e| LanguageError::EvalError(format!("non-utf8 output: {e}")))
+            rendered_output(buf)
         });
         let rendered = match tokio::time::timeout(timeout, join).await {
             Ok(Ok(inner)) => inner?,
-            Ok(Err(join_err)) => {
-                return Err(LanguageError::EvalError(format!(
-                    "minijinja spawn_blocking join: {join_err}"
-                )));
+            Ok(Err(_)) => {
+                return Err(join_failure_error());
             }
             Err(_) => {
-                return Err(LanguageError::EvalError(
-                    "minijinja execution timeout".to_string(),
-                ));
+                return Err(timeout_failure_error());
             }
         };
 
@@ -595,17 +616,133 @@ pub async fn render(
         // is dropped — we keep only the bytes already written to `buf`.
         tmpl.render_captured_to(&context, &mut writer)
             .map_err(|e| map_render_error(&e))?;
-        String::from_utf8(buf)
-            .map_err(|e| LanguageError::EvalError(format!("non-utf8 output: {e}")))
+        rendered_output(buf)
     });
 
     match tokio::time::timeout(timeout, join).await {
         Ok(Ok(inner)) => inner,
-        Ok(Err(join_err)) => Err(LanguageError::EvalError(format!(
-            "minijinja spawn_blocking join: {join_err}"
-        ))),
-        Err(_) => Err(LanguageError::EvalError(
-            "minijinja execution timeout".to_string(),
-        )),
+        Ok(Err(_)) => Err(join_failure_error()),
+        Err(_) => Err(timeout_failure_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use minijinja::value::Object;
+
+    #[tokio::test]
+    async fn evaluate_timeout_maps_to_structured_timeout_class() {
+        let limits = ResolvedLimits {
+            fuel: 100_000_000_000,
+            execution_timeout_ms: 50,
+            ..Default::default()
+        };
+        let expr = MinijinjaExpression::compile(
+            "{% autoescape \"none\" %}{% for i in range(0, 1000) %}{% for j in range(0, 1000) %}{{ i }}{% endfor %}{% endfor %}{% endautoescape %}",
+            limits,
+        )
+        .expect("compile");
+        let result = expr.evaluate(&Exchange::default()).await;
+        match result.expect_err("timeout must fire") {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Timeout,
+                position: None,
+                detail: Some(d),
+            } => assert_eq!(d, "minijinja execution timeout"),
+            other => panic!("expected structured timeout EvalFailure, got: {other:?}"),
+        }
+    }
+
+    #[derive(Debug)]
+    struct ParkedGate(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl Object for ParkedGate {
+        fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let _ = self.0.lock().expect("parked gate").recv();
+            write!(f, "gate")
+        }
+    }
+
+    #[tokio::test]
+    async fn render_timeout_maps_to_structured_timeout_class() {
+        const SOURCE: &str = "{% autoescape \"none\" %}{{ ctx }}{% endautoescape %}";
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = ParkedGate(Mutex::new(rx));
+        let ctx = minijinja::context! {
+            ctx => minijinja::Value::from_object(gate)
+        };
+        let limits = ResolvedLimits {
+            execution_timeout_ms: 50,
+            ..Default::default()
+        };
+        let result = render(SOURCE, &ctx, limits).await;
+        match result.expect_err("timeout must fire") {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Timeout,
+                position: None,
+                detail: Some(d),
+            } => assert_eq!(d, "minijinja execution timeout"),
+            other => panic!("expected structured timeout EvalFailure, got: {other:?}"),
+        }
+        drop(tx);
+    }
+
+    #[derive(Debug)]
+    struct PanickingGate;
+
+    impl Object for PanickingGate {
+        fn render(self: &Arc<Self>, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("gate panic: join-failure test");
+        }
+    }
+
+    #[tokio::test]
+    async fn render_join_failure_maps_to_runtime_static() {
+        const SOURCE: &str = "{% autoescape \"none\" %}{{ ctx }}{% endautoescape %}";
+        let ctx = minijinja::context! {
+            ctx => minijinja::Value::from_object(PanickingGate)
+        };
+        let result = render(SOURCE, &ctx, ResolvedLimits::default()).await;
+        match result.expect_err("join failure must surface") {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Runtime,
+                position: None,
+                detail: Some(d),
+            } => assert_eq!(d, "minijinja render task failed"),
+            other => panic!("expected structured runtime EvalFailure, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_utf8_output_maps_to_conversion_static() {
+        match rendered_output(vec![0xFF, 0xFE]) {
+            Err(LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Conversion,
+                position: None,
+                detail: Some(d),
+            }) => assert_eq!(d, "rendered output is not valid UTF-8"),
+            other => panic!("expected structured conversion EvalFailure, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn template_lookup_error_maps_via_render_error_mapping() {
+        let err = map_render_error(&minijinja::Error::new(
+            minijinja::ErrorKind::TemplateNotFound,
+            "missing",
+        ));
+        match err {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Runtime,
+                position: None,
+                detail: Some(d),
+            } => assert_eq!(d, "template not found"),
+            other => panic!("expected structured runtime EvalFailure, got: {other:?}"),
+        }
     }
 }

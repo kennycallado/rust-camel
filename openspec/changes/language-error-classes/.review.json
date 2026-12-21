@@ -1,0 +1,34 @@
+{
+  "kind": "holistic",
+  "change": "language-error-classes",
+  "reviewer": "reviewers/r_glm",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "date": "2026-12-21",
+  "session": "ses_d66cc63cdffeJnG4AXPx1Lzbqt",
+  "impl_commit": "7c1ebf545 (reviewed); findings fixed in cde4bf271",
+  "change_dir_hash": "sha256:c9584badfc8d23d3954dd41b0bc677f74a176d2510e3787cfd87bf0f3931f897",
+  "findings": [
+    {
+      "severity": "important (fixed in cde4bf271)",
+      "note": "camel-language-minijinja/README.md:56 documented the legacy variant LanguageError::EvalError(\"minijinja execution timeout\") for the timeout caveat; sanctioned minimal docs edit applied — now documents EvalFailure { class: Timeout, position: None, detail: Some(\"minijinja execution timeout\") } (only variant-shape doc in either crate, verified by reviewer)"
+    },
+    {
+      "severity": "minor (fixed in cde4bf271)",
+      "note": "helper naming symmetry: timeout_failure -> timeout_failure_error (3 sites; matches join_failure_error / map_render_error / map_query_error convention); minijinja crate gates re-run green after fix (fmt 0, tests 76+7+4 exit 0, clippy -D warnings 0)"
+    }
+  ],
+  "verified": "delta spec implemented sentence-for-sentence (jsonpath oversized-before-parse / invalid-text Conversion kept / non-coercible Conversion with {e} dropped / coercion-not-JSON via extracted helper / query failure Runtime static with query+engine text gone; minijinja timeout structured both arms position None exact payload); redaction bans honored; check_depth, S9 arms, STREAM_REFUSAL arm, compile paths kept exactly as catalogued; matrix #1-#10 all present and passing; counts 31->34 and 71->76 (+7+4); constraints clean (2 code files + 6 change-dir files; no docs/** beyond sanctioned crate README; no AGENTS.md; no camel-config; no public API change beyond error variant shape); ADR-0091 clean, no unwrap in non-test code",
+  "gates": {
+    "cargo build --workspace": 0,
+    "cargo fmt --check --all": 0,
+    "cargo clippy -p camel-language-jsonpath -p camel-language-minijinja --all-targets -- -D warnings": 0,
+    "cargo test -p camel-language-jsonpath": "0 (34 lib)",
+    "cargo test -p camel-language-minijinja": "0 (76 lib + 7 exact_diagnostics + 4 missing_value_semantics)",
+    "cargo test --workspace --lib": "0 (74 targets, 14936 passed)",
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test": "0 (33)",
+    "bash scripts/gates-local.sh": "0 via systemd-run --user --unit=gates-language-error-classes --collect --wait (polled in-turn; 15m37s wall; minijinja lane PASS; camel-language-jsonpath NO LANE noted, not blocking — no tests/ dir, no [[test]] target, no integration surface)",
+    "lint-commits": "skipped by sweep default (network gate; CI owns) — conductor deviation per AGENTS.md",
+    "N/A gates": "none — all registry gates ran in the sweep; no gate skipped as N/A (Rust sources changed)"
+  },
+  "spec_merge_note": "delta specs present (specs/language-value-boundary/spec.md, MODIFIED 'Evaluation errors carry typed diagnostics'); canonical merge into openspec/specs/ happens at archive time; skip_specs NOT set"
+}

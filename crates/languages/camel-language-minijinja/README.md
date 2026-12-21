@@ -53,7 +53,7 @@ block. There is no global default — the explicit wrapper is mandatory.
 ## Timeout caveat
 
 `execution-timeout-ms` wraps the render call in `tokio::time::timeout` + `tokio::task::spawn_blocking`.
-When the timeout fires, the route future resolves to `LanguageError::EvalError("minijinja execution timeout")`,
+When the timeout fires, the route future resolves to `LanguageError::EvalFailure { class: Timeout, position: None, detail: Some("minijinja execution timeout") }`,
 but the blocking thread may continue executing until it trips `fuel` or `max-recursion-depth`, or
 the bounded output writer stops accepting data. This is the same partial-mitigation caveat shared
 with the Rhai and Boa engines.

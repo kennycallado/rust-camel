@@ -1,0 +1,60 @@
+{
+  "kind": "plan",
+  "change": "language-error-classes",
+  "expert": "experts/e_gpt",
+  "verdict": "BLESSED",
+  "hash": "sha256:c9584badfc8d23d3954dd41b0bc677f74a176d2510e3787cfd87bf0f3931f897",
+  "session": "ses_d670e33bdffe0agxIDW4JPiwTp",
+  "plan_reviewer": "reviewers/r_glm — APPROVE-WITH-FINDINGS (4 findings applied before the gate)",
+  "dispatches": 2,
+  "re_blesses_used": 1,
+  "plan_rounds": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:fbdcc48ead872bf12a32f11ca3a11daae2729cf44a9bf9c6485257b32942efc8",
+      "findings": "4 applied (format! acceptance grep survivor enumeration; lint-test-sleep teardown removal; Object::render self: &Arc<Self> + derive(Debug) receiver fix; design.md affected-crates engine.rs child-module wording)"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESSED",
+      "hash": "sha256:c9584badfc8d23d3954dd41b0bc677f74a176d2510e3787cfd87bf0f3931f897",
+      "findings": "none — first dispatch of this gate was BLESS-WITH-FIXES with 4 plan fixes applied (ParkedGate Mutex Sync wrap + sender-lifetime; context! root key for both gate tests; 6e marked preservation pin; exact redacted Display pin in 1.1)"
+    }
+  ],
+  "spec_gate": {
+    "kind": "spec",
+    "expert": "experts/e_gpt",
+    "verdict": "APPROVED",
+    "hash": "sha256:dcaf43b8819a6cd5b6507a7afcab662fb9946fc4e9d18376fb6ba0a3ba3d40b0",
+    "session": "ses_d671e9699ffeZqxf7H1fXbBSNS",
+    "dispatches": 3,
+    "re_blesses_used": 2,
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:9c1a867a194648132725163fd773e3493cc5f9af312989a6970228ad7b485801",
+        "findings": "4 applied (jsonpath branch naming in delta + Body::Empty coercion scenario; timeout determinism - parked-gate object for render, calibrated CPU fixture for evaluate; complete arm-by-arm test matrix incl. injected JsonPathError mapper pin; class()/Runtime glossary accuracy + render standalone-helper naming)"
+      },
+      {
+        "round": 2,
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:0d3df9abb2ca46605e1585b4832d4437763895db22c581058ac0bc15ebca15dc",
+        "findings": "3 applied (camel-template boundary: render_entry keeps own TemplateReloadError::Render mappings, out of scope; timeout fixtures separated in delta scenario; minijinja tests #6-#10 moved to engine.rs cfg(test) child module, helpers stay private)"
+      },
+      {
+        "round": 3,
+        "verdict": "APPROVED",
+        "hash": "sha256:dcaf43b8819a6cd5b6507a7afcab662fb9946fc4e9d18376fb6ba0a3ba3d40b0",
+        "findings": "1 non-blocking advisory (design.md affected-crates line still says 'lib.rs test additions'; authoritative test matrix + tasks.md place them in engine.rs)"
+      }
+    ],
+    "post_bless_amendment": "Round-3 advisory applied to design.md affected-crates line (engine.rs child-module tests) after the APPROVED verdict, exactly as the expert directed; recorded here, not re-blessed (non-blocking)."
+  },
+  "baseline_test_counts": {
+    "camel-language-jsonpath": 31,
+    "camel-language-minijinja": 82,
+    "note": "71 lib + 7 exact_diagnostics + 4 missing_value_semantics; all green before implementation"
+  }
+}

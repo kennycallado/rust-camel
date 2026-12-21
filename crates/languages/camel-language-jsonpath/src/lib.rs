@@ -152,10 +152,11 @@ fn extract_json(exchange: &Exchange, config: &JsonPathConfig) -> Result<JsonValu
             if let Some(limit) = config.max_input_bytes
                 && s.len() > limit
             {
-                return Err(LanguageError::EvalError(format!(
-                    "input size {} bytes exceeds limit of {limit} bytes",
-                    s.len()
-                )));
+                return Err(LanguageError::EvalFailure {
+                    class: ExpressionErrorClass::Limit,
+                    position: None,
+                    detail: Some("input exceeds maximum allowed size".to_string()),
+                });
             }
             // Redacted: serde's Display can quote a body fragment. Class +
             // static detail only (change `language-value-boundary`).
@@ -171,25 +172,42 @@ fn extract_json(exchange: &Exchange, config: &JsonPathConfig) -> Result<JsonValu
         other => other
             .clone()
             .try_into_json()
-            .map_err(|e| {
-                LanguageError::EvalError(format!("body is not JSON and cannot be coerced: {e}"))
+            .map_err(|_e| LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Conversion,
+                position: None,
+                detail: Some("body is not JSON and cannot be coerced".to_string()),
             })
-            .and_then(|b| match b {
-                Body::Json(v) => {
-                    check_depth(&v, max_depth)?;
-                    Ok(v)
-                }
-                _ => Err(LanguageError::EvalError(
-                    "body coercion did not produce JSON".into(),
-                )),
-            }),
+            .and_then(|b| coerced_body_json(b, max_depth)),
+    }
+}
+
+/// Validate a body coerced by `try_into_json`, accepting only `Body::Json`.
+fn coerced_body_json(b: Body, max_depth: usize) -> Result<JsonValue, LanguageError> {
+    match b {
+        Body::Json(v) => {
+            check_depth(&v, max_depth)?;
+            Ok(v)
+        }
+        _ => Err(LanguageError::EvalFailure {
+            class: ExpressionErrorClass::Conversion,
+            position: None,
+            detail: Some("body coercion did not produce JSON".to_string()),
+        }),
+    }
+}
+
+/// Map a jsonpath engine error to a static, payload-free runtime failure.
+fn map_query_error(_e: jsonpath_rust::parser::errors::JsonPathError) -> LanguageError {
+    LanguageError::EvalFailure {
+        class: ExpressionErrorClass::Runtime,
+        position: None,
+        detail: Some("jsonpath query evaluation failed".to_string()),
     }
 }
 
 /// Run a parsed JSONPath query and return every raw match in order.
 fn run_query_all(query: &JpQuery, json: &JsonValue) -> Result<Vec<JsonValue>, LanguageError> {
-    let results = js_path_process(query, json)
-        .map_err(|e| LanguageError::EvalError(format!("jsonpath query '{query}' failed: {e}")))?;
+    let results = js_path_process(query, json).map_err(map_query_error)?;
     Ok(results.into_iter().map(|r| r.val.clone()).collect())
 }
 
@@ -579,7 +597,7 @@ mod tests {
     // --- Resource limit tests (A-26) ---
 
     #[tokio::test]
-    async fn oversized_input_is_rejected() {
+    async fn oversized_text_body_maps_to_limit_class() {
         let config = JsonPathConfig {
             max_input_bytes: Some(100),
             ..Default::default()
@@ -591,11 +609,74 @@ mod tests {
         let big_json = format!(r#"{{"key":"{}"}}"#, big_value);
         assert!(big_json.len() > 100);
         let ex = exchange_with_text_body(&big_json).await;
-        let result = expr.evaluate(&ex).await;
-        assert!(
-            result.is_err(),
-            "expected error for oversized input, got {result:?}"
+        let err = expr.evaluate(&ex).await.expect_err("must fail");
+        match &err {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Limit,
+                position: None,
+                detail: Some(d),
+            } => {
+                assert_eq!(d, "input exceeds maximum allowed size");
+            }
+            other => panic!("expected Limit EvalFailure, got: {other:?}"),
+        }
+        assert_eq!(
+            err.to_string(),
+            "evaluation failure: limit: input exceeds maximum allowed size"
         );
+    }
+
+    #[tokio::test]
+    async fn non_coercible_body_maps_to_conversion_class() {
+        let lang = default_lang().await;
+        let expr = lang.create_expression("$.key").unwrap();
+        let ex = Exchange::new(Message::new(Body::Empty));
+        let err = expr.evaluate(&ex).await.expect_err("must fail");
+        match &err {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Conversion,
+                position: None,
+                detail: Some(d),
+            } => {
+                assert_eq!(d, "body is not JSON and cannot be coerced");
+            }
+            other => panic!("expected Conversion EvalFailure, got: {other:?}"),
+        }
+        assert!(
+            !err.to_string().contains("cannot convert Empty body"),
+            "converter text leaked: {err}"
+        );
+    }
+
+    #[test]
+    fn coerced_non_json_body_maps_to_conversion_class() {
+        let err = coerced_body_json(Body::Text("x".to_string()), 64).expect_err("must fail");
+        match &err {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Conversion,
+                position: None,
+                detail: Some(d),
+            } => {
+                assert_eq!(d, "body coercion did not produce JSON");
+            }
+            other => panic!("expected Conversion EvalFailure, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn query_engine_error_maps_to_runtime_static() {
+        let err =
+            map_query_error(jsonpath_rust::parser::errors::JsonPathError::UnexpectedPestOutput);
+        match &err {
+            LanguageError::EvalFailure {
+                class: ExpressionErrorClass::Runtime,
+                position: None,
+                detail: Some(d),
+            } => {
+                assert_eq!(d, "jsonpath query evaluation failed");
+            }
+            other => panic!("expected Runtime EvalFailure, got: {other:?}"),
+        }
     }
 
     #[tokio::test]
