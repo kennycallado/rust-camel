@@ -25,7 +25,7 @@ The current `sxd-document` and `sxd-xpath` boundary has these properties:
 - External entity declarations cannot trigger a file or network fetch. The
   parser does not resolve their system identifiers.
 - `sxd_xpath::Context::new()` registers the XPath 1.0 core functions only. It
-  does not register the URI-loading `document()` function.
+  does not register the URI-loading `document()` function. XPath 1.0 has no regular-expression functions: `matches` and `replace` arrive with XPath 2.0 and 3.0, and `sxd-xpath` implements 1.0 by design; route logic that needs regex must apply it outside the XPath expression, for example in a script-language step on the extracted value; scenario validation can use the `regex` expectation (`camel_matchers::Expectation::Regex`).
 - Parse and evaluation failures use generic messages. Logs do not include
   document-derived error text and stay at `warn!` under ADR-0012.
 

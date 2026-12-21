@@ -14,6 +14,7 @@ use camel_api::Value;
 use camel_integration_test::adapters::{
     IncomingMessage, OutgoingMessage, ReceiveError, TransportError,
 };
+use camel_integration_test::document::Times;
 use camel_integration_test::{HttpPartner, PartnerRouter, ScriptedResponse};
 
 mod common;
@@ -211,7 +212,7 @@ async fn lane_fifo_overflow_is_apparatus() {
         path: Some("/orders".to_string()),
         body: b"late".to_vec(),
         delay: Some(Duration::from_secs(30)),
-        times: 65,
+        times: Times::Finite(65),
         ..Default::default()
     }])
     .await

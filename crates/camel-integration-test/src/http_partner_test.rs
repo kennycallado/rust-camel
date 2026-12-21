@@ -19,6 +19,7 @@ use crate::adapters::ReceiveError;
 use crate::adapters::http::{ARRIVAL_LANE_CAPACITY, HttpPartner, ScriptedResponse};
 use crate::adapters::{OutgoingMessage, PartnerAdapter, PartnerRouter};
 use crate::document::PartnerFault;
+use crate::document::Times;
 use crate::test_util::router_for;
 
 /// The permissive default is non-consuming: every request no scripted
@@ -231,7 +232,7 @@ async fn arrival_overflow_is_apparatus_not_receive_timeout() {
     let server = HttpPartner::start(vec![ScriptedResponse {
         method: Some("POST".to_string()),
         path: Some("/overflow".to_string()),
-        times: (ARRIVAL_LANE_CAPACITY + 6) as u32,
+        times: Times::Finite((ARRIVAL_LANE_CAPACITY + 6) as u32),
         status: 200,
         ..Default::default()
     }])
@@ -557,7 +558,7 @@ async fn times_two_serves_two_then_falls_through() {
         ScriptedResponse {
             status: 201,
             body: b"two-times".to_vec(),
-            times: 2,
+            times: Times::Finite(2),
             ..Default::default()
         },
         ScriptedResponse {
@@ -704,7 +705,7 @@ async fn fault_with_times_faults_twice_then_spends() {
     let partner = HttpPartner::start(vec![
         ScriptedResponse {
             fault: Some(PartnerFault::Close),
-            times: 2,
+            times: Times::Finite(2),
             ..Default::default()
         },
         ScriptedResponse {
@@ -781,5 +782,140 @@ async fn matched_entries_without_times_still_serve_once() {
     assert!(
         second.ends_with(b"second"),
         "the second request must get entry two's body, got {second:?}"
+    );
+}
+
+/// An unbounded entry serves every matching request for the partner's
+/// whole lifetime: it is never consumed, so no request can fall
+/// through to the unmatched 500.
+#[tokio::test]
+async fn unbounded_entry_serves_every_matching_request() {
+    let partner = HttpPartner::start(vec![ScriptedResponse {
+        status: 204,
+        times: Times::Unbounded,
+        ..Default::default()
+    }])
+    .await
+    .expect("partner must bind 127.0.0.1:0");
+    let recorder = partner.recorder();
+    let target = format!("http://{}/any", partner.bound_addr());
+    let request = b"GET /any HTTP/1.1\r\nHost: partner\r\nConnection: close\r\n\r\n";
+
+    for round in 1..=5 {
+        let bytes = raw_request(&target, request)
+            .await
+            .expect("every unbounded request must complete");
+        assert!(
+            bytes.starts_with(b"HTTP/1.1 204"),
+            "round {round} must be served by the unbounded entry, got {bytes:?}"
+        );
+    }
+
+    let recorded = recorder.recorded_requests();
+    assert_eq!(
+        recorded.len(),
+        5,
+        "every request must be recorded, got {recorded:?}"
+    );
+}
+
+/// The unbounded entry keeps serving after an earlier finite entry is
+/// spent: positional first-match service, not a one-shot fallback.
+#[tokio::test]
+async fn unbounded_after_spent_finite_keeps_serving() {
+    let partner = HttpPartner::start(vec![
+        ScriptedResponse {
+            status: 201,
+            body: b"first".to_vec(),
+            times: Times::Finite(1),
+            ..Default::default()
+        },
+        ScriptedResponse {
+            status: 200,
+            body: b"rest".to_vec(),
+            times: Times::Unbounded,
+            ..Default::default()
+        },
+    ])
+    .await
+    .expect("partner must bind 127.0.0.1:0");
+    let target = format!("http://{}/any", partner.bound_addr());
+    let request = b"GET /any HTTP/1.1\r\nHost: partner\r\nConnection: close\r\n\r\n";
+
+    let first = raw_request(&target, request)
+        .await
+        .expect("the first request must complete");
+    let second = raw_request(&target, request)
+        .await
+        .expect("the second request must complete");
+    let third = raw_request(&target, request)
+        .await
+        .expect("the third request must complete");
+
+    assert!(
+        first.starts_with(b"HTTP/1.1 201"),
+        "the finite entry must serve the first request, got {first:?}"
+    );
+    assert!(
+        first.ends_with(b"first"),
+        "the first request must get the finite entry's body, got {first:?}"
+    );
+    assert!(
+        second.starts_with(b"HTTP/1.1 200"),
+        "the second request must fall through to the unbounded entry, got {second:?}"
+    );
+    assert!(
+        second.ends_with(b"rest"),
+        "the second request must get the unbounded entry's body, got {second:?}"
+    );
+    assert!(
+        third.starts_with(b"HTTP/1.1 200"),
+        "the third request must still be served by the unbounded entry, got {third:?}"
+    );
+    assert!(
+        third.ends_with(b"rest"),
+        "the third request must get the unbounded entry's body, got {third:?}"
+    );
+}
+
+/// An unbounded fault entry faults every matching request and never
+/// yields: the matcher-less 200 fallback behind it is shadowed and
+/// never serves.
+#[tokio::test]
+async fn unbounded_fault_faults_every_matching_request() {
+    let partner = HttpPartner::start(vec![
+        ScriptedResponse {
+            fault: Some(PartnerFault::Close),
+            times: Times::Unbounded,
+            ..Default::default()
+        },
+        ScriptedResponse {
+            status: 200,
+            ..Default::default()
+        },
+    ])
+    .await
+    .expect("partner must bind 127.0.0.1:0");
+    let recorder = partner.recorder();
+    let target = format!("http://{}/any", partner.bound_addr());
+    let request = b"GET /any HTTP/1.1\r\nHost: partner\r\nConnection: close\r\n\r\n";
+
+    // Every round must not surface an HTTP status, so the shadowed
+    // fallback's 200 never serves. An abrupt disconnect may also error
+    // the socket; either way, no status line may arrive.
+    for round in 1..=3 {
+        if let Ok(bytes) = raw_request(&target, request).await {
+            assert!(
+                !bytes.starts_with(b"HTTP/"),
+                "close fault round {round} must not surface an HTTP status, got {bytes:?}"
+            );
+        }
+    }
+
+    let recorded = recorder.recorded_requests();
+    assert_eq!(
+        recorded.len(),
+        3,
+        "every faulted request must still be recorded, got {recorded:?}"
     );
 }

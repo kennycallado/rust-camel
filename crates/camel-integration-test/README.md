@@ -83,9 +83,13 @@ request is still recorded before the fault.
 An entry may also declare `times` and `delay`. The `times` is an
 integer of 1 or more. It defaults to 1. An entry with no `times` keeps
 the shipped serve-once behavior. The entry serves its first `times`
-matching requests, then it is spent. The `delay` is a humantime
-string. The harness holds for the delay before it serves the response
-or commits the fault.
+matching requests, then it is spent. An entry may also declare
+`times: unbounded`. An unbounded entry serves every matching request
+and is never spent; it keeps serving after other entries are spent. An
+entry placed last can serve as a fallback with full response semantics.
+Any other `times` value that is not a positive integer is a load error.
+The `delay` is a humantime string. The harness holds for the delay
+before it serves the response or commits the fault.
 
 The harness serves the first unspent matching entry in order. A
 request no entry matches serves status 500 with an empty body. A
@@ -108,12 +112,20 @@ partners:
   - method: PUT
     path: /orders
     fault: close
+  - method: PUT
+    path: /orders
+    times: unbounded
+    response:
+      status: 200
+      body: fallback
 ```
 
 The first entry serves the first two matching requests. Each response
 arrives after the delay with status 201 and body `A`. The entry is
 then spent. The third matching request hits the fault entry. Its
-connection drops without an HTTP response.
+connection drops without an HTTP response. The fourth and every later
+matching request hit the unbounded fallback entry, which returns status
+200 with body `fallback`.
 
 Every `partners:` key must equal a declared harness `http` endpoint
 reference. A key that matches no wired reference fails load with a

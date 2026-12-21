@@ -3,10 +3,10 @@
 //! HttpPartner is the harness-owned SERVER side of an HTTP wire:
 //! it binds a loopback listener (`127.0.0.1:0` only — no free-port
 //! probing, ADR-0069 §8) that records every request that reaches the
-//! wire, serves the first matching scripted response (each entry
-//! `times` requests, after its `delay`, or applying its `fault`
-//! instead), and queues the arrival per request path for the
-//! server-role `receive`.
+//! wire, serves the first matching scripted response (a finite entry
+//! `times` requests then is spent; an unbounded entry every request,
+//! after its `delay`, or applying its `fault` instead), and queues
+//! the arrival per request path for the server-role `receive`.
 //!
 //! The CLIENT role lives one level up: [`PartnerRouter`]'s
 //! ClientLane performs every http client-role send (the dial and
@@ -21,8 +21,9 @@
 //!
 //! - Outbound (the system under test sends): the partner's listener
 //!   records method, path, headers, and exact body bytes, serves the
-//!   first matching scripted response (each entry `times` requests,
-//!   after its `delay`, or applying its fault instead), and queues
+//!   first matching scripted response (a finite entry `times`
+//!   requests then is spent; an unbounded entry every request, after
+//!   its `delay`, or applying its fault instead), and queues
 //!   the arrival per request path; `receive` dequeues it as an
 //!   [`IncomingMessage`] carrying the request line (`method`, `path`)
 //!   with `status: None` (requests carry no status). The recording and
@@ -94,6 +95,7 @@ use crate::adapters::TransportError;
 use crate::adapters::lock_through;
 use crate::adapters::redact_wire_path;
 use crate::document::PartnerFault;
+use crate::document::Times;
 
 /// The status served when no scripted response matches a request:
 /// a scripting gap is a partner-side defect, never a verdict.
@@ -116,8 +118,8 @@ pub(crate) const ARRIVAL_LANE_CAPACITY: usize = 64;
 const LANE_FIFO_CAPACITY: usize = 64;
 
 /// One scripted partner response, served to the matching wire
-/// requests: the first matching entry with remaining `times` serves
-/// (after its `delay`, if any) or applies its `fault` instead.
+/// requests: the first matching entry whose `times` is still open
+/// serves (after its `delay`, if any) or applies its `fault` instead.
 ///
 /// A `None` matcher field matches any request. When no scripted
 /// response matches, the listener serves status 500 with an empty
@@ -133,9 +135,11 @@ pub struct ScriptedResponse {
     /// `None` matches any path.
     pub path: Option<String>,
     /// How many matching requests this entry serves before it is
-    /// exhausted (removed from the script). `Default` is 1: serve
-    /// once.
-    pub times: u32,
+    /// exhausted (removed from the script): finite counts decrement
+    /// and remove the entry at zero, while `Times::Unbounded` serves
+    /// every matching request and stays in the script. `Default` is
+    /// `Times::Finite(1)`: serve once.
+    pub times: Times,
     /// How long the partner waits before serving the response or
     /// applying the fault; `None` acts immediately.
     pub delay: Option<Duration>,
@@ -151,14 +155,15 @@ pub struct ScriptedResponse {
 }
 
 impl Default for ScriptedResponse {
-    /// Manual because the derived `Default` would zero `status` and
-    /// `times`: the well-formed default is serve `status: 200` once,
-    /// matching any request, with no delay and no fault.
+    /// Manual because the derived `Default` would zero `status`
+    /// (`times` is an enum and has no zero): the well-formed default
+    /// is serve `status: 200` once, matching any request, with no
+    /// delay and no fault.
     fn default() -> Self {
         Self {
             method: None,
             path: None,
-            times: 1,
+            times: Times::Finite(1),
             delay: None,
             fault: None,
             status: 200,
@@ -989,7 +994,8 @@ fn enqueue_arrival(
 
 /// Serves one connection request: record the wire request, then
 /// answer with the first matching scripted response — consuming one
-/// of its `times`, honoring its `delay`, or applying its fault. A
+/// of a finite entry's `times`, honoring its `delay`, or applying its
+/// fault; an unbounded entry is never consumed. A
 /// service error drops the connection without a response byte; the
 /// close fault relies on exactly that hyper behavior.
 async fn serve(
@@ -1018,16 +1024,21 @@ async fn serve(
     enqueue_arrival(&state.arrivals, &wire, &parts.headers, &bytes);
 
     let scripted = {
-        // Consume under the lock: the first matching entry with
-        // remaining times serves this request, and the entry leaves
-        // the script at zero. The lock never spans an await — the
-        // guard drops with the block, before the delay sleep.
+        // Consume under the lock: the first matching entry whose
+        // `times` is still open serves this request; a finite entry
+        // decrements and leaves the script at zero, while unbounded
+        // entries stay in the script. The lock never spans an await —
+        // the guard drops with the block, before the delay sleep.
         let mut queue = lock_through(&state.scripted);
-        let idx = queue.iter().position(|s| s.matches(&wire) && s.times > 0);
+        let idx = queue
+            .iter()
+            .position(|s| s.matches(&wire) && s.times.is_open());
         idx.map(|idx| {
-            queue[idx].times -= 1;
+            if let Times::Finite(remaining) = &mut queue[idx].times {
+                *remaining -= 1;
+            }
             let entry = queue[idx].clone();
-            if queue[idx].times == 0 {
+            if queue[idx].times == Times::Finite(0) {
                 queue.remove(idx);
             }
             entry
@@ -1163,13 +1174,14 @@ mod tests {
     use crate::test_util::router_for;
 
     /// The default scripted response is well-formed serve-once OK:
-    /// the derived `Default` would zero both `status` and `times`,
-    /// so the manual impl must be pinned by assertion.
+    /// the derived `Default` would still zero `status` (an enum
+    /// `times` has no zero), so the manual impl must be pinned by
+    /// assertion.
     #[test]
     fn scripted_response_default_is_ok_once() {
         let scripted = ScriptedResponse::default();
         assert_eq!(scripted.status, 200);
-        assert_eq!(scripted.times, 1);
+        assert_eq!(scripted.times, Times::Finite(1));
         assert_eq!(scripted.method, None);
         assert_eq!(scripted.path, None);
         assert_eq!(scripted.delay, None);

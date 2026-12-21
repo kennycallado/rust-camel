@@ -34,9 +34,10 @@ pub struct PartnerScript {
     pub method: Option<String>,
     /// Request path the script applies to; optional.
     pub path: Option<String>,
-    /// How many requests the script applies to before it is
-    /// exhausted; optional.
-    pub times: Option<u32>,
+    /// How many matching requests the script serves before it is
+    /// exhausted (`times: unbounded` serves every matching request);
+    /// optional.
+    pub times: Option<Times>,
     /// How long the partner waits before acting; optional.
     pub delay: Option<Duration>,
     /// The scripted response; mutually exclusive with `fault`.
@@ -51,6 +52,31 @@ pub struct PartnerScript {
 pub enum PartnerFault {
     /// Close the connection without answering.
     Close,
+}
+
+/// How many matching requests a partner script serves before it is
+/// spent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Times {
+    /// Serve `n` matching requests, then be spent: the entry leaves
+    /// the script once its remaining count reaches zero.
+    Finite(u32),
+    /// Serve every matching request; never spent.
+    Unbounded,
+}
+
+impl Times {
+    /// Whether this entry can still serve a matching request: a
+    /// `Finite(n)` entry is open exactly when `n > 0`, mirroring the
+    /// old `times > 0` scan predicate, and `Unbounded` is always open.
+    #[must_use]
+    pub fn is_open(self) -> bool {
+        match self {
+            Times::Unbounded => true,
+            Times::Finite(n) => n > 0,
+        }
+    }
 }
 
 /// The response a partner script serves.
@@ -77,9 +103,9 @@ pub struct PartnerScriptResponse {
 struct RawPartnerScript {
     method: Option<String>,
     path: Option<String>,
-    /// Raw repeat count; validation checks the range so the error can
-    /// name the entry key.
-    times: Option<u64>,
+    /// Raw repeat count (an integer or `unbounded`); validation
+    /// checks the range so the error can name the entry key.
+    times: Option<serde_yaml::Value>,
     /// Raw humantime string; parsed during validation so the error
     /// can name the entry key.
     delay: Option<String>,
@@ -122,12 +148,20 @@ pub(crate) fn partners_from_raw(
         let mut converted = Vec::with_capacity(scripts.len());
         for script in scripts {
             let times = match script.times {
-                None => None,
-                Some(times) => match u32::try_from(times) {
-                    Ok(times) if times >= 1 => Some(times),
-                    _ => {
+                None | Some(serde_yaml::Value::Null) => None,
+                Some(serde_yaml::Value::String(s)) if s == "unbounded" => Some(Times::Unbounded),
+                Some(v) => match v.as_u64() {
+                    Some(times) => match u32::try_from(times) {
+                        Ok(times) if times >= 1 => Some(Times::Finite(times)),
+                        _ => {
+                            return Err(entry_error(format!(
+                                "`times` {times} is out of range; expected 1-4294967295"
+                            )));
+                        }
+                    },
+                    None => {
                         return Err(entry_error(format!(
-                            "`times` {times} is out of range; expected 1-4294967295"
+                            "`times` must be an integer >= 1 or `unbounded`; got `{v}`"
                         )));
                     }
                 },
@@ -198,6 +232,7 @@ mod tests {
     use std::time::Duration;
 
     use super::PartnerFault;
+    use super::Times;
     use crate::document::{DocError, ScenarioDocument, parse_scenario_document};
 
     /// Writes `text` to a fresh temporary `case.test.yaml` and parses
@@ -531,6 +566,206 @@ partners:
     }
 
     #[test]
+    fn times_unbounded_parses() {
+        let doc = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- send:
+    to:
+      endpoint: http://127.0.0.1:0/orders
+      provisioning: harness
+partners:
+  http://127.0.0.1:0/orders:
+  - times: unbounded
+    response:
+      status: 204
+"#,
+        )
+        .expect("parse must succeed");
+        let partners = doc.partners.expect("partners map must be present");
+        let scripts = partners
+            .get("http://127.0.0.1:0/orders")
+            .expect("the endpoint key must survive as the entry key");
+        assert_eq!(scripts.len(), 1, "the entry must carry one script");
+        let script = &scripts[0];
+        assert_eq!(
+            script.times,
+            Some(Times::Unbounded),
+            "`times: unbounded` must parse as unbounded"
+        );
+        assert_eq!(
+            script
+                .response
+                .as_ref()
+                .expect("the script must carry a response")
+                .status,
+            Some(204)
+        );
+    }
+
+    #[test]
+    fn times_bad_scalar_is_load_error() {
+        let err = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- send:
+    to:
+      endpoint: http://127.0.0.1:0/orders
+      provisioning: harness
+partners:
+  http://127.0.0.1:0/orders:
+  - times: unboundedx
+    response:
+      status: 204
+"#,
+        )
+        .expect_err("parse must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("http://127.0.0.1:0/orders"),
+            "error must name the entry key: {rendered}"
+        );
+        assert!(
+            rendered.contains("times"),
+            "error must name the `times` field: {rendered}"
+        );
+        assert!(
+            rendered.contains("unboundedx"),
+            "error must name the offending value: {rendered}"
+        );
+    }
+
+    #[test]
+    fn times_string_integer_is_load_error() {
+        let err = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- send:
+    to:
+      endpoint: http://127.0.0.1:0/orders
+      provisioning: harness
+partners:
+  http://127.0.0.1:0/orders:
+  - times: "2"
+    response:
+      status: 204
+"#,
+        )
+        .expect_err("parse must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("http://127.0.0.1:0/orders"),
+            "error must name the entry key: {rendered}"
+        );
+        assert!(
+            rendered.contains("times"),
+            "error must name the `times` field: {rendered}"
+        );
+    }
+
+    #[test]
+    fn times_null_maps_to_absent() {
+        let doc = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- send:
+    to:
+      endpoint: http://127.0.0.1:0/orders
+      provisioning: harness
+partners:
+  http://127.0.0.1:0/orders:
+  - times: null
+    response:
+      status: 200
+"#,
+        )
+        .expect("parse must succeed");
+        let partners = doc.partners.expect("partners map must be present");
+        let scripts = partners
+            .get("http://127.0.0.1:0/orders")
+            .expect("the endpoint key must survive as the entry key");
+        assert_eq!(scripts.len(), 1, "the entry must carry one script");
+        let script = &scripts[0];
+        assert_eq!(
+            script.times, None,
+            "`times: null` must map to absent (serve-once default)"
+        );
+    }
+
+    #[test]
+    fn times_float_is_load_error() {
+        let err = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- send:
+    to:
+      endpoint: http://127.0.0.1:0/orders
+      provisioning: harness
+partners:
+  http://127.0.0.1:0/orders:
+  - times: 1.5
+    response:
+      status: 200
+"#,
+        )
+        .expect_err("parse must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("http://127.0.0.1:0/orders"),
+            "error must name the entry key: {rendered}"
+        );
+        assert!(
+            rendered.contains("times"),
+            "error must name the `times` field: {rendered}"
+        );
+        assert!(
+            rendered.contains("1.5"),
+            "error must name the offending value: {rendered}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "http")]
+    fn partner_scripts_maps_times() {
+        let doc = parse_case(
+            r#"
+routeFiles: [routes.yaml]
+scenario:
+- send:
+    to:
+      endpoint: http://127.0.0.1:0/orders
+      provisioning: harness
+partners:
+  http://127.0.0.1:0/orders:
+  - times: unbounded
+    response:
+      status: 204
+  - response:
+      status: 200
+"#,
+        )
+        .expect("parse must succeed");
+        let mapped = crate::document::partner_scripts_for(&doc, "http://127.0.0.1:0/orders")
+            .expect("the endpoint entry must map to scripted responses");
+        assert_eq!(mapped.len(), 2, "both entries must map");
+        assert_eq!(
+            mapped[0].times,
+            Times::Unbounded,
+            "`times: unbounded` must map to Times::Unbounded"
+        );
+        assert_eq!(
+            mapped[1].times,
+            Times::Finite(1),
+            "absent `times` must still map to serve-once"
+        );
+    }
+
+    #[test]
     fn times_delay_fault_parse() {
         let doc = parse_case(
             r#"
@@ -557,7 +792,11 @@ partners:
             .expect("the endpoint key must survive as the entry key");
         assert_eq!(scripts.len(), 2, "both entries must survive");
         let fault_script = &scripts[0];
-        assert_eq!(fault_script.times, Some(2), "times must parse as u32");
+        assert_eq!(
+            fault_script.times,
+            Some(Times::Finite(2)),
+            "times must parse as a finite count"
+        );
         assert_eq!(
             fault_script.delay,
             Some(Duration::from_millis(300)),

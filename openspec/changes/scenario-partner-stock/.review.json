@@ -1,0 +1,6 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:6593404831938bb99c6e00d20f6fbf0725a40ace9ce94e3bbb20c12ddcc1987d",
+  "note": "Holistic review ses_d673a693effentybJatPw8GLA6: APPROVE-WITH-FINDINGS (1 Important: missing docs-mirroring bd -> filed rc-w01tz; 2 Minor test gaps -> fixed and re-approved ses_d67356615ffedJNzS0HSjfcXty). Fix re-review: APPROVE; its ledger note (dead Some(Value::Null) alternative) filed as rc-tyzbp. 19 delta scenarios all pinned (16 canon carried by pre-existing tests, 7 new in-diff). Gates at review time: gates-local.sh EXIT=0 (32 registry gates + 2 lanes, no infra skips), cargo build --workspace exit 0, cargo test --workspace --lib 14911/0, hexagonal 33/0, fmt+clippy(default/http/all-features) exit 0. Final commit of record: 8443e8305."
+}

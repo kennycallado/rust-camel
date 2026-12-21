@@ -40,7 +40,7 @@ use error::{RawEndpointRef, classify_yaml_error, endpoint_from_raw, parse_durati
 
 // The partner-script grammar lives in its own module; the public
 // types are re-exported here so the document API stays one surface.
-pub use crate::partner_script::{PartnerFault, PartnerScript, PartnerScriptResponse};
+pub use crate::partner_script::{PartnerFault, PartnerScript, PartnerScriptResponse, Times};
 // The matcher algebra lives in the shared pure core (camel-matchers);
 // re-exported here so the document API stays one surface. The raw
 // serde stage below constructs these core types directly.
@@ -421,10 +421,10 @@ pub struct InboundListener {
 /// one endpoint key. `None` when the document declares no entry for
 /// the endpoint — the caller binds a permissive partner. `Some` maps
 /// each script grammar entry to its wire form: absent `status`
-/// defaults to 200, absent `times` to 1 (serve once), absent headers
-/// to the empty map, and the body follows the client send path's
-/// `value_to_wire` encoding (empty when absent); `delay` and `fault`
-/// map through.
+/// defaults to 200, absent `times` to `Times::Finite(1)` (serve
+/// once), absent headers to the empty map, and the body follows the
+/// client send path's `value_to_wire` encoding (empty when absent);
+/// `delay` and `fault` map through.
 ///
 /// The canonical `PartnerScript` → wire-form mapping; the CLI driver
 /// and library-level scenarios bind partners through this function so
@@ -456,7 +456,7 @@ pub fn partner_scripts_for(
                 ScriptedResponse {
                     method: script.method.clone(),
                     path: script.path.clone(),
-                    times: script.times.unwrap_or(1),
+                    times: script.times.unwrap_or(Times::Finite(1)),
                     delay: script.delay,
                     fault: script.fault.clone(),
                     status,
