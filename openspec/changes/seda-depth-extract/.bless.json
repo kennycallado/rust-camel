@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:9b4f168c6ee402b9a56875e8d3dc138eee117df7f0958ca630e65b81a960a596",
+  "rounds": 1,
+  "date": "2026-12-21",
+  "notes": "Supersedes spec bless 0f25e2c1…a744d3. Plan round 0 BLESS-WITH-FIXES (important: git diff misses untracked depth.rs → git add -N + diff --stat HEAD; minor: seven→eleven call sites). Round 1 BLESS. r_glm plan review prior: 2 minor one-liners applied."
+}

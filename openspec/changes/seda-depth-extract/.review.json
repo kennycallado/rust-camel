@@ -1,0 +1,28 @@
+{
+  "change": "seda-depth-extract",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_gpt",
+  "review_session": "ses_d67f93e35ffep0sQ4nAt4Doo1t",
+  "impl_hash": "fe74e90bb1dae06f31baf82da4dab8202bd75b1f",
+  "implementation_diff_sha256": "3d53cb020720a1ed4c45d439cc23217a7a3df22e22031d745c2bb59dfbc8369f",
+  "implementation_diff_scope": "git diff 6425e4662...fe74e90bb -- crates/components/camel-component-seda/src/",
+  "base": "6425e4662b0160e2ad803ce9162b8bac58501273",
+  "date": "2026-12-21",
+  "reviewer_substitution": "Requested r_glm failed with provider 5-hour quota exhaustion; r_gpt performed the same complete holistic review.",
+  "findings": [
+    {
+      "severity": "minor",
+      "path": "docs/adr/0066-metrics-collector-binding-and-lifetime.md:299",
+      "description": "Sampler citation names the old src/lib.rs location; cadence and sampler now reside at src/depth.rs:17 and :80.",
+      "disposition": "Outside blessed mission scope: ADR edits are explicitly prohibited by mission order 789. Filed a docs-only follow-up requiring human/master approval; no in-scope defect remains.",
+      "follow_up": "rc-iu99w"
+    }
+  ],
+  "verification": {
+    "normalized_move_hashes": "independently verified",
+    "test_module_hash": "unchanged",
+    "blessing_hash": "independently verified",
+    "diff_check": 0,
+    "quality_gates": "logs reviewed; applicable gates passed"
+  }
+}
