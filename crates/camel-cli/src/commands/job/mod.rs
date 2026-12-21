@@ -29,6 +29,7 @@
 //!
 //! Spec: openspec/changes/cli-jobs.
 
+mod arg_type;
 mod batch;
 mod document;
 mod flags;
@@ -46,6 +47,15 @@ mod job_effective_config_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod args_execution_tests;
+
+#[cfg(test)]
+mod help_execution_tests;
+
+#[cfg(test)]
+mod binary_execution_tests;
 
 #[cfg(test)]
 mod startup_retry_classification_tests;

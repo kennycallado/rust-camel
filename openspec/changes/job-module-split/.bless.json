@@ -1,0 +1,9 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "@experts/e_gpt",
+  "hash": "sha256:d186ebba71ad19bbe7f18b67e57915f5eefaca721684335c8a928d4da25a4c6e",
+  "rounds": 2,
+  "date": "2026-12-21",
+  "notes": "Supersedes spec bless (hash covers proposal + design + tasks). Round 1: BLESS-WITH-FIXES (3 test-description fidelity fixes, read_report import removal, runnable commands; applied). Round 2: BLESSED. Plan review r_glm: APPROVE-WITH-FINDINGS (7 findings, all applied pre-bless)."
+}

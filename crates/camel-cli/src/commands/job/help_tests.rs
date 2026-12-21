@@ -184,15 +184,54 @@ fn typed_declaration(arg_type: JobArgType) -> JobArgumentDeclaration {
 }
 
 /// The `required`/`optional` marker's column index on the row of
-/// `name`, or the row's length when no marker is present.
+/// `name`. Anchored by row structure rather than substring search: the
+/// two-space gutter and name cell are skipped (names are grammar
+/// restricted to spaceless identifiers), then the rendered type cell —
+/// a bracketed `enum[...]` runs to its closing `]` because
+/// `parse_arg_type` forbids brackets inside members and members may
+/// contain spaces or the marker words, while every other type stops at
+/// the first space — then the type padding and two-space gutter. The
+/// remaining text must start with the row's marker; a row without one
+/// panics.
 fn marker_index(rendered: &str, name: &str) -> usize {
     let row = rendered
         .lines()
         .find(|line| line.starts_with(&format!("  {name} ")))
         .unwrap_or_else(|| panic!("row for `{name}` exists"));
-    row.find("required")
-        .or_else(|| row.find("optional"))
-        .unwrap_or_else(|| panic!("row for `{name}` carries a marker: {row}"))
+    let bytes = row.as_bytes();
+    let mut offset = 2;
+    // Skip the name cell: grammar-restricted, so no spaces.
+    while offset < bytes.len() && bytes[offset] != b' ' {
+        offset += 1;
+    }
+    // Skip the name padding and the two-space gutter before the type.
+    while offset < bytes.len() && bytes[offset] == b' ' {
+        offset += 1;
+    }
+    // Skip the rendered type cell.
+    if row[offset..].starts_with("enum[") {
+        // `parse_arg_type` forbids `[`/`]` inside members, so the first
+        // `]` closes the cell.
+        let close = row[offset..]
+            .find(']')
+            .map(|relative| offset + relative)
+            .unwrap_or_else(|| panic!("enum type cell for `{name}` is closed: {row}"));
+        offset = close + 1;
+    } else {
+        while offset < bytes.len() && bytes[offset] != b' ' {
+            offset += 1;
+        }
+    }
+    // Skip the type padding and the two-space gutter before the marker.
+    while offset < bytes.len() && bytes[offset] == b' ' {
+        offset += 1;
+    }
+    let rest = &row[offset..];
+    if rest.starts_with("required") || rest.starts_with("optional") {
+        offset
+    } else {
+        panic!("row for `{name}` carries a marker at column {offset}: {row}")
+    }
 }
 
 #[test]
@@ -286,6 +325,131 @@ fn help_type_column_aligns_across_rows() {
     assert_eq!(
         marker_index(&rendered_mixed, "count"),
         marker_index(&rendered_widest, "count")
+    );
+    // An enum whose members spell the marker words still aligns with a
+    // plain `string` row: the marker column follows the widest type
+    // cell, not the first occurrence of the word inside it.
+    let mut marker_named_entries = BTreeMap::new();
+    marker_named_entries.insert("name".to_string(), typed_declaration(JobArgType::String));
+    marker_named_entries.insert(
+        "tier".to_string(),
+        typed_declaration(JobArgType::Enum(vec![
+            "required".to_string(),
+            "optional".to_string(),
+        ])),
+    );
+    let marker_named = JobHelpInfo {
+        mode: "one-shot".to_string(),
+        send_to: "direct:ingest".to_string(),
+        args: Some(JobArgumentDeclarations {
+            entries: marker_named_entries,
+        }),
+    };
+    let rendered_marker_named = render_job_help("daily-sync", None, &marker_named);
+    assert_eq!(
+        marker_index(&rendered_marker_named, "name"),
+        marker_index(&rendered_marker_named, "tier"),
+        "rendered:\n{rendered_marker_named}"
+    );
+}
+
+#[test]
+fn marker_helper_anchors_past_enum_members_named_required_or_optional() {
+    let enum_type = JobArgType::Enum(vec!["required".to_string(), "optional".to_string()]);
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "alpha".to_string(),
+        JobArgumentDeclaration {
+            required: true,
+            default: None,
+            description: None,
+            arg_type: enum_type.clone(),
+        },
+    );
+    entries.insert(
+        "beta".to_string(),
+        JobArgumentDeclaration {
+            required: false,
+            default: None,
+            description: None,
+            arg_type: enum_type.clone(),
+        },
+    );
+    let info = JobHelpInfo {
+        mode: "one-shot".to_string(),
+        send_to: "direct:ingest".to_string(),
+        args: Some(JobArgumentDeclarations { entries }),
+    };
+    let rendered = render_job_help("daily-sync", None, &info);
+    let name_width = "alpha".len().max("beta".len());
+    let type_width = enum_type.render().len();
+    let expected = 2 + name_width + 2 + type_width + 2;
+    assert_eq!(
+        marker_index(&rendered, "alpha"),
+        expected,
+        "rendered:\n{rendered}"
+    );
+    assert_eq!(
+        marker_index(&rendered, "beta"),
+        expected,
+        "rendered:\n{rendered}"
+    );
+}
+
+#[test]
+fn marker_helper_handles_space_containing_enum_member() {
+    let enum_type = JobArgType::Enum(vec!["gold required tier".to_string()]);
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "tier".to_string(),
+        JobArgumentDeclaration {
+            required: true,
+            default: None,
+            description: None,
+            arg_type: enum_type.clone(),
+        },
+    );
+    let info = JobHelpInfo {
+        mode: "one-shot".to_string(),
+        send_to: "direct:ingest".to_string(),
+        args: Some(JobArgumentDeclarations { entries }),
+    };
+    let rendered = render_job_help("daily-sync", None, &info);
+    let name_width = "tier".len();
+    let type_width = enum_type.render().len();
+    let expected = 2 + name_width + 2 + type_width + 2;
+    assert_eq!(
+        marker_index(&rendered, "tier"),
+        expected,
+        "rendered:\n{rendered}"
+    );
+}
+
+#[test]
+fn marker_helper_ignores_argument_named_required() {
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "required".to_string(),
+        JobArgumentDeclaration {
+            required: true,
+            default: None,
+            description: None,
+            arg_type: JobArgType::String,
+        },
+    );
+    let info = JobHelpInfo {
+        mode: "one-shot".to_string(),
+        send_to: "direct:ingest".to_string(),
+        args: Some(JobArgumentDeclarations { entries }),
+    };
+    let rendered = render_job_help("daily-sync", None, &info);
+    let name_width = "required".len();
+    let type_width = JobArgType::String.render().len();
+    let expected = 2 + name_width + 2 + type_width + 2;
+    assert_eq!(
+        marker_index(&rendered, "required"),
+        expected,
+        "rendered:\n{rendered}"
     );
 }
 

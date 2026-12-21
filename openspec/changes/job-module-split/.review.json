@@ -1,0 +1,14 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "impl_hash": "sha256-commit:773998ccb76876a7a6e0de1d9df705aa95088c62",
+  "bless_hash": "sha256:d186ebba71ad19bbe7f18b67e57915f5eefaca721684335c8a928d4da25a4c6e",
+  "date": "2026-12-21",
+  "findings": [
+    "minor (non-blocking, plan-emergent): banner asymmetry — binary family keeps its moved rationale banner; jobhelp/args carry only //! headers; tests.rs harness banner still says 'jobargs Task 3.1 harness' though it is now shared by three families + batch_drain_tests. Implementation matches the blessed tasks exactly; optional cosmetic follow-up.",
+    "minor (non-blocking, residual): no test pins a default=required row; the type-cell anchor excludes it by construction (post-marker text never scanned) and drift would panic. Not required by the blessed task list.",
+    "minor (near-absurd, discardable): job_test_binary is pub(super) with no direct sibling caller — prescribed verbatim by task 1.2; uniform harness visibility."
+  ],
+  "evidence": "Pure-motion proof: 1136 deleted non-blank lines, 1128 byte-identical in new files, 8 = pub(super) signature lines. 179/179 job tests (176 baseline + 3 marker). fmt/clippy clean. All size targets met (document.rs 996, tests.rs 640). Touched-file set = blessed scope exactly (13 files). No public-API/docs impact."
+}
