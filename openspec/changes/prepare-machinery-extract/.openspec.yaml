@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-12-20
+# skip_specs: pure refactor (bd rc-s3t4w) — move runtime.rs lines 364-884 into
+# compile/prepare.rs with no behavior change, so no normative requirement is
+# added/modified/removed. The only openspec/specs mention of compile/runtime.rs
+# (cli-feature-profiles/spec.md:341) cites the self_detect_artifact --version
+# path, which stays in runtime.rs, so no pointer note is required either.
+skip_specs: true

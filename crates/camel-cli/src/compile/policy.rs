@@ -38,7 +38,7 @@
 //! parameters are named rejections — an embeddable asset needs a
 //! root-relative, compile-known path.
 //!
-//! The boot partition ([`super::runtime`]
+//! The boot partition (`compile/prepare.rs`
 //! `prepare_embedded_assets`) splits the collected classes in two.
 //! `is_in_memory_class` names the `proto file`, `xslt stylesheet`,
 //! `xsd schema`, and `sql file` classes: their bytes register into the
@@ -131,7 +131,7 @@ pub(crate) fn is_secret_asset_class(asset_class: Option<&str>) -> bool {
 }
 
 /// Asset class of the gRPC `protoFile` descriptor. The boot partition
-/// ([`super::runtime`] `prepare_embedded_assets`) keys on
+/// (`compile/prepare.rs` `prepare_embedded_assets`) keys on
 /// [`is_in_memory_class`]: the class resolves IN MEMORY through the
 /// in-process proto compiler (`camel-embedded:` refs into the embedded
 /// registry) and is never materialized to disk. All sites MUST compare
@@ -139,7 +139,7 @@ pub(crate) fn is_secret_asset_class(asset_class: Option<&str>) -> bool {
 pub(crate) const PROTO_ASSET_CLASS: &str = "proto file";
 
 /// Asset class of an XSLT stylesheet (`xslt:` URI operand or `xslt`
-/// document field). The boot partition ([`super::runtime`]
+/// document field). The boot partition (`compile/prepare.rs`
 /// `prepare_embedded_assets`) keys on [`is_in_memory_class`]: the class
 /// resolves IN MEMORY through the process-global embedded-asset
 /// registry (`camel-embedded:` refs) and is never materialized to disk.
@@ -147,7 +147,7 @@ pub(crate) const PROTO_ASSET_CLASS: &str = "proto file";
 pub(crate) const XSLT_ASSET_CLASS: &str = "xslt stylesheet";
 
 /// Asset class of an XML schema (`validator:` URI operand or `xsd`
-/// document field). The boot partition ([`super::runtime`]
+/// document field). The boot partition (`compile/prepare.rs`
 /// `prepare_embedded_assets`) keys on [`is_in_memory_class`]: the class
 /// resolves IN MEMORY through the process-global embedded-asset
 /// registry (`camel-embedded:` refs) and is never materialized to disk.
@@ -155,7 +155,7 @@ pub(crate) const XSLT_ASSET_CLASS: &str = "xslt stylesheet";
 pub(crate) const XSD_ASSET_CLASS: &str = "xsd schema";
 
 /// Asset class of a SQL query file (`sql:file:` URI operand). The boot
-/// partition ([`super::runtime`] `prepare_embedded_assets`) keys on
+/// partition (`compile/prepare.rs` `prepare_embedded_assets`) keys on
 /// [`is_in_memory_class`]: the class resolves IN MEMORY through the
 /// process-global embedded-asset registry (`camel-embedded:` refs) and
 /// is never materialized to disk. All sites MUST compare against this

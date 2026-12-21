@@ -1,0 +1,34 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:d97d4647ab8fe56c726332071e4b11ac61ec7c716dae3b869c3ebeab6fb42112",
+  "expert": "experts/e_gpt",
+  "supersedes_spec_bless": {
+    "hash": "sha256:ec9aa9bdb052a54fc84b406ab00f5e3314b8daa4defc0c8feb9c6ad45cac8b69",
+    "verdict": "BLESSED",
+    "rounds_to_bless": 2
+  },
+  "plan_rounds": [
+    {
+      "round": 0,
+      "hash": "sha256:32f15a1dc4e26a8633cdca67515d3197b35f47c8b1198ac1e838bc0a42751c91",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": "working-tree mod tests preservation check; rustdoc -D warnings for .rs doc links (lint-doc-links only scans docs/src/*.md); lane row as explicit pre-completion gate"
+    },
+    {
+      "round": 1,
+      "hash": "sha256:6c88fe1bee66351a804803a58edd17bdc4eac4141c0572a1937ed0d17967a11b",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": "diffstat base..HEAD ignores uncommitted/untracked — switch to staged-index diff (git add -A && git diff --stat base)"
+    },
+    {
+      "round": 2,
+      "hash": "sha256:d97d4647ab8fe56c726332071e4b11ac61ec7c716dae3b869c3ebeab6fb42112",
+      "verdict": "BLESSED",
+      "findings": "none; expert scratch-repo-verified the diffstat command reports both the uncommitted edit and the new file"
+    }
+  ],
+  "plan_review_r_glm": "FINDINGS (2 important + 5 minor, all fixed) then non-blocking Proceed with 2 design-doc line-number warts (swept)",
+  "validated": true,
+  "date": "2026-12-21"
+}

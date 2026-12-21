@@ -511,8 +511,8 @@ fn validate_manifest_store_agreement(
                 Some(path) => {
                     return Err(TrailerError::InvalidManifestFields(format!(
                         "embedded_files path {:?} disagrees with the store entry path {:?}",
-                        super::runtime::asset_diagnostic_path(&index.entries, path),
-                        super::runtime::asset_diagnostic_path(&index.entries, &entry.path)
+                        super::prepare::asset_diagnostic_path(&index.entries, path),
+                        super::prepare::asset_diagnostic_path(&index.entries, &entry.path)
                     )));
                 }
                 None => {

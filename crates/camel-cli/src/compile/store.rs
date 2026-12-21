@@ -63,7 +63,7 @@ pub(crate) fn validate_typed_references(
         |path: &str, expected: &'static str, got: StoreEntryKind| StoreError::KindMismatch {
             expected,
             got: got.as_str(),
-            path: super::runtime::asset_diagnostic_path(&index.entries, path),
+            path: super::prepare::asset_diagnostic_path(&index.entries, path),
         };
 
     let artifact_kind = StoreEntryKind::from(kind);

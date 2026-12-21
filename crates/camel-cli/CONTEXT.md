@@ -161,13 +161,12 @@ the operational manifest with its independent `manifest_schema: 3`
 codec and its verify chain (ADR-0083), and `compile::trust` owns the
 truststore pinning policy for signed artifacts plus the strict directive
 decision for unsigned ones (keypin and strictmode, ADR-0083).
-`compile::runtime` owns the artifact boot seam: registry population,
-substitution, and the materialization guard, all before the route/job
-kind dispatch; runtime.rs holds the zone's size ceiling (2686 lines after
-the keypin trust hooks, the strictmode unsigned-rejection increment, and
-the sealed-artifact materialization increment), and the next growth of
-its verification block extracts `compile/verify.rs` first (deferral still
-holds, bd rc-5u0jx item (c)). The canonical store model
+`compile::runtime` retains the artifact boot seam and the
+materialization-guard lifetime; `compile/prepare` owns registry population
+and substitution; runtime.rs holds the zone's size ceiling (2726 lines
+after the prepare-machinery extraction, with prepare.rs at 562 lines), and
+the next growth of its verification block extracts `compile/verify.rs`
+first (deferral still holds, bd rc-5u0jx item (c)). The canonical store model
 lives in camel-dsl and is re-exported verbatim; this crate never defines a
 second one.
 
