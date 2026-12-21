@@ -1,0 +1,18 @@
+{
+  "kind": "plan",
+  "change": "permission-value-source-spec",
+  "verdict": "APPROVED",
+  "hash": "sha256:c02cae6b8fe846c4f41270e3dce5edafc5207bcaa798577c2b4d42bac2834c28",
+  "expert": "e_gpt",
+  "rounds": 2,
+  "history": [
+    "round 0 (sha256:90e6bc50...): APPROVED-WITH-FIXES — sharpen 1.1 acceptance (all-headings count, wrap-normalized phrase, b779312f1 diff gate); 1.2 exact 7-fixture set vs 2 context tests, awk extraction spec, per-claim strength labels, separate null-semantics audit; 2.1/2.2 absolute cwd, stop-on-any-nonzero, exact 182/182/0 totals",
+    "round 1 (sha256:c02cae6b...): APPROVED"
+  ],
+  "spec_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:0caf71cb6315798ac6b948e8140f70a226cb6efeb7e8046e4174313acd263095",
+    "commit": "b779312f1"
+  },
+  "date": "2026-12-21"
+}
