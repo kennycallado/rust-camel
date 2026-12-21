@@ -1,0 +1,23 @@
+{
+  "kind": "plan",
+  "change": "aggregator-metrics-extract",
+  "verdict": "BLESS",
+  "round": 1,
+  "hash": "sha256:018e5f29f5bd00041a71846830458ea1042ece6d4285e1e07296f4dc755f7955",
+  "expert": "experts/e_gpt",
+  "supersedes_spec_bless": {
+    "kind": "spec",
+    "round": 2,
+    "hash": "sha256:032b472685376b1cfcd838cd6b654e2e9089f4371eb50cee4e8e4675461a9fd6"
+  },
+  "plan_review_loop": {
+    "reviewer": "reviewers/r_glm",
+    "rounds": 3,
+    "final": "APPROVE",
+    "note": "r1: step-8 compare couldn't pass on correct extraction (important) + contenders compile-evidence gap (minor); r2: interval compare included the }; terminator (important, found via simulated extraction); r3: arms-only compare verified empty-on-correct, catches mutation, no vacuous-pass path."
+  },
+  "park_notes": [
+    "cosmetic: the parent diff includes blank separator lines",
+    "cosmetic: the metrics-only test proves spawn and sampling, not exact cadence; the mechanical diffs pin cadence"
+  ]
+}

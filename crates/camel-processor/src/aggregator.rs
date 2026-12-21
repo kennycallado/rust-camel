@@ -25,6 +25,8 @@ use camel_api::{
 use camel_component_api::InFlightClaim;
 use camel_language_api::{EvalMeta, Expression, Language, Predicate};
 
+mod metrics;
+
 /// The engine languages the processor crate can name.
 ///
 /// Defined here, beside [`LanguageEntry`], so the registry storage owns its
@@ -204,11 +206,6 @@ pub struct AggregationReceipt {
     /// (claims stay in the bucket) and for errors.
     pub claims: Vec<Option<InFlightClaim>>,
 }
-
-/// Sampling cadence for the metrics-only sweep (no `bucket_ttl` configured):
-/// matches the 250ms cadence of the other dashboard-observability T3.3
-/// queue-depth samplers.
-const QUEUE_DEPTH_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 pub const CAMEL_AGGREGATOR_PENDING: &str = "CamelAggregatorPending";
 pub const CAMEL_AGGREGATED_SIZE: &str = "CamelAggregatedSize";
@@ -721,10 +718,6 @@ impl Service<Exchange> for AggregatorService {
         }
         let mut g = self.sweep_handle.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
-            let interval = match ttl {
-                Some(ttl) => std::cmp::max(ttl / 2, Duration::from_millis(50)),
-                None => QUEUE_DEPTH_SAMPLE_INTERVAL,
-            };
             let buckets = Arc::clone(&self.buckets);
             let cancel = self
                 .sweep_cancel
@@ -732,25 +725,12 @@ impl Service<Exchange> for AggregatorService {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let queue_metrics = self.queue_metrics.clone();
-            *g = Some(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = clock::sleep(interval) => {
-                            let mut guard =
-                                buckets.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(ttl) = ttl {
-                                guard.retain(|_, b| !b.is_expired(ttl));
-                            }
-                            // Maintenance-pass sampling: publish the
-                            // buffered group count after eviction.
-                            if let Some((metrics, label)) = queue_metrics.as_ref() {
-                                metrics.set_queue_depth(label, guard.len());
-                            }
-                        }
-                    }
-                }
-            }));
+            *g = Some(metrics::spawn_maintenance_sweep(
+                buckets,
+                ttl,
+                queue_metrics,
+                cancel,
+            ));
         }
         Poll::Ready(Ok(()))
     }

@@ -1,0 +1,22 @@
+{
+  "kind": "holistic",
+  "change": "aggregator-metrics-extract",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "20bdd4b44",
+  "base": "4aef54748",
+  "spec_bless": "sha256:032b472685376b1cfcd838cd6b654e2e9089f4371eb50cee4e8e4675461a9fd6",
+  "plan_bless": "sha256:018e5f29f5bd00041a71846830458ea1042ece6d4285e1e07296f4dc755f7955",
+  "task_review": {
+    "reviewer": "reviewers/r_glm",
+    "verdict": "APPROVE",
+    "findings": 0
+  },
+  "findings": [],
+  "park_notes": [
+    "cosmetic: aggregator.rs hunk 2 deletions span :208-212 (the blank line at :212 is rustfmt-mandated — deleting :208-211 alone would leave a double blank and fail fmt --check); tasks.md step 8a's 'exactly :208-211' phrasing is off by that one fmt-required line",
+    "cosmetic: ADR-0066:297-298 stale line refs now point at moved code (ttl/2, 250ms sampler -> metrics.rs); pre-existing drift class, docs/** out of bounds per mission order",
+    "cosmetic (from plan bless): the parent diff includes blank separator lines",
+    "cosmetic (from plan bless): the metrics-only test proves spawn and sampling, not exact cadence; the mechanical diffs pin cadence"
+  ]
+}
