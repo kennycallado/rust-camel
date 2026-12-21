@@ -1552,7 +1552,7 @@ fn install_capture() -> (
     (events, guard)
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_expiry_reconnects_from_connect_silence() {
     let server = spawn_silent_server("127.0.0.1:0").await;
     let metrics = Arc::new(RecordingMetrics::new());
@@ -1569,6 +1569,7 @@ async fn idle_expiry_reconnects_from_connect_silence() {
     let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     // 3s mark = step 30; timers round up, so accept 30..=32 (3.0–3.2s).
     let mut first_reconnecting_step = None;
@@ -1587,6 +1588,7 @@ async fn idle_expiry_reconnects_from_connect_silence() {
 
     // Release the withheld reconnect handshake well inside the 500ms
     // connect timeout, then wait (no further steps) for Connected.
+    tokio::time::resume();
     server.release_handshake();
     tokio::time::timeout(Duration::from_secs(5), async {
         while *state_rx.borrow_and_update() != ClientConnState::Connected {
@@ -1606,7 +1608,7 @@ async fn idle_expiry_reconnects_from_connect_silence() {
     server.handle.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_fires_at_mark_despite_own_pings() {
     let server = spawn_silent_after_frame_server("127.0.0.1:0", Message::text("hello")).await;
     let metrics = Arc::new(RecordingMetrics::new());
@@ -1628,6 +1630,7 @@ async fn idle_fires_at_mark_despite_own_pings() {
     let token = CancellationToken::new();
     let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
+    tokio::time::pause();
     let t0 = tokio::time::Instant::now();
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
 
@@ -1663,6 +1666,7 @@ async fn idle_fires_at_mark_despite_own_pings() {
         "idle must fire by 3.2s; got {elapsed:?}"
     );
 
+    tokio::time::resume();
     server.release_handshake();
     tokio::time::timeout(Duration::from_secs(5), async {
         while *state_rx.borrow_and_update() != ClientConnState::Connected {
@@ -1682,7 +1686,7 @@ async fn idle_fires_at_mark_despite_own_pings() {
     server.handle.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
     // One kind per phase (rather than the plan's alternating cadence):
     // under a paused clock a pending tungstenite read is not reliably
@@ -1706,6 +1710,7 @@ async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
         let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 16);
         consumer.start(ctx).await.expect("start must succeed");
         assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+        tokio::time::pause();
 
         for i in 0..10u32 {
             step(Duration::from_secs(2)).await;
@@ -1732,10 +1737,11 @@ async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
 
         token.cancel();
         server.handle.abort();
+        tokio::time::resume();
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_window_pauses_during_pending_delivery() {
     let server = spawn_recording_server("127.0.0.1:0").await;
     let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
@@ -1748,6 +1754,7 @@ async fn idle_window_pauses_during_pending_delivery() {
     let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 1);
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     // f1 fills the cap-1 channel; f2 is read and parked as the pending
     // delivery (do NOT drain yet).
@@ -1812,7 +1819,7 @@ async fn idle_window_pauses_during_pending_delivery() {
     server.handle.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
     // Capturing guard: the events come from the spawned frame-loop task
     // on this current-thread runtime; the guard stays alive across steps.
@@ -1829,6 +1836,7 @@ async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
     let (ctx, _rx) = make_ctx_with_rx(CancellationToken::new(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     // Idle expiry: observe Reconnecting while the handshake is gated.
     let mut idle_expiry_step = None;
@@ -1843,6 +1851,7 @@ async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
         idle_expiry_step.is_some(),
         "idle expiry must publish Reconnecting within 4s"
     );
+    tokio::time::resume();
     server.release_handshake();
     tokio::time::timeout(Duration::from_secs(5), async {
         while *state_rx.borrow_and_update() != ClientConnState::Connected {
@@ -1853,6 +1862,7 @@ async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
     .expect("Connected must return after the idle-driven reconnect");
 
     // Ordinary-disconnect contrast: a POLITE server-initiated Close.
+    tokio::time::pause();
     server.send_close_on_command();
     let mut close_reconnecting = false;
     for _ in 0..40u32 {
@@ -1866,6 +1876,7 @@ async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
         close_reconnecting,
         "the polite Close must publish Reconnecting (ordinary disconnect path)"
     );
+    tokio::time::resume();
     server.release_handshake();
     tokio::time::timeout(Duration::from_secs(5), async {
         while *state_rx.borrow_and_update() != ClientConnState::Connected {
@@ -1936,7 +1947,7 @@ async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
     server.handle.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn defaults_zero_idle_arms_no_timeout() {
     let server = spawn_silent_server("127.0.0.1:0").await;
     let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
@@ -1949,6 +1960,7 @@ async fn defaults_zero_idle_arms_no_timeout() {
     let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     for i in 0..10u32 {
         step(Duration::from_secs(1)).await;
@@ -1977,7 +1989,7 @@ fn ping_count(server: &RecordingServer) -> usize {
         .count()
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn heartbeat_sends_ping_at_interval_and_keeps_reading() {
     let server = spawn_recording_server("127.0.0.1:0").await;
     let token = CancellationToken::new();
@@ -1990,6 +2002,7 @@ async fn heartbeat_sends_ping_at_interval_and_keeps_reading() {
     let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     // Settle below the first interval mark: the ticker's immediate first
     // tick is the only Ping so far.
@@ -2024,7 +2037,7 @@ async fn heartbeat_sends_ping_at_interval_and_keeps_reading() {
     server.handle.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pending_delivery_skips_heartbeat_tick() {
     // Nagle is disabled server-side BEFORE the handshake: the assertions
     // below observe client ACCEPTANCE, never a delayed-ACK socket stall.
@@ -2044,6 +2057,7 @@ async fn pending_delivery_skips_heartbeat_tick() {
         .with_in_flight_counter(Arc::clone(&gauge));
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     // The first-tick Ping is sent and recorded.
     step(Duration::from_millis(500)).await;
@@ -2107,7 +2121,7 @@ async fn pending_delivery_skips_heartbeat_tick() {
     server.handle.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn defaults_zero_heartbeat_sends_no_ping() {
     let server = spawn_recording_server("127.0.0.1:0").await;
     let token = CancellationToken::new();
@@ -2120,6 +2134,7 @@ async fn defaults_zero_heartbeat_sends_no_ping() {
     let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
+    tokio::time::pause();
 
     for _ in 0..5 {
         step(Duration::from_secs(1)).await;

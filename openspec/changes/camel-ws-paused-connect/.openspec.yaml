@@ -1,0 +1,8 @@
+schema: expert-gated
+created: 2026-12-21
+# skip_specs: test-only determinism fix (bd rc-h8ol3) in camel-component-ws
+# client_consumer_tests.rs — bring-up leaves the paused window, all
+# paused-time assertions stay. Canon ws-component heartbeat/idle scenarios
+# and test-determinism remain satisfied unchanged (see design.md
+# "Spec impact").
+skip_specs: true

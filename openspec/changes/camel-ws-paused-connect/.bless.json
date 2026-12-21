@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "camel-ws-paused-connect",
+  "verdict": "BLESS",
+  "rounds": 2,
+  "round1": "BLESS-WITH-FIXES (F1 single-anchor resume placement; F2 machine diff-shape proof with exact counts 9/9/10/5; F3 structural-fix wording for rc-h8ol3)",
+  "round2": "BLESS recorded by conductor per gate instruction: all three fixes verified in tasks.md, hash recomputed",
+  "hash": "sha256:ec11cdbb716071f037cc31becf52adbed98d7eb97d03b2d41af4ebb497a369a1",
+  "expert": "experts/e_opus",
+  "expert_note": "substituted for @experts/e_gpt (provider usage limit reached, 2 dispatch failures 2026-12-21); substitution recorded per quota-exhaustion policy, flagged in park report",
+  "review_history": "r_glm round1 FINDINGS(1 important+3 minors, all fixed) -> round2 CLEAN",
+  "spec_bless": "round1 BLESS-WITH-FIXES (5 design fixes) -> round2 BLESS, hash sha256:ffeb4a39… (superseded by plan hash)",
+  "blessed_at": "2026-12-21T12:05:00Z"
+}

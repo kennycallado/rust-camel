@@ -1,0 +1,11 @@
+{
+  "kind": "holistic-review",
+  "change": "camel-ws-paused-connect",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_head": "7b63875a8e8b93936709e4fc67f87997c1ae0765",
+  "diff_sha256": "c2ae964b5731402709b1a46bb85d148760b1ba098a77821091fe2a42e7877717",
+  "base": "a261b425f",
+  "notes": "Zero findings. Diff-shape proof re-run by reviewer: 9 attr swaps / 10 pause / 5 resume, nothing else. Lib suite 201 passed re-run. Placement audit across all 9 tests vs blessed invariants 3/4/5. Residuals: macOS confirmation via next CI Weekly macos-latest leg; C3 parked as bd rc-4uxhl; e_opus substituted for e_gpt at blessing gates (quota exhaustion, 2 failed dispatches).",
+  "reviewed_at": "2026-12-21T13:20:00Z"
+}
