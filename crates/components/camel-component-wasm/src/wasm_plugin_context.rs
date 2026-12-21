@@ -6,11 +6,53 @@ use serde_json::Value;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{AsContextMut, Config, Engine, Store};
 
+use camel_api::ComponentMetrics;
+use camel_api::InFlightGauge;
+use camel_api::MetricsCollector;
 use camel_component_api::ComponentContext;
+use camel_component_api::HealthCheckRegistry;
+use camel_component_api::RuntimeObservability;
 
 use crate::config::WasmConfig;
 use crate::error::WasmError;
 use crate::runtime::{WasmHostState, WasmRuntime};
+
+/// Adapts a `ComponentContext` registry to the narrow `RuntimeObservability`
+/// port.
+///
+/// Derives the `RuntimeObservability` handle from the bean factory's
+/// `ComponentContext` registry (bd rc-igvrl). The blanket impl is sized-only
+/// (`impl<T: ComponentContext> RuntimeObservability for T`), so
+/// `Arc<dyn ComponentContext>` does not coerce to
+/// `Arc<dyn RuntimeObservability>` directly; this adapter bridges the two
+/// ports with production semantics identical to the blanket impl.
+struct RegistryObservability {
+    registry: Arc<dyn ComponentContext>,
+}
+
+impl RuntimeObservability for RegistryObservability {
+    fn metrics(&self) -> Arc<dyn MetricsCollector> {
+        self.registry.metrics()
+    }
+
+    fn health(&self) -> Arc<dyn HealthCheckRegistry> {
+        self.registry.health()
+    }
+
+    fn component_metrics(&self, component: &str) -> ComponentMetrics {
+        ComponentMetrics::new(
+            self.registry.metrics(),
+            component,
+            self.registry
+                .component_metric_levers()
+                .enabled_for(component),
+        )
+    }
+
+    fn in_flight_counter(&self) -> Option<Arc<InFlightGauge>> {
+        self.registry.in_flight_counter()
+    }
+}
 
 pub struct WasmPluginContext {
     pub engine: Engine,
@@ -19,6 +61,7 @@ pub struct WasmPluginContext {
     pub module_path: PathBuf,
     pub config: WasmConfig,
     pub registry: Arc<dyn ComponentContext>,
+    pub observability: Arc<dyn RuntimeObservability>,
     pub state_store: crate::state_store::StateStore,
     pub capabilities: crate::capabilities::WasmCapabilities,
     #[allow(dead_code)]
@@ -33,6 +76,7 @@ impl WasmPluginContext {
         setup_linker: impl FnOnce(&mut Linker<WasmHostState>) -> Result<(), WasmError>,
         module_label: &str,
         capabilities: crate::capabilities::WasmCapabilities,
+        observability: Arc<dyn RuntimeObservability>,
     ) -> Result<Self, WasmError> {
         let module_path = module_path.as_ref().to_path_buf();
 
@@ -93,6 +137,7 @@ impl WasmPluginContext {
             module_path,
             config: wasm_config,
             registry,
+            observability,
             state_store,
             capabilities,
             epoch_ticker,
@@ -115,14 +160,15 @@ impl WasmPluginContext {
             },
             "authorization policy",
             crate::capabilities::WasmCapabilities::denied(),
+            // camel_call is capability-denied in this world so the handle is unreachable.
+            Arc::new(camel_component_api::NoOpComponentContext),
         )
         .await?;
 
         {
             let host_state = WasmRuntime::create_host_state(
                 registry,
-                // camel_call is capability-denied in this world so the handle is unreachable.
-                Arc::new(camel_component_api::NoOpComponentContext),
+                ctx.observability.clone(),
                 HashMap::new(),
                 ctx.state_store.clone(),
                 ctx.config.max_memory_bytes,
@@ -188,18 +234,16 @@ impl WasmPluginContext {
             },
             "bean",
             caps,
+            Arc::new(RegistryObservability {
+                registry: registry.clone(),
+            }),
         )
         .await?;
 
         let methods = {
             let host_state = WasmRuntime::create_host_state(
                 registry,
-                // camel_call is denied only by default here: the bean world
-                // honors `allow_call_schemes` (empty = deny all). With a
-                // non-empty allowlist guests reach `run_async_call` and get a
-                // NoOp observability handle — residual rc-zakf defect,
-                // bd rc-igvrl, pending the bean-factory observability seam.
-                Arc::new(camel_component_api::NoOpComponentContext),
+                ctx.observability.clone(),
                 HashMap::new(),
                 ctx.state_store.clone(),
                 ctx.config.max_memory_bytes,
@@ -261,12 +305,7 @@ impl WasmPluginContext {
     pub fn create_store(&self, properties: HashMap<String, Value>) -> Store<WasmHostState> {
         let host_state = WasmRuntime::create_host_state(
             self.registry.clone(),
-            // camel_call is unconditionally denied in the authz/security
-            // worlds and denied-by-default (allowlist-gated) in the bean
-            // world; an opened bean allowlist currently serves NoOp
-            // observability (bd rc-igvrl) until the bean-factory seam
-            // threads a real handle.
-            Arc::new(camel_component_api::NoOpComponentContext),
+            self.observability.clone(),
             properties,
             self.state_store.clone(),
             self.config.max_memory_bytes,
@@ -283,5 +322,122 @@ impl WasmPluginContext {
 
     pub fn classify_error(&self, e: wasmtime::Error) -> WasmError {
         self.config.classify_error(&self.module_path, e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use camel_api::AsyncHealthCheck;
+    use camel_api::ComponentMetricsLevers;
+    use camel_api::PlatformService;
+    use camel_component_api::Component;
+    use camel_component_api::NoOpComponentContext;
+    use camel_language_api::Language;
+
+    use super::*;
+
+    /// `MetricsCollector` capturing both emission families.
+    #[derive(Default)]
+    struct RecordingCollector {
+        errors: Mutex<Vec<(String, String)>>,
+        ops: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl RecordingCollector {
+        fn errors(&self) -> Vec<(String, String)> {
+            self.errors.lock().expect("errors lock").clone()
+        }
+
+        fn ops(&self) -> Vec<(String, String, String)> {
+            self.ops.lock().expect("ops lock").clone()
+        }
+    }
+
+    impl MetricsCollector for RecordingCollector {
+        fn record_exchange_duration(&self, _: &str, _: Duration) {}
+        fn increment_errors(&self, component: &str, error_type: &str) {
+            self.errors
+                .lock()
+                .expect("errors lock")
+                .push((component.to_string(), error_type.to_string()));
+        }
+        fn increment_exchanges(&self, _: &str) {}
+        fn set_queue_depth(&self, _: &str, _: usize) {}
+        fn record_circuit_breaker_change(&self, _: &str, _: &str, _: &str) {}
+        fn record_component_operation(&self, component: &str, operation: &str, outcome: &str) {
+            self.ops.lock().expect("ops lock").push((
+                component.to_string(),
+                operation.to_string(),
+                outcome.to_string(),
+            ));
+        }
+    }
+
+    /// Test context whose levers enable only `fake`.
+    struct FakeLeverContext {
+        inner: NoOpComponentContext,
+        collector: Arc<RecordingCollector>,
+    }
+
+    impl ComponentContext for FakeLeverContext {
+        fn resolve_component(&self, scheme: &str) -> Option<Arc<dyn Component>> {
+            self.inner.resolve_component(scheme)
+        }
+
+        fn resolve_language(&self, name: &str) -> Option<Arc<dyn Language>> {
+            self.inner.resolve_language(name)
+        }
+
+        fn metrics(&self) -> Arc<dyn MetricsCollector> {
+            Arc::clone(&self.collector) as Arc<dyn MetricsCollector>
+        }
+
+        fn component_metric_levers(&self) -> ComponentMetricsLevers {
+            ComponentMetricsLevers::new(true, false, BTreeMap::from([("fake".to_string(), true)]))
+        }
+
+        fn platform_service(&self) -> Arc<dyn PlatformService> {
+            self.inner.platform_service()
+        }
+
+        fn register_route_health_check(&self, route_id: &str, check: Arc<dyn AsyncHealthCheck>) {
+            self.inner.register_route_health_check(route_id, check);
+        }
+
+        fn unregister_route_health_check(&self, route_id: &str) {
+            self.inner.unregister_route_health_check(route_id);
+        }
+    }
+
+    #[test]
+    fn registry_observability_adapter_forwards_metrics_and_levers() {
+        let collector = Arc::new(RecordingCollector::default());
+        let registry: Arc<dyn ComponentContext> = Arc::new(FakeLeverContext {
+            inner: NoOpComponentContext,
+            collector: Arc::clone(&collector),
+        });
+
+        let rt: Arc<dyn RuntimeObservability> = Arc::new(RegistryObservability { registry });
+        rt.component_metrics("fake").observe("call", false);
+        rt.component_metrics("other").observe("call", true);
+
+        assert_eq!(
+            collector.ops(),
+            vec![(
+                "fake".to_string(),
+                "call".to_string(),
+                "success".to_string()
+            )],
+            "the lever enables the fake component series only"
+        );
+        assert_eq!(
+            collector.errors(),
+            vec![("other".to_string(), "e:other:call".to_string())],
+            "errors must flow regardless of the per-component lever"
+        );
     }
 }

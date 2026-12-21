@@ -1,0 +1,17 @@
+[package]
+name = "camel-call-bean-guest"
+description = "Bean-world guest probe — calls host.camel-call so the bean-path observability handle is proven end to end (bd rc-igvrl)"
+version = "0.8.1"
+edition = "2024"
+# Never published: internal test guest. The publish-order discovery walks
+# all of crates/ recursively and treats every camel-* manifest without
+# this flag as publishable (lint-publish-registration, bd rc-igvrl).
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.58"

@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-12-21
+# skip_specs: canon pins no bean-world camel_call observability rule.
+# openspec/specs/component-metrics-emission/spec.md proves the producer-driven
+# wasm invoke path (rc-zakf); openspec/specs/wasm-sandbox-hardening/spec.md
+# pins capability gating, not observability-handle wiring. This change repairs
+# a dead delegation of the existing ADR-0012 RuntimeObservability port; no
+# normative requirement is added or altered. Reason also recorded in
+# design.md ## Spec disposition.
+skip_specs: true
