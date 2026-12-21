@@ -1,0 +1,19 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "note": "Plan bless round 0 APPROVED-WITH-FIXES (2 fixes: borrow-correct extraction &config.expression + *v guard; systemd unit enters nix develop inside --wait unit), round 1 APPROVED. Spec-stage lineage: APPROVED-WITH-FIXES round 0, APPROVED round 1 (hash 982a6d0e...).",
+  "blessed_hash": "sha256:285838566bdaa95f4f05b470cc6756eee5d2f27d64f0936f23c7dba687d849f2",
+  "expert": "experts/e_gpt",
+  "rounds": [
+    {"round": 0, "hash": "sha256:7de60277e904c4807285d90f40f04130ab97147b523e61385f18bf33770818ca", "verdict": "APPROVED-WITH-FIXES", "findings": "Fix-1 (critical): match &config.expression, numeric guard *v == json!(42). Fix-2 (important): gates unit enters nix develop inside systemd-run --wait."},
+    {"round": 1, "hash": "sha256:285838566bdaa95f4f05b470cc6756eee5d2f27d64f0936f23c7dba687d849f2", "verdict": "APPROVED", "findings": "none"}
+  ],
+  "spec_stage": {
+    "blessed_hash": "sha256:982a6d0e90ad0f4c460c2c528b780aa9f336d4fc504923fea1dca32123ac7fa8",
+    "rounds": [
+      {"round": 0, "hash": "sha256:6d190f54a92200c5c39a2edfd6d5c75bac1e77e295ec17d494e32872ad7c312c", "verdict": "APPROVED-WITH-FIXES", "findings": "Fix-1: helper private, export deferred to rc-nn982. Fix-2: compile_split_step and commands.rs are independent consumers, not a chain."},
+      {"round": 1, "hash": "sha256:982a6d0e90ad0f4c460c2c528b780aa9f336d4fc504923fea1dca32123ac7fa8", "verdict": "APPROVED", "findings": "none"}
+    ]
+  },
+  "date": "2026-12-21"
+}

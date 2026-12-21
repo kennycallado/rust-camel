@@ -1,0 +1,11 @@
+schema: expert-gated
+created: 2026-12-21
+# skip_specs: the canon requirement openspec/specs/eip-splitter/spec.md:86
+# "Fragment body typing is element-driven" already normatively covers both
+# production sites ("The rule holds for the declarative split and for the
+# programmatic split_body_json_array expression alike"). This change is a
+# single-source refactor with NO behavior change: the canonical helper
+# implements exactly the rule the requirement states, so no delta text is
+# needed and none would add information. No file under openspec/specs/** is
+# edited. Verified canon on 2026-12-21 (worktree @ 1934e0850).
+skip_specs: true

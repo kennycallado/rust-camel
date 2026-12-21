@@ -81,10 +81,7 @@ fn derive_fragments(exchange: &Exchange, value: Value) -> Result<Vec<Exchange>, 
             .into_iter()
             .map(|v| {
                 let mut fragment = exchange.clone();
-                fragment.input.body = match v {
-                    Value::String(s) => Body::Text(s),
-                    other => Body::Json(other),
-                };
+                fragment.input.body = element_body(v);
                 fragment
             })
             .collect()),
@@ -552,6 +549,21 @@ pub fn fragment_exchange(parent: &Exchange, body: Body) -> Exchange {
     ex
 }
 
+/// Element-driven fragment body typing for JSON array elements.
+///
+/// Implements the canon requirement "Fragment body typing is
+/// element-driven" (openspec/specs/eip-splitter/spec.md): string
+/// elements produce [`Body::Text`] carrying the raw string (so
+/// `${body}` renders it unquoted); number, boolean, object,
+/// nested-array, and null elements produce [`Body::Json`].
+#[must_use]
+fn element_body(value: Value) -> Body {
+    match value {
+        Value::String(s) => Body::Text(s),
+        other => Body::Json(other),
+    }
+}
+
 /// Split the exchange body by newlines. Returns one fragment per line.
 ///
 /// Empty bodies pass through with zero fragments. Wrong-type bodies return a
@@ -606,10 +618,7 @@ pub fn split_body_json_array() -> SplitExpression {
         };
         Ok(arr
             .iter()
-            .map(|val| match val {
-                serde_json::Value::String(s) => fragment_exchange(exchange, Body::Text(s.clone())),
-                other => fragment_exchange(exchange, Body::Json(other.clone())),
-            })
+            .map(|val| fragment_exchange(exchange, element_body(val.clone())))
             .collect())
     })
 }
@@ -1159,6 +1168,26 @@ mod tests {
         assert_eq!(
             SplitterConfig::body_json_array().expression_requirements(),
             &HostRequirements::none()
+        );
+    }
+
+    #[test]
+    fn element_body_types_string_elements_as_text_and_other_elements_as_json() {
+        assert!(
+            matches!(element_body(Value::String("raw-a".into())), Body::Text(s) if s == "raw-a"),
+            "string elements must be Body::Text with the raw string payload"
+        );
+        assert!(
+            matches!(element_body(serde_json::json!(42)), Body::Json(v) if v == serde_json::json!(42)),
+            "number elements must be Body::Json"
+        );
+        assert!(
+            matches!(element_body(serde_json::json!({"k": 1})), Body::Json(v) if v == serde_json::json!({"k": 1})),
+            "object elements must be Body::Json"
+        );
+        assert!(
+            matches!(element_body(Value::Null), Body::Json(v) if v.is_null()),
+            "null elements must be Body::Json(null)"
         );
     }
 }
