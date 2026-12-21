@@ -41,8 +41,8 @@ XML or XPath libraries.
 - Evaluation has no wall-clock timeout. The query is trusted operator
   configuration, while the untrusted XML input has a byte bound.
 - Non-finite XPath numbers (`+Inf`, `-Inf`, `NaN`) fail the step with a typed
-  refusal of class `arithmetic` instead of producing Null. Nodeset subtree
-  shape remains tracked in rc-oz4f7.
+  refusal of class `arithmetic` instead of producing Null.
+- Nodeset results project per `XPathConfig::nodeset_serialization`: the default `StringValue` keeps XPath 1.0 §5.1 string-value byte-identical; the opt-in `SubtreeXml` serializes matched element subtrees as XML of the sxd DOM with the documented namespace limitations (declare-at-use reconstruction, reserved-pair refusals, no URI-reference validation), charged against `max_input_bytes` as an output budget; predicates bypass serialization entirely.
 - Finite integral results in `[-2^63, 2^63)` project to JSON `i64` form, and
   those in `[2^63, 2^64)` to `u64` form. Fractional results and integral
   results outside those intervals stay in float form. The projection is

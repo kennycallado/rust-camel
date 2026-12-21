@@ -1,0 +1,73 @@
+{
+  "kind": "spec",
+  "change": "xpath-nodeset-subtree",
+  "expert": "experts/e_gpt",
+  "note": "History preserved across windows. Window 1 (pre-ruling): cap exhausted, parked blessing-loop. Window 2 (fresh, authorized by e_opus ruling 787): budget exhausted at 4/4 dispatches with final verdict REJECTED carrying ONLY mechanical reviewer-dictated in-contract fixes -> SPEC BLESSED via the 759 ruling-close procedure (hash-proof + scoped diff below), per the ruling's stop rule.",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-787-2026-12-21.md",
+  "window1": {
+    "dispatches": 4,
+    "re_blesses_used": 3,
+    "verdicts": ["BLESS-WITH-FIXES", "REJECTED", "REJECTED", "REJECTED"],
+    "hashes": [
+      "sha256:9c3e1e125b68426a29fcda955bf60577df653344d46bfed076fc526eb7ee3a12",
+      "sha256:527368da93a598853f0cf609c200b548bd6c8d4d8f186a6bfd2346f3ddacae05",
+      "sha256:d5d53a954dc2688ec2169523534361fc32b12f5f7041f731eeaf52cce5ad6051",
+      "sha256:90101a6fdd4d202246bb07164030e26f8820b920d30336935a1cc16d85ddc284"
+    ],
+    "outcome": "parked blocked:blessing-loop; R4.1-R4.6 outstanding; resolved by ruling"
+  },
+  "window2": {
+    "status": "CLOSED — SPEC BLESSED via 759 ruling-close",    "dispatch_budget": "4 max (initial + 3 re-blesses) — exhausted",
+    "session": "fresh e_gpt session",
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:f39f0627dbbf58cbbe1135e745765a2ebaf75be13ac45f90b6e428147ae30752",
+        "findings": "3 blocking + 1 advisory, applied @ee7a24550 (non-URI serializer pin; two-instrumentation no-copy proof; checked-length-accounting-before-materialization; advisory attribute-collision limitation)"
+      },
+      {
+        "round": 2,
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:425b651532d4cfc3e990183e357fd4cb8cefed10f95c1f729b42c6a50e950206",
+        "findings": "3 blocking, applied @8e6697600 (early-refusal fixture rewrite; positive control for the no-copy counter; CR claim correction - no char-ref decoding in comments/PIs)"
+      },
+      {
+        "round": 3,
+        "verdict": "BLESS-WITH-FIXES",
+        "hash": "sha256:550bc391775846f4162d0af77132c500a813cb03d28dd4f3db8ee7efa0d0e01c",
+        "findings": "3 blocking, applied @a200704bb (append observer on early-refusal pin; named deep-/ root-charge pin via internal projection seam; AGENTS.md lane row requirement)"
+      },
+      {
+        "round": 4,
+        "verdict": "REJECTED",
+        "hash": "sha256:11452806fb841e8c4e94bf877a72dfebfbf69b37df9245d2e105599d1ffd4050",
+        "findings": "2 blocking, reviewer-stated 'mechanical extensions of the existing budget proofs. No new in-contract class.' (append observer on the deep-/ root pin; public mixed / | //a accumulation test). Applied @79ffd3d84 per the ruling's stop rule."
+      }
+    ],
+    "ruling_close": {
+      "procedure": "759 hash-proof (ruling stop rule: REJECTED with only mechanical, reviewer-dictated in-contract fixes)",
+      "reverted_hash_equality_proof": "bless-hash at the reviewed commit a200704bb reproduces exactly the reviewer-cited hash sha256:11452806fb841e8c4e94bf877a72dfebfbf69b37df9245d2e105599d1ffd4050",
+      "scoped_diff_proof": "a200704bb..79ffd3d84 touches ONLY design.md (+17/-1): the two dictated pins (independent append observer on the deep-/ root pin; public mixed / | //a accumulation test with 52/51 budgets). No other artifact changed.",
+      "final_artifact_commit": "79ffd3d84",
+      "final_hash_note": "hash of the fix commit's change dir; the blessing covers the reviewed content plus exactly the dictated fixes",
+      "advisory_findings_recorded": "design.md ## Known limitations (attribute expanded-name collision retention; no URI-reference validation; DOM-not-source authority; unused/inherited bindings; programmatic unbound-prefix edge; cap bounds bytes not CPU)"
+    }
+  },
+  "plan_gate": {
+    "expert": "experts/e_gpt",
+    "fresh_session": true,
+    "dispatches": 4,
+    "re_blesses_used": 3,
+    "verdicts": ["BLESS-WITH-FIXES", "BLESS-WITH-FIXES", "BLESS-WITH-FIXES", "BLESSED"],
+    "plan_reviewer": "reviewers/r_glm — APPROVE-WITH-FINDINGS (8 findings applied before the gate)",
+    "rounds": [
+      { "round": 1, "verdict": "BLESS-WITH-FIXES", "tasks_commit": "2b55ed664", "findings": "8 blocking applied (attr > un-escaped; hook accessors log/sum/snapshot + non-element-only materialization; observable undo-journal sibling pin; namespace-URI char pin; declaration-order + attribute-only-declaration pins; public PI string-value + non-URI pins; CONTEXT.md own bullet)" },
+      { "round": 2, "verdict": "BLESS-WITH-FIXES", "tasks_commit": "4e360c873", "findings": "7 blocking applied (derived Default + #[default]; non-vacuous red run step 0; Result-returning checked length helpers; one-chunk-only-when-decl-and-attr-free; declaration escaping + prefix dedupe pin; cfg(test) hooks visibility exemption; per-trial hook resets)" },
+      { "round": 3, "verdict": "BLESS-WITH-FIXES", "tasks_commit": "3f3839c1b", "findings": "2 blocking applied (undo journal covers the default-namespace field + sibling-reset pin; PI None vs Some(\"\") rendering + charge-log pin [3,5,6,4])" },
+      { "round": 4, "verdict": "BLESSED", "tasks_commit": "3f3839c1b", "findings": "1 non-blocking advisory applied post-bless as a Task 1.1 doc amendment (max_input_bytes rustdoc: caps input AND SubtreeXml output; None disables both)" }
+    ],
+    "blessed_commit": "3f3839c1b",
+    "post_bless_amendment": "Task 1.1 step 2 gained the advisory rustdoc sentence; recorded here, not re-blessed (non-blocking)"
+  }
+}

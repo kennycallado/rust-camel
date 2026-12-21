@@ -1,0 +1,25 @@
+{
+  "kind": "holistic",
+  "change": "xpath-nodeset-subtree",
+  "reviewer": "reviewers/r_glm",
+  "verdict": "APPROVE",
+  "date": "2026-12-21",
+  "impl_commit": "4859bdef63351e56ab1d5a00d61dd36d085fc5c4",
+  "change_dir_hash": "sha256:21f3d53c5404a24d9808504761162f0d9c8ed3624ae552fa53daab48a36dbc7d",
+  "findings": [
+    {
+      "severity": "minor (doc-only, record on bd at close)",
+      "note": "src/serialize.rs became src/serialize/mod.rs + src/serialize/tests.rs (blessed artifacts say 'serialize.rs submodule'); module path crate::serialize and all semantics identical; 1k-line hygiene justified the split"
+    },
+    {
+      "severity": "absurd-minor (discarded)",
+      "note": "lib.rs single-item path unwrap_or(Null) unreachable None branch — conductor-discarded"
+    },
+    {
+      "severity": "absurd-minor (discarded)",
+      "note": "serialize/mod.rs let-else after while-let last_mut unreachable break — conductor-discarded"
+    }
+  ],
+  "verified": "error table byte-exact; reserved-pair closed rule + 6 pins; cap semantics incl. chunk granularity (all exact-cap fixtures recomputed: 35->29, 46+10=56/55, 6+46=52/51, 4/3 root, [3,5,6,4] PI); borrowed charge before copy; StringValue arm byte-identical; predicate bypass discriminated; namespace reconstruction (declare-at-use, pooled ptr identity, undo journal incl. default field); every design pin has a named test; docs aligned (CONTEXT.md bullet, lib.rs rustdoc, AGENTS.md lane row byte-exact); diff contains exactly the 11 in-scope files; skip_specs honored; conventions clean",
+  "spec_merge_note": "skip_specs: true — no delta specs; canonical spec merge is a no-op at archive time"
+}

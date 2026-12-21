@@ -1,16 +1,39 @@
 #![doc = include_str!("../README.md")]
 
+use crate::serialize::Budget;
+use crate::serialize::SerializeRefusal;
 use async_trait::async_trait;
 use camel_api::ExpressionErrorClass;
 use camel_language_api::{Body, Exchange, Value};
 use camel_language_api::{Expression, Language, LanguageError, Predicate};
 use serde_json::Value as JsonValue;
 use sxd_document::parser;
+use sxd_xpath::nodeset::Node;
 use sxd_xpath::{Context, Factory, Value as SxdValue};
 use tracing::debug;
 
 // TODO(XPH-002): sxd-xpath is unmaintained; replacement planned.
 // Input size is bounded to prevent resource exhaustion.
+
+/// How a nodeset result is serialized into a JSON value.
+///
+/// Applies to expression result projection only. Predicates always use the
+/// legacy string-value mapping and keep their strict-`Bool` `TypeMismatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodesetSerialization {
+    /// Legacy XPath 1.0 §5.1 string-value of each selected node (the default).
+    #[default]
+    StringValue,
+    /// Serialize each selected node as the subtree XML of the `sxd` DOM.
+    ///
+    /// Limitations: namespace names are emitted as stored, with no URI-reference
+    /// validation; the `sxd` DOM (not the source text) is the authority for
+    /// namespace semantics; prefixes used only inside QName-valued content are
+    /// not preserved. Serialization refuses invalid XML 1.0 characters,
+    /// carriage returns in comment/PI data, colon PI targets, reserved
+    /// prefix/URI bindings, and budget overrun.
+    SubtreeXml,
+}
 
 /// Configuration for XPath evaluation.
 ///
@@ -27,13 +50,25 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 pub struct XPathConfig {
     /// Maximum allowed XML input size in bytes. Default: 1 MiB.
+    ///
+    /// This caps the input AND the total [`NodesetSerialization::SubtreeXml`]
+    /// output; `None` disables both limits.
     pub max_input_bytes: Option<usize>,
+    /// How nodeset results are serialized. Default:
+    /// [`NodesetSerialization::StringValue`], which keeps today's output
+    /// byte-identical.
+    ///
+    /// [`NodesetSerialization::SubtreeXml`] affects expression result
+    /// projection only — predicates always map string-value and keep their
+    /// strict-`Bool` `TypeMismatch` (predicate bypass).
+    pub nodeset_serialization: NodesetSerialization,
 }
 
 impl Default for XPathConfig {
     fn default() -> Self {
         Self {
             max_input_bytes: Some(1_048_576), // 1 MiB
+            nodeset_serialization: NodesetSerialization::default(),
         }
     }
 }
@@ -175,10 +210,26 @@ fn number_to_json(n: f64) -> Result<JsonValue, LanguageError> {
         .ok_or_else(|| non_finite_error(n))
 }
 
+/// Charge `value` (UTF-8 bytes) before copying it into an owned string.
+///
+/// Non-element nodes project their §5.1 string-value from the borrowed DOM
+/// handle so the budget refuses before any allocation/copy happens. The
+/// materialization hook observes the successful copy (test-only).
+fn charge_materialized_string(value: &str, budget: &mut Budget) -> Result<String, LanguageError> {
+    budget
+        .charge(value.len())
+        .map_err(SerializeRefusal::to_language_error)?;
+    let owned = value.to_owned();
+    #[cfg(test)]
+    serialize::hooks::materialization_hook().record();
+    Ok(owned)
+}
+
 fn run_query(
     xpath: &sxd_xpath::XPath,
     xml: &str,
     config: &XPathConfig,
+    nodeset_mode: NodesetSerialization,
 ) -> Result<JsonValue, LanguageError> {
     if let Some(max) = config.max_input_bytes
         && xml.len() > max
@@ -220,15 +271,68 @@ fn run_query(
     Ok(match result {
         SxdValue::Nodeset(ns) => {
             let nodes: Vec<_> = ns.document_order();
-            match nodes.len() {
-                0 => JsonValue::Null,
-                1 => JsonValue::String(nodes[0].string_value()),
-                _ => JsonValue::Array(
-                    nodes
-                        .into_iter()
-                        .map(|n| JsonValue::String(n.string_value()))
-                        .collect(),
-                ),
+            match nodeset_mode {
+                NodesetSerialization::StringValue => match nodes.len() {
+                    0 => JsonValue::Null,
+                    1 => JsonValue::String(nodes[0].string_value()),
+                    _ => JsonValue::Array(
+                        nodes
+                            .into_iter()
+                            .map(|n| JsonValue::String(n.string_value()))
+                            .collect(),
+                    ),
+                },
+                NodesetSerialization::SubtreeXml => {
+                    if nodes.is_empty() {
+                        JsonValue::Null
+                    } else {
+                        let single = nodes.len() == 1;
+                        let mut budget = Budget::new(config.max_input_bytes.unwrap_or(usize::MAX));
+                        let mut items = Vec::with_capacity(nodes.len());
+                        for node in nodes {
+                            let item = match node {
+                                Node::Element(element) => {
+                                    let mut item = String::new();
+                                    serialize::serialize_element(element, &mut budget, &mut item)
+                                        .map_err(SerializeRefusal::to_language_error)?;
+                                    item
+                                }
+                                Node::Attribute(attr) => {
+                                    charge_materialized_string(attr.value(), &mut budget)?
+                                }
+                                Node::Text(text) => {
+                                    charge_materialized_string(text.text(), &mut budget)?
+                                }
+                                Node::Comment(comment) => {
+                                    charge_materialized_string(comment.text(), &mut budget)?
+                                }
+                                Node::ProcessingInstruction(pi) => charge_materialized_string(
+                                    pi.value().unwrap_or(""),
+                                    &mut budget,
+                                )?,
+                                Node::Namespace(ns) => {
+                                    charge_materialized_string(ns.uri, &mut budget)?
+                                }
+                                Node::Root(_) => {
+                                    let mut item = String::new();
+                                    serialize::project_root_string(
+                                        &package,
+                                        &mut budget,
+                                        &mut item,
+                                    )
+                                    .map_err(SerializeRefusal::to_language_error)?;
+                                    item
+                                }
+                            };
+                            items.push(JsonValue::String(item));
+                        }
+                        if single {
+                            items.into_iter().next().unwrap_or(JsonValue::Null)
+                        } else {
+                            JsonValue::Array(items)
+                        }
+                    }
+                }
             }
         }
         SxdValue::Boolean(b) => JsonValue::Bool(b),
@@ -241,7 +345,12 @@ fn run_query(
 impl Expression for XPathExpression {
     async fn evaluate(&self, exchange: &Exchange) -> Result<Value, LanguageError> {
         let xml = extract_xml(exchange)?;
-        run_query(&self.xpath, &xml, &self.config)
+        run_query(
+            &self.xpath,
+            &xml,
+            &self.config,
+            self.config.nodeset_serialization,
+        )
     }
 }
 
@@ -249,7 +358,14 @@ impl Expression for XPathExpression {
 impl Predicate for XPathPredicate {
     async fn matches(&self, exchange: &Exchange) -> Result<bool, LanguageError> {
         let xml = extract_xml(exchange)?;
-        let result = run_query(&self.xpath, &xml, &self.config)?;
+        // Predicate bypass: serializer failures can never surface from
+        // predicates; always map nodesets with the legacy string-value path.
+        let result = run_query(
+            &self.xpath,
+            &xml,
+            &self.config,
+            NodesetSerialization::StringValue,
+        )?;
         // Strict bool: only an XPath boolean result is valid. Nodesets,
         // numbers, strings, and null are type errors — no truthiness coercion
         // (change `language-value-boundary`, sealed Q3).
@@ -318,6 +434,8 @@ impl Language for XPathLanguage {
         }))
     }
 }
+
+mod serialize;
 
 #[cfg(test)]
 mod conformance_tests;
@@ -618,6 +736,7 @@ mod tests {
     async fn expression_rejects_oversized_input() {
         let lang = XPathLanguage::with_config(XPathConfig {
             max_input_bytes: Some(100),
+            ..Default::default()
         });
         let expr = lang.create_expression("/root").unwrap();
         let big_xml = format!("<root>{}</root>", "x".repeat(200));
@@ -660,6 +779,7 @@ mod tests {
     async fn predicate_rejects_oversized_input() {
         let lang = XPathLanguage::with_config(XPathConfig {
             max_input_bytes: Some(100),
+            ..Default::default()
         });
         let pred = lang.create_predicate("/root").unwrap();
         let big_xml = format!("<root>{}</root>", "x".repeat(200));
@@ -754,6 +874,7 @@ mod tests {
         let limit = 96 * 1024;
         let lang = XPathLanguage::with_config(XPathConfig {
             max_input_bytes: Some(limit),
+            ..Default::default()
         });
         let expr = lang.create_expression("/root").unwrap();
 
@@ -793,6 +914,7 @@ mod tests {
         let limit = 96 * 1024;
         let lang = XPathLanguage::with_config(XPathConfig {
             max_input_bytes: Some(limit),
+            ..Default::default()
         });
         let expr = lang.create_expression("/root").unwrap();
 
@@ -851,6 +973,29 @@ mod tests {
         assert!(!render_error_chain(&mapped_d).contains(SENTINEL));
     }
 
+    #[test]
+    fn default_nodeset_serialization_is_string_value() {
+        let config = XPathConfig::default();
+        assert_eq!(
+            config.nodeset_serialization,
+            NodesetSerialization::StringValue
+        );
+        assert_eq!(config.max_input_bytes, Some(1_048_576));
+    }
+
+    #[test]
+    fn subtreexml_mode_is_selectable() {
+        let config = XPathConfig {
+            nodeset_serialization: NodesetSerialization::SubtreeXml,
+            ..Default::default()
+        };
+        assert_eq!(
+            config.nodeset_serialization,
+            NodesetSerialization::SubtreeXml
+        );
+        assert_eq!(config.max_input_bytes, Some(1_048_576));
+    }
+
     /// Regression test for FC-LANG-RECOMPILE: proves the XPath is compiled
     /// exactly once at `create_expression` time, not on every evaluation.
     /// Before the fix, each `evaluate` call re-invoked `compile_xpath`,
@@ -903,5 +1048,303 @@ mod tests {
                 read_compile_count()
             );
         }
+    }
+
+    // --- Task 1.5: NodesetSerialization::SubtreeXml mapping wiring ---
+
+    fn subtree_config(max_input_bytes: Option<usize>) -> XPathConfig {
+        XPathConfig {
+            max_input_bytes,
+            nodeset_serialization: NodesetSerialization::SubtreeXml,
+        }
+    }
+
+    fn reset_serialize_hooks() {
+        serialize::hooks::charge_hook().reset();
+        serialize::hooks::append_observer().reset();
+        serialize::hooks::materialization_hook().reset();
+    }
+
+    fn assert_limit_detail(err: LanguageError, expected_detail: &str) {
+        match err {
+            LanguageError::EvalFailure {
+                class,
+                position,
+                detail,
+            } => {
+                assert_eq!(class, ExpressionErrorClass::Limit);
+                assert_eq!(position, None);
+                assert_eq!(detail.as_deref(), Some(expected_detail));
+            }
+            other => panic!("expected EvalFailure Limit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_mode_element_nodeset_returns_concatenated_text() {
+        let lang = XPathLanguage::new();
+        let expr = lang.create_expression("/root/item").unwrap();
+        let ex = exchange_with_xml("<root><item>a&amp;b</item><item>x&lt;y</item></root>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::Array(vec![
+                JsonValue::String("a&b".to_string()),
+                JsonValue::String("x<y".to_string()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn default_mode_single_element_node_returns_string_value() {
+        let lang = XPathLanguage::new();
+        let expr = lang.create_expression("/root/item").unwrap();
+        let ex = exchange_with_xml("<root><item>only</item></root>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(result, JsonValue::String("only".to_string()));
+    }
+
+    #[tokio::test]
+    async fn subtree_single_element_returns_escaped_xml() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("/root/item[1]").unwrap();
+        let ex = exchange_with_xml("<root><item>a &lt;b&gt; &amp; c</item></root>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::String("<item>a &lt;b&gt; &amp; c</item>".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn subtree_multiple_elements_return_array_in_doc_order() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("/root/item").unwrap();
+        let ex = exchange_with_xml("<root><item>1</item><item>2</item></root>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::Array(vec![
+                JsonValue::String("<item>1</item>".to_string()),
+                JsonValue::String("<item>2</item>".to_string()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn subtree_mixed_nodeset_element_xml_non_element_string_value() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("//item | //@id").unwrap();
+        let ex = exchange_with_xml("<root><item id='7'>t</item></root>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::Array(vec![
+                JsonValue::String("<item id=\"7\">t</item>".to_string()),
+                JsonValue::String("7".to_string()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn subtree_zero_nodes_still_null() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("/root/missing").unwrap();
+        let ex = exchange_with_xml("<root><item>t</item></root>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(result, JsonValue::Null);
+    }
+
+    #[tokio::test]
+    async fn subtree_prefixed_element_declares_binding() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("//*[local-name()='item']").unwrap();
+        let ex = exchange_with_xml("<r xmlns:ns='urn:t'><ns:item>x</ns:item></r>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::String("<ns:item xmlns:ns=\"urn:t\">x</ns:item>".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn subtree_default_ns_element_declares_default() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("//*[local-name()='item']").unwrap();
+        let ex = exchange_with_xml("<item xmlns='urn:d'>t</item>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::String("<item xmlns=\"urn:d\">t</item>".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn subtree_no_copy_proof_with_positive_control() {
+        let xml = format!("<r><a v='0123456789'>{}</a></r>", ">".repeat(6));
+        let expected_element = "<a v=\"0123456789\">&gt;&gt;&gt;&gt;&gt;&gt;</a>";
+
+        reset_serialize_hooks();
+        let lang = XPathLanguage::with_config(subtree_config(Some(56)));
+        let expr = lang.create_expression("//a | //@v").unwrap();
+        let ex = exchange_with_xml(&xml).await;
+        let result = expr.evaluate(&ex).await.expect("exact-fit budget");
+        assert_eq!(
+            result,
+            JsonValue::Array(vec![
+                JsonValue::String(expected_element.to_string()),
+                JsonValue::String("0123456789".to_string()),
+            ])
+        );
+        assert_eq!(serialize::hooks::charge_hook().sum(), 56);
+        assert_eq!(serialize::hooks::materialization_hook().read(), 1);
+
+        reset_serialize_hooks();
+        let lang = XPathLanguage::with_config(subtree_config(Some(55)));
+        let expr = lang.create_expression("//a | //@v").unwrap();
+        let ex = exchange_with_xml(&xml).await;
+        let err = expr.evaluate(&ex).await.expect_err("one byte over");
+        assert_limit_detail(
+            err,
+            "serialized subtree output exceeds maximum allowed size",
+        );
+        assert_eq!(serialize::hooks::charge_hook().sum(), 46);
+        assert_eq!(serialize::hooks::materialization_hook().read(), 0);
+    }
+
+    #[tokio::test]
+    async fn early_refusal_append_observer_frozen_at_prefix() {
+        reset_serialize_hooks();
+        let lang = XPathLanguage::with_config(subtree_config(Some(35)));
+        let expr = lang.create_expression("/*").unwrap();
+        let ex = exchange_with_xml("<r xmlns:p='urn:t'><p:x/><p:x/></r>").await;
+        let err = expr.evaluate(&ex).await.expect_err("budget refusal");
+        assert_limit_detail(
+            err,
+            "serialized subtree output exceeds maximum allowed size",
+        );
+        assert_eq!(
+            serialize::hooks::append_observer().snapshot(),
+            "<r><p:x xmlns:p=\"urn:t\"/><p:x"
+        );
+    }
+
+    #[test]
+    fn root_projection_charges_each_text_chunk() {
+        let xml = format!("{}ab<x/>é{}", "<r>".repeat(512), "</r>".repeat(512));
+        let package = sxd_document::parser::parse(&xml).expect("fixture parses");
+
+        reset_serialize_hooks();
+        let mut out = String::new();
+        let mut budget = serialize::Budget::new(4);
+        let result = serialize::project_root_string(&package, &mut budget, &mut out);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, "abé");
+        assert_eq!(budget.charged(), 4);
+        assert_eq!(serialize::hooks::charge_hook().log(), vec![2, 2]);
+        assert_eq!(serialize::hooks::append_observer().snapshot(), "abé");
+
+        reset_serialize_hooks();
+        let mut out = String::new();
+        let mut budget = serialize::Budget::new(3);
+        let result = serialize::project_root_string(&package, &mut budget, &mut out);
+        match result {
+            Ok(()) => panic!("expected budget refusal"),
+            Err(refusal) => {
+                assert_eq!(refusal, serialize::SerializeRefusal::BudgetExceeded);
+                match refusal.to_language_error() {
+                    LanguageError::EvalFailure { class, detail, .. } => {
+                        assert_eq!(class, ExpressionErrorClass::Limit);
+                        assert_eq!(
+                            detail.as_deref(),
+                            Some("serialized subtree output exceeds maximum allowed size")
+                        );
+                    }
+                    other => panic!("expected EvalFailure, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(budget.charged(), 2);
+        assert_eq!(serialize::hooks::charge_hook().log(), vec![2]);
+        assert_eq!(serialize::hooks::append_observer().snapshot(), "ab");
+    }
+
+    #[tokio::test]
+    async fn public_mixed_root_and_element_charges_accumulate() {
+        let xml = format!("<r><a v='0123456789'>{}</a></r>", ">".repeat(6));
+        let expected_element = "<a v=\"0123456789\">&gt;&gt;&gt;&gt;&gt;&gt;</a>";
+
+        let lang = XPathLanguage::with_config(subtree_config(Some(52)));
+        let expr = lang.create_expression("/ | //a").unwrap();
+        let ex = exchange_with_xml(&xml).await;
+        let result = expr.evaluate(&ex).await.expect("exact-fit budget");
+        assert_eq!(
+            result,
+            JsonValue::Array(vec![
+                JsonValue::String(">>>>>>".to_string()),
+                JsonValue::String(expected_element.to_string()),
+            ])
+        );
+
+        let lang = XPathLanguage::with_config(subtree_config(Some(51)));
+        let expr = lang.create_expression("/ | //a").unwrap();
+        let ex = exchange_with_xml(&xml).await;
+        let err = expr.evaluate(&ex).await.expect_err("one byte over");
+        assert_limit_detail(
+            err,
+            "serialized subtree output exceeds maximum allowed size",
+        );
+    }
+
+    #[tokio::test]
+    async fn predicate_subtreexml_mode_keeps_type_mismatch() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let pred = lang.create_predicate("//item").unwrap();
+        let ex = exchange_with_xml("<r><item>&#0;</item></r>").await;
+        match pred.matches(&ex).await {
+            Err(LanguageError::TypeMismatch {
+                expected,
+                actual,
+                position: None,
+            }) => {
+                assert_eq!(expected, "bool");
+                assert_eq!(actual, "string");
+            }
+            other => panic!("expected TypeMismatch, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn input_guard_unchanged_in_subtreexml() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(10)));
+        let expr = lang.create_expression("/root").unwrap();
+        let body = format!("<root>{}</root>", "x".repeat(7));
+        assert_eq!(body.len(), 20);
+        let ex = exchange_with_xml(&body).await;
+        let err = expr.evaluate(&ex).await.expect_err("oversized input");
+        assert_limit_detail(err, "input exceeds maximum allowed size");
+    }
+
+    #[tokio::test]
+    async fn pi_string_value_unchanged_when_directly_selected() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang
+            .create_expression("//processing-instruction('p:x')")
+            .unwrap();
+        let ex = exchange_with_xml("<r><?p:x data?></r>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(result, JsonValue::String("data".to_string()));
+    }
+
+    #[tokio::test]
+    async fn subtree_preserves_non_uri_namespace_name() {
+        let lang = XPathLanguage::with_config(subtree_config(Some(1_048_576)));
+        let expr = lang.create_expression("/*").unwrap();
+        let ex = exchange_with_xml("<p:x xmlns:p='urn:bad uri'/>").await;
+        let result = expr.evaluate(&ex).await.unwrap();
+        assert_eq!(
+            result,
+            JsonValue::String("<p:x xmlns:p=\"urn:bad uri\"/>".to_string())
+        );
     }
 }
