@@ -1277,6 +1277,10 @@ struct SilentServer {
     /// `ResetWithoutClosingHandshake` (a stream error, not an ordinary
     /// close).
     close: mpsc::UnboundedSender<()>,
+    /// Gated close acks: one `sender` per `send_close_on_command`, resolved
+    /// after the server task sends the Close and observes the client's
+    /// reaction (Close echo or EOF) under a bounded real-time wait.
+    close_acks: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl SilentServer {
@@ -1286,10 +1290,20 @@ impl SilentServer {
             .expect("silent server task must stay alive");
     }
 
-    fn send_close_on_command(&self) {
+    /// Request a polite Close on the current connection and return the ack
+    /// that resolves once the client reacts to it (Close echo or EOF) under
+    /// a bounded real-time wait; write-ack fallback per design.md row 4.
+    /// The caller brackets the await of the returned receiver with
+    /// `tokio::time::resume()` (never await it while the clock is paused).
+    fn send_close_on_command(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         self.close
             .send(())
             .expect("silent server task must stay alive");
+        self.close_acks
+            .send(ack_tx)
+            .expect("silent server task must stay alive");
+        ack_rx
     }
 }
 
@@ -1307,6 +1321,8 @@ async fn spawn_silent_server_with(bind: &str, frame: Option<Message>) -> SilentS
     let addr = listener.local_addr().unwrap();
     let (permits_tx, mut permits_rx) = mpsc::unbounded_channel::<()>();
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<()>();
+    let (close_acks_tx, mut close_acks_rx) =
+        mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
     let handle = tokio::spawn(async move {
         let mut first = true;
         let mut current: Option<tokio_tungstenite::WebSocketStream<_>> = None;
@@ -1338,11 +1354,42 @@ async fn spawn_silent_server_with(bind: &str, frame: Option<Message>) -> SilentS
                 }
                 cmd = close_rx.recv() => match cmd {
                     Some(()) => {
+                        // 1:1 pairing with `send_close_on_command`: pull the
+                        // ack FIRST. If `current` is `None`, the sender is
+                        // dropped on scope exit so the waiter fails loudly
+                        // instead of hanging.
+                        let ack = close_acks_rx.recv().await;
                         // Polite close of the CURRENT connection: tungstenite
                         // maps a bare drop to a stream error, not an ordinary
                         // close, so the frame must be sent.
                         if let Some(mut ws) = current.take() {
                             let _ = ws.send(Message::Close(None)).await;
+                            // Bounded real-time wait for the CLIENT'S REACTION
+                            // (its Close echo or EOF). The result is
+                            // intentionally ignored: the write-ack fallback
+                            // still resolves the ack on timeout (design.md
+                            // row 4). The bound MUST sit strictly below the
+                            // test client's 500ms connect_timeout with
+                            // handshake slack: otherwise this wait blocks
+                            // accept() past the client's reconnect deadline
+                            // and burns the single handshake permit on the
+                            // stale attempt.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(200),
+                                async {
+                                    loop {
+                                        match ws.next().await {
+                                            Some(Ok(Message::Close(_))) | None => break,
+                                            Some(Ok(_)) => {}
+                                            Some(Err(_)) => break,
+                                        }
+                                    }
+                                },
+                            )
+                            .await;
+                        }
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
                         }
                     }
                     None => return,
@@ -1355,6 +1402,7 @@ async fn spawn_silent_server_with(bind: &str, frame: Option<Message>) -> SilentS
         handle,
         permits: permits_tx,
         close: close_tx,
+        close_acks: close_acks_tx,
     }
 }
 
@@ -1365,15 +1413,35 @@ async fn spawn_silent_after_frame_server(bind: &str, frame: Message) -> SilentSe
 }
 
 /// Recording peer: accepts any number of connections, records every
-/// message RECEIVED from the client (kind, in order) and keeps reading;
-/// frames queued in `outbox` are pushed on demand.
+/// message RECEIVED from the client (kind, in order), keeps reading, and
+/// pushes frames only through gated deliveries.
 struct RecordingServer {
     addr: SocketAddr,
     handle: JoinHandle<()>,
     /// Every message RECEIVED from the client (kind, in order); the
     /// heartbeat tests read the Ping count from it.
     records: Arc<Mutex<Vec<&'static str>>>,
-    outbox: mpsc::UnboundedSender<Message>,
+    /// Gated deliveries: the ack resolves after the server task fully wrote
+    /// the frame.
+    delivery_tx: mpsc::UnboundedSender<(Message, tokio::sync::oneshot::Sender<()>)>,
+}
+
+impl RecordingServer {
+    /// Queue `frame` for the server task and await its write-completion ack.
+    ///
+    /// CONTRACT (design.md §deliver contract): NEVER await this while the
+    /// tokio clock is paused — a parked await lets virtual time auto-advance
+    /// straight to the idle/heartbeat timer. Callers bracket the await with
+    /// `tokio::time::resume()` and a bounded real-time `tokio::time::timeout`.
+    async fn deliver(&self, frame: Message) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.delivery_tx
+            .send((frame, ack_tx))
+            .expect("recording server task must stay alive");
+        ack_rx
+            .await
+            .expect("delivery ack: recording server task must stay alive");
+    }
 }
 
 async fn spawn_recording_server(bind: &str) -> RecordingServer {
@@ -1393,7 +1461,8 @@ async fn spawn_recording_server_with(bind: &str, nodelay: bool) -> RecordingServ
     let addr = listener.local_addr().unwrap();
     let records = Arc::new(Mutex::new(Vec::new()));
     let records_task = Arc::clone(&records);
-    let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<Message>();
+    let (delivery_tx, mut delivery_rx) =
+        mpsc::unbounded_channel::<(Message, tokio::sync::oneshot::Sender<()>)>();
     let handle = tokio::spawn(async move {
         let mut current: Option<tokio_tungstenite::WebSocketStream<_>> = None;
         loop {
@@ -1439,12 +1508,16 @@ async fn spawn_recording_server_with(bind: &str, nodelay: bool) -> RecordingServ
                     }
                     _ => current = None,
                 },
-                outgoing = outbox_rx.recv() => match outgoing {
-                    Some(frame) => {
+                gated = delivery_rx.recv() => match gated {
+                    Some((frame, ack)) => {
                         if let Some(ws) = current.as_mut() {
                             match ws.send(frame).await {
-                                Ok(()) => {}
-                                Err(_) => current = None,
+                                Ok(()) => {
+                                    let _ = ack.send(());
+                                }
+                                Err(_) => {
+                                    current = None;
+                                }
                             }
                         }
                     }
@@ -1457,7 +1530,7 @@ async fn spawn_recording_server_with(bind: &str, nodelay: bool) -> RecordingServ
         addr,
         handle,
         records,
-        outbox: outbox_tx,
+        delivery_tx,
     }
 }
 
@@ -1628,8 +1701,15 @@ async fn idle_fires_at_mark_despite_own_pings() {
         state_tx,
     );
     let token = CancellationToken::new();
-    let (ctx, _rx) = make_ctx_with_rx(token.clone(), "r1", 16);
+    let (ctx, mut rx) = make_ctx_with_rx(token.clone(), "r1", 16);
     consumer.start(ctx).await.expect("start must succeed");
+    // Gated consumption (design.md row 1): drain the inbound "hello" on
+    // the real clock BEFORE pausing, so its idle-anchor reset lands at
+    // virtual ~0 and the 3.0–3.2s expiry window is exact.
+    let _hello = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the server hello frame must be consumed before pause")
+        .expect("route channel open");
     tokio::time::pause();
     let t0 = tokio::time::Instant::now();
     assert_eq!(*state_rx.borrow_and_update(), ClientConnState::Connected);
@@ -1699,7 +1779,7 @@ async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
     // the client sends no Pings (heartbeat 0) and no data, so no
     // tungstenite auto-Pong can reset the anchor.
     for kind in ["ping", "pong"] {
-        let server = spawn_recording_server("127.0.0.1:0").await;
+        let server = spawn_recording_server_nodelay("127.0.0.1:0").await;
         let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
         let mut consumer = WsClientConsumer::new(
             client_cfg_liveness(server.addr.port(), Duration::ZERO, Duration::from_secs(3)),
@@ -1732,7 +1812,11 @@ async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
             } else {
                 Message::Pong(Vec::new().into())
             };
-            server.outbox.send(frame).expect("recording server alive");
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(5), server.deliver(frame))
+                .await
+                .expect("gated control-frame delivery must complete on the real clock");
+            tokio::time::pause();
         }
 
         token.cancel();
@@ -1743,7 +1827,7 @@ async fn control_frames_reset_idle_no_reconnect_no_exchanges() {
 
 #[tokio::test]
 async fn idle_window_pauses_during_pending_delivery() {
-    let server = spawn_recording_server("127.0.0.1:0").await;
+    let server = spawn_recording_server_nodelay("127.0.0.1:0").await;
     let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
     let mut consumer = WsClientConsumer::new(
         client_cfg_liveness(server.addr.port(), Duration::ZERO, Duration::from_secs(3)),
@@ -1758,8 +1842,14 @@ async fn idle_window_pauses_during_pending_delivery() {
 
     // f1 fills the cap-1 channel; f2 is read and parked as the pending
     // delivery (do NOT drain yet).
-    server.outbox.send(Message::text("f1")).unwrap();
-    server.outbox.send(Message::text("f2")).unwrap();
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        server.deliver(Message::text("f1")).await;
+        server.deliver(Message::text("f2")).await;
+    })
+    .await
+    .expect("gated delivery of f1 and f2 must complete on the real clock");
+    tokio::time::pause();
     step(Duration::from_millis(500)).await;
     assert_eq!(
         rx.len(),
@@ -1805,7 +1895,10 @@ async fn idle_window_pauses_during_pending_delivery() {
         "the idle window restarts when the delivery completes"
     );
 
-    server.outbox.send(Message::text("f3")).unwrap();
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), server.deliver(Message::text("f3")))
+        .await
+        .expect("gated delivery of f3 must complete on the real clock");
     let third = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("f3 within 5s")
@@ -1862,8 +1955,12 @@ async fn idle_expiry_logs_warn_with_interval_and_redacted_url() {
     .expect("Connected must return after the idle-driven reconnect");
 
     // Ordinary-disconnect contrast: a POLITE server-initiated Close.
+    let close_acked = server.send_close_on_command();
+    tokio::time::timeout(Duration::from_secs(5), close_acked)
+        .await
+        .expect("the polite Close must be written on the real clock")
+        .expect("close ack: the silent server must react on a live connection");
     tokio::time::pause();
-    server.send_close_on_command();
     let mut close_reconnecting = false;
     for _ in 0..40u32 {
         step(Duration::from_millis(100)).await;
@@ -1991,7 +2088,7 @@ fn ping_count(server: &RecordingServer) -> usize {
 
 #[tokio::test]
 async fn heartbeat_sends_ping_at_interval_and_keeps_reading() {
-    let server = spawn_recording_server("127.0.0.1:0").await;
+    let server = spawn_recording_server_nodelay("127.0.0.1:0").await;
     let token = CancellationToken::new();
     let (state_tx, mut state_rx) = watch::channel(ClientConnState::Connecting);
     let mut consumer = WsClientConsumer::new(
@@ -2023,7 +2120,13 @@ async fn heartbeat_sends_ping_at_interval_and_keeps_reading() {
     );
 
     // The loop keeps reading while it sends Pings.
-    server.outbox.send(Message::text("after-ping")).unwrap();
+    tokio::time::resume();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        server.deliver(Message::text("after-ping")),
+    )
+    .await
+    .expect("gated delivery of after-ping must complete on the real clock");
     let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("frame within 5s")
@@ -2063,9 +2166,15 @@ async fn pending_delivery_skips_heartbeat_tick() {
     step(Duration::from_millis(500)).await;
 
     // t1 fills the cap-1 channel and t2 becomes the parked pending delivery.
-    // No yield between the two: the server writes them back to back.
-    server.outbox.send(Message::text("t1")).unwrap();
-    server.outbox.send(Message::text("t2")).unwrap();
+    // Both writes are gated: the server task writes them back to back and each ack proves its write.
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        server.deliver(Message::text("t1")).await;
+        server.deliver(Message::text("t2")).await;
+    })
+    .await
+    .expect("gated delivery of t1 and t2 must complete on the real clock");
+    tokio::time::pause();
     // 0.9s total: still before the first interval mark.
     step(Duration::from_millis(400)).await;
     assert_eq!(

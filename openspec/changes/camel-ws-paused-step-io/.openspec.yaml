@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-21
+skip_specs: true
+skip_specs_reason: >
+  Test-only determinism fix in client_consumer_tests.rs (bd rc-4uxhl, C3
+  class). No requirement, scenario, or behavior changes: every existing test
+  assertion is preserved verbatim and the production code is untouched, so
+  openspec/specs/ws-component canon (which cites the paused-time behavior the
+  unchanged assertions already pin) needs no delta.

@@ -1,0 +1,25 @@
+{
+  "kind": "holistic-review",
+  "change": "camel-ws-paused-step-io",
+  "bd": "rc-4uxhl",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "verdict_action": "1 ABSURD-MINOR discarded per flow (deliver() ack-drop expect message misattributes cause; blessed-plan-verbatim string, informational); no code action. Effective verdict: APPROVE.",
+  "reviewer": "r_glm",
+  "head": "899b336bf",
+  "merge_base": "d4753c397",
+  "impl_hash": "sha256:6ffee06fdff8b01b717ee633807139e694a3a06ece8cab5bea1b7232585fa943",
+  "impl_hash_note": "canonical bless-hash (xtask hash-artifacts) over the change dir at close, checkbox-normalized",
+  "scope": "test-file-only: crates/components/camel-ws/src/client_consumer_tests.rs + openspec/changes/camel-ws-paused-step-io/** (skip_specs: true, no delta specs by design)",
+  "gates_green": [
+    "cargo build --workspace exit 0",
+    "cargo test --workspace --lib exit 0 (74 binaries, 14919 passed/0 failed/4 ignored)",
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test exit 0 (33 passed)",
+    "cargo test -p camel-component-ws --lib exit 0 (201 passed/0 failed)",
+    "cargo test -p camel-component-ws exit 0 (214 passed)",
+    "cargo clippy -p camel-component-ws --all-targets -- -D warnings exit 0",
+    "cargo fmt --check --all exit 0",
+    "bash scripts/gates-local.sh exit 0 (transient systemd unit gates-camel-ws-paused-step-io, polled in-turn; all registry gates PASS; CI-owned skips: lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit; lane camel-component-ws PASS; required-infra: no docker lane for touched crates)",
+    "stress: 6 touched tests x 20 = 120/120"
+  ],
+  "date": "2026-12-21"
+}

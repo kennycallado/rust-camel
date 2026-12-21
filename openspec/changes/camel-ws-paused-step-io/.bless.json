@@ -1,0 +1,20 @@
+{
+  "kind": "plan",
+  "change": "camel-ws-paused-step-io",
+  "bd": "rc-4uxhl",
+  "verdict": "BLESSED",
+  "verdict_line": "BLESSED",
+  "initial_fixes": 5,
+  "re_bless_rounds_used": 1,
+  "re_bless_cap": 3,
+  "hash": "sha256:4adf1ecee1e6f0d20231a642a25a383c93a69308d047a70a4ec48ab06b8ef053",
+  "amendment_after_bless": "Task 1.1 implementation finding: the silent-server close reaction-wait bound (blessed 500ms) deterministically collides with the test client's 500ms connect_timeout (server reaction wait blocks accept() -> reconnect permit burned -> idle_expiry_logs_warn_with_interval_and_redacted_url fails). Amended to 200ms (strictly below connect_timeout with handshake slack) in tasks.md step 6 with inline rationale. Verification: 500ms fails the row-4 test; 200ms passes the full 201-test lib suite. r_glm Task-1.1 review verdict: legitimate parameter fix within the blessed mechanism, no escalation needed. Hash refreshed to cover the amendment (this file is excluded from hash-artifacts).",
+  "hash_note": "canonical hash via scripts/bless-hash.sh (xtask hash-artifacts: all change-dir files except .bless.json/.review.json, checkbox-normalized). Raw single-file cross-reference from the expert: sha256:c2153a4ddee29de3535227a6d73d76b4ac5fb0cfa9028d3ffc3f02607909f9fc (tasks.md at review time).",
+  "spec_gate_hash": "sha256:8db89f92cb10ea03083ba542324545621f8d7b8093ccd576865207e718013ffd",
+  "design_amendment_after_spec_gate": "outbox facility removed instead of retained (plan-review CRITICAL finding: zero ungated sends remain, dead_code breaks clippy) — covered by this plan hash",
+  "plan_reviewer": "r_glm (APPROVE-WITH-FINDINGS, 6 findings, all applied)",
+  "designated_expert": "e_gpt",
+  "expert": "e_opus",
+  "substitution": "DEGRADED-GATE DISCLOSURE: designated gate expert e_gpt returned 'usage limit reached' on two consecutive dispatch attempts (provider quota exhausted); substituted e_opus per owner quota policy and mission 795 precedent for BOTH gates of this mission. Not a self-bless.",
+  "date": "2026-12-21"
+}
