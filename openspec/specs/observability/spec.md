@@ -234,12 +234,20 @@ completion; the source's own claim SHALL remain live and unchanged.
 `Exchange::clone` SHALL keep setting `in_flight_claim: None` and
 `InFlightClaim` SHALL remain non-`Clone`. Fresh-construction fanout
 sites that assemble a new `Exchange` from parsed entry data and carry
-no relation to a claimed parent (e.g. tar/archive per-entry exchanges)
-are outside the helper's scope. The split-fragment construction seam
-is IN scope: `fragment_exchange` (`camel-api/src/splitter.rs`) and any
-equivalent segment/streaming fragment builder SHALL split the parent's
-carried claim onto every fragment, because each fragment is a fanout
-branch exchange of the parent. Every
+no relation to a claimed parent are outside the helper's scope.
+Archive per-entry fragment builders are NOT carved out:
+`zip_entry_to_exchange` (`camel-processor/src/zip_splitter.rs`) and
+`tar_entry_to_exchange` (`camel-processor/src/tar_splitter.rs`) copy a
+claimed parent's properties, pattern, and OTel context and are fanout
+branch exchanges of that parent, so each archive entry exchange SHALL
+carry its own sibling claim minted via `InFlightClaim::split()` from
+the parent's carried claim; the parent's claim SHALL stay live and
+unchanged, and an unclaimed parent SHALL yield entry exchanges with no
+claim. The split-fragment construction seam is IN scope:
+`fragment_exchange` (`camel-api/src/splitter.rs`) and any equivalent
+segment/streaming fragment builder SHALL split the parent's carried
+claim onto every fragment, because each fragment is a fanout branch
+exchange of the parent. Every
 fanout clone site under `crates/camel-processor/src` and every
 exchange-clone site under `crates/camel-core/src/lifecycle/adapters/`
 (including `step_compilers/splitting.rs`, `exchange_uow.rs`, and
@@ -301,6 +309,41 @@ in the implementing task report.
 - **THEN** `total_in_flight()` is at least 1 — held only by the
   segment copy's split claim — until the barrier releases, and
   returns to 0 after the copy completes
+
+#### Scenario: zip entry exchange carries a split sibling claim
+
+- **GIVEN** a parent exchange carrying one live `InFlightClaim`
+  against a gauge with total 1, splitting a two-entry ZIP archive
+- **WHEN** the zip splitter yields both per-entry exchanges while the
+  parent stream is still alive
+- **THEN** the gauge total is 3 (parent + two entries), each entry
+  exchange carries its own claim, and the parent's claim stays live
+
+#### Scenario: tar entry exchange carries a split sibling claim
+
+- **GIVEN** a parent exchange carrying one live `InFlightClaim`
+  against a gauge with total 1, splitting a two-regular-entry TAR
+  archive
+- **WHEN** the tar splitter yields both per-entry exchanges while the
+  parent stream is still alive
+- **THEN** the gauge total is 3 (parent + two entries), each entry
+  exchange carries its own claim, and the parent's claim stays live
+
+#### Scenario: archive entry claim releases independently and outlives the parent exchange
+
+- **GIVEN** a claimed-parent zip or tar split whose per-entry
+  exchanges are held after the split stream (and with it the parent
+  exchange and its claim) has been dropped
+- **WHEN** each entry exchange is dropped one by one
+- **THEN** the gauge decrements exactly once per entry release and
+  reaches 0 only after the last entry claim drops
+
+#### Scenario: unclaimed parent produces claim-free archive entries
+
+- **GIVEN** a parent exchange carrying no in-flight claim
+- **WHEN** the zip or tar splitter yields its per-entry exchanges
+- **THEN** no entry exchange carries a claim and the gauge total
+  stays 0 throughout
 
 ### Requirement: `tracing-opentelemetry` span layer exports no engine tracing spans
 
