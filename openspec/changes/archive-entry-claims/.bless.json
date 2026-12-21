@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "archive-entry-claims",
+  "verdict": "BLESSED",
+  "hash": "sha256:1c3971c031023b4eaef038b06ce8a628b79d4660de802afed9f4ef3c694f730d",
+  "expert": "experts/e_gpt",
+  "sessionID": "ses_d65fe136affeESNcusny3UMUYf",
+  "rounds": 1,
+  "specBless": {
+    "hash": "sha256:0409d95a812df6315b9d4f9215e931f552ea69aa63064cf356af5ef527ff199c",
+    "sessionID": "ses_d660429dbffeBiiyVwtPIUidkR"
+  },
+  "blessedAt": "2026-12-21"
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "holistic-review",
+  "change": "archive-entry-claims",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "sessionID": "ses_d65da820cffeCCJFKI85NywZ4O",
+  "implDiffHash": "sha256:64118e11e565de6b273624427898d71228f293ac71ee2803cd8397a7432ab426",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "CONTEXT-MAP.md:144 sibling-mint enumeration is now incomplete (zip/tar archive per-entry builders mint via the inline split expression, not a named seam)",
+      "disposition": "out-of-scope for mission 802 (docs/** forbidden); filed bd follow-up rc-augo8 (discovered-from:rc-ntzhb)"
+    }
+  ],
+  "reviewedAt": "2026-12-21"
+}

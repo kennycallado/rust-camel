@@ -553,6 +553,10 @@ fn tar_entry_to_exchange(parent: &Exchange, entry: TarEntryData) -> Exchange {
     ex.remove_property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED);
     ex.pattern = parent.pattern;
     ex.otel_context = parent.otel_context.clone();
+    // claimfamily: each entry exchange is a fanout branch of the claimed
+    // parent — split a sibling claim onto it so the drain gauge stays
+    // covered while entries are in flight. Source claim stays intact.
+    ex.in_flight_claim = parent.in_flight_claim.as_ref().map(|claim| claim.split());
 
     let entry_name = Path::new(&path)
         .file_name()
@@ -619,6 +623,7 @@ mod tests {
     use super::*;
     use crate::archive_splitter::test_util::make_zip_raw;
     use crate::zip_splitter::{CAMEL_ZIP_ENTRY_PATH, ZipSplitConfig, zip_splitter};
+    use camel_api::in_flight::{InFlightClaim, InFlightGauge};
     use futures::StreamExt;
     use std::time::Duration;
 
@@ -1550,6 +1555,116 @@ mod tests {
                 .expect("the stream must end within the bound")
                 .is_none(),
             "the stream must end after the reader error"
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_split_claimed_parent_splits_sibling_per_entry() {
+        let gauge = Arc::new(InFlightGauge::new());
+        let tar_data = tar_archive(&[
+            ("a.txt", b'0', b"aa".as_slice()),
+            ("b.txt", b'0', b"bbb".as_slice()),
+        ]);
+        let mut parent = Exchange::new(Message {
+            headers: Default::default(),
+            body: Body::Bytes(tar_data.into()),
+        });
+        parent.in_flight_claim = Some(InFlightClaim::attach(&gauge));
+        assert_eq!(gauge.total(), 1, "parent claim must be counted");
+        let mut stream = Box::pin(tar_splitter(TarSplitConfig::default())(parent));
+        let bound = Duration::from_secs(2);
+        let first = tokio::time::timeout(bound, stream.next())
+            .await
+            .expect("first entry must arrive within the bound")
+            .expect("the stream must yield the first entry")
+            .expect("the first entry must split cleanly");
+        let second = tokio::time::timeout(bound, stream.next())
+            .await
+            .expect("second entry must arrive within the bound")
+            .expect("the stream must yield the second entry")
+            .expect("the second entry must split cleanly");
+        assert!(
+            first.in_flight_claim.is_some(),
+            "first entry must carry a sibling claim"
+        );
+        assert!(
+            second.in_flight_claim.is_some(),
+            "second entry must carry a sibling claim"
+        );
+        assert_eq!(
+            gauge.total(),
+            3,
+            "parent plus two entry siblings must be counted"
+        );
+        drop(stream);
+        assert_eq!(
+            gauge.total(),
+            2,
+            "dropping the stream releases the parent claim; the entries outlive it"
+        );
+        drop(first);
+        assert_eq!(
+            gauge.total(),
+            1,
+            "dropping the first entry releases its sibling claim"
+        );
+        drop(second);
+        assert_eq!(
+            gauge.total(),
+            0,
+            "dropping the last entry releases the final claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_split_unclaimed_parent_yields_claim_free_entries() {
+        let gauge = Arc::new(InFlightGauge::new());
+        let tar_data = tar_archive(&[
+            ("a.txt", b'0', b"aa".as_slice()),
+            ("b.txt", b'0', b"bbb".as_slice()),
+        ]);
+        let parent = Exchange::new(Message {
+            headers: Default::default(),
+            body: Body::Bytes(tar_data.into()),
+        });
+        assert_eq!(gauge.total(), 0, "fresh gauge must start empty");
+        let mut stream = Box::pin(tar_splitter(TarSplitConfig::default())(parent));
+        let bound = Duration::from_secs(2);
+        let first = tokio::time::timeout(bound, stream.next())
+            .await
+            .expect("first entry must arrive within the bound")
+            .expect("the stream must yield the first entry")
+            .expect("the first entry must split cleanly");
+        assert!(
+            first.in_flight_claim.is_none(),
+            "an unclaimed parent must yield a claim-free first entry"
+        );
+        assert_eq!(
+            gauge.total(),
+            0,
+            "no claim may be minted for an unclaimed parent"
+        );
+        let second = tokio::time::timeout(bound, stream.next())
+            .await
+            .expect("second entry must arrive within the bound")
+            .expect("the stream must yield the second entry")
+            .expect("the second entry must split cleanly");
+        assert!(
+            second.in_flight_claim.is_none(),
+            "an unclaimed parent must yield a claim-free second entry"
+        );
+        assert_eq!(
+            gauge.total(),
+            0,
+            "no claim may be minted for an unclaimed parent"
+        );
+        drop(first);
+        drop(second);
+        drop(stream);
+        assert_eq!(
+            gauge.total(),
+            0,
+            "the gauge must stay empty through every drop"
         );
     }
 }
