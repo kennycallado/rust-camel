@@ -1,0 +1,31 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "impl_hash": "sha256:88e4e6e53f09824572ef66a617318f0a3855cbdf2c13a7da95a6d48913ee34b2",
+  "head": "20d009a6c",
+  "date": "2026-12-21",
+  "findings": [
+    {
+      "severity": "minor",
+      "file": "openspec/changes/cache-eip-scrape-evidence/proposal.md",
+      "line": "~80",
+      "finding": "Stale sentinel sentence in the risk-budget Determinism bullet (mentions poll_metrics_body/camel_exchanges_total; the implemented test uses poll_cache_scrape_body). Pre-declared residual in .bless.json round-2 notes; the next sentence carries the corrected binding contract.",
+      "treatment": "Delete that one sentence at archive time (next artifact edit); nothing to fix in code."
+    },
+    {
+      "severity": "minor",
+      "file": "openspec/changes/cache-eip-scrape-evidence/design.md",
+      "line": "~34",
+      "finding": "Probe 1's closing 'hits >= 1, misses >= 1' is superseded by the exact 1.0/2.0 contract in Design decision 2, tasks.md Task 1.1 step 5a/b, and the code. Pre-declared residual.",
+      "treatment": "Align Probe 1's closing sentence with decisions 1-2 at archive time (next artifact edit)."
+    },
+    {
+      "severity": "minor",
+      "file": "commit f9a32c059",
+      "finding": "Commit subject 'test(camel-test): live-scrape cache-EIP camel_cache_{hits,misses} evidence' is 74 chars (cap 72, 50 preferred). No gate enforces length (xtask changelog checks breaking-marker coherence only). The squash-merge composes a fresh message on main, so this subject does not survive the merge.",
+      "treatment": "Suggested squash-merge subject: 'test(camel-test): live-scrape cache-EIP hit/miss families'. No branch rewrite needed."
+    }
+  ],
+  "assessment": "Implementation matches the blessed plan (Task 1.1 amended contract) exactly; canon openspec/specs/ untouched (skip_specs: true); no coverage gaps; ADR-0091 clean; docs/examples need no updates (test-local symbols, no API change)."
+}

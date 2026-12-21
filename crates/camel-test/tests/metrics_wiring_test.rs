@@ -22,6 +22,11 @@
 //!    then the recording lifecycle registered on the BUILT context. With
 //!    the pipeline disabled, the observable emission is the component path
 //!    (the direct consumer's error increment through the runtime handle).
+//! 5. **cache-EIP dynamic families** — prom-only mode, a YAML route with a
+//!    `cache:` step on the default `memory` repository, hit and miss driven
+//!    by header value, and the scrape asserting the collector's single-prefix
+//!    exposition families `camel_cache_hits` / `camel_cache_misses` (rc-kah44
+//!    evidence).
 //!
 //! Harness idioms mirror `otel_direct_hop_regression.rs` (route building,
 //! direct-producer drive with startup-race retries, startup-wait polling)
@@ -42,7 +47,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use camel_api::error_handler::ErrorHandlerConfig;
-use camel_api::{CamelError, Exchange, Lifecycle, Message, MetricsCollector, RuntimeCommand};
+use camel_api::{
+    CamelError, Exchange, Lifecycle, Message, MetricsCollector, RuntimeCommand, Value,
+};
 use camel_builder::{RouteBuilder, StepAccumulator};
 use camel_component_api::{NoOpComponentContext, RuntimeObservability};
 use camel_component_direct::DirectComponent;
@@ -1057,6 +1064,154 @@ async fn otel_metrics_omit_step_duration_for_processor_route() {
             .iter()
             .all(|c| !c.starts_with("record_histogram:step_duration_secs")),
         "processor-only route must emit no step_duration_secs data points; got {calls:?}"
+    );
+
+    ctx.stop().await.expect("context stops");
+}
+
+// ---------------------------------------------------------------------------
+// cache-EIP scrape evidence (rc-kah44)
+// ---------------------------------------------------------------------------
+
+/// Drive one InOut exchange through `direct:cache-entry` via a fresh direct
+/// producer, single-shot: exactly one `oneshot` dispatch, no retry loop.
+async fn drive_cache_exchange(ctx: &CamelContext, key: &str) -> Result<Exchange, CamelError> {
+    let producer = {
+        let producer_ctx = ctx.producer_context();
+        let registry = ctx.registry();
+        let component = registry
+            .get("direct")
+            .expect("direct component not registered");
+        let endpoint = component
+            .create_endpoint("direct:cache-entry", ctx)
+            .expect("failed to create direct endpoint");
+        endpoint
+            .create_producer(test_rt(), &producer_ctx)
+            .expect("failed to create direct producer")
+    };
+    let mut exchange = Exchange::new_in_out(Message::new("cache-scrape-probe"));
+    exchange
+        .input
+        .set_header("cacheKey", Value::String(key.into()));
+    producer.oneshot(exchange).await
+}
+
+/// Return the sample value of the first exposition line starting with the
+/// exact `family{repository="repo"}` prefix (never a substring search over
+/// the whole body, which could match a doubled-prefix name). The value is the
+/// text after the last space of that line; `None` when no line matches.
+fn scrape_sample_value<'a>(body: &'a str, family: &str, repo: &str) -> Option<&'a str> {
+    let prefix = format!("{family}{{repository=\"{repo}\"}}");
+    let line = body.lines().find(|line| line.starts_with(&prefix))?;
+    line.rsplit(' ').next()
+}
+
+/// Poll `GET /metrics` until both cache-EIP family samples for the default
+/// `memory` repository are exposed. A cache-only route compiles to a single
+/// segment step, which records no `camel_exchanges_total` sample, so this
+/// waits on the cache families themselves.
+async fn poll_cache_scrape_body(port: u16) -> String {
+    let url = format!("http://127.0.0.1:{port}/metrics");
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(body) = resp.text().await
+            && body
+                .lines()
+                .any(|l| l.starts_with("camel_cache_hits{repository=\"memory\"}"))
+            && body
+                .lines()
+                .any(|l| l.starts_with("camel_cache_misses{repository=\"memory\"}"))
+        {
+            return body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prometheus /metrics never exposed the camel_cache_hits/camel_cache_misses families for repository=\"memory\" at {url}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prometheus_scrape_exposes_cache_eip_hit_miss_families() {
+    let port = support::stage_prometheus_listener("127.0.0.1").await;
+    let toml_cfg = format!(
+        r#"[observability.prometheus]
+enabled = true
+host = "127.0.0.1"
+port = {port}
+"#
+    );
+
+    let mut ctx = context_from_toml(&toml_cfg).await;
+    let yaml = r#"
+routes:
+  - id: "cache-scrape"
+    from: "direct:cache-entry"
+    steps:
+      - cache:
+          key: "${header.cacheKey}"
+          on_miss:
+            - set_body: "fresh"
+"#;
+    for route in camel_dsl::parse_yaml(yaml).expect("cache YAML parses") {
+        ctx.add_route_definition(route)
+            .await
+            .expect("cache route registers");
+    }
+    ctx.start().await.expect("context starts");
+    wait_for_started(&ctx, &["cache-scrape"]).await;
+
+    // Warm-up: MISS populates the key, on_miss sets "fresh".
+    let warm_up = tokio::time::timeout(Duration::from_secs(5), drive_cache_exchange(&ctx, "k"))
+        .await
+        .expect("warm-up cache exchange completes within 5s");
+    assert!(
+        warm_up.is_ok(),
+        "warm-up cache exchange must succeed, got {warm_up:?}"
+    );
+    // HIT on the same key.
+    let hit = tokio::time::timeout(Duration::from_secs(5), drive_cache_exchange(&ctx, "k"))
+        .await
+        .expect("hit cache exchange completes within 5s");
+    assert!(hit.is_ok(), "cache hit exchange must succeed, got {hit:?}");
+    // MISS on an absent key.
+    let miss = tokio::time::timeout(Duration::from_secs(5), drive_cache_exchange(&ctx, "absent"))
+        .await
+        .expect("miss cache exchange completes within 5s");
+    assert!(
+        miss.is_ok(),
+        "cache miss exchange must succeed, got {miss:?}"
+    );
+
+    let body = poll_cache_scrape_body(port).await;
+
+    let hits_value = scrape_sample_value(&body, "camel_cache_hits", "memory")
+        .expect("camel_cache_hits{repository=\"memory\"} sample must be in /metrics");
+    let hits = hits_value
+        .parse::<f64>()
+        .expect("camel_cache_hits sample value must parse as f64");
+    assert_eq!(
+        hits, 1.0,
+        "exactly one cache hit must be exposed; got {hits_value} in:\n{body}"
+    );
+
+    let misses_value = scrape_sample_value(&body, "camel_cache_misses", "memory")
+        .expect("camel_cache_misses{repository=\"memory\"} sample must be in /metrics");
+    let misses = misses_value
+        .parse::<f64>()
+        .expect("camel_cache_misses sample value must parse as f64");
+    assert_eq!(
+        misses, 2.0,
+        "warm-up miss plus absent-key miss must expose exactly two misses; got {misses_value} in:\n{body}"
+    );
+
+    assert!(
+        !body.contains("camel.cache."),
+        "the dotted instrument form must not leak into the exposition:\n{body}"
     );
 
     ctx.stop().await.expect("context stops");

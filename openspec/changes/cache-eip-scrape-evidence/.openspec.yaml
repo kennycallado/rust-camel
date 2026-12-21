@@ -1,0 +1,5 @@
+schema: expert-gated
+created: 2026-12-21
+# skip_specs: evidence-only change (one integration test); the eip-cache requirement
+# already exists in canon — no delta spec is authored; see proposal.md "What Changes".
+skip_specs: true
