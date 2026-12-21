@@ -39,7 +39,7 @@ block. There is no global default — the explicit wrapper is mandatory.
   Message headers cannot replace the source or select a different template.
 - **Strict undefined (S2).** Referencing a missing path such as `{{ headers.user.missing.field }}`
   errors at render time. There is no silent null or empty-string coercion.
-- **Context exposure limited (S3).** Templates see only `body`, `headers`, and `exchangeProperty`.
+- **Context exposure limited (S3).** Templates see only `body`, `headers`, `exchangeProperty`, and `properties` (an alias for the same Exchange property map).
   CamelContext, filesystem, environment variables, and the registry are not accessible.
 
   > **Note:** `Body::Xml` is exposed as a flat string in templates — not as

@@ -829,6 +829,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_set_header_writes_exchange_back() {
+        let lang = crate::language::JsLanguage::new();
+        let expr = lang
+            .create_mutating_expression("camel.set_header('k', 'v'); camel.headers.get('k')")
+            .unwrap();
+        let mut ex = make_exchange();
+        assert!(!ex.input.headers.contains_key("k"));
+        let result = expr.evaluate(&mut ex).await.unwrap();
+        assert_eq!(result.as_str(), Some("v"));
+        assert_eq!(
+            ex.input.headers.get("k").and_then(|v| v.as_str()),
+            Some("v")
+        );
+    }
+
+    #[tokio::test]
     async fn test_expression_reads_property_function() {
         let expr = JsExpression::new("camel.property('key')".to_string(), engine(), 5_000);
         let ex = make_exchange();
@@ -2012,6 +2028,7 @@ mod tests {
         let cases = [
             "const k=\"body\";camel[k]=1;true",
             "const m=camel.set_property;m(\"k\",1);true",
+            "const m=camel.set_header;m(\"k\",\"v\");true",
             "const {set}=camel.headers;set(\"k\",1);true",
             "const c=camel;c.body+=1;true",
             "const c=camel;c.body++",
@@ -2036,10 +2053,16 @@ mod tests {
                     class: ExpressionErrorClass::Runtime,
                     position: None,
                     detail: Some(detail),
-                } => assert!(
-                    detail.contains("script:"),
-                    "detail must point at `script:`: {detail}"
-                ),
+                } => {
+                    assert!(
+                        detail.contains(READ_ONLY_MUTATION_REASON),
+                        "detail must carry the read-only refusal reason for `{source}`: {detail}"
+                    );
+                    assert!(
+                        detail.contains("script:"),
+                        "detail must point at `script:`: {detail}"
+                    );
+                }
                 other => panic!("expected typed runtime refusal for `{source}`, got {other:?}"),
             }
             let rendered = format!("{err} | {err:?}");

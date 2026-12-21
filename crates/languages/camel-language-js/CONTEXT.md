@@ -71,6 +71,7 @@ members from affecting host-bound exchange data.
 | `camel.body` | Exchange body value; writable in a `MutatingExpression` |
 | `camel.property(name)` | Reads an exchange property |
 | `camel.set_property(name, value)` | Writes an exchange property |
+| `camel.set_header(name, value)` | Writes an exchange header |
 
 Read-only expressions and predicates run against a read-only snapshot whose
 mutating surface throws; they never silently discard a write. A
@@ -102,7 +103,7 @@ RUNTIME by the read-only snapshot, never discarded:
   `preventExtensions` trap makes `Object.preventExtensions`, `Object.seal`,
   and `Object.freeze` on a snapshot fail loudly instead of silently locking
   it.
-- The `camel` mutator functions (`set_property`, `headers.set`,
+- The `camel` mutator functions (`set_property`, `set_header`, `headers.set`,
   `headers.remove`, `properties.set`, `properties.remove`) are installed as
   throwing host functions, so an alias captured before the call still refuses.
 - An uncaught refusal maps to a redacted `EvalFailure` of class `runtime`

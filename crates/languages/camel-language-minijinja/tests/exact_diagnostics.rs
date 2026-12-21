@@ -164,6 +164,36 @@ async fn max_context_size_text_is_pinned() {
     );
 }
 
+/// `properties` aliases the `exchangeProperty` map, so its extra entry in the
+/// measurement context counts toward `max-context-size`. Empty body, no
+/// headers, and one property `k` = "v" serialize to exactly 76 bytes:
+/// `{"body":"","headers":{},"exchangeProperty":{"k":"v"},"properties":{"k":"v"}}`.
+#[tokio::test]
+async fn properties_entry_counts_toward_max_context_size() {
+    let mut ex = empty_exchange();
+    ex.set_property("k", "v");
+    let template = r#"{% autoescape "none" %}x{% endautoescape %}"#;
+
+    let within_limit = MinijinjaLanguage::with_limits(MinijinjaLimitsConfig {
+        max_context_size: Some(76),
+        ..Default::default()
+    });
+    let rendered = within_limit
+        .create_expression(template)
+        .expect("template must compile")
+        .evaluate(&ex)
+        .await
+        .expect("render at the exact max-context-size boundary must succeed");
+    assert_eq!(rendered, Value::String("x".to_string()));
+
+    let err = evaluate_error_with_context_limit(template, &ex, 75).await;
+    assert!(
+        err.to_string()
+            .contains("max-context-size 75 bytes exceeded"),
+        "unexpected error: {err}"
+    );
+}
+
 /// Early bytes precheck (`engine.rs:386-393`). A `Body::Bytes` payload larger
 /// than the limit is rejected before the measurement pass can allocate a
 /// body-sized lossy decoded copy.

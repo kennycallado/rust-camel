@@ -129,9 +129,9 @@ pub fn register_console(ctx: &mut Context) -> boa_engine::JsResult<JsObject> {
 /// Build the `camel` global object with `headers`, `properties`, and `body`.
 ///
 /// When `read_only` is `Some`, every snapshot object is wrapped in a throwing
-/// `Proxy`, the mutator functions throw the sentinel, and the returned object
-/// is itself wrapped — see [`crate::readonly`]. The writable path
-/// (`read_only == None`) is unchanged.
+/// `Proxy`, the mutator functions (`set_property`, `set_header`) throw the
+/// sentinel, and the returned object is itself wrapped — see
+/// [`crate::readonly`]. The writable path (`read_only == None`) is unchanged.
 pub fn build_camel_global(
     exchange: &JsExchange,
     read_only: Option<&ReadOnlySentinel>,
@@ -259,6 +259,29 @@ pub fn build_camel_global(
     };
     camel
         .set(js_string!("set_property"), set_property_js, false, ctx)
+        .map_err(host_error)?;
+
+    // `set_header(name, value)`: a throwing mutator in read-only mode, the
+    // real writer against the live headers map otherwise.
+    let set_header_js = match read_only {
+        Some(sentinel) => throwing_mutator(sentinel, ctx),
+        None => {
+            let headers_set = headers_reader.clone();
+            let set_header_fn = NativeFunction::from_copy_closure_with_captures(
+                move |_this, args, headers, ctx| {
+                    let key = key_arg(args, ctx)?;
+                    let val = args.get(1).cloned().unwrap_or(JsValue::undefined());
+                    let data_obj = map_data(headers, "headers", ctx)?;
+                    data_obj.set(js_string!(key.as_str()), val, false, ctx)?;
+                    Ok(JsValue::undefined())
+                },
+                headers_set,
+            );
+            JsValue::from(set_header_fn.to_js_function(ctx.realm()))
+        }
+    };
+    camel
+        .set(js_string!("set_header"), set_header_js, false, ctx)
         .map_err(host_error)?;
 
     // A stream body is exposed as an accessor, never a data property. Reading

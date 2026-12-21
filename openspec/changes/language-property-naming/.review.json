@@ -1,0 +1,21 @@
+{
+  "kind": "holistic-review",
+  "change": "language-property-naming",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "git:ab4d3edcd (HEAD, base 437b5380d)",
+  "artifacts_hash": "sha256:5f176c806aa542a8b78cad28a604dc4fde50e68c05ef5b894f23aedec246db75",
+  "date": "2026-12-21",
+  "findings": [
+    {
+      "severity": "minor-absurd",
+      "summary": "tasks.md Task 1.1 step 3 targeted engine.rs doc comments that do not exist; correctly skipped as no-op (README.md S3 bullet is the real enumeration, updated in Task 1.2)."
+    },
+    {
+      "severity": "minor-absurd",
+      "summary": "CONTEXT.md:74 row mirrors camel.set_property wording rather than the plan's camel.properties exemplar; implemented wording is the only sensible one, README/CONTEXT mutually consistent."
+    }
+  ],
+  "coverage": "All delta scenarios owned and verified: alias parity, exchangeProperty back-compat, strict-undefined parity (error-text equality), 76/75 max-context-size boundary (byte-exact), js set_header write-back (script result + Exchange state), create-time scanner rejection (pre-existing tests), runtime refusal via alias (READ_ONLY_MUTATION_REASON + script: + header absence). Rhai scenarios carried by unchanged suites (rhai lane green).",
+  "scope": "Diff touches only crates/languages/camel-language-minijinja, crates/languages/camel-language-js, openspec/changes/language-property-naming/**."
+}

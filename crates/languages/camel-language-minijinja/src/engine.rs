@@ -424,6 +424,7 @@ pub fn build_context_bounded(
             body: &body_view,
             headers: &exchange.input.headers,
             exchange_property: &exchange.properties,
+            properties: &exchange.properties,
         },
     );
     measurement.map_err(|_| {
@@ -461,6 +462,10 @@ pub fn build_context_bounded(
         ),
         (
             "exchangeProperty".to_string(),
+            minijinja::Value::from(minijinja::value::Serde(&exchange.properties)),
+        ),
+        (
+            "properties".to_string(),
             minijinja::Value::from(minijinja::value::Serde(&exchange.properties)),
         ),
         ("header".to_string(), reader(ReaderKind::Header)),
@@ -571,6 +576,7 @@ struct MeasurementCtx<'a> {
     headers: &'a HashMap<String, Value>,
     #[serde(rename = "exchangeProperty")]
     exchange_property: &'a HashMap<String, Value>,
+    properties: &'a HashMap<String, Value>,
 }
 
 /// Public MiniJinja render entry point (standalone one-shot helper).

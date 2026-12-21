@@ -1,0 +1,10 @@
+{
+  "kind": "plan",
+  "change": "language-property-naming",
+  "verdict": "BLESSED",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:5f176c806aa542a8b78cad28a604dc4fde50e68c05ef5b894f23aedec246db75",
+  "rounds": 3,
+  "date": "2026-12-21",
+  "notes": "Supersedes spec bless (319aed50, rounds 2). Plan gate: r1 BLESS-WITH-FIXES (autoescape wrappers + helper-return + task 1.2 expected-state + task 2.1 binding sketch/write-back test + task 2.2 READ_ONLY_MUTATION_REASON + exact doc checks + explicit verification task), r2 BLESS-WITH-FIXES (helper returns LanguageError directly, not Ok(err)), r3 BLESSED. Reviewer loop r_glm APPROVE-WITH-FINDINGS resolved pre-bless (hash-recipe explanation reproduced byte-exact)."
+}

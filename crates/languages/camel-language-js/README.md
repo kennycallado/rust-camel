@@ -15,6 +15,7 @@ Scripts receive exchange data through the `camel` global:
 | `camel.body` | Reads the exchange body and supports writes in mutating expressions |
 | `camel.property(name)` | Reads an exchange property |
 | `camel.set_property(name, value)` | Writes an exchange property |
+| `camel.set_header(name, value)` | Writes an exchange header |
 
 Exchange data crosses the JavaScript boundary as values, not executable code.
 Host-binding container objects have null prototypes. This prevents inherited

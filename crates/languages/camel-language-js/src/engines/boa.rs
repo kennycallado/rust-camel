@@ -357,6 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn test_set_header_function_mutation_propagates() {
+        let engine = BoaEngine::default();
+        let ex = make_exchange();
+        let result = engine
+            .eval("camel.set_header('newhdr', 'newval'); 'done'", ex)
+            .unwrap();
+        assert_eq!(result.return_value.as_str(), Some("done"));
+        assert_eq!(
+            result.headers.get("newhdr").unwrap().as_str(),
+            Some("newval")
+        );
+    }
+
+    #[test]
     fn test_headers_keys() {
         let engine = BoaEngine::default();
         let ex = make_exchange();
