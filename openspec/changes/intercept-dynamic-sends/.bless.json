@@ -1,0 +1,74 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "mode": "rule-close",
+  "ruling": "e_opus 800 rule-close",
+  "expert": "experts/e_gpt",
+  "ruling_expert": "experts/e_opus",
+  "hash": "sha256:f49e10bf8490b311c674eaafc3450fdf2255ff2d06a17020ba95ed42592882f3",
+  "blessed_hash": "sha256:f49e10bf8490b311c674eaafc3450fdf2255ff2d06a17020ba95ed42592882f3",
+  "reviewed_hash": "sha256:f7dbf2b884c41c80a607120aa9b35c7a89bad1e82c2e9977748d36d03cb4668a",
+  "fix_source": "e_gpt r4 prescription",
+  "diff_scope": "tasks.md Task 2.2 Step 2 SEDA DRAIN paragraph (git diff 6f80a42a6 -- tasks.md: single hunk, 13+/8-)",
+  "dispatches_used": 4,
+  "compile_proof": "Task 2.2 own RED run (e_opus ruling point 2): first implementation commit builds the settle helper before any assertion work; an E0716 there reopens the gate",
+  "prior_rounds": [
+    {
+      "n": 1,
+      "hash": "sha256:85d67627ce3b38c0d5c922c07dd08e91162aeba5b125f255a6eb25824c072510",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 5
+    },
+    {
+      "n": 2,
+      "hash": "sha256:125a733efad0a6f27e19c337ceba85ccbc8e11eb39aa3ab37de73908b9ea253a",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 1
+    },
+    {
+      "n": 3,
+      "hash": "sha256:803271445dfefb555e6a21f5aad80bc84c6629cf760b82aca2553e08d965a980",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 1
+    },
+    {
+      "n": 4,
+      "hash": "sha256:f7dbf2b884c41c80a607120aa9b35c7a89bad1e82c2e9977748d36d03cb4668a",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 1
+    }
+  ],
+  "prior_spec_bless": {
+    "kind": "spec",
+    "verdict": "BLESSED",
+    "hash": "sha256:5b52f6d6118208bb486829e9f488c10fcb014d124e7b17947bc3d590e83cbc11",
+    "expert": "experts/e_gpt",
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": [
+          "Define per-recipient vs whole-step divert failure guarantee for RecipientList; add mixed-recipient scenario",
+          "Correct None probe (pipeline error-or-skip policy, not unconditional silent continue); specify unresolved Skip target policy; cover both ignore_invalid settings",
+          "Enumerate Skip scope (Enrich has no intercept lookup); align glossary",
+          "Redact URI diagnostics via fail-closed redactor"
+        ]
+      },
+      {
+        "round": 2,
+        "verdict": "REJECTED",
+        "findings": [
+          "Divert error precedence must match existing fail-fast policy (first observed recipient error)",
+          "proposal.md still said 'all send points'"
+        ]
+      },
+      {
+        "round": 3,
+        "verdict": "BLESSED",
+        "findings": []
+      }
+    ],
+    "notes": "Blessed for planning at round 3 (1 initial + 2 re-blesses, within 3-re-bless cap)."
+  },
+  "notes": "Plan gate closed by e_opus ruling (2026-12-21, ruling-eopus-800-2026-12-21.md) after 4 dispatches (cap): r4 finding was one mechanical E0716 snippet fix prescribed verbatim by e_gpt at the reviewed hash; conductor applied the snippet per ruling, diff scoped to the SEDA DRAIN paragraph. Ruling conditions verified: diff scope single hunk in paragraph; snippet mirrors runner.rs:478-502 with gauge bound before loop and fresh notification per iteration. If any ruling condition fails, park for human (no further dispatch)."
+}

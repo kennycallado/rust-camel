@@ -35,6 +35,7 @@ impl StepCompiler for RoutingCompiler {
                     Arc::clone(&ctx.component_ctx),
                     Arc::clone(&ctx.rt),
                     ctx.producer_ctx.clone(),
+                    ctx.intercept.clone(),
                 );
                 let svc =
                     camel_processor::dynamic_router::DynamicRouterService::new(config, resolver);
@@ -78,6 +79,7 @@ impl StepCompiler for RoutingCompiler {
                     Arc::clone(&ctx.component_ctx),
                     Arc::clone(&ctx.rt),
                     ctx.producer_ctx.clone(),
+                    ctx.intercept.clone(),
                 );
                 let svc =
                     camel_processor::dynamic_router::DynamicRouterService::new(config, resolver);
@@ -97,6 +99,7 @@ impl StepCompiler for RoutingCompiler {
                     Arc::clone(&ctx.component_ctx),
                     Arc::clone(&ctx.rt),
                     ctx.producer_ctx.clone(),
+                    ctx.intercept.clone(),
                 );
                 let svc = camel_processor::routing_slip::RoutingSlipService::new(config, resolver);
                 Ok(CompileOutcome::Matched(CompiledStep::Process {
@@ -131,6 +134,7 @@ impl StepCompiler for RoutingCompiler {
                     Arc::clone(&ctx.component_ctx),
                     Arc::clone(&ctx.rt),
                     ctx.producer_ctx.clone(),
+                    ctx.intercept.clone(),
                 );
                 let svc = camel_processor::routing_slip::RoutingSlipService::new(config, resolver);
                 Ok(CompileOutcome::Matched(CompiledStep::Process {
@@ -149,6 +153,7 @@ impl StepCompiler for RoutingCompiler {
                     Arc::clone(&ctx.component_ctx),
                     Arc::clone(&ctx.rt),
                     ctx.producer_ctx.clone(),
+                    ctx.intercept.clone(),
                 );
                 let svc =
                     camel_processor::recipient_list::RecipientListService::new(config, resolver)?;
@@ -197,6 +202,7 @@ impl StepCompiler for RoutingCompiler {
                     Arc::clone(&ctx.component_ctx),
                     Arc::clone(&ctx.rt),
                     ctx.producer_ctx.clone(),
+                    ctx.intercept.clone(),
                 );
                 let svc =
                     camel_processor::recipient_list::RecipientListService::new(config, resolver)?;

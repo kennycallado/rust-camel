@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use camel_api::{BoxProcessor, EndpointResolver, ProducerContext};
+use camel_api::{BoxProcessor, BoxProcessorExt, CamelError, EndpointResolver, ProducerContext};
 use camel_component_api::{ComponentContext, RuntimeObservability};
 use camel_endpoint::parse_uri;
+
+use crate::intercept::InterceptAction;
 
 /// Recorded family counting successful endpoint creations in the resolver
 /// path, labeled `component=<URI scheme>`. Exports as
@@ -13,10 +15,17 @@ const ENDPOINTS_CREATED_COUNTER: &str = "camel.core.endpoints_created_total";
 /// Creates an `EndpointResolver` closure that resolves a URI string to a
 /// `BoxProcessor` by:
 ///
-/// 1. Parsing the URI via `camel_endpoint::parse_uri`
-/// 2. Resolving the component by scheme through `ComponentContext`
-/// 3. Creating an endpoint from the URI via the component
-/// 4. Creating a producer from the endpoint
+/// 1. Consulting the frozen `intercept` rules (before `parse_uri`):
+///    - `SkipTo` substitutes the rule target for the URI (single lookup: the
+///      substituted target is never re-consulted against the rules).
+///    - `DivertCopyTo` is unsupported for dynamic sends and yields a
+///      deterministic error processor whose message renders the intercepted
+///      URI only through `camel_api::redact::redact_url_fail_closed`.
+///    - No matching rule leaves the URI unchanged.
+/// 2. Parsing the effective URI via `camel_endpoint::parse_uri`
+/// 3. Resolving the component by scheme through `ComponentContext`
+/// 4. Creating an endpoint from the effective URI via the component
+/// 5. Creating a producer from the endpoint
 ///
 /// Every successful endpoint creation is counted in the shared metrics
 /// family `camel_core_endpoints_created_total{component=<scheme>}` so
@@ -26,16 +35,32 @@ const ENDPOINTS_CREATED_COUNTER: &str = "camel.core.endpoints_created_total";
 /// Returns `None` at any step that fails (parse error, unknown scheme,
 /// endpoint creation failure, producer creation failure).
 ///
-/// This replaces 6 identical inline closure definitions in `step_resolution.rs`
-/// (DynamicRouter, DeclarativeDynamicRouter, RoutingSlip, DeclarativeRoutingSlip,
-/// RecipientList, DeclarativeRecipientList).
+/// This replaces 6 identical inline closure definitions in
+/// `step_compilers/routing.rs` (DynamicRouter, DeclarativeDynamicRouter,
+/// RoutingSlip, DeclarativeRoutingSlip, RecipientList,
+/// DeclarativeRecipientList).
 pub fn make_endpoint_resolver(
     component_ctx: Arc<dyn ComponentContext>,
     rt: Arc<dyn RuntimeObservability>,
     producer_ctx: ProducerContext,
+    intercept: crate::intercept::InterceptRules,
 ) -> EndpointResolver {
     Arc::new(move |uri: &str| {
-        let parsed = match parse_uri(uri) {
+        let effective: &str = match intercept.lookup(uri) {
+            Some(InterceptAction::SkipTo { uri: target }) => target.as_str(),
+            Some(InterceptAction::DivertCopyTo { .. }) => {
+                let redacted = camel_api::redact::redact_url_fail_closed(uri);
+                let message = format!(
+                    "DivertCopyTo interception is not supported for dynamic sends (URI: {redacted}); use a static to step or a SkipTo rule"
+                );
+                return Some(BoxProcessor::from_fn(move |_ex| {
+                    let message = message.clone();
+                    Box::pin(async move { Err(CamelError::RouteError(message)) })
+                }));
+            }
+            None => uri,
+        };
+        let parsed = match parse_uri(effective) {
             Ok(p) => p,
             Err(_) => return None,
         };
@@ -43,7 +68,7 @@ pub fn make_endpoint_resolver(
             Some(c) => c,
             None => return None,
         };
-        let endpoint = match component.create_endpoint(uri, component_ctx.as_ref()) {
+        let endpoint = match component.create_endpoint(effective, component_ctx.as_ref()) {
             Ok(e) => e,
             Err(_) => return None,
         };
@@ -65,9 +90,11 @@ pub fn make_endpoint_resolver(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use camel_api::{BoxProcessorExt, CamelError, MetricsCollector};
+    use camel_api::{BoxProcessorExt, CamelError, Exchange, Message, MetricsCollector};
     use camel_component_api::{Component, Consumer, Endpoint};
     use std::sync::Mutex;
+
+    use crate::intercept::{InterceptAction, InterceptRule, InterceptRules};
 
     #[test]
     fn make_endpoint_resolver_unknown_scheme_returns_none() {
@@ -76,7 +103,8 @@ mod tests {
         let rt: Arc<dyn RuntimeObservability> = Arc::new(camel_component_api::NoOpComponentContext);
         let producer_ctx = ProducerContext::new();
 
-        let resolver = make_endpoint_resolver(component_ctx, rt, producer_ctx);
+        let resolver =
+            make_endpoint_resolver(component_ctx, rt, producer_ctx, InterceptRules::default());
         let result = resolver("unknown://test");
         assert!(result.is_none());
     }
@@ -219,13 +247,22 @@ mod tests {
 
     /// Build a resolver over a context that records into `metrics`.
     fn counting_resolver(metrics: &Arc<CountingMetrics>) -> EndpointResolver {
+        counting_resolver_with_rules(metrics, InterceptRules::default())
+    }
+
+    /// Build a resolver over a context that records into `metrics`, honoring
+    /// the given frozen interception rules.
+    fn counting_resolver_with_rules(
+        metrics: &Arc<CountingMetrics>,
+        intercept: InterceptRules,
+    ) -> EndpointResolver {
         let rt: Arc<dyn RuntimeObservability> = Arc::new(TwoSchemeContext {
             metrics: Arc::clone(metrics),
         });
         let component_ctx: Arc<dyn ComponentContext> = Arc::new(TwoSchemeContext {
             metrics: Arc::clone(metrics),
         });
-        make_endpoint_resolver(component_ctx, rt, ProducerContext::new())
+        make_endpoint_resolver(component_ctx, rt, ProducerContext::new(), intercept)
     }
 
     /// rc-haik: every successful endpoint creation in the resolver path is
@@ -292,6 +329,135 @@ mod tests {
         assert_eq!(
             calls[0].0, "camel.core.endpoints_created_total",
             "recorded family must be the rc-haik dotted form"
+        );
+    }
+
+    #[test]
+    fn resolver_substitutes_skip_target_before_scheme_resolution() {
+        let metrics = Arc::new(CountingMetrics::new());
+        let rules = InterceptRules::new(vec![InterceptRule {
+            uri: "kafka:x".into(),
+            action: InterceptAction::SkipTo {
+                uri: "mock:z".into(),
+            },
+        }])
+        .expect("valid mock target"); // allow-unwrap
+        let resolver = counting_resolver_with_rules(&metrics, rules);
+
+        assert!(
+            resolver("kafka:x").is_some(),
+            "kafka:x must resolve via the substituted mock:z target"
+        );
+        assert_eq!(
+            metrics.count_for("camel.core.endpoints_created_total", "mock"),
+            1,
+            "the substituted target scheme is counted"
+        );
+        assert_eq!(
+            metrics.count_for("camel.core.endpoints_created_total", "kafka"),
+            0,
+            "the intercepted source scheme is never resolved"
+        );
+    }
+
+    #[test]
+    fn resolver_skip_target_resolution_failure_follows_pipeline_policy() {
+        let metrics = Arc::new(CountingMetrics::new());
+        let rules = InterceptRules::unvalidated(vec![InterceptRule {
+            uri: "direct:one".into(),
+            action: InterceptAction::SkipTo {
+                uri: "kafka:missing".into(),
+            },
+        }]);
+        let resolver = counting_resolver_with_rules(&metrics, rules);
+
+        assert!(
+            resolver("direct:one").is_none(),
+            "a failing substituted target yields None"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_returns_deterministic_error_processor_for_divert_rule() {
+        let metrics = Arc::new(CountingMetrics::new());
+        let rules = InterceptRules::new(vec![InterceptRule {
+            uri: "seda:out".into(),
+            action: InterceptAction::DivertCopyTo {
+                uri: "mock:tap".into(),
+            },
+        }])
+        .expect("valid mock target"); // allow-unwrap
+        let resolver = counting_resolver_with_rules(&metrics, rules);
+
+        let mut processor = resolver("seda:out").expect("divert rule yields an error processor");
+        std::future::poll_fn(|cx| tower::Service::poll_ready(&mut processor, cx))
+            .await
+            .expect("from_fn processor is always ready");
+        let err = tower::Service::call(&mut processor, Exchange::new(Message::new("")))
+            .await
+            .expect_err("divert rule processor errors deterministically");
+        match err {
+            CamelError::RouteError(text) => {
+                assert!(text.contains("DivertCopyTo"), "unexpected message: {text}");
+                assert!(text.contains("seda:out"), "unexpected message: {text}");
+                assert!(!text.contains("mock:tap"), "target must not leak: {text}");
+            }
+            other => panic!("expected RouteError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_divert_error_renders_uri_only_through_fail_closed_redactor() {
+        let metrics = Arc::new(CountingMetrics::new());
+        let rules = InterceptRules::new(vec![InterceptRule {
+            uri: "seda:out?password=s3cret".into(),
+            action: InterceptAction::DivertCopyTo {
+                uri: "mock:tap".into(),
+            },
+        }])
+        .expect("valid mock target"); // allow-unwrap
+        let resolver = counting_resolver_with_rules(&metrics, rules);
+
+        let mut processor =
+            resolver("seda:out?password=s3cret").expect("divert rule yields an error processor");
+        let err = tower::Service::call(&mut processor, Exchange::new(Message::new("")))
+            .await
+            .expect_err("divert rule processor errors deterministically");
+        match err {
+            CamelError::RouteError(text) => {
+                assert!(
+                    text.contains("seda:out?[redacted]"),
+                    "message must render the fail-closed redacted URI: {text}"
+                );
+                assert!(
+                    !text.contains("s3cret"),
+                    "secret must never appear in the message: {text}"
+                );
+            }
+            other => panic!("expected RouteError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolver_without_matching_rule_is_unchanged() {
+        let metrics = Arc::new(CountingMetrics::new());
+        let rules = InterceptRules::new(vec![InterceptRule {
+            uri: "other:uri".into(),
+            action: InterceptAction::SkipTo {
+                uri: "mock:z".into(),
+            },
+        }])
+        .expect("valid mock target"); // allow-unwrap
+        let resolver = counting_resolver_with_rules(&metrics, rules);
+
+        assert!(
+            resolver("direct:one").is_some(),
+            "direct:one resolves unchanged"
+        );
+        assert_eq!(
+            metrics.count_for("camel.core.endpoints_created_total", "direct"),
+            1,
+            "the original scheme is counted exactly once"
         );
     }
 }

@@ -111,7 +111,7 @@ Rules freeze at first successful route registration or at context start, and nev
 _Avoid_: late intercept, dynamic intercept
 
 **CompilationContext.intercept**:
-The compiler threads the frozen rules into `CompilationContext.intercept` at step resolution. `src/lifecycle/adapters/route_compiler_ext.rs` copies the controller's `InterceptRules` into the context so each `RouteDefinition` compiles against the frozen set; `SkipTo` rewrites the producer URI before endpoint resolution and `DivertCopyTo` composes the copy stage. Established by ADR-0064.
+The compiler threads the frozen rules into `CompilationContext.intercept` at step resolution. `src/lifecycle/adapters/route_compiler_ext.rs` copies the controller's `InterceptRules` into the context so each `RouteDefinition` compiles against the frozen set; `SkipTo` rewrites the producer URI before endpoint resolution and `DivertCopyTo` composes the copy stage. Dynamic resolver sends (`DynamicRouter`, `RoutingSlip`, `RecipientList` and their declarative forms) match the same frozen rules at send time inside the compiled endpoint resolver: `SkipTo` substitutes the resolved URI (single lookup, no recursion), and `DivertCopyTo` on a dynamic send fails that send with a deterministic redacted error instead of composing a copy stage. Established by ADR-0064.
 _Avoid_: runtime intercept lookup (use compile-time threading)
 
 **RuntimeComponentMetadataCatalog**:

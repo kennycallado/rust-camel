@@ -1,0 +1,23 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "head": "a5979713bd6cee2465e1ac4d84b0cab1c154f2df",
+  "findings": [
+    {
+      "severity": "legitimate-minor",
+      "blocking": false,
+      "topic": "builder-form dynamic sends lack direct test coverage (all 13 tests are Declarative*)",
+      "disposition": "bd follow-up rc-yxoje (out of scope of the blessed plan's test set)"
+    },
+    {
+      "severity": "legitimate-minor",
+      "blocking": false,
+      "topic": "repeated-send / pipeline-cache determinism pinned analytically, not by test",
+      "disposition": "bd follow-up rc-yxoje"
+    }
+  ],
+  "checks_passed": "spec delta fidelity (all canon scenarios retained verbatim), scenario-test mapping, ruling conditions (settle helper shape, no E0716, semantic boundary), caller audit (6 sites, no external callers), redaction discipline, error taxonomy, metrics behavior, docs alignment (CONTEXT-MAP.md + camel-core CONTEXT.md), ADR-0091 style",
+  "gates_trusted": "gates-local exit 0 (31 PASS / 4 legit skips: lint-commits conductor-policy, lint-bridge-releases network, doc-guide-test N/A no docs/**, cargo-audit network-CI), lanes 3/3, cargo build --workspace exit 0, cargo test --workspace --lib exit 0, camel-core --lib 1298/0, route_interception_test 37/0, hexagonal 33/0, openspec validate valid:true",
+  "date": "2026-12-21"
+}

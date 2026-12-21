@@ -37,6 +37,8 @@ mod bare_controller_cohort;
 mod common;
 #[path = "route_interception/divert.rs"]
 mod divert;
+#[path = "route_interception/dynamic_sends.rs"]
+mod dynamic_sends;
 #[path = "route_interception/plumbing.rs"]
 mod plumbing;
 #[path = "route_interception/seda_startup_activation.rs"]
