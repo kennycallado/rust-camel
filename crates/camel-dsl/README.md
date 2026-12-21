@@ -742,8 +742,9 @@ routes:
 | `cache_negative_ttl_secs` | u64 | no | Override negative cache TTL |
 
 A value source is a mapping with `literal`, `header`, or `property`. Declare
-exactly one; a mapping with none fails at load time. When several are set,
-resolution follows that order (`literal`, then `header`, then `property`).
+exactly one; a mapping with none or several fails at load time, naming the
+field and the set of sources found in canonical order (`literal`, then
+`header`, then `property`).
 
 `context` selects which exchange headers and properties the evaluator sees.
 Each listed name that is present on the exchange is copied into the
