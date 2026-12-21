@@ -887,12 +887,17 @@ JavaScript's compile-time walk covers only the statically-decidable `camel.*`
 mutation surface (`camel-language-js/src/expression.rs::
 reject_read_only_mutation`: `camel.body = ...` including compound assignment
 and update, `delete camel.body`, `camel.set_property(...)`,
-`camel.headers.set/remove`, `camel.properties.set/remove`, static computed
-members, and destructuring targets) and is unchanged by this change.
-JavaScript's UNDECIDABLE dynamic forms (`camel[expr]`, an aliased method
+`camel.set_header(...)`, `camel.headers.set/remove`,
+`camel.properties.set/remove`, static computed
+members, and destructuring targets). JavaScript's UNDECIDABLE dynamic forms
+(`camel[expr]`, an aliased method
 reference, host-style `Object.defineProperty` / `Reflect.set`) stay refused
 at RUNTIME by the read-only snapshot's throwing traps, never silently
-discarded. Rhai also seeds read-only evaluation with owned working-copy
+discarded; a read-only `camel.set_header(...)` call that reaches runtime
+through an undecidable dynamic form is refused by the same read-only
+sentinel as `camel.set_property(...)`, with the same typed error and
+`script:` hint.
+Rhai also seeds read-only evaluation with owned working-copy
 snapshots, but it has no JavaScript-style throwing mutation traps over them,
 so the create-time walk is Rhai's only rejection mechanism for these forms.
 This change closes the former known-remaining gap of Rhai method-call
@@ -1061,6 +1066,24 @@ deprecation period (owner decision 2026-10-02).
 - **THEN** creation SHALL succeed; the create-time read-only walk SHALL NOT
   apply to mutating mode
 
+#### Scenario: read-only camel.set_header is rejected at create time
+
+- **GIVEN** a read-only js expression whose source calls
+  `camel.set_header("k", "v")`
+- **WHEN** the expression is created
+- **THEN** creation SHALL fail via the existing compile-time walk (the
+  `set_header` name is already in the rejected mutator set)
+
+#### Scenario: read-only camel.set_header throws at runtime like set_property
+
+- **GIVEN** a read-only js expression whose source is
+  `const m = camel.set_header; m("k", "v"); true` (an undecidable dynamic
+  form, so creation succeeds)
+- **WHEN** the expression evaluates against an exchange without header `k`
+- **THEN** evaluation SHALL fail with the same typed read-only error and
+  `script:` hint that an aliased `camel.set_property("k", "v")` call
+  produces, and the header SHALL remain absent
+
 ### Requirement: Read surface parity across evaluation modes
 
 Read-only and mutating evaluation SHALL expose the same read surface within
@@ -1070,9 +1093,16 @@ read-only scope SHALL include the `properties` variable, and the Rhai script-ste
 SHALL register `header()`, `property()`, `has_header()`, and `has_property()`
 backed by the pre-evaluation snapshot maps. JavaScript SHALL expose
 `camel.header(name)`, `camel.property(name)`, `camel.has_header(name)`, and
-`camel.has_property(name)`. MiniJinja SHALL expose `header(name)`,
+`camel.has_property(name)`, and SHALL expose `camel.set_header(name, value)`
+as a mutator mirroring `camel.set_property(name, value)` against the live
+headers view. MiniJinja SHALL expose `header(name)`,
 `property(name)`, `has_header(name)`, and `has_property(name)` beside its
-`body`, `headers`, and `exchangeProperty` context entries. Simple SHALL expose
+`body`, `headers`, and `exchangeProperty` context entries, plus a
+`properties` context entry that resolves to the same Exchange property map as
+`exchangeProperty` — a second template name for the same map, not a new data
+source; `exchangeProperty` remains for back-compat. The `properties` entry
+counts toward `max-context-size` exactly as every other context entry does.
+Simple SHALL expose
 `has_header(name)` and `has_property(name)` beside its `header.<name>` and
 `exchangeProperty.<name>` accessors.
 
@@ -1123,6 +1153,43 @@ backed by the pre-evaluation snapshot maps. JavaScript SHALL expose
 - **WHEN** the step evaluates
 - **THEN** `camel.headers.get("k")` SHALL return `"new"` (live behavior,
   unchanged)
+
+#### Scenario: minijinja properties alias resolves the same map as exchangeProperty
+
+- **GIVEN** an exchange with property `k` set to `"v"`
+- **WHEN** `{{ properties.k }}` and `{{ exchangeProperty.k }}` are each
+  rendered by a MiniJinja expression against that exchange
+- **THEN** both renderings SHALL produce `"v"` (identical output)
+
+#### Scenario: minijinja exchangeProperty stays available
+
+- **GIVEN** an existing template using `{{ exchangeProperty.k }}`
+- **WHEN** it renders against an exchange with property `k` set
+- **THEN** the rendering SHALL succeed unchanged (back-compat)
+
+#### Scenario: minijinja properties alias respects strict undefined
+
+- **GIVEN** an exchange without property `missing`
+- **WHEN** `{{ properties.missing }}` renders under strict-undefined (S2)
+- **THEN** rendering SHALL fail with the same undefined-path error class
+  `{{ exchangeProperty.missing }}` produces
+
+#### Scenario: minijinja properties entry counts toward max-context-size
+
+- **GIVEN** an exchange with an empty body, no headers, and only property
+  `k` = `"v"`
+- **WHEN** the bounded context build runs with `max-context-size` = `76`
+- **THEN** the build SHALL succeed (the serialized context is 76 bytes with
+  both `exchangeProperty` and `properties` present); with `max-context-size`
+  = `75` the build SHALL fail with the context-size error
+
+#### Scenario: camel.set_header writes back to exchange headers
+
+- **GIVEN** a js `script:` step with source
+  `camel.set_header("k", "v"); camel.headers.get("k")`
+- **WHEN** the step evaluates against an exchange without header `k`
+- **THEN** the script result SHALL be `"v"` (live view observes the write)
+  and the Exchange SHALL carry header `k` = `"v"` after the step
 
 ### Requirement: Predicate results are strictly boolean
 
