@@ -33,9 +33,11 @@ toml            = { workspace = true }
 sha2            = { workspace = true }
 hex             = { workspace = true }
 camel-otel      = { workspace = true, optional = true }
+schemars        = { workspace = true, optional = true }
 
 [features]
 otel = ["dep:camel-otel"]
+schema = ["dep:schemars"]
 
 [dev-dependencies]
 camel-component-api = { workspace = true, features = ["test-support"] }

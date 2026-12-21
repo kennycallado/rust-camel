@@ -1,8 +1,11 @@
 //! Executable contract between `schemas/jms-pool-health-config.json` and the
 //! four health fields of [`JmsPoolConfig`].
 //!
-//! The schema is a hand-authored, scoped fragment: it must reject bad health
-//! values while leaving every other pool property to runtime validation.
+//! The schema is GENERATED from Rust: `cargo xtask schema` emits it from
+//! the `schema`-feature view type `JmsPoolHealthConfig`
+//! (`crates/components/camel-jms/src/config.rs`). The tests below pin the
+//! published fragment semantics: four health properties, bounds, defaults,
+//! enum, and rejection behavior — the runtime contract does not change.
 
 use std::path::PathBuf;
 
@@ -54,6 +57,46 @@ fn object_with(property_name: &str, value: Value) -> Value {
     map.insert(property_name.to_string(), value);
     Value::Object(map)
 }
+
+/// The published pre-generation fragment (worktree base f36193388).
+/// Generated output must equal this, modulo the three schemars `format`
+/// annotations the generator legitimately adds.
+const PUBLISHED_BASELINE: &str = r#"{
+"$schema": "https://json-schema.org/draft/2020-12/schema",
+"$id": "https://raw.githubusercontent.com/kennycallado/rust-camel/main/schemas/jms-pool-health-config.json",
+"title": "JMS pool health configuration (scoped fragment)",
+"description": "Scoped fragment for the four JMS pool health fields. This is not a complete JMS pool validator: it defines only health_timeout_ms, health_failure_threshold, health_broker_probe_mode, and health_check_interval_ms. Every other pool property (brokers, max_bridges, start/reconnect timings, cache directory, retry policy) keeps its runtime validation in JmsPoolConfig::validate(), and additional properties are permitted here by design.",
+"type": "object",
+"properties": {
+  "health_timeout_ms": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 18446744073709551615,
+    "default": 3000,
+    "description": "Liveness deadline for one JMS health RPC, in milliseconds, stored as a u64."
+  },
+  "health_failure_threshold": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 4294967295,
+    "default": 3,
+    "description": "Consecutive failed liveness probes required before the bridge restarts, stored as a u32."
+  },
+  "health_broker_probe_mode": {
+    "type": "string",
+    "enum": ["reuse", "skip"],
+    "default": "reuse",
+    "description": "Broker diagnostic strategy for health checks: reuse one provider probe path or skip broker I/O."
+  },
+  "health_check_interval_ms": {
+    "type": "integer",
+    "minimum": 1,
+    "default": 5000,
+    "description": "Delay between health liveness probes, in milliseconds, stored as a u64."
+  }
+},
+"additionalProperties": true
+}"#;
 
 #[test]
 fn schema_compiles_and_is_scoped_to_four_health_properties() {
@@ -122,6 +165,54 @@ fn schema_defaults_minimums_enum_and_runtime_agree() {
     assert_eq!(modes, vec!["reuse", "skip"]);
     assert_eq!(mode["default"], "reuse");
     assert_eq!(cfg.health_broker_probe_mode, HealthBrokerProbeMode::Reuse);
+}
+
+/// `cargo xtask schema --check` proves reproducibility, not compatibility.
+/// This pins compatibility with the published pre-generation fragment:
+/// parsed-JSON equality after removing ONLY the three `format` annotations
+/// the schemars generator adds. Catches changes to $schema, $id, title,
+/// descriptions, required, enum order, and bounds.
+#[test]
+fn generated_schema_matches_published_baseline() {
+    let expected: Value =
+        serde_json::from_str(PUBLISHED_BASELINE).expect("embedded baseline must parse");
+    let mut actual = load_schema();
+
+    // The only permitted additions are these three format annotations.
+    let allowed_formats = [
+        ("health_timeout_ms", "uint64"),
+        ("health_failure_threshold", "uint32"),
+        ("health_check_interval_ms", "uint64"),
+    ];
+    let props = actual["properties"]
+        .as_object_mut()
+        .expect("properties object");
+    for (name, format) in allowed_formats {
+        match props.get_mut(name).and_then(|p| p.as_object_mut()) {
+            Some(p) => {
+                if let Some(found) = p.remove("format") {
+                    assert_eq!(
+                        found,
+                        serde_json::Value::String(format.to_string()),
+                        "`{name}` may only carry the format annotation `{format}`"
+                    );
+                }
+            }
+            None => panic!("property `{name}` missing from generated schema"),
+        }
+    }
+    // No other property may carry a format annotation.
+    for (name, prop) in props.iter() {
+        assert!(
+            prop.get("format").is_none(),
+            "unexpected `format` annotation on `{name}`"
+        );
+    }
+
+    assert_eq!(
+        actual, expected,
+        "generated schema drifted from the published baseline"
+    );
 }
 
 #[test]

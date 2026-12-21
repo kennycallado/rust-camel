@@ -31,6 +31,8 @@ pub use component::{
     BRIDGE_TRANSPORT_ERROR_PREFIX, BridgeSlot, BridgeState, CapabilityRequirements, JmsBridgePool,
     JmsComponent, is_bridge_transport_error,
 };
+#[cfg(feature = "schema")]
+pub use config::JmsPoolHealthConfig;
 pub use config::default_bridge_cache_dir;
 pub use config::{
     AcknowledgementMode, BrokerConfig, DestinationType, ExchangePattern, HealthBrokerProbeMode,

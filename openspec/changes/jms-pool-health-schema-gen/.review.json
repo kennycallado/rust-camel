@@ -1,0 +1,34 @@
+{
+  "kind": "holistic-review",
+  "change": "jms-pool-health-schema-gen",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "git:62a09017c99d24ef26ad7c5f6a09b249b1928b79",
+  "artifact_hash": "sha256:32e7f245a82b36fd5c3c4dde599e9230deccb15a152b3d2b2aca1f70189153b3",
+  "findings": [
+    {
+      "severity": "minor",
+      "class": "absurd (plan-inherited)",
+      "finding": "Redundant cfg_attr(feature = \"schema\", derive(JsonSchema)) on the already cfg-gated JmsPoolHealthConfig struct — cosmetic; mirrors the enum pattern; matches blessed plan verbatim."
+    },
+    {
+      "severity": "minor",
+      "class": "out-of-scope (pre-existing)",
+      "finding": "Drift message in run_schema_generation --check names a stale artifact set; predates the change. Filed bd rc-39od1 (discovered-from rc-ljw1a)."
+    },
+    {
+      "severity": "minor",
+      "class": "informational (by design)",
+      "finding": "Parity pin tolerates ABSENCE of the three format annotations (annotation-only keys); wrong-value or stray format keys still fail. Recorded so the pin is not mistaken for stricter than it is."
+    }
+  ],
+  "verification": [
+    "Independent python3 parity proof: regenerated file parsed-equal to f36193388 hand-authored file after removing exactly the three format annotations (uint64/uint32/uint64); no other format keys; baseline const fidelity confirmed",
+    "Diff = exactly proposal What Changes (14 files); all Explicitly-excluded items untouched",
+    "Canon jms/spec.md:1134 satisfied unchanged; skip_specs: true justified",
+    "All 4 task acceptance criteria met in final tree; commit sequence coherent (10 commits)",
+    "No stale hand-authored claims in live repo; llm-generic-provider README note intact",
+    "Feature unification + byte-stability reasoning verified (BTreeMap ordering, no preserve_order on the xtask path)"
+  ],
+  "reviewed_at": "2026-12-22"
+}

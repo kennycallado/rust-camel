@@ -1,0 +1,32 @@
+{
+  "kind": "plan",
+  "change": "jms-pool-health-schema-gen",
+  "verdict": "APPROVE",
+  "expert": "experts/e_gpt",
+  "hash": "sha256:32e7f245a82b36fd5c3c4dde599e9230deccb15a152b3d2b2aca1f70189153b3",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "Important: gate the view type itself with #[cfg(feature = \"schema\")]",
+        "Important: byte-stability check must compare pre/post regeneration bytes and include crates/camel-lint/schema/route-schema.json in both guards",
+        "Minor: assign Cargo.lock to Task 1.1",
+        "Minor: parity test negative control (red-then-green) in Task 1.2"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "Minor: Task 2.2 step 2 must demote let mut message to let message and delete the stale hand-authored-validation comment (unused_mut under -D warnings)"
+      ]
+    },
+    {
+      "round": 3,
+      "verdict": "APPROVE",
+      "findings": []
+    }
+  ],
+  "blessed_at": "2026-12-21"
+}

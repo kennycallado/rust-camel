@@ -1271,8 +1271,10 @@ impl std::fmt::Debug for BrokerConfig {
 }
 
 /// Broker probe strategy for JMS health checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(inline))]
 pub enum HealthBrokerProbeMode {
     Reuse,
     Skip,
@@ -1294,6 +1296,41 @@ impl HealthBrokerProbeMode {
             Self::Skip => "skip",
         }
     }
+}
+
+/// Schema-generation view of the four JMS pool health fields
+/// (`feature = "schema"` only).
+///
+/// Scoped-fragment source for `schemas/jms-pool-health-config.json`:
+/// `cargo xtask schema` derives the JSON Schema from this type. Field doc
+/// comments are the published property descriptions; the serde defaults
+/// are the same functions `JmsPoolConfig` uses, so schema defaults stay
+/// single-sourced with runtime defaults.
+#[cfg(feature = "schema")]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct JmsPoolHealthConfig {
+    /// Liveness deadline for one JMS health RPC, in milliseconds, stored as a u64.
+    #[serde(default = "default_health_timeout_ms")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(range(min = 1, max = 18446744073709551615u64))
+    )]
+    pub health_timeout_ms: u64,
+
+    /// Consecutive failed liveness probes required before the bridge restarts, stored as a u32.
+    #[serde(default = "default_health_failure_threshold")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 4294967295u32)))]
+    pub health_failure_threshold: u32,
+
+    /// Broker diagnostic strategy for health checks: reuse one provider probe path or skip broker I/O.
+    #[serde(default)]
+    pub health_broker_probe_mode: HealthBrokerProbeMode,
+
+    /// Delay between health liveness probes, in milliseconds, stored as a u64.
+    #[serde(default = "default_health_check_interval_ms")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub health_check_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1998,6 +2035,20 @@ broker_type = "activemq"
         assert_eq!(cfg.health_failure_threshold, 3);
         assert_eq!(cfg.health_broker_probe_mode, HealthBrokerProbeMode::Reuse);
         assert_eq!(cfg.health_check_interval_ms, 5_000);
+    }
+
+    /// The schema view shares the runtime default functions, so a
+    /// default-deserialized view must agree with the pool config defaults.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn schema_view_defaults_agree_with_pool_config() {
+        let view: JmsPoolHealthConfig =
+            serde_json::from_str("{}").expect("empty view deserializes");
+        let pool = JmsPoolConfig::default();
+        assert_eq!(view.health_timeout_ms, pool.health_timeout_ms);
+        assert_eq!(view.health_failure_threshold, pool.health_failure_threshold);
+        assert_eq!(view.health_broker_probe_mode, pool.health_broker_probe_mode);
+        assert_eq!(view.health_check_interval_ms, pool.health_check_interval_ms);
     }
 
     #[test]

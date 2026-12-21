@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-12-21
+# skip_specs: provenance-only change (bd rc-ljw1a). The scoped-schema
+# requirement in openspec/specs/jms/spec.md ("JMS pool health settings have
+# explicit defaults and validation") stays satisfied by the generated
+# artifact: same path, same four-property fragment, executable agreement
+# checks remain (tests/jms_pool_health_schema.rs), other pool properties
+# still permitted. Hand-authored vs generated is not normative in the
+# canon; see design.md "Spec impact".
+skip_specs: true
