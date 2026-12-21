@@ -213,6 +213,7 @@ camel-component-api | local | cargo test -p camel-component-api
 # --- camel-integration-test: tier.rs BuilderStep walk touched (sqltrans-portmodel);
 #     own tests/ suite, local (no infra needed for the unit surface)
 camel-integration-test | local | cargo test -p camel-integration-test
+camel-integration-test | local | cargo test -p camel-integration-test --features http
 camel-otel | local | cargo test -p camel-otel
 # --- xtask: own tests/ (triggered by trustpub-registrations.toml edits)
 xtask | local | cargo test -p xtask
