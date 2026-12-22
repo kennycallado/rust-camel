@@ -44,7 +44,7 @@ The `[default]` profile sets `routes = ["routes/*.yaml"]` to discover route file
 
 | Flag | Description |
 |------|-------------|
-| `--routes <GLOB>` | Override the route file pattern from `Camel.toml` |
+| `--routes <GLOB>` | Override the route file pattern from `Camel.toml`; repeatable to mix YAML and JSON patterns |
 | `--config <FILE>` | Path to `Camel.toml` (default: `Camel.toml`) |
 | `--watch` | Enable file-watcher hot-reload |
 | `--no-watch` | Disable file-watcher hot-reload |
