@@ -4322,6 +4322,14 @@ scenario:
     .expect_err("duplicate bindVar must fail at load");
     let rendered = err.to_string();
     assert!(
+        rendered.contains("doc-validation: namespaces[1]:"),
+        "duplicate bindVar must render at the second entry position: {rendered}"
+    );
+    assert!(
+        !rendered.contains("scenario["),
+        "document-level namespaces error must not render under scenario[: {rendered}"
+    );
+    assert!(
         rendered.contains("doc-validation"),
         "error must name the doc-validation class: {rendered}"
     );
@@ -4349,6 +4357,14 @@ scenario:
     )
     .expect_err("duplicate base must fail at load");
     let rendered = err.to_string();
+    assert!(
+        rendered.contains("doc-validation: namespaces[1]:"),
+        "duplicate base must render at the second entry position: {rendered}"
+    );
+    assert!(
+        !rendered.contains("scenario["),
+        "document-level namespaces error must not render under scenario[: {rendered}"
+    );
     assert!(
         rendered.contains("doc-validation"),
         "error must name the doc-validation class: {rendered}"
@@ -4383,13 +4399,26 @@ scenario:
 "#,
     )
     .expect_err("namespace bindVar must not shadow an env key");
+    let rendered = err.to_string();
     assert!(
-        err.to_string().contains("ns"),
-        "error must name the colliding key: {err}"
+        matches!(err, DocError::NamespacesValidation { index: 0, .. }),
+        "document namespaces errors must use NamespacesValidation at index 0: {err}"
     );
     assert!(
-        err.to_string().contains("doc-validation"),
-        "error must name the doc-validation class: {err}"
+        rendered.contains("doc-validation: namespaces[0]:"),
+        "rendered error must name the namespaces position: {rendered}"
+    );
+    assert!(
+        rendered.contains("ns"),
+        "error must name the colliding key: {rendered}"
+    );
+    assert!(
+        rendered.contains("env key"),
+        "error must name the reserved env key: {rendered}"
+    );
+    assert!(
+        !rendered.contains("scenario["),
+        "document-level namespaces error must not render under scenario[: {rendered}"
     );
 
     // (b) namespace bindVar equals an `envPassthrough` name.
@@ -4406,12 +4435,31 @@ scenario:
 "#,
     )
     .expect_err("namespace bindVar must not shadow an envPassthrough name");
+    let rendered = err.to_string();
     assert!(
-        err.to_string().contains("ns"),
-        "error must name the colliding key: {err}"
+        matches!(err, DocError::NamespacesValidation { index: 0, .. }),
+        "envPassthrough collision must use NamespacesValidation at index 0: {err}"
+    );
+    assert!(
+        rendered.contains("doc-validation: namespaces[0]:"),
+        "rendered error must name the namespaces position: {rendered}"
+    );
+    assert!(
+        rendered.contains("ns"),
+        "error must name the colliding key: {rendered}"
+    );
+    assert!(
+        rendered.contains("envPassthrough name"),
+        "error must name the reserved envPassthrough declaration: {rendered}"
+    );
+    assert!(
+        !rendered.contains("scenario["),
+        "document-level namespaces error must not render under scenario[: {rendered}"
     );
 
-    // (c) namespace bindVar equals a partner bindVar.
+    // (c) namespace bindVar equals a partner bindVar. The partner walk
+    // precedes Phase B over the same bindings, so this collision renders
+    // action-indexed (`scenario[i]`), never under `namespaces[i]`.
     let err = parse_case(
         r#"
 routeFiles: [routes.yaml]
@@ -4427,14 +4475,28 @@ scenario:
 "#,
     )
     .expect_err("namespace bindVar must not shadow a partner bindVar");
+    let rendered = err.to_string();
     assert!(
-        err.to_string().contains("ns"),
-        "error must name the colliding key: {err}"
+        matches!(err, DocError::Validation { index: 0, .. }),
+        "partner collision must render action-indexed: {err}"
+    );
+    assert!(
+        rendered.starts_with("doc-validation: scenario[0]:"),
+        "partner collision must render under scenario[0]: {rendered}"
+    );
+    assert!(
+        rendered.contains("ns"),
+        "error must name the colliding key: {rendered}"
+    );
+    assert!(
+        rendered.contains("127.0.0.1:9999/hook"),
+        "error must name the endpoint: {rendered}"
     );
 
     // Reverse direction: the partner bindVar equals a declared
     // namespace bindVar (the same equality, checked from the
-    // partner-vs-namespace walk).
+    // partner-vs-namespace walk; renders action-indexed, never under
+    // `namespaces[i]`).
     let err = parse_case(
         r#"
 routeFiles: [routes.yaml]
@@ -4450,9 +4512,68 @@ namespaces:
 "#,
     )
     .expect_err("partner bindVar must not shadow a declared namespace bindVar");
+    let rendered = err.to_string();
     assert!(
-        err.to_string().contains("ns"),
-        "error must name the colliding key: {err}"
+        matches!(err, DocError::Validation { index: 0, .. }),
+        "reverse partner collision must render action-indexed: {err}"
+    );
+    assert!(
+        rendered.starts_with("doc-validation: scenario[0]:"),
+        "reverse partner collision must render under scenario[0]: {rendered}"
+    );
+    assert!(
+        rendered.contains("ns"),
+        "error must name the colliding key: {rendered}"
+    );
+    assert!(
+        rendered.contains("127.0.0.1:9999/hook"),
+        "error must name the endpoint: {rendered}"
+    );
+}
+
+/// Namespace bindVars are reserved against the inbound listener's
+/// bindVar too: a document `namespaces:` entry of the same name is
+/// rejected at load naming the entry position.
+/// Feature-gated: without `http` the `inbound:` declaration itself is
+/// rejected first (demand-gated activation), so the collision never
+/// surfaces.
+#[cfg(feature = "http")]
+#[test]
+fn namespace_rejects_inbound_bindvar_collision() {
+    let err = parse_case(
+        r#"
+routeFiles: [routes.yaml]
+inbound:
+  bindVar: ns
+namespaces:
+- bindVar: ns
+  base: a
+scenario:
+- sleep:
+    duration: 1s
+"#,
+    )
+    .expect_err("namespace bindVar must not shadow the inbound bindVar");
+    let rendered = err.to_string();
+    assert!(
+        matches!(err, DocError::NamespacesValidation { index: 0, .. }),
+        "inbound collision must use NamespacesValidation at index 0: {err}"
+    );
+    assert!(
+        rendered.contains("doc-validation: namespaces[0]:"),
+        "rendered error must name the namespaces position: {rendered}"
+    );
+    assert!(
+        rendered.contains("inbound bindVar"),
+        "error must name the inbound bindVar reservation: {rendered}"
+    );
+    assert!(
+        rendered.contains("\"ns\""),
+        "error must name the colliding bindVar: {rendered}"
+    );
+    assert!(
+        !rendered.contains("scenario["),
+        "document-level namespaces error must not render under scenario[: {rendered}"
     );
 }
 
@@ -4498,13 +4619,22 @@ scenario:
 "#,
     )
     .expect_err("an unknown namespace key must fail at load");
+    let rendered = err.to_string();
     assert!(
-        err.to_string().contains("extra"),
-        "error must name the unknown key: {err}"
+        rendered.contains("doc-validation: namespaces[0]:"),
+        "unknown key must render at the Phase A entry position: {rendered}"
     );
     assert!(
-        err.to_string().contains("doc-validation"),
-        "error must name the doc-validation class: {err}"
+        !rendered.contains("scenario["),
+        "document-level namespaces error must not render under scenario[: {rendered}"
+    );
+    assert!(
+        rendered.contains("extra"),
+        "error must name the unknown key: {rendered}"
+    );
+    assert!(
+        rendered.contains("doc-validation"),
+        "error must name the doc-validation class: {rendered}"
     );
 }
 

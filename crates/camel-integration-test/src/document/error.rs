@@ -102,7 +102,8 @@ impl<'de> Deserialize<'de> for RawEndpointRef {
 ///
 /// - `doc-validation` class — Display carries the `doc-validation:`
 ///   token: `NotTestDocument`, `MissingScenario`, `MixedVocabulary`,
-///   `Validation`, `FinallyValidation`, `ReservedEnvKey`,
+///   `Validation`, `FinallyValidation`, `NamespacesValidation`,
+///   `ReservedEnvKey`,
 ///   `InlineRoutes`, `InlineRoutesRejected`,
 ///   `RouteFilesGlobMetacharacters`, `ProvisioningWithoutAuthority`,
 ///   `ExpectReplyOnUnsupportedSend`, `LogsBlock`.
@@ -183,6 +184,17 @@ pub enum DocError {
     #[error("doc-validation: finally[{index}]: {message}")]
     FinallyValidation {
         /// Zero-based position of the entry in the `finally:` list.
+        index: usize,
+        /// What failed.
+        message: String,
+    },
+    /// A document-level `namespaces:` entry failed validation; `index`
+    /// is the position in the `namespaces:` list. `Validation` hardcodes
+    /// `scenario[{index}]`, so section errors carry their own variant to
+    /// name `namespaces[index]` (the `finally:` precedent).
+    #[error("doc-validation: namespaces[{index}]: {message}")]
+    NamespacesValidation {
+        /// Zero-based position of the entry in the `namespaces:` list.
         index: usize,
         /// What failed.
         message: String,

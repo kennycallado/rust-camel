@@ -9,6 +9,7 @@ use crate::env_layers::AmbientLookup;
 use crate::env_layers::LayeredEnv;
 use crate::namespace;
 use crate::namespace::NamespaceBinding;
+use crate::namespace::ReservedSource;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -140,9 +141,16 @@ fn namespace_rejects_duplicate_bindvar_or_base() {
     ];
     let err = namespace::validate_namespace_entries(&duplicate_bind_var, &[])
         .expect_err("duplicate bindVars must be rejected");
+    assert_eq!(err.index, 1, "duplicate is detected on the second entry");
     assert!(
-        err.contains("ns"),
-        "error must name the offending bindVar: {err}"
+        err.message.contains("duplicate bindVar"),
+        "error must name the duplicate field: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("ns"),
+        "error must name the offending bindVar: {}",
+        err.message
     );
 
     let duplicate_base = [
@@ -151,10 +159,58 @@ fn namespace_rejects_duplicate_bindvar_or_base() {
     ];
     let err = namespace::validate_namespace_entries(&duplicate_base, &[])
         .expect_err("duplicate bases must be rejected");
+    assert_eq!(err.index, 1, "duplicate is detected on the second entry");
     assert!(
-        err.contains("112"),
-        "error must name the offending base: {err}"
+        err.message.contains("duplicate base"),
+        "error must name the duplicate field: {}",
+        err.message
     );
+    assert!(
+        err.message.contains("112"),
+        "error must name the offending base: {}",
+        err.message
+    );
+}
+
+#[test]
+fn namespace_collision_error_names_reserved_source() {
+    let raw = [("ns".to_string(), "a".to_string())];
+
+    let reserved_inbound = [("ns".to_string(), ReservedSource::InboundBindVar)];
+    let err = namespace::validate_namespace_entries(&raw, &reserved_inbound)
+        .expect_err("a bindVar colliding with an inbound bindVar must be rejected");
+    assert_eq!(err.index, 0, "the collision is on the first entry");
+    assert!(
+        err.message
+            .contains("collides with the reserved inbound bindVar"),
+        "error must name the reserved source: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("\"ns\""),
+        "error must name the colliding bindVar: {}",
+        err.message
+    );
+
+    // Direct call: through the parser the h2 walk errors first, so this
+    // provenance never reaches Phase B.
+    let reserved_partner = [("ns".to_string(), ReservedSource::PartnerBindVar)];
+    let err = namespace::validate_namespace_entries(&raw, &reserved_partner)
+        .expect_err("a bindVar colliding with a partner bindVar must be rejected");
+    assert!(
+        err.message
+            .contains("collides with the reserved partner bindVar"),
+        "error must name the reserved source: {}",
+        err.message
+    );
+
+    assert_eq!(ReservedSource::EnvKey.label(), "env key");
+    assert_eq!(
+        ReservedSource::EnvPassthrough.label(),
+        "envPassthrough name"
+    );
+    assert_eq!(ReservedSource::PartnerBindVar.label(), "partner bindVar");
+    assert_eq!(ReservedSource::InboundBindVar.label(), "inbound bindVar");
 }
 
 #[test]

@@ -71,9 +71,9 @@ pub use env_layers::{AmbientLookup, LayeredEnv, ambient_std};
 pub use inbound::provision_inbound;
 pub use log_capture::{LogEvent, WindowHandle, capture_installed, ensure_capture_subscriber};
 pub use namespace::{
-    MAX_DOCUMENTS, MAX_MINT_LEN, NamespaceBinding, RUN_ID_HEX_LEN, apply_namespaces,
-    check_discovery_cap, generate_run_id, is_valid_namespace_value, mint_namespace,
-    validate_namespace_entries,
+    MAX_DOCUMENTS, MAX_MINT_LEN, NamespaceBinding, NamespaceEntryError, RUN_ID_HEX_LEN,
+    ReservedSource, apply_namespaces, check_discovery_cap, generate_run_id,
+    is_valid_namespace_value, mint_namespace, validate_namespace_entries,
 };
 #[cfg(feature = "redis")]
 pub use redis_action::execute_redis_del;

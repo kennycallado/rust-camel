@@ -1,0 +1,10 @@
+{
+  "change": "itest-namespace-error-polish",
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:bbddd7d779212125a27c743cf11ff4163caecdd9827028df0dff883f5d40a5d6",
+  "expert": "e_glm",
+  "date": "2026-12-22",
+  "rounds": 1,
+  "note": "Owner-channel expert override (mission 820): e_glm replaces e_gpt at both blessing gates. Spec bless: round 0 BLESS-WITH-FIXES (0291842806...), round 1 BLESS (ec89d5c6...); post-bless cosmetic cleanup applied per expert's no-re-bless note. Plan bless round 1: BLESS-WITH-FIXES at hash bbddd7d7... effective once F1-F5 applied verbatim (no re-bless). F1 EnvPassthrough label literal (2 sites), F2 passthrough arm pins source label (2 sites), F3 rustfmt-2024 export order, F4 no-arg format! -> string literals, F5 http after-count >=449. All five applied verbatim; no other tasks.md edits. tasks.md sha256 at bless time: 884c14dd...1257 (expert-recorded prefix). Plan reviewer (r_glm) round 2: APPROVE."
+}

@@ -51,6 +51,42 @@ pub struct NamespaceBinding {
     pub base: String,
 }
 
+/// The provenance of a key that a namespace bindVar must not shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservedSource {
+    /// A key in the document `env:` map.
+    EnvKey,
+    /// A name in the document `envPassthrough:` list.
+    EnvPassthrough,
+    /// A partner bindVar declared by a scenario action.
+    PartnerBindVar,
+    /// The inbound listener's bindVar.
+    InboundBindVar,
+}
+
+impl ReservedSource {
+    /// Human-readable label naming the reserved source in error messages.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EnvKey => "env key",
+            Self::EnvPassthrough => "envPassthrough name",
+            Self::PartnerBindVar => "partner bindVar",
+            Self::InboundBindVar => "inbound bindVar",
+        }
+    }
+}
+
+/// A rejected `namespaces:` entry: its position in the list and what
+/// failed.
+#[derive(Clone, Debug)]
+pub struct NamespaceEntryError {
+    /// Zero-based position of the entry in the `namespaces:` list.
+    pub index: usize,
+    /// What failed.
+    pub message: String,
+}
+
 /// Generates a fresh run id from the OS CSPRNG: four bytes rendered as
 /// exactly eight lowercase hex characters.
 ///
@@ -165,49 +201,63 @@ pub fn apply_namespaces(
 /// Validates the raw `(bindVar, base)` pairs of a document's `namespaces:`
 /// section and returns the typed bindings.
 ///
-/// `reserved` carries the keys a namespace bindVar must not shadow: the
-/// document `env:` keys, the `envPassthrough` names, and the partner
-/// bindVars (the document caller assembles that list).
+/// `reserved` carries the keys a namespace bindVar must not shadow and
+/// their provenance: the document `env:` keys, the `envPassthrough`
+/// names, the partner bindVars, and the inbound bindVar (the document
+/// caller assembles that list).
 ///
 /// # Errors
 ///
-/// Returns an owned error naming the offending entry index and field when a
-/// bindVar is empty, a base does not match the grammar, a bindVar collides
-/// with a reserved key, or a bindVar or base repeats within the list.
+/// Returns a [`NamespaceEntryError`] naming the offending entry index and
+/// field when a bindVar is empty, a base does not match the grammar, a
+/// bindVar collides with a reserved key, or a bindVar or base repeats
+/// within the list.
 #[must_use = "the validated bindings must be used by the caller"]
 pub fn validate_namespace_entries(
     raw: &[(String, String)],
-    reserved: &[String],
-) -> Result<Vec<NamespaceBinding>, String> {
+    reserved: &[(String, ReservedSource)],
+) -> Result<Vec<NamespaceBinding>, NamespaceEntryError> {
     let mut bindings: Vec<NamespaceBinding> = Vec::with_capacity(raw.len());
 
     for (index, (bind_var, base)) in raw.iter().enumerate() {
         if bind_var.is_empty() {
-            return Err(format!("namespaces[{index}]: bindVar must not be empty"));
+            return Err(NamespaceEntryError {
+                index,
+                message: "bindVar must not be empty".to_string(),
+            });
         }
         if !is_valid_base(base) {
-            return Err(format!(
-                "namespaces[{index}]: base {base:?} for bindVar {bind_var:?} must match \
-                 [A-Za-z0-9][A-Za-z0-9_-]{{0,31}}"
-            ));
+            return Err(NamespaceEntryError {
+                index,
+                message: format!(
+                    "base {base:?} for bindVar {bind_var:?} must match \
+                     [A-Za-z0-9][A-Za-z0-9_-]{{0,31}}"
+                ),
+            });
         }
-        if reserved.iter().any(|key| key == bind_var) {
-            return Err(format!(
-                "namespaces[{index}]: bindVar {bind_var:?} collides with a reserved key"
-            ));
+        if let Some((key, source)) = reserved.iter().find(|(key, _)| key == bind_var) {
+            return Err(NamespaceEntryError {
+                index,
+                message: format!(
+                    "bindVar {bind_var:?} collides with the reserved {} {key:?}",
+                    source.label()
+                ),
+            });
         }
         if bindings
             .iter()
             .any(|existing| existing.bind_var == *bind_var)
         {
-            return Err(format!(
-                "namespaces[{index}]: duplicate bindVar {bind_var:?} in the document"
-            ));
+            return Err(NamespaceEntryError {
+                index,
+                message: format!("duplicate bindVar {bind_var:?} in the document"),
+            });
         }
         if bindings.iter().any(|existing| existing.base == *base) {
-            return Err(format!(
-                "namespaces[{index}]: duplicate base {base:?} in the document"
-            ));
+            return Err(NamespaceEntryError {
+                index,
+                message: format!("duplicate base {base:?} in the document"),
+            });
         }
 
         bindings.push(NamespaceBinding {

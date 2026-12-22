@@ -35,7 +35,7 @@ use camel_core::RouteDefinition;
 use noyalib::compat::serde_yaml;
 use serde::Deserialize;
 
-use crate::namespace::{NamespaceBinding, validate_namespace_entries};
+use crate::namespace::{NamespaceBinding, ReservedSource, validate_namespace_entries};
 use error::{RawEndpointRef, classify_yaml_error, endpoint_from_raw, parse_duration};
 
 // The partner-script grammar lives in its own module; the public
@@ -846,25 +846,34 @@ pub fn parse_scenario_document(path: &Path) -> Result<ScenarioDocument, DocError
     // Phase B (bd rc-ql8eq): validate and type the raw namespace
     // entries against the full reservation list: document `env:` keys,
     // `envPassthrough` names, partner bindVars, and the inbound
-    // bindVar. Errors name the entry index and field through the
-    // helper's own `namespaces[i]:` prefix.
-    let mut reserved: Vec<String> = Vec::new();
+    // bindVar. Errors name the entry index and field; the
+    // `NamespacesValidation` variant renders the `namespaces[index]`
+    // position.
+    let mut reserved: Vec<(String, ReservedSource)> = Vec::new();
     if let Some(env) = raw.env.as_ref() {
-        reserved.extend(env.keys().cloned());
+        reserved.extend(env.keys().map(|key| (key.clone(), ReservedSource::EnvKey)));
     }
     if let Some(env_passthrough) = raw.env_passthrough.as_ref() {
-        reserved.extend(env_passthrough.iter().cloned());
+        reserved.extend(
+            env_passthrough
+                .iter()
+                .map(|name| (name.clone(), ReservedSource::EnvPassthrough)),
+        );
     }
     for action in &scenario {
         for (bind_var, _) in action.bindings() {
-            reserved.push(bind_var.to_string());
+            reserved.push((bind_var.to_string(), ReservedSource::PartnerBindVar));
         }
     }
     if let Some(inbound) = inbound.as_ref() {
-        reserved.push(inbound.bind_var.clone());
+        reserved.push((inbound.bind_var.clone(), ReservedSource::InboundBindVar));
     }
-    let namespaces = validate_namespace_entries(&raw_namespaces, &reserved)
-        .map_err(|message| DocError::Validation { index: 0, message })?;
+    let namespaces = validate_namespace_entries(&raw_namespaces, &reserved).map_err(|err| {
+        DocError::NamespacesValidation {
+            index: err.index,
+            message: err.message,
+        }
+    })?;
     // (i) Partner-target cross-check: a `partner` validate target URI
     // must equal a harness endpoint reference declared by the
     // scenario's own `send`/`receive` actions (URI string equality),
@@ -981,27 +990,32 @@ pub fn parse_scenario_document(path: &Path) -> Result<ScenarioDocument, DocError
 /// Phase A of the `namespaces:` parse (bd rc-ql8eq): extract the raw
 /// `(bindVar, base)` pairs from the section. The grammar is a list of
 /// maps with exactly `bindVar` and `base`; unknown keys, non-map
-/// entries, and a non-list section are rejected naming the entry.
-/// Semantic validation (grammar, uniqueness, reservations) is Phase B,
-/// after the scenario actions are built.
+/// entries, and a non-list section are rejected naming the entry (the
+/// `NamespacesValidation` variant renders the `namespaces[index]`
+/// prefix; the non-list section error uses index 0). Semantic
+/// validation (grammar, uniqueness, reservations) is Phase B, after
+/// the scenario actions are built.
 fn namespaces_from_raw(
     value: Option<serde_yaml::Value>,
 ) -> Result<Vec<(String, String)>, DocError> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    let section_error = |message: String| DocError::Validation { index: 0, message };
+    let entry_error =
+        |index: usize, message: String| DocError::NamespacesValidation { index, message };
     let serde_yaml::Value::Sequence(entries) = value else {
-        return Err(section_error(format!(
-            "`namespaces` must be a list of maps with `bindVar` and `base`, got {value:?}"
-        )));
+        return Err(entry_error(
+            0,
+            format!("`namespaces` must be a list of maps with `bindVar` and `base`, got {value:?}"),
+        ));
     };
     let mut pairs = Vec::with_capacity(entries.len());
     for (index, item) in entries.into_iter().enumerate() {
         let serde_yaml::Value::Mapping(ref map) = item else {
-            return Err(section_error(format!(
-                "namespaces[{index}] must be a map with `bindVar` and `base`, got {item:?}"
-            )));
+            return Err(entry_error(
+                index,
+                format!("entry must be a map with `bindVar` and `base`, got {item:?}"),
+            ));
         };
         let mut bind_var: Option<String> = None;
         let mut base: Option<String> = None;
@@ -1009,32 +1023,27 @@ fn namespaces_from_raw(
             match key.as_str() {
                 "bindVar" => {
                     let text = value.as_str().ok_or_else(|| {
-                        section_error(format!(
-                            "namespaces[{index}]: `bindVar` must be a string, got {value:?}"
-                        ))
+                        entry_error(index, format!("`bindVar` must be a string, got {value:?}"))
                     })?;
                     bind_var = Some(text.to_string());
                 }
                 "base" => {
                     let text = value.as_str().ok_or_else(|| {
-                        section_error(format!(
-                            "namespaces[{index}]: `base` must be a string, got {value:?}"
-                        ))
+                        entry_error(index, format!("`base` must be a string, got {value:?}"))
                     })?;
                     base = Some(text.to_string());
                 }
                 other => {
-                    return Err(section_error(format!(
-                        "namespaces[{index}]: unknown field `{other}`; expected `bindVar` and `base`"
-                    )));
+                    return Err(entry_error(
+                        index,
+                        format!("unknown field `{other}`; expected `bindVar` and `base`"),
+                    ));
                 }
             }
         }
-        let bind_var = bind_var.ok_or_else(|| {
-            section_error(format!("namespaces[{index}] requires a `bindVar` key"))
-        })?;
-        let base = base
-            .ok_or_else(|| section_error(format!("namespaces[{index}] requires a `base` key")))?;
+        let bind_var =
+            bind_var.ok_or_else(|| entry_error(index, "requires a `bindVar` key".to_string()))?;
+        let base = base.ok_or_else(|| entry_error(index, "requires a `base` key".to_string()))?;
         pairs.push((bind_var, base));
     }
     Ok(pairs)
