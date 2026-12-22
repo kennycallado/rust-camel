@@ -35,7 +35,7 @@ let expr = lang.create_expression(
 
 </details>
 
-Each `MinijinjaExpression` owns an `Arc<minijinja::Environment<'static>>`. Templates are added once during construction and compiled immediately. Subsequent evaluations look up templates by name with no recompilation. At evaluation time, the expression renders the template against the exchange context and returns the output as the expression value. The template context exposes `body`, `headers`, and `exchangeProperty`. Exchange headers are available as `headers.name` inside the template. The context also exposes the callable readers `header(name)`, `property(name)`, `has_header(name)`, and `has_property(name)`. The presence readers test key containment: a key whose stored value is `null` is present. The reader maps are a per-evaluation snapshot, and templates cannot mutate the Exchange. An XML body renders as a flat string.
+Each `MinijinjaExpression` owns an `Arc<minijinja::Environment<'static>>`. Templates are added once during construction and compiled immediately. Subsequent evaluations look up templates by name with no recompilation. At evaluation time, the expression renders the template against the exchange context and returns the output as the expression value. The template context exposes `body`, `headers`, `exchangeProperty`, and `properties` (an alias for the same Exchange property map). Exchange headers are available as `headers.name` inside the template. The context also exposes the callable readers `header(name)`, `property(name)`, `has_header(name)`, and `has_property(name)`. The presence readers test key containment: a key whose stored value is `null` is present. The reader maps are a per-evaluation snapshot, and templates cannot mutate the Exchange. An XML body renders as a flat string.
 
 Every template source must wrap in exactly one top-level `{% autoescape "html"|"json"|"none" %}...{% endautoescape %}` block. A lexical validator enforces this at compile time and rejects malformed templates immediately. This gives render output a declared escape strategy before any data interpolation occurs. Synchronous MiniJinja rendering runs on a Tokio blocking thread via `spawn_blocking`. The route future wraps the join handle in `tokio::time::timeout` for the configured render deadline. MiniJinja fuel provides an instruction budget that stops runaway templates, infinite loops, and algorithmic-complexity attacks.
 
@@ -65,7 +65,7 @@ A `Body::Stream` is carried as an invalid value that is validated at lookup. Any
 
 ## Time
 
-MiniJinja templates have no wall-clock access: there is no `now` function, filter, or context value. The template context is exchange-derived (`body`, `headers`, `exchangeProperty`) and does not grow. The sandbox surface is unchanged.
+MiniJinja templates have no wall-clock access: there is no `now` function, filter, or context value. The template context is exchange-derived (`body`, `headers`, `exchangeProperty`, `properties`) and does not grow. The sandbox surface is unchanged.
 
 A route that needs a timestamp computes it upstream with Simple `date:` or Rhai `now_ms()` and passes it as a header or property. Set a header with `${date:now}` and render `{{ headers.renderedAt }}`. `{{ now() }}` fails at evaluation as an unknown function.
 

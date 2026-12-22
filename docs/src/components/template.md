@@ -77,7 +77,7 @@ The root setting changes file location and confinement only. ADR-0047 remains in
 
 The Producer replaces `exchange.input.body` with the rendered output as `Body::Text`. Headers and properties are preserved unchanged. On any render failure — strict-undefined variable, output-size overflow, fuel exhaustion, recursion limit, or execution timeout — the body is left byte-identical to the inbound value. The route `ErrorHandler` then owns the operational signal.
 
-The rendering context exposes three top-level keys: `body`, `headers`, and `exchangeProperty`. `Body::Text` and `Body::Bytes` (lossy UTF-8) are accepted. `Body::Json` exposes its fields as `{{ body.field }}`. `Body::Stream` is rejected with a guidance error pointing to `stream_cache` upstream. `Body::Empty` renders to an empty string without tripping strict-undefined.
+The rendering context exposes three top-level keys: `body`, `headers`, and `exchangeProperty` (`properties` is an alias for the same Exchange property map). `Body::Text` and `Body::Bytes` (lossy UTF-8) are accepted. `Body::Json` exposes its fields as `{{ body.field }}`. `Body::Stream` is rejected with a guidance error pointing to `stream_cache` upstream. `Body::Empty` renders to an empty string without tripping strict-undefined.
 
 Every template must select `html`, `json`, or `none` through a top-level `{% autoescape %}` block or through the component-wide `default-autoescape` configuration described below. The component enforces the selection at compile time. There is no global default; per-render output context is an operator decision, not a framework assumption.
 
@@ -149,7 +149,7 @@ fuel = 100000
 | render | `max-output-size` | 1 MiB | rendered output bytes per render |
 | render | `fuel` | 100000 | per-render instruction accounting |
 
-The two layers are checked at different times. Acquisition limits apply while building the compiled template set. Render limits apply per Exchange on the hot path. Exhausting any limit fails the operation; no limit truncates and reports success.
+The two layers are checked at different times. Acquisition limits apply while building the compiled template set. Render limits apply per Exchange on the hot path. Exhausting any limit fails the operation; no limit truncates and reports success. The serialized context includes both `exchangeProperty` and its `properties` alias, so `max-context-size` counts both.
 
 ## Dev watch
 

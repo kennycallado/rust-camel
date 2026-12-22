@@ -51,4 +51,6 @@ XPath is body-only. It exposes no header or property readers: `has_header(...)` 
 
 Use XPath when the body carries XML and you need to select elements or test attributes. For structured JSON bodies, use [JSONPath](jsonpath.md).
 
+XPath 1.0 has no regular-expression functions: `matches` and `replace` arrive with XPath 2.0 and 3.0, and `sxd-xpath` implements 1.0 by design. Route logic that needs regex must apply it outside the XPath expression, for example in a script-language step on the extracted value. Scenario validation can use the regex expectation (`camel_matchers::Expectation::Regex`).
+
 **Reference**: [Language SPI](https://github.com/kennycallado/rust-camel/blob/main/crates/languages/camel-language-api/CONTEXT.md) · [XPath crate](https://github.com/kennycallado/rust-camel/blob/main/crates/languages/camel-language-xpath/CONTEXT.md)
