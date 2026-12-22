@@ -490,3 +490,33 @@ async fn quoted_escape_is_raw_text() {
         .expect("must evaluate");
     assert_eq!(val, Value::String("\"a\\n\"".to_string()));
 }
+
+#[tokio::test]
+async fn unknown_call_forms_fail_in_template_slots() {
+    let lang = SimpleLanguage::new();
+    for src in [
+        "count=${body.size()}",
+        "empty=${body.isEmpty()}",
+        "n=${size()}",
+        "e=${isEmpty()}",
+    ] {
+        let err = match lang.create_expression(src) {
+            Ok(_) => panic!("source {src:?} must fail at creation"),
+            Err(err) => err,
+        };
+        match err {
+            LanguageError::ParseError { reason, .. } => assert!(
+                reason.contains("unknown function"),
+                "source {src:?} must name unknown function, got: {reason}"
+            ),
+            other => panic!("source {src:?} must be a parse error, got: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn delegate_payload_is_opaque() {
+    let _expr = SimpleLanguage::new()
+        .create_expression("${rhai:body.size()}")
+        .expect("delegate payload must stay opaque");
+}

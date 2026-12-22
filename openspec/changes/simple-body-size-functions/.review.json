@@ -1,0 +1,25 @@
+{
+  "change": "simple-body-size-functions",
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "first_verdict": "APPROVE-WITH-FINDINGS",
+  "resolution": "single Minor fixed: tests/scalar_expressions.rs header now cites canon openspec/specs/simple-language/spec.md (matches plan-sanctioned crate CONTEXT.md:57 citation); re-verified APPROVE by same reviewer",
+  "reviewer": "reviewers/r_glm",
+  "expert": "experts/e_glm (spec+plan blessing gates, owner override channel for mission 814)",
+  "artifact_hash": "sha256:e5e79053ba812933d14967e34dd7123bf1b15b6bb7b8ca90f1f74359cb6bc8b0",
+  "impl": "4 commits: 5ef5c2112 spec, 0a64c4bbf plan, 5131208ff tests, 435999c62 docs; zero src/ changes",
+  "test_counts": "277 lib / 41 scalar_expressions / 34 template_mode (baseline 277/35/32)",
+  "gates": {
+    "fmt": 0,
+    "clippy_camel_language_simple": 0,
+    "clippy_workspace_block_in_gates_local": "PASS",
+    "lane_camel_language_simple": "PASS",
+    "cargo_build_workspace": 0,
+    "cargo_test_workspace_lib": 0,
+    "hexagonal_architecture_boundaries_test": 0,
+    "gates_local": "exit 0 — 31 passed / 0 failed / 4 skipped (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit: CI-owned network/docs-toolchain defaults)",
+    "openspec_validate": true
+  },
+  "na_gates": "none — diff touches .rs (tests) and .md; every Rust gate ran",
+  "date": "2026-12-22"
+}

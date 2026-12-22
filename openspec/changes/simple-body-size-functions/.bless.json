@@ -1,0 +1,12 @@
+{
+  "change": "simple-body-size-functions",
+  "kind": "plan",
+  "verdict": "APPROVED",
+  "rounds": 1,
+  "hash": "sha256:e5e79053ba812933d14967e34dd7123bf1b15b6bb7b8ca90f1f74359cb6bc8b0",
+  "expert": "experts/e_glm",
+  "override": "owner channel: e_glm replaces e_gpt at both blessing gates for mission 814 (e_gpt weekly quota exhausted; template policy allows e_glm for P3)",
+  "plan_review": "r_glm 'proceed after fixes' — 1 Important (vacuous 'exactly five calls' grep, phrase wraps lines 46/47) + 2 Minor applied before bless; minor non-blocking notes left for apply review (Rule A/C label, five-grep count, body.size()/isEmpty() literal grep at apply)",
+  "validated": true,
+  "date": "2026-12-22"
+}

@@ -21,6 +21,12 @@
 
 > **Note:** Body field access (`${body.field}`) only works on `Body::Json` and returns `Value::Null` for other body types or missing fields.
 
+### Function calls
+
+Simple accepts a closed set of seven function calls: `int(E)`, `string(E)`, `default(a, b)`, `min(E, E)`, `max(E, E)`, `has_header(key)`, and `has_property(key)`. The arities are 1, 1, 2, 2, 2, 1, and 1. Wrong arity or any other function name is a parse error.
+
+Receiver method-call syntax over a lookup (`${body.size()}`, `${body.isEmpty()}`) and bare calls (`size()`, `isEmpty()`) fail compilation with the `unknown function` parse error. Simple has no OGNL-style method invocation. A dotted lookup without `(` stays a body-field path. For body size or emptiness predicates, use a delegate language (for example `${rhai:...}`) or precompute the value into a header or property.
+
 ## Supported Operators
 
 | Operator | Example | Description |
@@ -41,7 +47,7 @@ Combine multiple conditions with `&&` (AND) and `||` (OR):
 
 | Expression | Description |
 |------------|-------------|
-| `${body} != null && ${body} != ''` | Body is present and non-empty |
+| `${body} != null && ${body} != ''` | Body is non-null and not empty text (an empty `Bytes` body also passes; not a general emptiness test) |
 | `${header.type} == 'order' \|\| ${header.type} == 'invoice'` | Type is order or invoice |
 | `${body.status} == 'active' && ${body.score} > 50` | Status is active AND score > 50 |
 

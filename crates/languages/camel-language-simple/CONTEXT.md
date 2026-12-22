@@ -43,12 +43,19 @@ _Avoid_: truthiness, `as_bool` coercion, non-boolean predicate
 
 Precedence, lowest to highest: `||` < `&&` < comparison < sum < product < unary minus < atom.
 Comparisons do not chain. Sums are left-associative `+` and `-`; product is `*`; parentheses group
-and count toward depth. Atoms are literals, lookups, `${language:expr}`, parentheses, and exactly
-five calls: `int(E)`, `string(E)`, `default(a, b)`, `min(E, E)`, and `max(E, E)`. Wrong arity or
-any other function name is a parse error. A bare non-lookup identifier is a parse error, as is
+and count toward depth. Atoms are literals, lookups, `${language:expr}`, parentheses, and the
+closed set of seven calls `int(E)`, `string(E)`, `default(a, b)`, `min(E, E)`, `max(E, E)`, `has_header(key)`, `has_property(key)` (arities 1, 1, 2, 2, 2, 1, 1). Wrong arity or any other
+function name is a parse error. A bare non-lookup identifier is a parse error, as is
 bare `now()`: the wall-clock surface is the `date:` sub-language, a compile-time-validated UTC
 formatter subset (ADR-0092 as amended); the scalar grammar adds no `now` function. For
 deterministic policy, callers can still inject timestamps through the Exchange (`nowMs` property).
+
+Receiver method-call syntax over a lookup (`${body.size()}`, `${body.isEmpty()}`) and bare calls
+(`size()`, `isEmpty()`) are `unknown function` parse errors. Simple has no OGNL-style method
+invocation. A dotted lookup without `(` stays a body-field path. Routes that need body size or
+emptiness predicates delegate to another language (for example `${rhai:...}`) or precompute the
+value into a header or property. The canon is `openspec/specs/simple-language/spec.md` and
+`openspec/specs/language-value-boundary/spec.md`.
 
 `int` accepts i64, a u64 that fits i64, and strict integer strings `[+-]?[0-9]+`; every other
 operand is `ConversionError`, never a silent 0. `string` keeps strings, serializes numbers and
@@ -98,6 +105,7 @@ guard body shape explicitly with `body != '' && body != 'null'`.
 ## Authority
 
 - ADR-0092 defines the bounded scalar grammar, coercion, and limits; normative delta:
-  `openspec/changes/simple-scalar-expressions/specs/language-value-boundary/spec.md`.
+  `openspec/changes/archive/2026-10-28-simple-scalar-expressions/specs/language-value-boundary/spec.md`;
+  canon: `openspec/specs/language-value-boundary/spec.md`.
 - `camel-language-api` owns the `Language`, `Expression`, and `Predicate` contracts; ADR-0004
   governs hot-reload pipeline snapshot semantics.

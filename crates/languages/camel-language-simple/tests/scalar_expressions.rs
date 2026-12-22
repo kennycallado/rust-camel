@@ -1,9 +1,10 @@
 //! Integration corpus for Simple bounded scalar expressions
 //! (mission359 Task 1.3).
 //!
-//! Every test here owns one scenario from the blessed delta
-//! `openspec/changes/simple-scalar-expressions/specs/language-value-boundary/spec.md`
-//! or one camel-112 corpus case. Entrypoints follow the task convention:
+//! Every test here owns one scenario from the archived delta
+//! `openspec/changes/archive/2026-10-28-simple-scalar-expressions/specs/language-value-boundary/spec.md`,
+//! one scenario from canon `openspec/specs/simple-language/spec.md`
+//! (the six new tests), or one camel-112 corpus case. Entrypoints follow the task convention:
 //! predicates through `SimpleLanguage::create_predicate`, expressions and
 //! templates through `create_expression` (whole-slot sources keep native
 //! values), and parse-only failures through `create_predicate`.
@@ -881,4 +882,75 @@ async fn deferred_cases_documented() {
             Err(err) => assert_parse_error(&err),
         }
     }
+}
+
+/// Receiver method-call syntax over lookups is not part of the Simple
+/// grammar: `body.size()` fails as an unknown function.
+#[tokio::test]
+async fn receiver_size_call_is_unknown_function() {
+    let err = creation_error(lang().create_predicate("${body.size()} > 5"));
+    match err {
+        LanguageError::ParseError { reason, .. } => assert!(
+            reason.contains("unknown function"),
+            "expected unknown function reason, got: {reason}"
+        ),
+        other => panic!("expected parse error, got: {other:?}"),
+    }
+}
+
+/// Receiver method-call syntax over lookups is not part of the Simple
+/// grammar: `body.isEmpty()` fails as an unknown function.
+#[tokio::test]
+async fn receiver_is_empty_call_is_unknown_function() {
+    let err = creation_error(lang().create_predicate("${body.isEmpty()} == false"));
+    match err {
+        LanguageError::ParseError { reason, .. } => assert!(
+            reason.contains("unknown function"),
+            "expected unknown function reason, got: {reason}"
+        ),
+        other => panic!("expected parse error, got: {other:?}"),
+    }
+}
+
+/// Bare calls are outside the closed call surface and fail as unknown
+/// functions.
+#[tokio::test]
+async fn bare_size_and_is_empty_calls_are_unknown_functions() {
+    for src in ["size() > 5", "isEmpty() == false"] {
+        let err = creation_error(lang().create_predicate(src));
+        match err {
+            LanguageError::ParseError { reason, .. } => assert!(
+                reason.contains("unknown function"),
+                "source {src:?} expects unknown function reason, got: {reason}"
+            ),
+            other => panic!("source {src:?} expects parse error, got: {other:?}"),
+        }
+    }
+}
+
+/// The closed call surface still compiles predicates.
+#[tokio::test]
+async fn known_calls_still_compile() {
+    let src = "has_header('trace') && (int(header.n) > 5 || default(header.n, '0') == '0')";
+    assert!(
+        lang().create_predicate(src).is_ok(),
+        "known calls must compile"
+    );
+}
+
+/// A dotted lookup without parentheses stays a body-field path; Bytes bodies
+/// have no addressable fields, so the field reads as null.
+#[tokio::test]
+async fn body_size_without_parens_is_null_on_bytes() {
+    let ex = with_body(Exchange::default(), Body::from(Vec::<u8>::new()));
+    let val = eval_expr("${body.size}", &ex).await.unwrap();
+    assert_eq!(val, Value::Null);
+}
+
+/// A dotted lookup without parentheses reads the JSON body field natively.
+#[tokio::test]
+async fn body_size_json_key_resolves_natively() {
+    let ex = with_body(Exchange::default(), Body::Json(json!({"size": 3})));
+    let val = eval_expr("${body.size}", &ex).await.unwrap();
+    assert_eq!(val, Value::Number(3.into()));
 }
