@@ -59,7 +59,7 @@ Precedence: `&&` binds tighter than `||`. `${a} \|\| ${b} && ${c}` is parsed as 
 |------------|--------|-------|
 | `${body}` with empty exchange | `Value::Null` | Empty body is null, not empty string |
 | `${header.missing}` | `Value::Null` | Missing headers return null |
-| `${body} != null` | false when body is empty, true when body has content | Use to check if body exists |
+| `${body} != null` | false for a `Body::Empty` body; a `Bytes` body always passes (`[] != null` is true) | Use to check if body exists |
 | `null > 5` | false | Null is not comparable for ordering |
 | `null == null` | true | Null equals null |
 | `null contains 'x'` | false | Null is not searchable |
