@@ -12,7 +12,10 @@
 # printed by `build-native.sh --print-musl-fetch` (jms script), so it
 # exercises exactly the logic CI runs instead of a copy that can drift.
 # CXF and XML parity are asserted by t_cxf_function_parity and
-# t_xml_function_parity (byte-identical function printout).
+# t_xml_function_parity (byte-identical function printout). The battery
+# also pins the fetch budget against slow failing attempts (bd rc-isyr4):
+# a per-request server stall turns each 504 into a slow failure, and the
+# harness logs every `sleep` the production function issues.
 #
 # Usage: bash scripts/tests/musl-fetch-retry-test.sh
 
@@ -56,13 +59,16 @@ print_functions() {
 
 start_stub_server() {
   local fail_first="$1" payload="$2"
+  local delay_secs="${3:-0}"
   SERVER_LOG="$ROOT/server-requests.log"
   rm -f "$SERVER_LOG"
   cat > "$ROOT/stub_server.py" <<PY
 import http.server
 import sys
+import time
 
 fail_first = int(sys.argv[1])
+delay = float(sys.argv[4])
 log_path = sys.argv[2]
 with open(sys.argv[3], "rb") as f:
     payload = f.read()
@@ -75,6 +81,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         count += 1
         with open(log_path, "a") as log:
             log.write(str(count) + "\n")
+        time.sleep(delay)
         if count <= fail_first:
             self.send_error(504)
         else:
@@ -93,7 +100,7 @@ print(server.server_address[1], flush=True)
 server.serve_forever()
 PY
   python3 "$ROOT/stub_server.py" "$fail_first" "$SERVER_LOG" "$payload" \
-    > "$ROOT/server-port" &
+    "$delay_secs" > "$ROOT/server-port" &
   SERVER_PID=$!
   local i
   for i in $(seq 1 50); do
@@ -212,6 +219,61 @@ t_gives_up_after_budget() {
   stop_stub_server
 }
 
+t_slow_failure_respects_budget() {
+  # bd rc-isyr4: a slow failing attempt (server stalls, then 504) eats most of
+  # the budget. The backoff after it must be capped at the FRESH remainder, so
+  # the scheduled wake-up never crosses budget + 1 s (bash $SECONDS integer-
+  # truncation slack). Both post-fix exit paths (capped sleep + top-of-loop
+  # give-up; immediate post-attempt give-up with no sleep) must pass, so no
+  # assertion may require a logged sleep or a `retrying in` line.
+  start_stub_server 1000000 "$FIXTURE_PAYLOAD_FILE" 3
+  SLEEP_LOG="$WORK/sleep-args.log"
+  : > "$SLEEP_LOG"
+  sleep() {
+    printf '%s %s\n' "$1" "$SECONDS" >> "$SLEEP_LOG"
+    command sleep "$@"
+  }
+  reset_scenario_env
+  MUSL_FETCH_BUDGET_SECONDS="4"
+  MUSL_FETCH_DELAYS="3 3 3 3"
+  local t0=$SECONDS
+  local rc=0
+  {
+    ensure_musl_archive
+  } >"$WORK/out.log" 2>"$WORK/err.log" || rc=$?
+  unset -f sleep
+  local took=$((SECONDS - t0))
+
+  if [[ "$rc" -eq 0 ]]; then
+    FAIL_DETAIL="ensure_musl_archive should fail when the server stalls then answers 504"
+    return 1
+  fi
+  assert_contains "$WORK/err.log" "$URL" "stderr should name the URL" || return 1
+  if ! grep -qE 'Gave up after [0-9]+ attempt\(s\)' "$WORK/err.log"; then
+    FAIL_DETAIL="stderr should report the attempt count (no 'Gave up after N attempt(s)' line)"
+    return 1
+  fi
+  assert_contains "$WORK/err.log" "4s budget" "stderr should name the elapsed budget" || return 1
+  if [[ -f "$ARCHIVE" ]]; then
+    FAIL_DETAIL="partial archive was not removed after the slow-failure give-up"
+    return 1
+  fi
+  assert_eq "$(request_count)" "1" "server request count (one slow attempt, no extra attempts)" || return 1
+  local budget=4 delay sec wake
+  while read -r delay sec; do
+    wake=$((sec + delay - t0))
+    if (( wake > budget + 1 )); then
+      FAIL_DETAIL="scheduled wake-up ${wake}s crosses budget+1 (5)s"
+      return 1
+    fi
+  done < "$SLEEP_LOG"
+  if (( took > budget + 2 )); then
+    FAIL_DETAIL="wall ${took}s beyond budget+2 (${budget}+2)s"
+    return 1
+  fi
+  stop_stub_server
+}
+
 t_sha_mismatch_aborts() {
   start_stub_server 0 "$FIXTURE_WRONG_FILE"
   reset_scenario_env
@@ -314,6 +376,7 @@ main() {
   local tests=(
     t_retries_until_success
     t_gives_up_after_budget
+    t_slow_failure_respects_budget
     t_sha_mismatch_aborts
     t_cache_hit_skips_download
     t_cxf_function_parity

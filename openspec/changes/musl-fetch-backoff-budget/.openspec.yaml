@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-22
+skip_specs: true
+# Reason: CI shell-script hardening (bridges/*/build-native.sh retry loop).
+# No product behavior, no crate surface, no requirements-bearing spec delta.
+# Verification is the offline stub battery (scripts/tests/musl-fetch-retry-test.sh).

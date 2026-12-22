@@ -36,7 +36,11 @@ verify_archive() {
 # -f fails on any HTTP >=400 instead of writing an error page to disk,
 # -C - resumes partial transfers across attempts; --retry-all-errors is
 # kept for parity. On exhaustion: non-zero exit naming the URL, the
-# attempt count and the elapsed budget — no silent skip.
+# attempt count and the elapsed budget — no silent skip. After a failed
+# attempt the elapsed/remaining pair is recomputed and the backoff sleep
+# is capped at the fresh remainder (rc-isyr4): the schedule cannot wake
+# past the budget (+1 s integer-truncation slack), and a spent budget
+# gives up immediately without sleeping.
 fetch_musl_toolchain() {
     local archive="$1"
     local url="${MUSL_TOOLCHAIN_URL_OVERRIDE:-${MUSL_TOOLCHAIN_URL}}"
@@ -61,6 +65,19 @@ fetch_musl_toolchain() {
         if curl -fSL --retry-all-errors --connect-timeout 30 \
             --max-time "${remaining}" -C - -o "${archive}" "${url}"; then
             return 0
+        fi
+        # rc-isyr4: the pre-attempt `remaining` is stale here — a slow
+        # failing attempt may have consumed it. Recompute before capping
+        # the backoff: give up immediately on a spent budget, and cap the
+        # sleep at the fresh remainder so the wake-up cannot cross the
+        # budget (+1 s integer-truncation slack).
+        elapsed=$((SECONDS - start))
+        remaining=$((budget - elapsed))
+        if (( remaining <= 0 )); then
+            echo "ERROR: musl toolchain download failed from ${url}" >&2
+            echo "  Gave up after ${attempt} attempt(s): ${elapsed}s elapsed against a ${budget}s budget." >&2
+            rm -f "${archive}"
+            return 1
         fi
         if (( attempt <= ${#delays[@]} )); then
             delay=${delays[$((attempt - 1))]}

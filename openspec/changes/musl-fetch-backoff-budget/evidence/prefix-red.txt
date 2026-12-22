@@ -1,0 +1,10 @@
+PASS: t_retries_until_success
+PASS: t_gives_up_after_budget
+FAIL: t_slow_failure_respects_budget: scheduled wake-up 6s crosses budget+1 (5)s
+PASS: t_sha_mismatch_aborts
+PASS: t_cache_hit_skips_download
+PASS: t_cxf_function_parity
+PASS: t_xml_function_parity
+PASS: t_ci_cache_key_sync
+7 passed, 1 failed
+exit=1

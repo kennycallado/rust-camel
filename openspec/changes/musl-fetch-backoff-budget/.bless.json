@@ -1,0 +1,15 @@
+{
+  "kind": "plan",
+  "change": "musl-fetch-backoff-budget",
+  "verdict": "APPROVED",
+  "bless_hash": "sha256:a48f622df6be38082fe9733ae8960347ba099bb72e4d78b47281076018bf8920",
+  "expert": "experts/e_glm",
+  "expert_override": "owner channel: e_glm replaces e_gpt at blessing gates for mission 818 only",
+  "rounds": 2,
+  "history": [
+    {"round": 1, "verdict": "BLESS-WITH-FIXES", "hash": "sha256:97a81f9b4de57e61cb02c1265b8a9f73e556a4235664c032b3397a37c9064ca9", "fixes": [": > SLEEP_LOG instead of rm -f (no stray No-such-file on no-sleep path)", "shim + SLEEP_LOG pinned after start_stub_server returns (readiness sleep 0.1 abort rationale)", "local budget=4 in wake-up snippet (set -u unbound variable)"]},
+    {"review": "r_glm plan review round 0", "verdict": "APPROVE-WITH-FINDINGS", "fixes": ["git status --short in scope check", "if-guarded wake-up arithmetic", "## scope heading", "park-flag acceptance bullet"]}
+  ],
+  "session": "ses_d61b57273ffePMLU1zljdL3Igs",
+  "date": "2026-12-22"
+}

@@ -1,0 +1,20 @@
+{
+  "kind": "holistic-review",
+  "change": "musl-fetch-backoff-budget",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d61b57273ffePMLU1zljdL3Igs",
+  "date": "2026-12-22",
+  "impl_commit": "5b169c8f1",
+  "impl_hash": "sha256:baf480a7735ce3bbd6db667818a392cf16a983a232cabc83ed38098c815423cb",
+  "impl_hash_note": "bless-hash.sh over this change dir immediately before .review.json was written; covers the reviewed state of proposal/design/tasks/bless/evidence",
+  "base": "093079236",
+  "findings": "none beyond two absurd minors (bless.json lineage in git; duplicated give-up text mandated verbatim by the blessed design, fenced by parity tests)",
+  "gates": {
+    "lint-gates-lanes": "exit 0 (56/56, hermetic)",
+    "bash -n bridges/{jms,cxf,xml}/build-native.sh": "exit 0 x3",
+    "openspec validate --type change": "PASS (valid: true, INFO only)",
+    "battery musl-fetch-retry-test.sh": "8 passed, 0 failed, exit 0",
+    "rust-cargo-gates": "N/A - no Rust changed (branch diff has zero *.rs / Cargo.toml, enumerated in park report)"
+  }
+}
