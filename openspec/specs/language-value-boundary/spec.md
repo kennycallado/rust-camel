@@ -2512,15 +2512,15 @@ are the existing literals, lookups (`header.x`, `property.x`,
 `exchangeProperty.x`, `body`, `body.<path>`, `exception`,
 `exception.message`),
 `${language:expr}` delegation, and calls to exactly `int`, `string`,
-`default`, `min`, `max`. A bare identifier that names no lookup and no
-accepted call SHALL be a parse error; in particular `now()` SHALL be a parse
-error — callers inject timestamps through the Exchange
-(`CamelMessageTimestamp` -> `nowMs`). Integer literals SHALL be accepted in
-u64 range; a unary minus whose operand is the literal `9223372036854775808`
-SHALL produce i64::MIN, and any other literal outside i64 range SHALL be a
-parse error. Float literals, `/`, `%`, string concatenation with `+`,
-ternary conditionals, `in`, `??`, exponentiation, shifts, and JSON or map
-construction SHALL be parse errors.
+`default`, `min`, `max`, `has_header`, `has_property`. A bare identifier that
+names no lookup and no accepted call SHALL be a parse error; in particular
+`now()` SHALL be a parse error — callers inject timestamps through the
+Exchange (`CamelMessageTimestamp` -> `nowMs`). Integer literals SHALL be
+accepted in u64 range; a unary minus whose operand is the literal
+`9223372036854775808` SHALL produce i64::MIN, and any other literal outside
+i64 range SHALL be a parse error. Float literals, `/`, `%`, string
+concatenation with `+`, ternary conditionals, `in`, `??`, exponentiation,
+shifts, and JSON or map construction SHALL be parse errors.
 
 #### Scenario: Precedence and parentheses
 
