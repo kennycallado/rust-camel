@@ -150,8 +150,8 @@ pub(crate) struct WatchSpec {
     /// Initial route patterns (for watch-directory derivation and the
     /// watching log line).
     pub patterns: Vec<String>,
-    /// `--routes` override, re-applied on every reload pass.
-    pub routes_override: Option<String>,
+    /// `--routes` override list, re-applied on every reload pass.
+    pub routes_override: Option<Vec<String>>,
     /// Camel.toml routes entries, re-applied on every reload pass.
     pub config_routes: Option<Vec<String>>,
 }
@@ -671,7 +671,7 @@ pub(crate) async fn drive_lifecycle(spec: LifecycleSpec) -> Result<(), Lifecycle
 }
 
 pub async fn run(
-    routes_override: Option<String>,
+    routes: Vec<String>,
     config_path: String,
     cli_watch: Option<bool>,
     otel: bool,
@@ -679,6 +679,7 @@ pub async fn run(
     service_name: Option<String>,
     health_port: Option<u16>,
 ) -> Result<(), camel_api::CamelError> {
+    let routes_override: Option<Vec<String>> = (!routes.is_empty()).then_some(routes);
     // 1. Load config (fall back to empty config with serde defaults if Camel.toml not found)
     let mut camel_config: camel_config::config::CamelConfig = load_config_or_default(&config_path)?;
 
@@ -806,16 +807,16 @@ fn default_patterns() -> Vec<String> {
 /// test-document filtering. Discovery (camel-dsl) owns the reserved
 /// test-suffix skip and error on every path.
 ///
-/// - `Some(override)` ⇒ the override verbatim.
+/// - `Some(override)` ⇒ the override list verbatim.
 /// - `None` + non-empty config routes ⇒ the config entries verbatim.
 /// - otherwise ⇒ `defaults` verbatim.
 fn resolve_route_patterns_with(
     defaults: &[String],
-    routes_override: &Option<String>,
+    routes_override: &Option<Vec<String>>,
     config_routes: &Option<Vec<String>>,
 ) -> Vec<String> {
     if let Some(ov) = routes_override {
-        vec![ov.clone()]
+        ov.clone()
     } else if let Some(routes) = config_routes {
         if routes.is_empty() {
             defaults.to_vec()
@@ -951,7 +952,7 @@ where
 
 /// Production entry: resolve the route patterns `camel run` loads routes from.
 fn resolve_route_patterns(
-    routes_override: &Option<String>,
+    routes_override: &Option<Vec<String>>,
     config_routes: &Option<Vec<String>>,
 ) -> Vec<String> {
     resolve_route_patterns_with(&default_patterns(), routes_override, config_routes)

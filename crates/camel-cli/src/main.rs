@@ -49,9 +49,10 @@ enum Commands {
     /// Trust model: `camel run` executes route scripts, WASM modules, and beans
     /// resolved from the current working directory. Only run from a trusted directory.
     Run {
-        /// Glob pattern for route YAML files (overrides Camel.toml routes config)
+        /// Glob pattern for route files; repeat to mix families, e.g.
+        /// `--routes 'routes/*.yaml' --routes 'routes/*.json'` (overrides Camel.toml routes config)
         #[arg(long, value_name = "GLOB")]
-        routes: Option<String>,
+        routes: Vec<String>,
 
         /// Path to Camel.toml config file.
         ///
@@ -380,6 +381,63 @@ mod run_config_env_tests {
             defaulted.get_one::<String>("config").map(String::as_str),
             Some("Camel.toml"),
             "default_value must stay intact when CAMEL_CONFIG_FILE is unset"
+        );
+    }
+}
+
+#[cfg(test)]
+mod run_routes_flag_tests {
+    use super::Cli;
+    use clap::CommandFactory as _;
+
+    /// Mission 813: repeated `--routes` occurrences must reach `run` as an
+    /// ordered list, one entry per occurrence.
+    #[test]
+    fn parse_two_routes_occurrences_reach_run_as_ordered_list() {
+        let parsed = Cli::command()
+            .try_get_matches_from([
+                "camel",
+                "run",
+                "--routes",
+                "routes/a.yaml",
+                "--routes",
+                "routes/b.json",
+            ])
+            .expect("repeated --routes occurrences must parse");
+        let run = parsed
+            .subcommand_matches("run")
+            .expect("run subcommand matched");
+        let routes: Vec<&str> = run
+            .get_many::<String>("routes")
+            .expect("routes values present")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            routes,
+            vec!["routes/a.yaml", "routes/b.json"],
+            "each --routes occurrence must reach run in command-line order"
+        );
+    }
+
+    /// Mission 813: a comma inside a single `--routes` value stays literal;
+    /// the flag never splits on delimiters.
+    #[test]
+    fn routes_value_keeps_comma_literal() {
+        let parsed = Cli::command()
+            .try_get_matches_from(["camel", "run", "--routes", "routes/a.yaml,routes/*.json"])
+            .expect("routes value containing a comma must parse");
+        let run = parsed
+            .subcommand_matches("run")
+            .expect("run subcommand matched");
+        let routes: Vec<&str> = run
+            .get_many::<String>("routes")
+            .expect("routes values present")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            routes,
+            vec!["routes/a.yaml,routes/*.json"],
+            "a comma inside a --routes value must stay literal"
         );
     }
 }

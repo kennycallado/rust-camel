@@ -1,0 +1,26 @@
+{
+  "kind": "holistic-review",
+  "change": "routes-glob-mixed-families",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:28a4bd7bd9620afceedfdc33d5bda0c24c132e2f404b845f9eaf3719ada9fdcc",
+  "head": "de4aff1b4",
+  "base": "69520d4ee (main)",
+  "findings": {
+    "minor": [
+      "multi-directory walk-order half of the ascending-per-directory SHALL unpinned (flat-dir form pinned; behavior pre-existing/untouched; blessed design enumerated exactly these three dsl tests; reviewer ruled none-required-for-park)"
+    ],
+    "absurd_minor": [
+      "pattern-construction idiom varies between sibling dsl tests (format! vs join; identical strings, exact-equality asserts)"
+    ]
+  },
+  "task_reviews": {
+    "1.1": "APPROVE (3 absurd-minors)",
+    "1.2": "APPROVE (1 absurd-minor)",
+    "1.3": "APPROVE (none)"
+  },
+  "gate_table_exit_0": ["fmt", "clippy (workspace set, camel-cli x2 variants, camel-dsl)", "26 xtask lints", "lint-gates-lanes (29 cases)", "schema-check", "doc-build", "cargo build --workspace", "cargo test --workspace --lib (15041/0)", "lane camel-cli flavor-regular,exec (1285/0/47)", "lane camel-dsl (1587/0/51)", "camel-dsl --lib (1193/0)", "hexagonal_architecture_boundaries_test (33/0)", "openspec validate"],
+  "gates_skipped_by_registry_default": ["lint-commits (network git fetch)", "lint-bridge-releases (network check)", "doc-guide-test (mdbook; docs/** unchanged)", "cargo-audit (network)"],
+  "bd": "rc-r16a6",
+  "date": "2026-12-22"
+}

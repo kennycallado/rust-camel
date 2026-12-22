@@ -4234,4 +4234,108 @@ templated_routes:
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].template_ref, "tpl-m");
     }
+
+    // ── Multi-pattern mixed-family discovery order (openspec change
+    //    `routes-glob-mixed-families`, Task 1.2) ──────────────────────
+    //
+    // Characterization locks: patterns evaluate independently and in
+    // argument order; matches within one pattern follow ascending
+    // file-name order (pinned glob 0.3.4 order).
+
+    fn write_mixed_family_fixture(dir: &tempfile::TempDir) {
+        let routes_dir = dir.path().join("routes");
+        fs::create_dir_all(&routes_dir).unwrap();
+        fs::write(
+            routes_dir.join("a.json"),
+            r#"{"routes":[{"id":"from-json","from":"direct:json","steps":[{"to":"log:out"}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            routes_dir.join("b.yaml"),
+            "routes:\n  - id: \"from-yaml\"\n    from: \"direct:yaml\"\n    steps:\n      - to: \"log:out\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn multi_pattern_mixed_families_load_in_argument_order() {
+        let dir = tempfile::tempdir().unwrap();
+        write_mixed_family_fixture(&dir);
+
+        let patterns = vec![
+            format!("{}/routes/*.yaml", dir.path().display()),
+            format!("{}/routes/*.json", dir.path().display()),
+        ];
+        let routes = discover_routes(&patterns).unwrap();
+        let ids: Vec<&str> = routes.iter().map(|r| r.route_id()).collect();
+        assert_eq!(
+            ids,
+            vec!["from-yaml", "from-json"],
+            "patterns load in argument order, not ascending file-name order"
+        );
+    }
+
+    #[test]
+    fn broad_occurrence_refuses_json_beside_explicit_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        write_mixed_family_fixture(&dir);
+
+        let broad_pattern = dir
+            .path()
+            .join("routes")
+            .join("*")
+            .to_string_lossy()
+            .to_string();
+        let explicit_pattern = dir
+            .path()
+            .join("routes")
+            .join("*.json")
+            .to_string_lossy()
+            .to_string();
+        let err = match discover_routes(&[broad_pattern.clone(), explicit_pattern]) {
+            Ok(_) => panic!("expected JsonRequiresExplicitPattern"),
+            Err(e) => e,
+        };
+        match &err {
+            DiscoveryError::JsonRequiresExplicitPattern { path, pattern } => {
+                assert!(path.ends_with("a.json"), "path was: {path}");
+                assert_eq!(
+                    pattern, &broad_pattern,
+                    "the broad occurrence's pattern must be reported"
+                );
+            }
+            other => panic!("expected JsonRequiresExplicitPattern, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn matches_within_one_pattern_are_ascending_by_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let routes_dir = dir.path().join("routes");
+        fs::create_dir_all(&routes_dir).unwrap();
+        fs::write(
+            routes_dir.join("a.yaml"),
+            "routes:\n  - id: \"zeta\"\n    from: \"direct:zeta\"\n    steps:\n      - to: \"log:out\"\n",
+        )
+        .unwrap();
+        fs::write(
+            routes_dir.join("b.yaml"),
+            "routes:\n  - id: \"alpha\"\n    from: \"direct:alpha\"\n    steps:\n      - to: \"log:out\"\n",
+        )
+        .unwrap();
+
+        let pattern = dir
+            .path()
+            .join("routes")
+            .join("*.yaml")
+            .to_string_lossy()
+            .to_string();
+        let routes = discover_routes(&[pattern]).unwrap();
+        let ids: Vec<&str> = routes.iter().map(|r| r.route_id()).collect();
+        assert_eq!(
+            ids,
+            vec!["zeta", "alpha"],
+            "one pattern walks matches in ascending file-name order, not id order"
+        );
+    }
 }

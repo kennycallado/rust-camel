@@ -92,7 +92,7 @@ by default** — enable it with `--watch` or via `Camel.toml`.
 camel run [OPTIONS]
 
 Options:
-   --routes <GLOB>   Glob pattern for route files (default examples use YAML; explicit .json globs also supported)
+   --routes <GLOB>   Route file glob; repeat to mix families, e.g. --routes 'routes/*.yaml' --routes 'routes/*.json' (overrides Camel.toml routes config)
    --config <FILE>   Path to Camel.toml (default: Camel.toml)
    --watch           Enable file-watcher hot-reload
    --no-watch        Disable file-watcher hot-reload (overrides Camel.toml)
@@ -147,7 +147,7 @@ CAMEL_PROFILE=development camel run
 camel run --watch
 ```
 
-The `--routes` flag overrides whatever `routes` is set to in the config file.
+The `--routes` flag overrides whatever `routes` is set to in the config file; repeat it once per family to load YAML and JSON route files in one run.
 `--watch` / `--no-watch` override the `watch` field in `Camel.toml`.
 
 ### Hot-reload

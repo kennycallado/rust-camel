@@ -1,0 +1,25 @@
+{
+  "kind": "plan",
+  "change": "routes-glob-mixed-families",
+  "verdict": "BLESS",
+  "rounds": 2,
+  "hash": "sha256:28a4bd7bd9620afceedfdc33d5bda0c24c132e2f404b845f9eaf3719ada9fdcc",
+  "expert": "experts/e_glm",
+  "override": "owner-approved expert override channel: e_glm replaces e_gpt at blessing gates for mission 813 (e_gpt weekly quota exhausted; template policy allows e_glm for P3)",
+  "spec_bless_provenance": {
+    "round_1": "BLESS-WITH-FIXES on sha256:7a7ff4e6… (10 findings, all applied)",
+    "round_2": "BLESS on sha256:f9e97830…; 6 wording minors explicitly deferred by the expert to plan authoring ('the plan blessing re-hashes all artifacts') and applied there; this plan hash therefore covers the final spec/proposal/design text. Timing note recorded: spec/proposal mtimes postdate the spec-stage .bless.json write."
+  },
+  "plan_history": {
+    "review_round_1": "APPROVE-WITH-FINDINGS (7 findings, all applied)",
+    "review_round_2": "APPROVE",
+    "bless_round_1": "BLESS-WITH-FIXES (5 findings: run() rename shape, crates/-scoped diff acceptance, two-occurrence config arg falsifiability, named parse-test module, explicit count vectors)",
+    "bless_round_2": "BLESS"
+  },
+  "accepted_nonblocking_notes": [
+    "tasks.md step 8 says run_config_env_tests ends :386; actual close :385 (blank line :386) — placement anchor unique, not edited to avoid blessed-hash drift",
+    "git diff --stat -- crates/ is unstaged-only; operative intent clear, same form in all three tasks"
+  ],
+  "bd": "rc-r16a6",
+  "date": "2026-12-22"
+}

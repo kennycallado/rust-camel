@@ -72,7 +72,7 @@ fn none_returns_defaults_verbatim() {
 fn resolver_returns_unexpanded_globs() {
     let glob = "routes/**/*.yaml".to_string();
     assert_eq!(
-        resolve_route_patterns(&Some(glob.clone()), &None),
+        resolve_route_patterns(&Some(vec![glob.clone()]), &None),
         vec![glob.clone()],
         "override globs must stay unexpanded (watch-root guard)"
     );
@@ -83,9 +83,69 @@ fn resolver_returns_unexpanded_globs() {
     );
 }
 
+/// Mission 813: two `--routes` occurrences return the two globs in argument
+/// order, unexpanded, and ignore the Camel.toml config list.
+#[test]
+fn resolve_two_occurrences_return_ordered_list() {
+    let result = resolve_route_patterns(
+        &Some(vec![
+            "routes/*.yaml".to_string(),
+            "routes/*.json".to_string(),
+        ]),
+        &Some(vec!["other/*.yaml".to_string()]),
+    );
+    assert_eq!(
+        result,
+        vec!["routes/*.yaml", "routes/*.json"],
+        "override globs must return in argument order, unexpanded, over config"
+    );
+}
+
+/// Mission 813: a single `--routes` occurrence is a one-pattern override that
+/// wins over the Camel.toml config list.
+#[test]
+fn resolve_single_occurrence_is_one_pattern_override() {
+    let result = resolve_route_patterns(
+        &Some(vec!["routes/*.yaml".to_string()]),
+        &Some(vec!["other/*.yaml".to_string()]),
+    );
+    assert_eq!(
+        result,
+        vec!["routes/*.yaml"],
+        "one-pattern override must win over the config list"
+    );
+}
+
+/// Mission 813: no override and an explicitly empty config list fall back to
+/// the default glob.
+#[test]
+fn resolve_empty_config_falls_back_to_default_glob() {
+    let result = resolve_route_patterns(&None, &Some(Vec::new()));
+    assert_eq!(
+        result,
+        vec!["routes/*.yaml"],
+        "empty config list must fall back to the default glob"
+    );
+}
+
+/// Mission 813: a multi-entry Camel.toml config list passes through verbatim
+/// in declared order when no override is present.
+#[test]
+fn resolve_multi_entry_config_list_verbatim_in_declared_order() {
+    let result = resolve_route_patterns(
+        &None,
+        &Some(vec!["r1/*.yaml".to_string(), "r2/*.json".to_string()]),
+    );
+    assert_eq!(
+        result,
+        vec!["r1/*.yaml", "r2/*.json"],
+        "multi-entry config list must pass through verbatim in declared order"
+    );
+}
+
 #[test]
 fn override_passthrough_untouched() {
-    let result = resolve_route_patterns(&Some("routes/*.test.yaml".to_string()), &None);
+    let result = resolve_route_patterns(&Some(vec!["routes/*.test.yaml".to_string()]), &None);
     assert_eq!(result, vec!["routes/*.test.yaml".to_string()]);
 }
 
@@ -104,7 +164,7 @@ fn literal_test_doc_path_reaches_discovery() {
         .expect("write demo.test.yaml"); // allow-unwrap
 
     let p = format!("{}/routes/demo.test.yaml", dir.path().display());
-    let result = resolve_route_patterns(&Some(p.clone()), &None);
+    let result = resolve_route_patterns(&Some(vec![p.clone()]), &None);
     assert_eq!(
         result,
         vec![p],
