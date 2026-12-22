@@ -1,5 +1,10 @@
 use thiserror::Error;
 
+/// Operand-free refusal message for a header or property value that cannot be
+/// materialized as a JS number without precision loss.
+pub(crate) const PENDING_REFUSAL_MESSAGE: &str =
+    "header or property value is beyond the JS safe integer range (±2^53-1)";
+
 /// Errors produced by the JavaScript language plugin.
 #[derive(Debug, Error)]
 pub enum JsLanguageError {

@@ -1,0 +1,23 @@
+{
+  "change": "js-lazy-entry-conversion",
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:9be073cdbbebbf7e688cf61bcf3edd89ff6de1da549e7c4d464a053b0b20c41a",
+  "expert": "e_glm (quota-fallback substitute for e_gpt — master-authorized mission-808 slot 4/4)",
+  "date": "2026-12-22",
+  "supersedes": {
+    "kind": "spec",
+    "hash": "sha256:f81b9b4e59f2942fcf475a9a44b498c588aef37849783196a58c5b5ef26be1bc",
+    "window": "e_opus ruling 808 fresh window, 3/4 dispatches, zero advisory"
+  },
+  "gate_window": {
+    "plan_rounds": [
+      "r1 e_gpt BLESS-WITH-FIXES (activation atomicity, Index keys, API ownership, extraction mechanics, depth bound, test proofs) — applied",
+      "r2 e_gpt BLESS-WITH-FIXES (Index in both walks + expression-level commit test, classify/raw_for/ownership, depth-bound proof, assertion pins) — applied",
+      "r3 BLESSED by e_glm as authorized quota-fallback substitute for e_gpt (provider usage limit; gpt_7d 100%, reset ~09:59Z); zero blocking findings; A1-A6 advisory recorded in bd rc-97et2 and handed to implementers, NOT applied to blessed artifacts (hash drift)"
+    ],
+    "budget": "4 dispatches, all used",
+    "substitution": "documented quota-fallback policy (e_glm acceptable for P3; mission 809 precedent); never self-blessed, no verdict relabeling"
+  },
+  "advisories": "A1 test-count wording; A2 AttemptPending &mut signature; A3 recycle-test observable assertion; A4 read-only classify short-circuit; A5 F1 safe-range-only reading; A6 install_bindings scratch state + pub(crate) EntryError + citation nits — all handed to STAGE 3 implementers via worker prompts"
+}

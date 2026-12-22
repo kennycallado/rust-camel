@@ -1643,6 +1643,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn numeric_pending_key_write_and_removal_commit() {
+        let fresh = || {
+            let mut ex = Exchange::new(Message::default());
+            ex.input
+                .headers
+                .insert("0".to_string(), json!(9_007_199_254_740_993i64));
+            ex
+        };
+
+        let mut ex = fresh();
+        let write =
+            JsMutatingExpression::new("camel.headers.set('0', 1)".to_string(), engine(), 5_000);
+        write
+            .evaluate(&mut ex)
+            .await
+            .expect("writing a numeric pending key must commit");
+        assert_eq!(
+            ex.input.headers.get("0"),
+            Some(&json!(1)),
+            "numeric pending key write must commit the written value"
+        );
+
+        let mut ex = fresh();
+        let remove =
+            JsMutatingExpression::new("camel.headers.remove('0')".to_string(), engine(), 5_000);
+        remove
+            .evaluate(&mut ex)
+            .await
+            .expect("removing a numeric pending key must commit");
+        assert!(
+            !ex.input.headers.contains_key("0"),
+            "numeric pending key removal must commit"
+        );
+    }
+
+    #[tokio::test]
     async fn js_revoked_proxy_map_value_is_conversion_and_rolls_back() {
         // A script parks a revoked `Proxy` in a map value and returns `true`.
         // Extracting the map back into the exchange must refuse the value as a
@@ -2435,5 +2471,769 @@ mod tests {
                 "mutating path must accept `{source}`"
             );
         }
+    }
+
+    /// Assert the refusal contract used across the pending-entry matrix:
+    /// typed `ConversionError` (class `Conversion`) with no operand echo.
+    fn assert_conversion_refusal(err: &LanguageError, operand: &str) {
+        assert!(
+            matches!(err, LanguageError::ConversionError { .. }),
+            "expected ConversionError, got: {err:?}"
+        );
+        assert_eq!(
+            err.class(),
+            Some(ExpressionErrorClass::Conversion),
+            "expected conversion class, got: {err:?}"
+        );
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains(operand),
+            "operand `{operand}` leaked into display: {display}"
+        );
+        assert!(
+            !debug.contains(operand),
+            "operand `{operand}` leaked into debug: {debug}"
+        );
+    }
+
+    fn pending_header_exchange() -> Exchange {
+        let mut ex = Exchange::new(Message::default());
+        ex.input
+            .headers
+            .insert("big".to_string(), json!(9_007_199_254_740_993i64));
+        ex
+    }
+
+    fn pending_property_exchange() -> Exchange {
+        let mut ex = Exchange::new(Message::default());
+        ex.properties
+            .insert("big".to_string(), json!(9_007_199_254_740_993i64));
+        ex
+    }
+
+    fn exchange_state(ex: &Exchange) -> (HashMap<String, Value>, HashMap<String, Value>, Body) {
+        (
+            ex.input.headers.clone(),
+            ex.properties.clone(),
+            ex.input.body.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn js_untouched_pending_header_passes_and_stays_bit_identical() {
+        let expr =
+            JsMutatingExpression::new("camel.headers.set('h', 'x')".to_string(), engine(), 5_000);
+        let mut ex = pending_header_exchange();
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("an untouched pending header must not fail the step");
+
+        assert_eq!(
+            ex.input.headers.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "pending header must keep its bit-identical JSON integer value"
+        );
+        assert_eq!(
+            ex.input.headers.get("h"),
+            Some(&json!("x")),
+            "the assigned header must commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_untouched_pending_property_passes_and_stays_bit_identical() {
+        let expr = JsMutatingExpression::new("camel.body = 'b'".to_string(), engine(), 5_000);
+        let mut ex = pending_property_exchange();
+        ex.input.body = Body::Text("orig".to_string());
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("an untouched pending property must not fail the step");
+
+        assert_eq!(
+            ex.properties.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "pending property must keep its bit-identical JSON integer value"
+        );
+        assert_eq!(
+            ex.input.body.as_text(),
+            Some("b"),
+            "the assigned body must commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_untouched_pending_passes_in_predicate_mode() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("flag".to_string(), json!("yes"));
+
+        let truthy = JsPredicate::new(
+            "camel.headers.get('flag') === 'yes'".to_string(),
+            engine(),
+            5_000,
+        );
+        assert!(
+            truthy
+                .matches(&ex)
+                .await
+                .expect("predicate must pass an untouched pending header"),
+            "predicate sourcing a representable header must evaluate to true"
+        );
+
+        let falsy = JsPredicate::new(
+            "camel.headers.get('flag') === 'no'".to_string(),
+            engine(),
+            5_000,
+        );
+        assert!(
+            !falsy
+                .matches(&ex)
+                .await
+                .expect("predicate must pass an untouched pending header"),
+            "predicate sourcing a representable header must evaluate to false"
+        );
+
+        assert_eq!(
+            ex.input.headers.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "pending header must stay bit-identical in predicate mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_pending_read_refuses_operand_free_and_repeatable() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("keep".to_string(), json!("v"));
+        let before = exchange_state(&ex);
+        let expr =
+            JsMutatingExpression::new("camel.headers.get('big')".to_string(), engine(), 5_000);
+
+        let first = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("pending header read must refuse");
+        assert_conversion_refusal(&first, "9007199254740993");
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "first refusal must leave the exchange unchanged"
+        );
+
+        let second = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("repeat pending header read must refuse");
+        assert_conversion_refusal(&second, "9007199254740993");
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "second refusal must leave the exchange unchanged"
+        );
+
+        assert_eq!(
+            second.class(),
+            first.class(),
+            "repeat refusal must carry the same class"
+        );
+        assert_eq!(
+            second.to_string(),
+            first.to_string(),
+            "repeat refusal must render identically"
+        );
+        assert_eq!(
+            format!("{second:?}"),
+            format!("{first:?}"),
+            "repeat refusal must debug-render identically"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_pending_reader_aliases_refuse() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("keep".to_string(), json!("v"));
+        let before = exchange_state(&ex);
+        let expr = JsMutatingExpression::new("camel.header('big')".to_string(), engine(), 5_000);
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("camel.header alias on a pending key must refuse");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "header alias refusal must leave the exchange unchanged"
+        );
+
+        let mut ex = Exchange::new(Message::default());
+        ex.properties
+            .insert("pbig".to_string(), json!(9_007_199_254_740_993i64));
+        ex.properties.insert("keep".to_string(), json!("v"));
+        let before = exchange_state(&ex);
+        let expr = JsMutatingExpression::new("camel.property('pbig')".to_string(), engine(), 5_000);
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("camel.property alias on a pending key must refuse");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "property alias refusal must leave the exchange unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_caught_pending_refusal_stays_handled() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("other".to_string(), json!("keep"));
+        let before = exchange_state(&ex);
+        let expr = JsMutatingExpression::new(
+            "(function () { try { camel.headers.get('big'); } catch (e) {} return 'handled'; })()"
+                .to_string(),
+            engine(),
+            5_000,
+        );
+
+        let result = expr
+            .evaluate(&mut ex)
+            .await
+            .expect("a caught pending refusal must stay handled");
+
+        assert_eq!(result, json!("handled"));
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "a caught refusal must leave the exchange unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_staged_writes_before_uncaught_refusal_rollback() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("keep".to_string(), json!("v"));
+        ex.input.body = Body::Text("orig".to_string());
+        ex.properties.insert("p".to_string(), json!("pv"));
+        let before = exchange_state(&ex);
+        let expr = JsMutatingExpression::new(
+            "camel.headers.set('h', 'x'); camel.body = 'changed'; camel.headers.get('big')"
+                .to_string(),
+            engine(),
+            5_000,
+        );
+
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("an uncaught pending read must fail the step");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "uncaught refusal must roll back staged header and body writes"
+        );
+        assert!(!ex.input.headers.contains_key("h"));
+    }
+
+    #[tokio::test]
+    async fn js_extraction_refusal_rolls_back_staged_writes() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("keep".to_string(), json!("v"));
+        ex.input.body = Body::Text("orig".to_string());
+        ex.properties.insert("p".to_string(), json!("pv"));
+        let before = exchange_state(&ex);
+        let expr = JsMutatingExpression::new(
+            "camel.headers.set('h', 'x'); camel.body = 'changed'; \
+             Object.defineProperty(camel.headers.__data, 'spy', { get() { return camel.headers.__data.big; }, configurable: true, enumerable: true }); \
+             'done'"
+                .to_string(),
+            engine(),
+            5_000,
+        );
+
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("extraction refusal must fail the step");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            exchange_state(&ex),
+            before,
+            "extraction refusal must roll back staged header and body writes"
+        );
+        assert!(!ex.input.headers.contains_key("h"));
+    }
+
+    #[tokio::test]
+    async fn js_pending_facade_set_commits_without_read() {
+        let mut ex = pending_header_exchange();
+        let expr =
+            JsMutatingExpression::new("camel.headers.set('big', 1)".to_string(), engine(), 5_000);
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("facade set on a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_mutator_alias_commits_without_read() {
+        let mut ex = pending_header_exchange();
+        let expr =
+            JsMutatingExpression::new("camel.set_header('big', 1)".to_string(), engine(), 5_000);
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("set_header on a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_direct_backing_assignment_commits_without_read() {
+        let mut ex = pending_header_exchange();
+        let expr =
+            JsMutatingExpression::new("camel.headers.__data.big = 1".to_string(), engine(), 5_000);
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("direct backing assignment on a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_properties_facade_set_commits_without_read() {
+        let mut ex = pending_property_exchange();
+        let expr = JsMutatingExpression::new(
+            "camel.properties.set('big', 1)".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("properties facade set on a pending key must commit");
+
+        assert_eq!(ex.properties.get("big"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_properties_alias_commits_without_read() {
+        let mut ex = pending_property_exchange();
+        let expr =
+            JsMutatingExpression::new("camel.set_property('big', 1)".to_string(), engine(), 5_000);
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("set_property on a pending key must commit");
+
+        assert_eq!(ex.properties.get("big"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_define_property_data_replacement_commits() {
+        let mut ex = pending_header_exchange();
+        let expr = JsMutatingExpression::new(
+            "Object.defineProperty(camel.headers.__data, 'big', { value: 7, writable: true, enumerable: true, configurable: true })".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("defineProperty data replacement of a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(7)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_define_property_getter_replacement_commits() {
+        let mut ex = pending_header_exchange();
+        let expr = JsMutatingExpression::new(
+            "Object.defineProperty(camel.headers.__data, 'big', { get() { return 9; }, configurable: true, enumerable: true })".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("defineProperty getter replacement of a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(9)));
+    }
+
+    #[tokio::test]
+    async fn js_pending_remove_commits() {
+        let mut ex = pending_header_exchange();
+        ex.input.headers.insert("keep".to_string(), json!("v"));
+        let expr =
+            JsMutatingExpression::new("camel.headers.remove('big')".to_string(), engine(), 5_000);
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("removing a pending key must commit");
+
+        assert!(!ex.input.headers.contains_key("big"));
+        assert_eq!(ex.input.headers.get("keep"), Some(&json!("v")));
+    }
+
+    #[tokio::test]
+    async fn js_pending_remove_then_reinsert_commits() {
+        let mut ex = pending_header_exchange();
+        let expr = JsMutatingExpression::new(
+            "camel.headers.remove('big'); camel.headers.set('big', 1)".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("remove then reinsert of a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn js_whole_map_enumeration_refuses() {
+        for source in [
+            "({...camel.headers.__data})",
+            "JSON.stringify(camel.headers.__data)",
+        ] {
+            let mut ex = pending_header_exchange();
+            ex.input.headers.insert("keep".to_string(), json!("v"));
+            let before = exchange_state(&ex);
+            let expr = JsMutatingExpression::new(source.to_string(), engine(), 5_000);
+
+            let err = expr
+                .evaluate(&mut ex)
+                .await
+                .expect_err("whole-map enumeration must refuse on a pending entry");
+            assert_conversion_refusal(&err, "9007199254740993");
+            assert_eq!(
+                exchange_state(&ex),
+                before,
+                "`{source}` must leave the exchange unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn js_presence_and_key_reads_do_not_refuse() {
+        let mut ex = pending_header_exchange();
+        let expr = JsMutatingExpression::new(
+            "[camel.has_header('big'), camel.headers.has('big'), camel.headers.keys().includes('big'), Object.keys(camel.headers.__data).includes('big')]".to_string(),
+            engine(),
+            5_000,
+        );
+
+        let result = expr
+            .evaluate(&mut ex)
+            .await
+            .expect("presence and key reads must not refuse");
+
+        assert_eq!(result, json!([true, true, true, true]));
+        assert_eq!(
+            ex.input.headers.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "presence reads must leave the pending header untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_repeat_reads_of_converted_entry_return_equal_values() {
+        let mut ex = Exchange::new(Message::default());
+        ex.input.headers.insert("n".to_string(), json!(10.0));
+        let expr = JsMutatingExpression::new(
+            "camel.headers.get('n') === camel.headers.get('n')".to_string(),
+            engine(),
+            5_000,
+        );
+
+        let result = expr
+            .evaluate(&mut ex)
+            .await
+            .expect("repeat reads of a converted entry must succeed");
+
+        assert_eq!(result, json!(true));
+    }
+
+    #[tokio::test]
+    async fn js_read_but_unmodified_float_keeps_representation() {
+        let mut ex = Exchange::new(Message::default());
+        ex.input.headers.insert("n".to_string(), json!(10.0));
+        let expr = JsMutatingExpression::new(
+            "camel.headers.get('n'); camel.headers.set('other', '1')".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("reading a float header plus another write must succeed");
+
+        assert_eq!(
+            ex.input.headers.get("n"),
+            Some(&json!(10.0)),
+            "a read-but-unmodified float header must keep 10.0"
+        );
+        assert_ne!(ex.input.headers.get("n"), Some(&json!(10)));
+        assert_eq!(ex.input.headers.get("other"), Some(&json!("1")));
+    }
+
+    #[tokio::test]
+    async fn js_read_entry_deep_mutation_is_detected() {
+        let mut ex = Exchange::new(Message::default());
+        ex.properties.insert("obj".to_string(), json!({"a": 1}));
+        let expr = JsMutatingExpression::new(
+            "const o = camel.properties.__data.obj; o.a = 2;".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("deep mutation on a read entry must succeed");
+
+        assert_eq!(ex.properties.get("obj"), Some(&json!({"a": 2})));
+    }
+
+    #[tokio::test]
+    async fn js_representable_overwrite_equivalent_skipped_and_changed_written() {
+        let mut ex = Exchange::new(Message::default());
+        ex.input.headers.insert("n".to_string(), json!(10.0));
+        let expr =
+            JsMutatingExpression::new("camel.headers.set('n', 10)".to_string(), engine(), 5_000);
+        expr.evaluate(&mut ex)
+            .await
+            .expect("equivalent overwrite must succeed");
+        assert_eq!(
+            ex.input.headers.get("n"),
+            Some(&json!(10.0)),
+            "an equivalent replacement must be skipped"
+        );
+        assert_ne!(ex.input.headers.get("n"), Some(&json!(10)));
+
+        let mut ex = Exchange::new(Message::default());
+        ex.input.headers.insert("h".to_string(), json!("old"));
+        let expr = JsMutatingExpression::new(
+            r#"camel.headers.set('h', "new")"#.to_string(),
+            engine(),
+            5_000,
+        );
+        expr.evaluate(&mut ex)
+            .await
+            .expect("changed overwrite must succeed");
+        assert_eq!(ex.input.headers.get("h"), Some(&json!("new")));
+    }
+
+    #[tokio::test]
+    async fn js_script_authored_replacement_of_pending_commits() {
+        let mut ex = pending_header_exchange();
+        let expr = JsMutatingExpression::new(
+            "delete camel.headers.__data.big; camel.headers.__data.big = 7;".to_string(),
+            engine(),
+            5_000,
+        );
+
+        expr.evaluate(&mut ex)
+            .await
+            .expect("a script-authored replacement of a pending key must commit");
+
+        assert_eq!(ex.input.headers.get("big"), Some(&json!(7)));
+    }
+
+    #[tokio::test]
+    async fn js_readonly_passes_untouched_pending() {
+        let ex = pending_header_exchange();
+        let expr = JsExpression::new("1 + 1".to_string(), engine(), 5_000);
+        let result = expr
+            .evaluate(&ex)
+            .await
+            .expect("read-only expression must pass an untouched pending header");
+        assert_eq!(result, json!(2));
+        assert_eq!(
+            ex.input.headers.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "read-only evaluation must keep a pending header bit-identical"
+        );
+
+        let ex = pending_property_exchange();
+        let expr = JsExpression::new("1 + 1".to_string(), engine(), 5_000);
+        let result = expr
+            .evaluate(&ex)
+            .await
+            .expect("read-only expression must pass an untouched pending property");
+        assert_eq!(result, json!(2));
+        assert_eq!(
+            ex.properties.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "read-only evaluation must keep a pending property bit-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_readonly_pending_read_refuses() {
+        let ex = pending_header_exchange();
+        let expr = JsExpression::new("camel.header('big')".to_string(), engine(), 5_000);
+
+        let err = expr
+            .evaluate(&ex)
+            .await
+            .expect_err("a read-only pending read must refuse");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            ex.input.headers.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "read-only refusal must leave the exchange unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_pending_state_does_not_leak_across_evals() {
+        let expr = JsMutatingExpression::new(
+            "(function () { try { return camel.headers.get('big'); } catch (e) { return 'handled'; } })()".to_string(),
+            engine(),
+            5_000,
+        );
+
+        let mut pending = pending_header_exchange();
+        let first = expr
+            .evaluate(&mut pending)
+            .await
+            .expect("a caught refusal keeps the first step successful");
+        assert_eq!(first, json!("handled"));
+        assert_eq!(
+            pending.input.headers.get("big"),
+            Some(&json!(9_007_199_254_740_993i64)),
+            "the caught refusal must leave the pending header unchanged"
+        );
+
+        let mut clean = Exchange::new(Message::default());
+        clean
+            .input
+            .headers
+            .insert("big".to_string(), json!("plain"));
+        let second = expr
+            .evaluate(&mut clean)
+            .await
+            .expect("a reused engine must evaluate a representable exchange");
+        assert_eq!(
+            second,
+            json!("plain"),
+            "the second eval must read the representable header as on a fresh engine"
+        );
+        assert_eq!(clean.input.headers.get("big"), Some(&json!("plain")));
+    }
+
+    #[tokio::test]
+    async fn js_unsigned_beyond_i64_map_entry_refuses_on_read() {
+        let mut ex = Exchange::new(Message::default());
+        ex.input.headers.insert("big".to_string(), json!(u64::MAX));
+        let expr =
+            JsMutatingExpression::new("camel.headers.get('big')".to_string(), engine(), 5_000);
+
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("an unsigned beyond-i64 header read must refuse");
+        assert_conversion_refusal(&err, &u64::MAX.to_string());
+        assert_eq!(
+            ex.input.headers.get("big"),
+            Some(&json!(u64::MAX)),
+            "the original u64 header must be unchanged after the failed step"
+        );
+        assert_eq!(
+            ex.input.headers.get("big").and_then(|v| v.as_u64()),
+            Some(u64::MAX),
+            "the header must keep its exact u64 value, not a float"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_nested_pending_integer_read_refuses() {
+        let mut ex = Exchange::new(Message::default());
+        ex.properties.insert(
+            "obj".to_string(),
+            json!({"inner": 9_007_199_254_740_993i64}),
+        );
+        let expr =
+            JsMutatingExpression::new("camel.properties.get('obj')".to_string(), engine(), 5_000);
+
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("a nested beyond-safe integer entry read must refuse");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            ex.properties.get("obj"),
+            Some(&json!({"inner": 9_007_199_254_740_993i64})),
+            "the nested pending property must be unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_nested_unsigned_in_entry_pending_not_f64() {
+        let mut ex = Exchange::new(Message::default());
+        ex.properties
+            .insert("obj".to_string(), json!({"inner": u64::MAX}));
+        let expr =
+            JsMutatingExpression::new("camel.properties.get('obj')".to_string(), engine(), 5_000);
+
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("a nested unsigned pending entry read must refuse");
+        assert_conversion_refusal(&err, &u64::MAX.to_string());
+        assert_eq!(
+            ex.properties.get("obj"),
+            Some(&json!({"inner": u64::MAX})),
+            "the nested unsigned property must not degrade to an f64"
+        );
+        assert_eq!(
+            ex.properties
+                .get("obj")
+                .and_then(|v| v.get("inner"))
+                .and_then(|v| v.as_u64()),
+            Some(u64::MAX),
+            "the nested value must keep its exact u64 value"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_body_conversion_unchanged_signed_and_unsigned() {
+        let mut ex = Exchange::new(Message::default());
+        ex.input.body = Body::Json(json!(9_007_199_254_740_993i64));
+        let expr = JsMutatingExpression::new("camel.body".to_string(), engine(), 5_000);
+        let err = expr
+            .evaluate(&mut ex)
+            .await
+            .expect_err("signed beyond-safe body read must refuse eagerly");
+        assert_conversion_refusal(&err, "9007199254740993");
+        assert_eq!(
+            ex.input.body,
+            Body::Json(json!(9_007_199_254_740_993i64)),
+            "failed body read must leave the body unchanged"
+        );
+
+        let mut ex = Exchange::new(Message::default());
+        ex.input.body = Body::Json(json!(u64::MAX));
+        let expr = JsMutatingExpression::new("camel.body".to_string(), engine(), 5_000);
+        let result = expr
+            .evaluate(&mut ex)
+            .await
+            .expect("unsigned beyond-i64 body read keeps the f64 fall-through");
+        assert_eq!(
+            result,
+            json!(u64::MAX as f64),
+            "body conversion must keep the degraded f64 result"
+        );
+        assert_ne!(
+            result,
+            json!(u64::MAX),
+            "body conversion must not turn the unsigned value into an integer"
+        );
     }
 }

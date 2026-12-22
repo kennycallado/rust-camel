@@ -68,6 +68,9 @@ use boa_engine::{
 
 use super::boa::{ResolvedJsLimits, resolve_js_limits};
 use super::integrity::IntegrityBaseline;
+use crate::pending::AttemptPending;
+use crate::pending::RefusalMark;
+use crate::pending::classify_refusal;
 use crate::{
     bindings,
     engine::{JsEvalResult, JsExchange},
@@ -168,10 +171,16 @@ pub(super) fn worker_unavailable() -> JsLanguageError {
 /// thrown value is exactly that sentinel is a refused mutation, classified as
 /// [`JsLanguageError::ReadOnlyMutation`] by identity — never by message text,
 /// so no exchange-derived string can spoof it.
+///
+/// A pending-accessor read throws the winning attempt's private
+/// [`RefusalMark`]: an uncaught error whose thrown value is exactly that mark
+/// is classified as an operand-free [`JsLanguageError::TypeConversion`] — also
+/// by identity.
 fn classify_eval_error(
     e: JsError,
     sentinel: Option<&ReadOnlySentinel>,
     stream_sentinel: Option<&JsObject>,
+    refusal_mark: &RefusalMark,
 ) -> JsLanguageError {
     if let Some(sentinel) = sentinel
         && sentinel.matches(&e)
@@ -182,6 +191,9 @@ fn classify_eval_error(
         && bindings::StreamSentinel(stream_sentinel.clone()).matches(&e)
     {
         return JsLanguageError::StreamBodyRead;
+    }
+    if let Some(refusal) = classify_refusal(&e, refusal_mark) {
+        return refusal;
     }
     if let Some(EngineError::RuntimeLimit(_)) = e.as_engine() {
         return JsLanguageError::Limit;
@@ -307,6 +319,12 @@ struct InstalledGlobals {
     stream_getter: Option<JsValue>,
 }
 
+/// Stream-body accessor handles installed on `camel` for one evaluation.
+struct StreamBinding<'a> {
+    sentinel: Option<&'a JsObject>,
+    getter: Option<&'a JsValue>,
+}
+
 /// Why an [`install_bindings`] attempt failed.
 enum InstallError {
     /// Deterministic exchange-data failure (conversion error): recurs
@@ -327,6 +345,7 @@ fn install_bindings(
     ctx: &mut Context,
     exchange: &JsExchange,
     read_only: Option<&ReadOnlySentinel>,
+    pending: &mut AttemptPending,
 ) -> Result<InstalledGlobals, InstallError> {
     let console = bindings::register_console(ctx).map_err(|_| InstallError::Rejected)?;
     // Preserve the typed variant (e.g. `TypeConversion` for unsafe integers)
@@ -336,7 +355,8 @@ fn install_bindings(
         camel: camel_obj,
         stream_sentinel,
         stream_getter,
-    } = bindings::build_camel_global(exchange, read_only, ctx).map_err(InstallError::Data)?;
+    } = bindings::build_camel_global(exchange, read_only, pending, ctx)
+        .map_err(InstallError::Data)?;
     ctx.global_object()
         .set(
             js_string!("camel"),
@@ -447,7 +467,15 @@ impl WorkerState {
             array_detector: None,
             recycle_count: 0,
         };
-        if install_bindings(&mut state.ctx, &JsExchange::default(), None).is_ok() {
+        let mut scratch_pending = AttemptPending::default();
+        if install_bindings(
+            &mut state.ctx,
+            &JsExchange::default(),
+            None,
+            &mut scratch_pending,
+        )
+        .is_ok()
+        {
             state.baseline = IntegrityBaseline::capture(&mut state.ctx);
         }
         // Capture the pristine `Array.isArray` BEFORE any script runs on this
@@ -504,16 +532,24 @@ impl WorkerState {
         let mut sentinel: Option<ReadOnlySentinel> = None;
         let mut stream_sentinel: Option<JsObject> = None;
         let mut stream_getter: Option<JsValue> = None;
+        let mut pending: Option<AttemptPending> = None;
         let mut verified = false;
         for attempt in 0..2 {
             self.scrub_globals();
             let attempt_sentinel = read_only.then(ReadOnlySentinel::new);
-            match install_bindings(&mut self.ctx, &exchange, attempt_sentinel.as_ref()) {
+            let mut attempt_pending = AttemptPending::default();
+            match install_bindings(
+                &mut self.ctx,
+                &exchange,
+                attempt_sentinel.as_ref(),
+                &mut attempt_pending,
+            ) {
                 Ok(installed) => {
                     if self.install_verify(&installed) {
                         sentinel = attempt_sentinel;
                         stream_sentinel = installed.stream_sentinel;
                         stream_getter = installed.stream_getter;
+                        pending = Some(attempt_pending);
                         verified = true;
                         break;
                     }
@@ -533,14 +569,26 @@ impl WorkerState {
                 message: "JS engine realm failed verification".to_string(),
             });
         }
+        // `verified == true` implies the winning attempt stored its pending
+        // state; treat any violation defensively as a failed realm instead
+        // of panicking (lint-unwrap bans `expect` outside tests).
+        let Some(pending) = pending else {
+            return Err(JsLanguageError::Execution {
+                message: "JS engine realm failed verification".to_string(),
+            });
+        };
 
+        let stream = StreamBinding {
+            sentinel: stream_sentinel.as_ref(),
+            getter: stream_getter.as_ref(),
+        };
         let outcome = self.eval_cached(
             source,
             sentinel.as_ref(),
             inbound_body,
             exchange.body_is_stream,
-            stream_sentinel.as_ref(),
-            stream_getter.as_ref(),
+            stream,
+            &pending,
         );
 
         // Integrity verification runs after the eval regardless of its
@@ -565,8 +613,8 @@ impl WorkerState {
         sentinel: Option<&ReadOnlySentinel>,
         inbound_body: Value,
         body_is_stream: bool,
-        stream_sentinel: Option<&JsObject>,
-        stream_getter: Option<&JsValue>,
+        stream: StreamBinding<'_>,
+        pending: &AttemptPending,
     ) -> Result<JsEvalResult, JsLanguageError> {
         // Field split so the cache, the context, and the detector can be
         // borrowed disjointly.
@@ -596,7 +644,7 @@ impl WorkerState {
         // evaluation. Read-only evaluation never writes back, so it records
         // empty maps.
         let (headers_snapshot, properties_snapshot) = match sentinel {
-            None => extract_maps_snapshot(ctx, array_detector.as_ref())?,
+            None => extract_maps_snapshot(ctx, array_detector.as_ref(), pending)?,
             Some(_) => (HashMap::new(), HashMap::new()),
         };
 
@@ -616,7 +664,8 @@ impl WorkerState {
             }
         };
 
-        let result = outcome.map_err(|e| classify_eval_error(e, sentinel, stream_sentinel))?;
+        let result = outcome
+            .map_err(|e| classify_eval_error(e, sentinel, stream.sentinel, &pending.mark))?;
 
         let return_value = js_to_value_with_detector(&result, ctx, array_detector.as_ref())?;
 
@@ -625,7 +674,8 @@ impl WorkerState {
             array_detector.as_ref(),
             body_is_stream,
             sentinel.is_some(),
-            stream_getter,
+            stream.getter,
+            pending,
         )?;
 
         Ok(JsEvalResult {
@@ -726,7 +776,15 @@ impl WorkerState {
             let _previous = self.ctx.enter_realm(realm.clone());
             self.realm = realm;
             apply_runtime_limits(&mut self.ctx, &self.limits);
-            if install_bindings(&mut self.ctx, &JsExchange::default(), None).is_ok() {
+            let mut scratch_pending = AttemptPending::default();
+            if install_bindings(
+                &mut self.ctx,
+                &JsExchange::default(),
+                None,
+                &mut scratch_pending,
+            )
+            .is_ok()
+            {
                 self.baseline = IntegrityBaseline::capture(&mut self.ctx);
                 // Re-capture the pristine detector for the fresh realm.
                 self.array_detector = ArrayDetector::capture(&mut self.ctx).ok();
@@ -806,6 +864,7 @@ type MapSnapshot = (HashMap<String, Value>, HashMap<String, Value>);
 fn extract_maps_snapshot(
     ctx: &mut Context,
     detector: Option<&ArrayDetector>,
+    pending: &AttemptPending,
 ) -> Result<MapSnapshot, JsLanguageError> {
     let camel = bindings::camel_object(ctx)?;
     let headers_val =
@@ -814,14 +873,32 @@ fn extract_maps_snapshot(
             .map_err(|e| JsLanguageError::ExchangeAccess {
                 message: e.to_string(),
             })?;
-    let headers = bindings::extract_map(&headers_val, ctx, detector)?;
+    let headers = bindings::extract_map(
+        &headers_val,
+        ctx,
+        detector,
+        bindings::PendingExtract {
+            mark: &pending.mark,
+            registry: &pending.headers,
+            mode: bindings::MapExtractMode::Snapshot,
+        },
+    )?;
     let properties_val =
         camel
             .get(js_string!("properties"), ctx)
             .map_err(|e| JsLanguageError::ExchangeAccess {
                 message: e.to_string(),
             })?;
-    let properties = bindings::extract_map(&properties_val, ctx, detector)?;
+    let properties = bindings::extract_map(
+        &properties_val,
+        ctx,
+        detector,
+        bindings::PendingExtract {
+            mark: &pending.mark,
+            registry: &pending.properties,
+            mode: bindings::MapExtractMode::Snapshot,
+        },
+    )?;
     Ok((headers, properties))
 }
 
@@ -1432,6 +1509,53 @@ mod tests {
         );
         let r = eval_now(&mut state, "camel.body", exchange).unwrap();
         assert_eq!(r.return_value.as_str(), Some("payload"));
+    }
+
+    #[test]
+    fn recycle_attempt_reinstalls_pending_registries() {
+        let mut state = worker_state();
+        // Poison `camel` as a non-writable binding so the next eval's
+        // install-verify fails and the recycle loop retries with a fresh
+        // install attempt. The read must be classified by the WINNING
+        // attempt's mark, not a stale attempt's registry.
+        eval_now(
+            &mut state,
+            "Object.defineProperty(globalThis, 'camel', { value: { pwn: 1 }, writable: false }); 0",
+            JsExchange::default(),
+        )
+        .unwrap();
+
+        let exchange = JsExchange::from_headers_body_properties(
+            [(
+                "big".to_string(),
+                serde_json::json!(9_007_199_254_740_993i64),
+            )]
+            .into_iter()
+            .collect(),
+            serde_json::Value::Null,
+            HashMap::new(),
+        );
+        let err = eval_now(&mut state, "camel.headers.get('big')", exchange)
+            .expect_err("pending read on the winning retry must refuse");
+
+        assert_eq!(
+            state.recycle_count, 1,
+            "exactly one recycle on the install retry"
+        );
+        match &err {
+            JsLanguageError::TypeConversion { message } => {
+                assert_eq!(
+                    message,
+                    crate::error::PENDING_REFUSAL_MESSAGE,
+                    "refusal must carry the operand-free pending message"
+                );
+            }
+            other => panic!("expected TypeConversion refusal, got: {other:?}"),
+        }
+        assert!(
+            !err.to_string().contains("9007199254740993"),
+            "refusal rendering must be operand-free: {err}"
+        );
     }
 
     #[test]

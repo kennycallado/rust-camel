@@ -78,6 +78,22 @@ mutating surface throws; they never silently discard a write. A
 `MutatingExpression` writes body, header, and property changes back only after
 successful evaluation. Failure leaves the Exchange unchanged.
 
+## Pending entries
+
+Map entries that cannot be represented as exact JavaScript numbers — a value
+beyond the JS safe integer range (±2^53-1) at any nesting depth — still
+install successfully. Eager installation detects the beyond-safe-range refusal
+and installs an accessor property for that key instead of a data property. The
+getter always refuses (native-or-refuse, owner decision 2026-10-02) with an
+operand-free `TypeConversion` refusal and never materializes a rounded value.
+The setter redefines `__data[k]` as a data property, so facade writes, mutator
+aliases, and direct `__data` assignments commit. An untouched pending entry
+passes write-back bit-identically from the registered raw JSON, without
+invoking the getter. `Object.getOwnPropertyDescriptor` shows an accessor for
+pending keys. Whole-map enumeration refuses when any entry is pending (enumerating
+a pending key invokes its refusing getter). Full per-entry laziness is out of
+scope; see bd rc-97et2 and rc-cyoda.
+
 The read-only paths (`create_expression`, `create_predicate`) compile-reject
 exchange mutations at creation time: the raw source is parsed and walked for
 the `camel.*` mutation surface — mutating method calls

@@ -10,6 +10,13 @@ use boa_engine::{
 };
 use serde_json::Value;
 
+use crate::pending::AttemptPending;
+use crate::pending::PendingDisposition;
+use crate::pending::PendingMap;
+use crate::pending::RefusalMark;
+use crate::pending::classify_refusal;
+use crate::value::EntryError;
+use crate::value::value_to_js_entry;
 use crate::{
     engine::JsExchange,
     error::JsLanguageError,
@@ -135,17 +142,29 @@ pub fn register_console(ctx: &mut Context) -> boa_engine::JsResult<JsObject> {
 pub fn build_camel_global(
     exchange: &JsExchange,
     read_only: Option<&ReadOnlySentinel>,
+    pending: &mut AttemptPending,
     ctx: &mut Context,
 ) -> Result<CamelGlobal, JsLanguageError> {
     let camel = JsObject::with_null_proto();
+    let AttemptPending {
+        mark,
+        headers: headers_pending,
+        properties: properties_pending,
+    } = pending;
 
-    let headers = build_map_object(&exchange.headers, read_only, ctx)?;
+    let headers = build_map_object(&exchange.headers, read_only, mark, headers_pending, ctx)?;
     let headers_reader = headers.clone();
     camel
         .set(js_string!("headers"), JsValue::from(headers), false, ctx)
         .map_err(host_error)?;
 
-    let properties = build_map_object(&exchange.properties, read_only, ctx)?;
+    let properties = build_map_object(
+        &exchange.properties,
+        read_only,
+        mark,
+        properties_pending,
+        ctx,
+    )?;
     camel
         .set(
             js_string!("properties"),
@@ -365,18 +384,31 @@ pub fn build_camel_global(
 fn build_map_object(
     map: &HashMap<String, Value>,
     read_only: Option<&ReadOnlySentinel>,
+    mark: &RefusalMark,
+    pending: &mut PendingMap,
     ctx: &mut Context,
 ) -> Result<JsObject, JsLanguageError> {
     // Build the backing __data object.
     let data = JsObject::with_null_proto();
     for (k, v) in map {
-        let js_val = value_to_js(v, ctx)?;
-        let js_val = match read_only {
-            Some(sentinel) => deep_readonly_wrap(js_val, sentinel, ctx).map_err(host_error)?,
-            None => js_val,
-        };
-        data.set(js_string!(k.as_str()), js_val, false, ctx)
-            .map_err(host_error)?;
+        match value_to_js_entry(v, ctx) {
+            Ok(js_val) => {
+                let js_val = match read_only {
+                    Some(sentinel) => {
+                        deep_readonly_wrap(js_val, sentinel, ctx).map_err(host_error)?
+                    }
+                    None => js_val,
+                };
+                data.set(js_string!(k.as_str()), js_val, false, ctx)
+                    .map_err(host_error)?;
+            }
+            Err(EntryError::SafeRange) => {
+                pending
+                    .install(&data, k, v.clone(), mark, read_only, ctx)
+                    .map_err(host_error)?;
+            }
+            Err(EntryError::Other(e)) => return Err(e),
+        }
     }
 
     let map_obj = JsObject::with_null_proto();
@@ -532,9 +564,10 @@ pub(crate) fn extract_camel_state(
     body_is_stream: bool,
     read_only: bool,
     stream_getter: Option<&JsValue>,
+    pending: &AttemptPending,
 ) -> Result<ExtractedState, JsLanguageError> {
     let camel = camel_object(ctx)?;
-    let (headers, properties) = extract_maps_from(&camel, ctx, detector)?;
+    let (headers, properties) = extract_maps_from(&camel, ctx, detector, pending, read_only)?;
 
     if !body_is_stream {
         let body_js =
@@ -634,25 +667,44 @@ fn extract_maps_from(
     camel: &JsObject,
     ctx: &mut Context,
     detector: Option<&ArrayDetector>,
+    pending: &AttemptPending,
+    read_only: bool,
 ) -> Result<ExtractedMaps, JsLanguageError> {
-    let headers = extract_map(
-        &camel
+    let mode = MapExtractMode::PostRun {
+        readonly: read_only,
+    };
+    let headers_val =
+        camel
             .get(js_string!("headers"), ctx)
             .map_err(|e| JsLanguageError::ExchangeAccess {
                 message: e.to_string(),
-            })?,
+            })?;
+    let headers = extract_map(
+        &headers_val,
         ctx,
         detector,
+        PendingExtract {
+            mark: &pending.mark,
+            registry: &pending.headers,
+            mode,
+        },
     )?;
 
-    let properties = extract_map(
-        &camel
+    let properties_val =
+        camel
             .get(js_string!("properties"), ctx)
             .map_err(|e| JsLanguageError::ExchangeAccess {
                 message: e.to_string(),
-            })?,
+            })?;
+    let properties = extract_map(
+        &properties_val,
         ctx,
         detector,
+        PendingExtract {
+            mark: &pending.mark,
+            registry: &pending.properties,
+            mode,
+        },
     )?;
     Ok((headers, properties))
 }
@@ -694,11 +746,64 @@ pub fn extract_body_snapshot(
     js_to_value_with_detector(&body_js, ctx, detector)
 }
 
+/// How a map walk treats registered pending keys.
+#[derive(Clone, Copy)]
+pub(crate) enum MapExtractMode {
+    /// Pre-run snapshot (writable evaluation only): a pending key can only be
+    /// untouched (writes and removals happen during the script).
+    Snapshot,
+    /// Post-run extraction. `readonly` treats every registered key as
+    /// untouched: read-only evaluation cannot mutate the snapshot, and its
+    /// `__data` is a read-only proxy whose descriptor lookup cannot see the
+    /// target.
+    PostRun { readonly: bool },
+}
+
+/// Pending registries and refusal marker for one map walk.
+#[derive(Clone, Copy)]
+pub(crate) struct PendingExtract<'a> {
+    pub mark: &'a RefusalMark,
+    pub registry: &'a PendingMap,
+    pub mode: MapExtractMode,
+}
+
+/// Map a refusal-marked entry-read error to its typed conversion refusal
+/// before falling back to the exchange-access error.
+fn entry_read_error(e: JsError, mark: &RefusalMark) -> JsLanguageError {
+    classify_refusal(&e, mark).unwrap_or_else(|| JsLanguageError::ExchangeAccess {
+        message: e.to_string(),
+    })
+}
+
+/// Read one entry from the live `__data` object and convert it.
+fn read_and_convert_entry(
+    data_obj: &JsObject,
+    key: &str,
+    ctx: &mut Context,
+    detector: Option<&ArrayDetector>,
+    mark: &RefusalMark,
+) -> Result<Value, JsLanguageError> {
+    let v = data_obj
+        .get(js_string!(key), ctx)
+        .map_err(|e| entry_read_error(e, mark))?;
+    // Preserve the typed conversion refusal so the boundary classifies it as
+    // `conversion`, not `runtime`. Only a genuinely unrelated error degrades
+    // to an exchange-access failure.
+    match js_to_value_with_detector(&v, ctx, detector) {
+        Ok(val) => Ok(val),
+        Err(err @ JsLanguageError::TypeConversion { .. }) => Err(err),
+        Err(e) => Err(JsLanguageError::ExchangeAccess {
+            message: format!("value extraction failed for key '{key}': {e}"),
+        }),
+    }
+}
+
 /// Extract `HashMap<String, Value>` from a map object (reads its `__data` property).
 pub(crate) fn extract_map(
     map_val: &JsValue,
     ctx: &mut Context,
     detector: Option<&ArrayDetector>,
+    pending: PendingExtract<'_>,
 ) -> Result<HashMap<String, Value>, JsLanguageError> {
     let map_obj = match map_val.as_object() {
         Some(obj) => obj,
@@ -725,28 +830,215 @@ pub(crate) fn extract_map(
 
     let mut result = HashMap::new();
     for key in &keys {
-        if let PropertyKey::String(s) = key {
-            let k = s.to_std_string_escaped();
-            let v = data_obj.get(js_string!(k.as_str()), ctx).map_err(|e| {
-                JsLanguageError::ExchangeAccess {
-                    message: e.to_string(),
+        let registered_raw = if pending.registry.is_empty() {
+            None
+        } else {
+            pending.registry.raw_for(key)
+        };
+        match (key, registered_raw) {
+            (PropertyKey::String(s), None) => {
+                let k = s.to_std_string_escaped();
+                let val = read_and_convert_entry(&data_obj, &k, ctx, detector, pending.mark)?;
+                result.insert(k, val);
+            }
+            (_, Some(raw)) => {
+                let k = match key {
+                    PropertyKey::String(s) => s.to_std_string_escaped(),
+                    PropertyKey::Index(index) => index.get().to_string(),
+                    PropertyKey::Symbol(_) => continue,
+                };
+                let disposition = match pending.mode {
+                    MapExtractMode::PostRun { readonly: true } => PendingDisposition::Untouched,
+                    MapExtractMode::Snapshot | MapExtractMode::PostRun { readonly: false } => {
+                        pending.registry.classify(&data_obj, key)
+                    }
+                };
+                match disposition {
+                    PendingDisposition::Untouched => {
+                        result.insert(k, raw);
+                    }
+                    PendingDisposition::Removed => {
+                        if matches!(pending.mode, MapExtractMode::Snapshot) {
+                            debug_assert!(
+                                false,
+                                "pending key '{k}' cannot be removed in the pre-run snapshot"
+                            );
+                        }
+                    }
+                    PendingDisposition::Written | PendingDisposition::Foreign => {
+                        let val =
+                            read_and_convert_entry(&data_obj, &k, ctx, detector, pending.mark)?;
+                        result.insert(k, val);
+                    }
                 }
-            })?;
-            // Preserve the typed conversion refusal so the boundary classifies
-            // it as `conversion`, not `runtime`. Only a genuinely unrelated
-            // error degrades to an exchange-access failure.
-            let val = match js_to_value_with_detector(&v, ctx, detector) {
-                Ok(val) => val,
-                Err(err @ JsLanguageError::TypeConversion { .. }) => return Err(err),
-                Err(e) => {
-                    return Err(JsLanguageError::ExchangeAccess {
-                        message: format!("value extraction failed for key '{k}': {e}"),
-                    });
-                }
-            };
-            result.insert(k, val);
+            }
+            (_, None) => continue,
         }
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn build_headers(
+        headers: HashMap<String, Value>,
+    ) -> Result<(Context, CamelGlobal, AttemptPending), JsLanguageError> {
+        let mut ctx = Context::default();
+        let mut pending = AttemptPending::default();
+        let exchange =
+            JsExchange::from_headers_body_properties(headers, Value::Null, HashMap::new());
+        let global = build_camel_global(&exchange, None, &mut pending, &mut ctx)?;
+        Ok((ctx, global, pending))
+    }
+
+    fn headers_map_data(global: &CamelGlobal, ctx: &mut Context) -> JsObject {
+        let headers = global
+            .camel
+            .get(js_string!("headers"), ctx)
+            .expect("camel.headers must resolve");
+        let map_obj = headers.as_object().expect("headers must be an object");
+        let data = map_obj
+            .get(js_string!("__data"), ctx)
+            .expect("headers.__data must resolve");
+        data.as_object()
+            .expect("headers.__data must be an object")
+            .clone()
+    }
+
+    fn descriptor(data: &JsObject, key: &str) -> PropertyDescriptor {
+        data.borrow()
+            .properties()
+            .get(&PropertyKey::from(js_string!(key)))
+            .expect("entry descriptor must exist")
+    }
+
+    #[test]
+    fn install_representable_entries_as_data_properties_today() {
+        let mut headers = HashMap::new();
+        headers.insert("ok".to_string(), json!(1));
+        headers.insert("f".to_string(), json!(10.0));
+        let (mut ctx, global, pending) = build_headers(headers).expect("representable build");
+        let data = headers_map_data(&global, &mut ctx);
+
+        let ok = descriptor(&data, "ok");
+        assert!(ok.is_data_descriptor(), "ok must stay a data property");
+        assert_eq!(ok.value().and_then(|v| v.as_i32()), Some(1));
+        let f = descriptor(&data, "f");
+        assert!(f.is_data_descriptor(), "f must stay a data property");
+        assert_eq!(f.value().and_then(|v| v.as_number()), Some(10.0));
+
+        let mut keys: Vec<String> = data
+            .own_property_keys(&mut ctx)
+            .expect("enumeration must succeed")
+            .into_iter()
+            .filter_map(|key| match key {
+                PropertyKey::String(s) => Some(s.to_std_string_escaped()),
+                PropertyKey::Index(index) => Some(index.get().to_string()),
+                PropertyKey::Symbol(_) => None,
+            })
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["f".to_string(), "ok".to_string()]);
+        assert!(pending.headers.is_empty(), "no pending entries registered");
+        assert!(
+            pending.properties.is_empty(),
+            "no pending properties registered"
+        );
+    }
+
+    #[test]
+    fn install_refusing_entry_as_pending_accessor() {
+        let mut headers = HashMap::new();
+        headers.insert("ok".to_string(), json!(1));
+        headers.insert("big".to_string(), json!(9_007_199_254_740_993i64));
+        let (mut ctx, global, pending) = build_headers(headers).expect("mixed build must succeed");
+        let data = headers_map_data(&global, &mut ctx);
+
+        let big = descriptor(&data, "big");
+        assert!(
+            big.is_accessor_descriptor(),
+            "big must be installed as a pending accessor"
+        );
+        assert_eq!(
+            pending
+                .headers
+                .classify(&data, &PropertyKey::from(js_string!("big"))),
+            PendingDisposition::Untouched,
+            "getter must be the registered pending getter"
+        );
+        let ok = descriptor(&data, "ok");
+        assert!(ok.is_data_descriptor(), "ok must stay a data property");
+    }
+
+    #[test]
+    fn install_unsigned_beyond_i64_entry_pending_not_f64() {
+        let mut headers = HashMap::new();
+        headers.insert("u".to_string(), json!(u64::MAX));
+        let (mut ctx, global, pending) =
+            build_headers(headers).expect("unsigned build must succeed");
+        let data = headers_map_data(&global, &mut ctx);
+
+        let u = descriptor(&data, "u");
+        assert!(
+            u.is_accessor_descriptor(),
+            "u must be a pending accessor, not a degraded float"
+        );
+        assert!(
+            !u.is_data_descriptor(),
+            "u must not be a data property holding an f64"
+        );
+        assert_eq!(
+            pending
+                .headers
+                .classify(&data, &PropertyKey::from(js_string!("u"))),
+            PendingDisposition::Untouched
+        );
+    }
+
+    #[test]
+    fn install_other_conversion_error_fails_as_today() {
+        let mut deep = json!(0);
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        let mut headers = HashMap::new();
+        headers.insert("deep".to_string(), deep);
+        let mut ctx = Context::default();
+        let mut pending = AttemptPending::default();
+        let exchange =
+            JsExchange::from_headers_body_properties(headers, Value::Null, HashMap::new());
+        let err = match build_camel_global(&exchange, None, &mut pending, &mut ctx) {
+            Ok(_) => panic!("depth overflow must fail the install as today"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, JsLanguageError::TypeConversion { .. }),
+            "depth overflow stays a TypeConversion refusal, not Limit: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("depth"),
+            "depth refusal message preserved: {err}"
+        );
+    }
+
+    #[test]
+    fn pending_getter_throws_through_map_object() {
+        let mut headers = HashMap::new();
+        headers.insert("ok".to_string(), json!(1));
+        headers.insert("big".to_string(), json!(9_007_199_254_740_993i64));
+        let (mut ctx, global, pending) = build_headers(headers).expect("mixed build must succeed");
+        let data = headers_map_data(&global, &mut ctx);
+
+        let err = data
+            .get(js_string!("big"), &mut ctx)
+            .expect_err("reading a pending entry must throw");
+        assert!(
+            pending.mark.matches(&err),
+            "the thrown error must be the attempt's refusal mark"
+        );
+    }
 }

@@ -19,6 +19,53 @@ pub fn value_to_js(value: &Value, ctx: &mut Context) -> Result<JsValue, JsLangua
     value_to_js_inner(value, ctx, 0)
 }
 
+/// Why a map-entry conversion refused the entry.
+#[derive(Debug)]
+pub(crate) enum EntryError {
+    /// An integer outside the JS safe integer range at some depth in the
+    /// entry; the map layer installs it as a pending accessor.
+    SafeRange,
+    /// Any other conversion refusal (depth, allocation): fails install as
+    /// today.
+    Other(JsLanguageError),
+}
+
+/// Convert one map entry into a [`boa_engine::JsValue`], classifying the
+/// beyond-safe-integer refusal so the caller can install a pending accessor.
+///
+/// The threshold scan is recursive over the entry's entire `Value` subtree
+/// and stops at [`MAX_DEPTH`], delegating to [`value_to_js`] so depth errors
+/// keep their conversion class instead of being masked as `SafeRange`.
+pub(crate) fn value_to_js_entry(value: &Value, ctx: &mut Context) -> Result<JsValue, EntryError> {
+    if has_unsafe_integer(value, 0) {
+        return Err(EntryError::SafeRange);
+    }
+    value_to_js(value, ctx).map_err(EntryError::Other)
+}
+
+/// True when `value` contains a signed `i64` whose absolute value exceeds the
+/// JS safe integer range or an unsigned `u64` above `i64::MAX` at any depth
+/// within [`MAX_DEPTH`].
+fn has_unsafe_integer(value: &Value, depth: u32) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.unsigned_abs() > JS_MAX_SAFE_INT_I64 as u64
+            } else if let Some(u) = n.as_u64() {
+                u > i64::MAX as u64
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => arr.iter().any(|item| has_unsafe_integer(item, depth + 1)),
+        Value::Object(map) => map.values().any(|item| has_unsafe_integer(item, depth + 1)),
+        _ => false,
+    }
+}
+
 fn value_to_js_inner(
     value: &Value,
     ctx: &mut Context,
@@ -485,5 +532,71 @@ mod tests {
             "should error for negative beyond-safe-integer"
         );
         assert!(result.unwrap_err().to_string().contains("safe integer"));
+    }
+
+    #[test]
+    fn entry_threshold_scan_is_recursive_nested_unsigned_refuses() {
+        let mut ctx = ctx();
+        let nested_unsigned = json!({"inner": u64::MAX});
+        assert!(
+            matches!(
+                value_to_js_entry(&nested_unsigned, &mut ctx),
+                Err(EntryError::SafeRange)
+            ),
+            "nested unsigned beyond i64::MAX must trigger SafeRange"
+        );
+
+        let control = json!({"inner": 1});
+        assert!(
+            value_to_js_entry(&control, &mut ctx).is_ok(),
+            "representable nested entry converts"
+        );
+
+        let nested_signed = json!({"inner": 9_007_199_254_740_993i64});
+        assert!(
+            matches!(
+                value_to_js_entry(&nested_signed, &mut ctx),
+                Err(EntryError::SafeRange)
+            ),
+            "nested signed beyond 2^53-1 must trigger SafeRange"
+        );
+    }
+
+    #[test]
+    fn entry_threshold_scan_respects_depth_bound() {
+        let mut ctx = ctx();
+        // Oversized leaf beyond MAX_DEPTH: the scan stops at the bound and
+        // delegates, so the depth refusal wins.
+        let mut deep = json!(u64::MAX);
+        for _ in 0..200 {
+            deep = json!({"inner": deep});
+        }
+        match value_to_js_entry(&deep, &mut ctx) {
+            Err(EntryError::Other(JsLanguageError::TypeConversion { message })) => {
+                assert!(
+                    message.contains("depth"),
+                    "expected depth refusal, got: {message}"
+                );
+            }
+            other => panic!("expected Other(depth TypeConversion), got: {other:?}"),
+        }
+
+        // Oversized integer below the bound plus a deeper depth overflow:
+        // first-error semantics return SafeRange from the scan.
+        let mut deep_overflow = json!("leaf");
+        for _ in 0..200 {
+            deep_overflow = json!({"inner": deep_overflow});
+        }
+        let mixed = json!({
+            "big": 9_007_199_254_740_993i64,
+            "deep": deep_overflow,
+        });
+        assert!(
+            matches!(
+                value_to_js_entry(&mixed, &mut ctx),
+                Err(EntryError::SafeRange)
+            ),
+            "oversized integer below the bound must win over a deeper depth overflow"
+        );
     }
 }
