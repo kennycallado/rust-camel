@@ -3222,16 +3222,27 @@ When rhai cannot distinguish which of two depth limits tripped at
 compile time, the `ParseError.reason` SHALL name both candidate limits
 and both resolved bounds — `max-expression-depth {d} or
 max-function-expression-depth {f} exceeded` — listing the configured
-candidates without claiming both tripped. When a variant carries no
-mappable bound (unconfigured variables/modules limits, unrecognized
-data-too-large label), the detail SHALL name the limit only and SHALL
-NOT invent a number: all other `ErrorDataTooLarge` labels SHALL produce
-exactly `data-size limit exceeded`; defensive variants SHALL produce
-exactly `max-variables exceeded` and `max-modules exceeded`. The rhai
-engine label on `ErrorDataTooLarge` SHALL be used for classification
-only and never rendered. Error classes and public error enums SHALL NOT
-change; details SHALL contain no exchange data, no script-operated
-values, and no raw rhai payload text.
+candidates without claiming both tripped. When a parse-time literal
+trips `ParseErrorType::LiteralTooLarge` at compile time, the
+`ParseError.reason` SHALL follow the same shape with the resolved
+configured bound: `Size of array literal` →
+`max-array-size {max_array_size} exceeded`; `Number of properties in
+object map literal` → `max-map-size {max_map_size} exceeded`;
+`Length of string` → `max-string-size {max_string_size} exceeded`; for
+a recognized label, the engine label SHALL be used for classification
+only and never rendered, the error SHALL remain a `ParseError`, and an
+unconfigured size limit SHALL name the rust-camel runtime default
+bound. An unrecognized `LiteralTooLarge` label SHALL keep rhai's own
+text verbatim, like any other unmapped parse error. When a variant
+carries no mappable bound (unconfigured variables/modules limits,
+unrecognized data-too-large label), the detail SHALL name the limit
+only and SHALL NOT invent a number: all other `ErrorDataTooLarge`
+labels SHALL produce exactly `data-size limit exceeded`; defensive
+variants SHALL produce exactly `max-variables exceeded` and
+`max-modules exceeded`. The rhai engine label on `ErrorDataTooLarge`
+SHALL be used for classification only and never rendered. Error classes
+and public error enums SHALL NOT change; details SHALL contain no
+exchange data, no script-operated values, and no raw rhai payload text.
 
 #### Scenario: Operations trip names the limit and the custom bound
 
@@ -3305,6 +3316,43 @@ values, and no raw rhai payload text.
 - **THEN** the rendered detail SHALL equal the contracted string exactly
   (exact-equality asserts no exchange data, script source, or rhai
   payload text is appended)
+
+#### Scenario: Parse-time array literal names the configured bound
+
+- **GIVEN** a rhai expression configured with `max_array_size: Some(4)`
+- **WHEN** a script whose array literal has five elements is created
+- **THEN** creation SHALL return a `LanguageError::ParseError` whose
+  reason is exactly `max-array-size 4 exceeded`, and the failure SHALL
+  surface from `create_expression`, not from `evaluate`
+
+#### Scenario: Parse-time map and string literals name the configured bound
+
+- **GIVEN** a rhai expression configured with `max_map_size: Some(3)`
+  and, separately, one configured with `max_string_size: Some(8)`
+- **WHEN** a script whose object-map literal has four properties, and
+  separately a script with a nine-byte ASCII string literal, are created
+- **THEN** each creation SHALL return a `ParseError` whose reason is
+  exactly `max-map-size 3 exceeded` or `max-string-size 8 exceeded`,
+  matching the tripped guard
+
+#### Scenario: Parse-time unrecognized label keeps rhai's text verbatim
+
+- **GIVEN** the compile-error mapper is called with a constructed
+  `ParseErrorType::LiteralTooLarge` carrying an unrecognized label and
+  a bound
+- **WHEN** it is mapped
+- **THEN** the `ParseError.reason` SHALL equal rhai's Display text
+  `<label> exceeds the maximum limit (<bound>)` exactly, and the error
+  SHALL remain a `ParseError`
+
+#### Scenario: Parse-time literal size trips name the default bound when unconfigured
+
+- **GIVEN** a rhai language with default limits (`RhaiLanguage::new()`)
+- **WHEN** a script whose array literal has more than 10 000 elements is
+  created
+- **THEN** creation SHALL return a `ParseError` whose reason is exactly
+  `max-array-size 10000 exceeded` with the resolved rust-camel default
+  bound
 
 ### Requirement: Per-evaluation binding cost does not accumulate
 
