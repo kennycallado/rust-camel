@@ -276,20 +276,30 @@ fn resolve_rhai_limits(limits: &RhaiLimitsConfig) -> ResolvedRhaiLimits {
 /// (`max-expression-depth {d} or max-function-expression-depth {f} exceeded`):
 /// rhai raises one shared variant for either setting and cannot identify
 /// which tripped, so the string lists candidates — it does NOT claim both
-/// tripped. Any other parse error keeps rhai's own text verbatim.
+/// tripped. Recognized parse-time `LiteralTooLarge` labels map like the
+/// eval-time mapper to `<limit-name> {resolved bound} exceeded` (the label is
+/// used for classification only and never rendered); an unrecognized label
+/// keeps rhai's own text verbatim, as does any other parse error.
 fn compile_error_to_parse_error(
     e: &rhai::ParseError,
     script: &str,
     limits: &RhaiLimitsConfig,
 ) -> LanguageError {
     let r = resolve_rhai_limits(limits);
-    let reason = if matches!(e.err_type(), rhai::ParseErrorType::ExprTooDeep) {
-        format!(
+    let reason = match e.err_type() {
+        rhai::ParseErrorType::ExprTooDeep => format!(
             "max-expression-depth {} or max-function-expression-depth {} exceeded",
             r.max_expression_depth, r.max_function_expression_depth
-        )
-    } else {
-        e.to_string()
+        ),
+        rhai::ParseErrorType::LiteralTooLarge(label, _) => match label.as_str() {
+            "Size of array literal" => format!("max-array-size {} exceeded", r.max_array_size),
+            "Number of properties in object map literal" => {
+                format!("max-map-size {} exceeded", r.max_map_size)
+            }
+            "Length of string" => format!("max-string-size {} exceeded", r.max_string_size),
+            _ => e.to_string(),
+        },
+        _ => e.to_string(),
     };
     LanguageError::ParseError {
         expr: script.to_string(),
@@ -6623,6 +6633,102 @@ mod tests {
             &err,
             "max-expression-depth 4 or max-function-expression-depth 32 exceeded",
         );
+    }
+
+    // ── rhai-parse-literal-size-bound task 1.1: parse-time LiteralTooLarge reasons name the configured bound ──
+    //
+    // Recognized parse-time `LiteralTooLarge` labels map to the contracted
+    // `<limit-name> {resolved bound} exceeded` shape (the engine label is used
+    // for classification only and never rendered); an unrecognized label keeps
+    // rhai's own Display text verbatim.
+
+    #[test]
+    fn array_literal_parse_error_names_custom_max_array_size() {
+        let lang = RhaiLanguage::with_limits(RhaiLimitsConfig {
+            max_array_size: Some(4),
+            ..Default::default()
+        });
+        let Err(err) = lang.create_expression("[1, 2, 3, 4, 5]") else {
+            panic!("array literal over the bound of 4 must fail at parse time");
+        };
+        match &err {
+            LanguageError::ParseError { reason, .. } => assert_eq!(
+                reason, "max-array-size 4 exceeded",
+                "expected exact parse reason, got: {err:?}"
+            ),
+            other => panic!("expected ParseError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_literal_parse_error_names_custom_max_map_size() {
+        let lang = RhaiLanguage::with_limits(RhaiLimitsConfig {
+            max_map_size: Some(3),
+            ..Default::default()
+        });
+        let Err(err) = lang.create_expression("#{a: 1, b: 2, c: 3, d: 4}") else {
+            panic!("map literal over the bound of 3 must fail at parse time");
+        };
+        match &err {
+            LanguageError::ParseError { reason, .. } => assert_eq!(
+                reason, "max-map-size 3 exceeded",
+                "expected exact parse reason, got: {err:?}"
+            ),
+            other => panic!("expected ParseError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn string_literal_parse_error_names_custom_max_string_size() {
+        let lang = RhaiLanguage::with_limits(RhaiLimitsConfig {
+            max_string_size: Some(8),
+            ..Default::default()
+        });
+        let Err(err) = lang.create_expression("\"abcdefghi\"") else {
+            panic!("nine-byte string literal over the bound of 8 must fail at parse time");
+        };
+        match &err {
+            LanguageError::ParseError { reason, .. } => assert_eq!(
+                reason, "max-string-size 8 exceeded",
+                "expected exact parse reason, got: {err:?}"
+            ),
+            other => panic!("expected ParseError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_literal_too_large_unknown_label_keeps_rhai_text() {
+        let e = rhai::ParseError(
+            Box::new(rhai::ParseErrorType::LiteralTooLarge(
+                "Size of weird literal".to_string(),
+                7,
+            )),
+            rhai::Position::NONE,
+        );
+        let err = super::compile_error_to_parse_error(&e, "script", &RhaiLimitsConfig::default());
+        match &err {
+            LanguageError::ParseError { reason, .. } => assert_eq!(
+                reason, "Size of weird literal exceeds the maximum limit (7)",
+                "unknown label must keep rhai's Display text verbatim, got: {err:?}"
+            ),
+            other => panic!("expected ParseError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_literal_parse_error_names_default_bound_when_unconfigured() {
+        let lang = RhaiLanguage::new();
+        let script = format!("[{}]", "1, ".repeat(10_000) + "1");
+        let Err(err) = lang.create_expression(&script) else {
+            panic!("array literal over the default bound of 10000 must fail at parse time");
+        };
+        match &err {
+            LanguageError::ParseError { reason, .. } => assert_eq!(
+                reason, "max-array-size 10000 exceeded",
+                "expected exact parse reason naming the resolved default bound, got: {err:?}"
+            ),
+            other => panic!("expected ParseError, got: {other:?}"),
+        }
     }
 
     // ── rhai-lazy-property-binding task 1.1: surface regression guards ──

@@ -1,0 +1,43 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "experts/e_glm",
+  "expert_override": "owner channel (mission 810): e_glm replaces e_gpt at both blessing gates — e_gpt weekly quota exhausted, template policy allows e_glm for P3",
+  "hash": "sha256:6dd7f7c4a35d8885918475dfccd6934513b22574766b3f90170d9a1d48bdead0",
+  "blessed_hash": "sha256:6dd7f7c4a35d8885918475dfccd6934513b22574766b3f90170d9a1d48bdead0",
+  "reviewer_loop": {
+    "reviewer": "reviewers/r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "findings_applied": [
+      "minor: guard-test action qualifies super::compile_error_to_parse_error (mod tests has no glob import; lib.rs:6343/6357 precedent)"
+    ],
+    "verified": "12/12 scenario ownership, rhai 1.27.0 trip conditions, guard-test constructibility (non-exhaustive enum variants constructible), baselines 321/364 reproduced empirically, no scope creep"
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "APPROVED-WITH-FIXES",
+      "findings": [
+        "Important: guard-test constructor must box the payload — ParseError field 0 is pub Box<ParseErrorType>, no From<ParseErrorType> impl (E0308 probe)",
+        "non-blocking: eval-time limit-detail test anchor lib.rs:~6356 -> 6236+ limit_detail_names_*",
+        "non-blocking: insertion point anchored after depth_error_reason_applies_on_mutating_path (~6626)"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "APPROVED",
+      "findings": []
+    }
+  ],
+  "rounds_used": 2,
+  "cap": "3 re-blesses per gate (1 re-bless used)",
+  "prior_spec_bless": {
+    "kind": "spec",
+    "verdict": "BLESSED",
+    "hash": "sha256:126a76a55a2c69230d37e9a75c624b9e62d88ce6a41a66f9014392f67b1520e2",
+    "expert": "experts/e_glm",
+    "rounds_used": 2
+  },
+  "date": "2026-12-22",
+  "notes": "Plan blessed at round 2 (1 initial + 1 re-bless, within cap). Round-2 verify compiled the boxed guard setup outside the worktree and confirmed assert text exact. Post-spec-bless design.md edits are exactly the prescribed residuals + anchor fix; spec delta, proposal, and sources untouched since spec bless commit 5d0ec0602-descendant."
+}

@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "reviewer_session": "ses_d64312e72ffegsAZYaXpK32py3",
+  "impl_hash": "git:ff0e8ef2becf379fe344540ff2f3cf6b81cfd583",
+  "impl_hash_note": "HEAD full sha at review time (feat commit); bless-hash of change dir at plan bless: sha256:6dd7f7c4a35d8885918475dfccd6934513b22574766b3f90170d9a1d48bdead0",
+  "date": "2026-12-22",
+  "findings": [
+    "absurd-minor (not actionable): design.md:74 ATX heading directly follows probe-log bullet without blank line — renders correctly per CommonMark"
+  ],
+  "checks": {
+    "scenario_coverage": "4 new parse-time scenarios -> 5 tests exact-equality; 8 canon scenarios byte-identical to canon, owners untouched and green",
+    "spec_drift": "none — delta body canon-verbatim + insertion; mapper matches blessed design match arm; eval-time byte-identical",
+    "docs_alignment": "no repo claims about parse-reason text exist; config schema kebab keys match; no CONTEXT/GLOSSARY/examples touchpoints",
+    "commit_hygiene": "3 commits, caveman-commit conformant, spec/plan types have prior art in changelog EXCLUDED_TYPES"
+  },
+  "verification_rerun_by_reviewer": ["cargo fmt --check --all exit 0", "cargo clippy -p camel-language-rhai --all-targets -- -D warnings exit 0", "cargo test -p camel-language-rhai --lib 326/0"]
+}
