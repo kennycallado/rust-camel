@@ -1,0 +1,7 @@
+schema: expert-gated
+created: 2026-12-22
+# skip_specs: tests-only change (two inline pin tests in camel-component-cron);
+# no requirement, scenario, or capability surface changes — behavior already
+# conforms to the existing cron-schedule-semantics "Out-of-range and ambiguous
+# day-of-week tokens are rejected" requirement — see design.md "Canon check".
+skip_specs: true

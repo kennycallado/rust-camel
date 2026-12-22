@@ -641,6 +641,27 @@ mod tests {
     }
 
     #[test]
+    fn test_rejects_negative_dow_endpoint() {
+        let err = CronConfig::from_uri("cron:test?schedule=0%202%20*%20*%20-1").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("day-of-week"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("expected a number 0-7"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_rejects_empty_dow_list_token() {
+        let err = CronConfig::from_uri("cron:test?schedule=0%202%20*%20*%201,,2").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid cron expression"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
     fn test_normalized_expression_shape() {
         // Pins the design.md §Algorithm reassembly format (internal
         // contract, not a spec scenario).

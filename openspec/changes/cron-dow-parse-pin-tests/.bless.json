@@ -1,0 +1,19 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:8b0a32e8bd3b112734840374935c9d5b2fe1304a7334265b846229979b48cccb",
+  "expert": "e_glm",
+  "override": "mission-812 owner channel: e_glm replaces e_gpt (e_gpt weekly quota exhausted)",
+  "rounds": "plan gate: BLESS-WITH-FIXES on sha256:824bf690f6707d36e582a62afc82cd025a98d61529cd67855627815f5ad58ce5 (round 1: fmt fn_call_width layout Important + $WT minor, fixed), confirmatory BLESS round 2 of 3; supersedes spec bless sha256:dba872883e3c972e05dded8611818d0a903dca6e64e511b20fb45257731f2238",
+  "reviewer": "r_glm APPROVE-WITH-FINDINGS (2 minors: nix preamble added; line-proximity to park report)",
+  "worker_nits": [
+    "N3: tasks.md col-count 66 vs measured 64 for task 1.1 (rationale only, conclusion holds)",
+    "N4: #[test] must be on its own line — fenced blocks show body only; one-line signature fails cargo fmt --check"
+  ],
+  "carried_notes": [
+    "lib.rs 976 -> 997 lines with tests; no 1000-line rule exists (park report)",
+    "mission target dir cold; first worker run pays dependency build",
+    "spec-bless nit N1 remains in design.md:35"
+  ],
+  "date": "2026-12-22"
+}
