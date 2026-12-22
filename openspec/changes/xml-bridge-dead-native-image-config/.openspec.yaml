@@ -1,0 +1,3 @@
+schema: expert-gated
+created: 2026-12-22
+skip_specs: true # no behavior change: dead (unreachable) native-image config removal, bridges/xml resources only — see design.md ## Specs

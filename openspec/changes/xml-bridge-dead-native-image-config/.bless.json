@@ -1,0 +1,19 @@
+{
+  "verdict": "APPROVE",
+  "kind": "plan",
+  "expert": "e_glm",
+  "hash": "sha256:d5aac2ed40cc51e8a9b1b61083849600758d7a2f3e3c6b8d4c63db09c9c588b3",
+  "date": "2026-12-22",
+  "mission": 815,
+  "bd": "rc-2xxvz",
+  "supersedes": "sha256:fc65ce50e0eb1dc49614c2aeef4a2c782f38e5498c65f802e799a5690ef6af06 (spec bless, APPROVE round 1)",
+  "review_history": "Plan reviewer r_glm: round 1 APPROVE-WITH-FINDINGS (Important: expected-grep-vs-reality mismatch in Task 1.2 step 2; Minor: untracked tasks.md/vacuous containment) -> both fixed -> round 2 APPROVE-WITH-FINDINGS, one MINOR (driver commits amended tasks.md before Task 1.1 dispatch) -> resolved at this commit boundary.",
+  "expert_override": "e_glm replaces e_gpt at blessing gates per mission 815 order (owner channel).",
+  "non_blocking_minors_relayed_to_workers": [
+    "Containment filter at tasks.md:101 is unanchored — execute with anchored form grep -v '^bridges/xml/src/main/resources/META-INF/native-image/' (benchmarks/ siblings are masked by the unanchored form; bridge_diff_scope is the exact bridges/ backstop).",
+    "The containment pipeline exits 1 on success (last grep -v reads no lines) — judge stdout (empty), not exit code.",
+    "diff_scope_exact uses bare HEAD — valid only while HEAD is the deletion commit; at holistic review use 'git diff --name-status 455eeb2fe...HEAD -- bridges/' instead."
+  ],
+  "hash_recipe": "bless-hash.sh (xtask artifact_hash) over the change dir at the plan-bless commit 9542bad00. The hash predates the plan-verdict overwrite of .bless.json; .bless.json and .review.json are EXCLUDED from the hash by artifact_hash (scripts/xtask/src/main.rs), so the committed tree reproduces it directly. Byte-reverified 2026-12-22 by the driver via a detached temp worktree at 9542bad00 and independently by the holistic reviewer from the prebuilt xtask binary — both match sha256:d5aac2ed40cc51e8a9b1b61083849600758d7a2f3e3c6b8d4c63db09c9c588b3 exactly.",
+  "commit_message": "chore(xml-bridge): delete dead META-INF/native-image config | body: Unreachable in the native image: Quarkus shadows the flat reflect-config.json; resource-config.json had empty includes. | Bd: rc-2xxvz"
+}
