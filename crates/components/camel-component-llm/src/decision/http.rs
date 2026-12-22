@@ -432,6 +432,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_413_415_control_chars_sanitized_in_detail() {
+        for status in [413u16, 415] {
+            let server = MockServer::start().await;
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/x"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_string("payload too big\nwith\ttab"),
+                )
+                .mount(&server)
+                .await;
+            let http = DecisionHttp::new(
+                server.uri(),
+                BaseUrlSource::Configured,
+                "/x",
+                Some("k".into()),
+                SsrfPolicy::AllowInternal,
+                Duration::from_secs(5),
+            );
+
+            let err = http
+                .post_json(b"{}".to_vec(), "m")
+                .await
+                .expect_err("413/415 must fail");
+
+            let LlmError::InvalidRequest(text) = err else {
+                panic!("status {status}: expected InvalidRequest, got {err:?}");
+            };
+            assert!(
+                !text.contains('\n'),
+                "status {status}: newline survived: {text:?}"
+            );
+            assert!(
+                !text.contains('\t'),
+                "status {status}: tab survived: {text:?}"
+            );
+            assert!(
+                text.contains('?'),
+                "status {status}: sanitized marker missing: {text:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn long_insufficient_quota_body_is_quota_exceeded() {
         let body = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, read the docs: https://platform.openai.com/docs/guides/error-codes/api-errors.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#;
         assert!(

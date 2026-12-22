@@ -148,6 +148,16 @@ impl TransportTimeoutPhase {
 /// Maximum length for provider error display strings.
 const MAX_PROVIDER_ERROR_BYTES: usize = 200;
 
+/// Replace every control character (per [`char::is_control`]) with `?`.
+///
+/// Output has the same length in chars as the input, so it never grows past
+/// the pre-sanitization byte length.
+pub(crate) fn sanitize_control_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 /// Truncate a string for display, ensuring it fits within
 /// `MAX_PROVIDER_ERROR_BYTES` at a UTF-8 boundary.
 fn truncate_for_display(msg: &str) -> String {
@@ -175,11 +185,7 @@ impl LlmError {
     /// lines, and the message is truncated to 200 bytes at a UTF-8 safe
     /// boundary.
     pub fn protocol(msg: impl Into<String>) -> Self {
-        let cleaned: String = msg
-            .into()
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect();
+        let cleaned = sanitize_control_chars(&msg.into());
         LlmError::Protocol(truncate_for_display(&cleaned))
     }
 
@@ -441,6 +447,19 @@ mod tests {
             feature = "all-providers"
         ))]
         assert_eq!(crate::MAX_EMBED_RESPONSE_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn protocol_sanitizer_behavior_unchanged() {
+        let display = LlmError::protocol("a\nb\u{7f}c").to_string();
+        assert!(
+            display.contains("a?b?c"),
+            "control chars must be replaced with '?': {display}"
+        );
+        assert!(
+            !display.chars().any(char::is_control),
+            "display must contain no control character: {display:?}"
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ use crate::error::LlmError;
 use crate::provider::http_errors::map_reqwest_error;
 use crate::provider::http_errors::map_status;
 use crate::provider::http_errors::parse_retry_after;
+use crate::provider::http_errors::truncate_body;
 use crate::provider::{
     ChatEvent, ChatMessage, ChatRequest, ChatRole, EmbedRequest, EmbedResponse, FinishReason,
     LlmProvider, LlmUsage, ToolChoice, ToolDefinition,
@@ -296,6 +297,14 @@ fn split_webc_error(err: &genai::Error, policy: LlmHttpPolicy) -> Option<LlmErro
                 retry_after,
             ))
         }
+        genai::webc::Error::ResponseFailedNotJson { content_type, body } => {
+            Some(LlmError::Network(truncate_body(&format!(
+                "response content type '{content_type}' is not json: {body}"
+            ))))
+        }
+        genai::webc::Error::ResponseFailedInvalidJson { body, cause } => Some(LlmError::Network(
+            truncate_body(&format!("response was invalid json ({cause}): {body}")),
+        )),
         genai::webc::Error::Reqwest(reqwest_error) => {
             Some(map_reqwest_error(reqwest_error, policy, None))
         }
@@ -321,7 +330,7 @@ pub(super) fn map_genai_error(err: &genai::Error, policy: LlmHttpPolicy) -> LlmE
             LlmError::UnsupportedCapability(feature.clone())
         }
         genai::Error::ChatResponse { body, .. } => {
-            LlmError::Protocol(format!("chat response error: {body}"))
+            LlmError::protocol(format!("chat response error: {body}"))
         }
         _ => LlmError::provider(err.to_string()),
     }

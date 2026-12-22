@@ -8,6 +8,7 @@ use crate::error::{LlmError, TransportTimeoutPhase};
 #[cfg(any(feature = "openai", feature = "ollama", feature = "all-providers"))]
 use crate::provider::LlmProvider;
 use crate::provider::http_errors::is_insufficient_quota;
+use crate::provider::http_errors::truncate_body;
 use crate::provider::{
     ChatMessage, ChatRole, EmbedRequest, EmittedToolCall, FinishReason, LlmUsage, ToolChoice,
     ToolDefinition,
@@ -457,6 +458,90 @@ fn map_error_stream_parse_protocol() {
         map_genai_error(&err, LlmHttpPolicy::chat()),
         LlmError::Protocol(_)
     ));
+}
+
+#[test]
+fn chat_response_body_sanitized_and_bounded() {
+    let body = serde_json::Value::String("\u{85}".to_owned() + &"a".repeat(175) + "éZ");
+    let error = genai::Error::ChatResponse {
+        model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::OpenAI, "m"),
+        body,
+    };
+
+    let mapped = map_genai_error(&error, crate::LlmHttpPolicy::chat());
+    let LlmError::Protocol(text) = mapped else {
+        panic!("expected Protocol, got {mapped:?}");
+    };
+    assert!(
+        text.starts_with("chat response error: "),
+        "prefix missing: {text:?}"
+    );
+    assert!(
+        text.contains(&format!("?{}é", "a".repeat(175))),
+        "sanitized marker/body missing: {text:?}"
+    );
+    assert!(
+        !text.contains('Z'),
+        "Z must be dropped by the cut: {text:?}"
+    );
+    assert!(
+        text.ends_with("...[truncated]"),
+        "truncation suffix missing: {text:?}"
+    );
+    assert!(
+        !text.chars().any(char::is_control),
+        "control character survived: {text:?}"
+    );
+}
+
+#[test]
+fn webc_json_failures_bounded_sanitized_network() {
+    let not_json_body = "bad\nbody\u{85}".repeat(30);
+    let invalid_json_body = "broken\rjson\u{7f}".repeat(30);
+    let fixtures = [
+        (
+            genai::webc::Error::ResponseFailedNotJson {
+                content_type: "application/json".into(),
+                body: not_json_body.clone(),
+            },
+            format!("response content type 'application/json' is not json: {not_json_body}"),
+        ),
+        (
+            genai::webc::Error::ResponseFailedInvalidJson {
+                body: invalid_json_body.clone(),
+                cause: "expected value".into(),
+            },
+            format!("response was invalid json (expected value): {invalid_json_body}"),
+        ),
+    ];
+
+    for (webc_error, raw_detail) in fixtures {
+        let error = genai::Error::WebModelCall {
+            model_iden: genai::ModelIden::new(AdapterKind::OpenAI, "m"),
+            webc_error,
+        };
+        let mapped = map_genai_error(&error, crate::LlmHttpPolicy::chat());
+        let retryable = crate::error::is_retryable(&mapped);
+        let LlmError::Network(text) = mapped else {
+            panic!("expected Network, got {mapped:?}");
+        };
+        for forbidden in ['\n', '\r', '\u{85}', '\u{7f}'] {
+            assert!(
+                !text.contains(forbidden),
+                "control char {forbidden:?} survived: {text:?}"
+            );
+        }
+        assert!(
+            text.len() <= 200 + "...[truncated]".len(),
+            "output too long: {} bytes",
+            text.len()
+        );
+        assert!(
+            retryable,
+            "Network retryability must be preserved: {text:?}"
+        );
+        assert_eq!(text, truncate_body(&raw_detail));
+    }
 }
 
 fn headers(retry_after: &str) -> Box<reqwest::header::HeaderMap> {

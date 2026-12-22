@@ -2,20 +2,24 @@
 
 use std::time::Duration;
 
-use crate::error::{LlmError, TransportTimeoutPhase};
+use crate::error::{LlmError, TransportTimeoutPhase, sanitize_control_chars};
 
 /// Maximum length for body-derived error details.
 const MAX_BODY_ERROR_BYTES: usize = 200;
 
 /// Truncate a response body for display, keeping it within
 /// `MAX_BODY_ERROR_BYTES` at a UTF-8 boundary.
+///
+/// Control characters become `?` after the cut, so output length never
+/// exceeds the pre-sanitization length.
 pub(crate) fn truncate_body(body: &str) -> String {
-    if body.len() <= MAX_BODY_ERROR_BYTES {
+    let truncated = if body.len() <= MAX_BODY_ERROR_BYTES {
         body.to_string()
     } else {
         let cut = body.floor_char_boundary(MAX_BODY_ERROR_BYTES);
         format!("{}...[truncated]", &body[..cut])
-    }
+    };
+    sanitize_control_chars(&truncated)
 }
 
 /// Render a reqwest transport error's display text with its attached URL
@@ -104,7 +108,7 @@ pub(crate) fn map_status(
         s if (500..=599).contains(&s) => {
             LlmError::ProviderUnavailable(truncate_body(&format!("HTTP {s}: {body}")))
         }
-        _ => LlmError::provider(format!("HTTP {status}: {body}")),
+        _ => LlmError::provider(format!("HTTP {status}: {}", truncate_body(body))),
     }
 }
 
@@ -197,6 +201,162 @@ mod tests {
 
         server.abort();
         err
+    }
+
+    #[test]
+    fn truncate_body_replaces_control_chars_short_body() {
+        let body = "line1\nline2\r\tX\0Y\u{1b}Z";
+        let out = truncate_body(body);
+        for forbidden in ['\n', '\r', '\t', '\0', '\u{1b}'] {
+            assert!(
+                !out.contains(forbidden),
+                "control char {forbidden:?} survived: {out:?}"
+            );
+        }
+        assert_eq!(out, "line1?line2??X?Y?Z");
+    }
+
+    #[test]
+    fn truncate_body_replaces_control_chars_long_body() {
+        let body = "x\n".repeat(150);
+        assert_eq!(body.len(), 300);
+        let out = truncate_body(&body);
+        assert!(
+            !out.chars().any(char::is_control),
+            "control char survived: {out:?}"
+        );
+        assert!(
+            out.ends_with("...[truncated]"),
+            "long body must carry truncation suffix: {out:?}"
+        );
+        assert!(
+            out.len() <= 200 + "...[truncated]".len(),
+            "output too long: {} bytes",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn truncate_body_multibyte_boundary_pins_sanitize_after_order() {
+        let body = format!("\u{85}{}éZ", "a".repeat(197));
+        assert_eq!(body.len(), 202);
+        let out = truncate_body(&body);
+        assert_eq!(out, format!("?{}...[truncated]", "a".repeat(197)));
+        assert!(!out.contains('é'), "cut must drop é: {out:?}");
+        assert!(!out.contains('Z'), "cut must drop Z: {out:?}");
+    }
+
+    #[test]
+    fn map_status_fallback_arm_sanitizes_body() {
+        // (a) short body: sanitized, no raw newline.
+        let LlmError::Provider(text) = map_status(418, "boom\nbang", None, None) else {
+            panic!("expected Provider for fallback status 418");
+        };
+        assert_eq!(text, "HTTP 418: boom?bang");
+        assert!(!text.contains('\n'), "newline survived: {text:?}");
+
+        // (b) long body: bounded and control-free.
+        let large = "x\n".repeat(150);
+        assert_eq!(large.len(), 300);
+        let LlmError::Provider(text) = map_status(418, &large, None, None) else {
+            panic!("expected Provider for fallback status 418");
+        };
+        assert!(
+            !text.chars().any(char::is_control),
+            "control char survived: {text:?}"
+        );
+        assert!(
+            text.len() <= 200 + "...[truncated]".len(),
+            "output too long: {} bytes",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn map_status_control_chars_sanitized_per_variant() {
+        let body = "auth failed\r\nsecond\tline\0esc\u{1b}end";
+        let assert_clean = |label: &str, text: &str| {
+            for forbidden in ['\n', '\r', '\t', '\0', '\u{1b}'] {
+                assert!(
+                    !text.contains(forbidden),
+                    "{label}: control char {forbidden:?} survived: {text:?}"
+                );
+            }
+            assert!(
+                text.contains('?'),
+                "{label}: sanitized marker missing: {text:?}"
+            );
+        };
+
+        let mapped = map_status(401, body, None, None);
+        let LlmError::AuthFailed { detail } = mapped else {
+            panic!("expected AuthFailed for 401, got {mapped:?}");
+        };
+        assert_clean("401 AuthFailed", &detail);
+
+        let mapped = map_status(400, body, None, None);
+        let LlmError::InvalidRequest(text) = mapped else {
+            panic!("expected InvalidRequest for 400, got {mapped:?}");
+        };
+        assert_clean("400 InvalidRequest", &text);
+
+        let mapped = map_status(404, body, None, None);
+        let LlmError::ModelNotFound(text) = mapped else {
+            panic!("expected ModelNotFound for 404 without model, got {mapped:?}");
+        };
+        assert_clean("404 ModelNotFound", &text);
+
+        let mapped = map_status(503, body, None, None);
+        let LlmError::ProviderUnavailable(text) = mapped else {
+            panic!("expected ProviderUnavailable for 503, got {mapped:?}");
+        };
+        assert_clean("503 ProviderUnavailable", &text);
+        assert!(
+            text.starts_with("HTTP 503: "),
+            "503 detail must keep status prefix: {text:?}"
+        );
+    }
+
+    #[test]
+    fn is_insufficient_quota_reads_raw_body_beyond_display_cut() {
+        let filler = "a".repeat(220);
+        let raw = format!(
+            "{{\n\t\"filler\": \"{filler}\",\n\t\"error\": {{\"code\": \"insufficient_quota\"}}\n}}"
+        );
+        assert!(
+            raw.len() > 200,
+            "fixture must exceed the 200-byte display cap: {} bytes",
+            raw.len()
+        );
+        let marker_pos = raw
+            .find("insufficient_quota")
+            .expect("fixture must carry the quota marker");
+        assert!(
+            marker_pos >= 200,
+            "quota marker must sit beyond byte 200, at {marker_pos}"
+        );
+
+        assert!(
+            is_insufficient_quota(429, &raw),
+            "raw body parse must see the quota marker beyond the display cut"
+        );
+
+        let mapped = map_status(429, &raw, None, None);
+        let LlmError::QuotaExceeded { detail } = mapped else {
+            panic!("expected QuotaExceeded for 429 quota body, got {mapped:?}");
+        };
+        assert!(
+            !detail.chars().any(char::is_control),
+            "detail contains a control character: {detail:?}"
+        );
+        assert!(
+            detail.ends_with("...[truncated]"),
+            "detail must carry truncation suffix: {detail:?}"
+        );
+        assert!(
+            !detail.contains("insufficient_quota"),
+            "display detail must stop before the marker beyond the cut: {detail:?}"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,25 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:254ff98cb176f3ae92169ef021f3ae1cdfe50fa23500b9dcef5f26ffe74426a8",
+  "expert": "experts/e_glm",
+  "expert_substitution": {
+    "primary": "experts/e_gpt",
+    "reason": "primary returned 'usage limit reached' at plan-bless dispatch",
+    "fallback": "documented quota-fallback substitution per mission order process section",
+    "note": "supersedes spec bless by experts/e_gpt (sha256:427ebe131222770aedf1aee38f35d4db800b06ae3e05b2b56ad100f1d469be2d)"
+  },
+  "rounds": 2,
+  "findings_applied": [
+    "round1: clippy acceptance in Tasks 1.1/1.2 gained --features decisions (feature-gated files were never linted)",
+    "round1: Task 1.4 rewritten with pre-edit name-list baselines (406/480) and exact expected after-counts 400/0/14 and 476/0/14 + additions-only diff check",
+    "round1: fallback-arm test gained 300-byte cap assertion case",
+    "round1: variant sweep gained 404/ModelNotFound row (design site 3)"
+  ],
+  "reviewer": {
+    "agent": "reviewers/r_glm",
+    "verdict": "APPROVE",
+    "note": "first pass APPROVE-WITH-FINDINGS (3 minors, applied), confirmation pass APPROVE"
+  },
+  "blessed_at": "2026-12-22"
+}
