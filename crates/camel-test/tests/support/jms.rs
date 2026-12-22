@@ -11,7 +11,8 @@ use super::activemq::{ACTIVEMQ_PASSWORD, ACTIVEMQ_USER, ActiveMqBroker, shared_a
 use super::artemis::{shared_artemis, shared_artemis_auth};
 use super::bridge_bg_rt;
 
-/// Builds the single-broker pool config every JMS fixture in this module
+/// Builds the single-broker pool config every JMS fixture in the
+/// `jms_test` harness
 /// uses: one broker keyed `"default"`, one bridge, no TLS, a 90 s bridge
 /// start budget, everything else at the [`JmsPoolConfig`] default. The
 /// fixtures used to carry this literal inline; the builder keeps the
@@ -19,7 +20,7 @@ use super::bridge_bg_rt;
 /// type, and credentials. (`JmsPoolConfig::single_broker` does not fit:
 /// it hardcodes `username/password: None` and the 30 s default start
 /// timeout.)
-fn pool_config(
+pub(crate) fn pool_config(
     broker_url: String,
     broker_type: BrokerType,
     username: Option<&str>,

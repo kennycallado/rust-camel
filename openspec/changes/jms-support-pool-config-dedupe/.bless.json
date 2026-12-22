@@ -1,0 +1,37 @@
+{
+  "change": "jms-support-pool-config-dedupe",
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:36cdb7cfc3b6375e11adf165ff243773ebe5d9a418673813736b970d79aecb2f",
+  "expert": "experts/e_glm",
+  "override": "mission 819 owner channel: e_glm replaces e_gpt at blessing gates (e_gpt weekly quota exhausted; template policy allows e_glm for P3)",
+  "rounds": 2,
+  "supersedes": {
+    "kind": "spec",
+    "hash": "sha256:0a5f819e2149d108bd4c4b661dc143174770478c01032bcd5aa3e9fbc46d8c6c",
+    "verdict": "BLESSED",
+    "rounds": 2
+  },
+  "history": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:5e4b53befcf7763cf0fafceb27cc45d16f3cbfbb2154ccc6668d3797e9353ccc",
+      "fixes": [
+        "F1 acceptance greps for doc-comment edit",
+        "F2 verbatim final text for steps 2 and 4 (rustfmt-canonical)",
+        "F3 numstat/status scope contract replacing $WT diff --stat",
+        "F4 CARGO_TARGET_DIR pinned for every cargo command",
+        "F5 openspec validate acceptance bullet",
+        "F6 grep -c zero-match exit-status note (optional, applied)"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "BLESSED",
+      "hash": "sha256:36cdb7cfc3b6375e11adf165ff243773ebe5d9a418673813736b970d79aecb2f"
+    }
+  ],
+  "plan_review": "r_glm: REJECT round 1 (acceptance-grep arithmetic, stale anchors) -> fixed -> APPROVE round 2",
+  "date": "2026-12-22"
+}

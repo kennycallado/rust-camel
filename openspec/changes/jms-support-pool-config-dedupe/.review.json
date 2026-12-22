@@ -1,0 +1,30 @@
+{
+  "change": "jms-support-pool-config-dedupe",
+  "kind": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_commit": "d09a6b1d5",
+  "base_commit": "ded176663",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "design.md follow-up candidates recorded in prose only, no bd issues",
+      "resolution": "RESOLVED before park: bd rc-evvzc (jms_component_for_broker twin swap) and bd rc-cuezg (src/bin/jms_crash_probe.rs literal), both discovered-from:rc-w80gl"
+    }
+  ],
+  "verification": [
+    "complete diff ded176663...HEAD scoped to 2 code files (tests/support only) + change dir",
+    "all 7 tasks.md acceptance greps reproduced by reviewer",
+    "design.md field audit table matched against builder body and call args, row by row",
+    "module-layout probe claims verified in code (jms_test.rs:12/:28, support/mod.rs:135)",
+    "sixth-literal sweep reproduced post-change (only builder + out-of-scope bin remain)",
+    "cargo fmt --check -p camel-test exit 0",
+    "openspec validate exit 0, valid, skip_specs INFO only",
+    "docs/ and examples/ contain no stale references to the converted fixture"
+  ],
+  "residual_risks": [
+    "runtime behavior of converted fixture proven only by compile+lint parity; Docker jms_test is CI-owned per mission order",
+    "equivalent follow-up bd ids not exhaustively searched"
+  ],
+  "date": "2026-12-22"
+}

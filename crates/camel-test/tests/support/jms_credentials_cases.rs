@@ -24,20 +24,18 @@
 //! header. Assertions report generic labels only; no credential value is printed
 //! in a log or a failure message.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use camel_api::Value;
 use camel_builder::{RouteBuilder, StepAccumulator};
-use camel_component_jms::{
-    BrokerConfig, BrokerType, CapabilityRequirements, JmsBridgePool, JmsComponent, JmsPoolConfig,
-};
+use camel_component_jms::{BrokerType, CapabilityRequirements, JmsBridgePool, JmsComponent};
 use camel_test::CamelTestContext;
 
 use super::support::activemq::{
     ACTIVEMQ_PASSWORD, ACTIVEMQ_USER, ActiveMqBroker, BrowsedMessage, safe_json_parse_error,
 };
+use super::support::jms::pool_config;
 use super::support::wait::wait_until;
 use super::support::{bridge_bg_rt, init_tracing};
 
@@ -74,21 +72,13 @@ const CREDENTIALS: &[(&str, &str)] = &[
 /// Builds a JMS component pinned to the dedicated broker (identity and
 /// credentials are fixture-owned, never ambient).
 async fn dedicated_jms_component(broker: &ActiveMqBroker) -> JmsComponent {
-    let pool_config = JmsPoolConfig {
-        max_bridges: 1,
-        brokers: HashMap::from([(
-            "default".to_string(),
-            BrokerConfig {
-                broker_url: broker.broker_url.clone(),
-                broker_type: BrokerType::ActiveMq,
-                username: Some(ACTIVEMQ_USER.to_string()),
-                password: Some(ACTIVEMQ_PASSWORD.to_string()),
-                tls: None,
-            },
-        )]),
-        bridge_start_timeout_ms: 90_000,
-        ..JmsPoolConfig::default()
-    };
+    let pool_config = pool_config(
+        broker.broker_url.clone(),
+        BrokerType::ActiveMq,
+        Some(ACTIVEMQ_USER),
+        Some(ACTIVEMQ_PASSWORD),
+        90_000,
+    );
 
     let pool =
         Arc::new(JmsBridgePool::from_config(pool_config).expect("dedicated JMS pool config"));
