@@ -125,7 +125,7 @@ Integer literals are parsed in u64 range. A unary minus over the literal `922337
 | `has_header(name)` | 1 | Returns `true` when the header key exists. Presence is key containment, so a stored `null` is present. An absent key returns `false`; a non-string argument is a `TypeMismatch`. |
 | `has_property(name)` | 1 | Returns `true` when the exchange property key exists. Presence is key containment, so a stored `null` is present. An absent key returns `false`; a non-string argument is a `TypeMismatch`. |
 
-A wrong arity is a parse error. Any other function name, including `now`, is a parse error; wall-clock access is the separate `date:` sub-language (see [Wall-clock time](#wall-clock-time)).
+A wrong arity is a parse error. Any other function name, including `now`, is a parse error; wall-clock access is the separate `date:` sub-language (see [Wall-clock time](#wall-clock-time)). Receiver method-call syntax over a lookup (`${body.size()}`, `${body.isEmpty()}`) and bare calls (`size()`, `isEmpty()`) also fail compilation with the `unknown function` parse error: Simple has no OGNL-style method invocation. A dotted lookup without `(` stays a body-field path. For body size or emptiness predicates, use a delegate language (for example `${rhai:...}`) or precompute the value into a header or property.
 
 ### Coercion and arithmetic
 
