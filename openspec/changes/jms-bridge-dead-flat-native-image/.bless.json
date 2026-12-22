@@ -1,0 +1,12 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVED",
+  "base_verdict": "APPROVED-WITH-FIXES",
+  "expert": "e_glm",
+  "override": "owner expert-override channel: e_glm replaces e_gpt for mission 817 blessing gates (e_gpt weekly quota exhausted; template policy allows e_glm for P3)",
+  "blessed_hash": "sha256:8ff3e6e48bceb500fb890a8b32461e2882f88829d1d34930d7dbaa222c729aa9",
+  "post_fix_hash": "sha256:50b01d766b999f77c01bb3a9e4a1fb16c0e8cff70d078540df007a6ce9d67f03",
+  "condition": "expert plan verdict: 'Apply P1-P5 verbatim ... A re-bless is needed only if a fix is applied with wording that changes its meaning'; P1-P5 plus 3 recommended items applied verbatim from /tmp/nix-shell.Yfu5HF/opencode/bless-verdict-jms-bridge-dead-flat-native-image-plan.md; verbatim-block-diff pre-impl baseline verified (exit 1, 53-line extraction)",
+  "rounds": {"spec": 2, "plan": 1},
+  "date": "2026-12-22"
+}

@@ -1,0 +1,3 @@
+schema: expert-gated
+created: 2026-12-22
+skip_specs: true # no behavior change: README-only correction under bridges/jms resources; no config file is removed — see design.md ## Specs decision
