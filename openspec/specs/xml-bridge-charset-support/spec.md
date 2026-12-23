@@ -103,11 +103,21 @@ fighting it (verified in quarkus-core-deployment-3.39.1 bytecode).
 
 #### Scenario: native-only evidence
 
-- **GIVEN** the probe cases are gated by
-  `require_worktree_native_bridge()` in the camel-test harness
-- **WHEN** only a JVM bridge or a stale/downloaded binary is available
-- **THEN** the probe fails loudly (panic from the require gate); it is never
-  silently skipped and never substituted with a JVM run
+- **GIVEN** the probe cases are gated by `require_worktree_native_bridge()`
+  in the camel-test harness, which keeps the set-selector same-file check
+  against the worktree-native build
+- **WHEN** the workspace is unprovisioned, or the only xml-bridge binary
+  other than one at the worktree-native path is a JVM bridge, a stale
+  build, or a downloaded artifact — whether offered through the selector
+  or the cache path
+- **THEN** the probe never runs against it: with the worktree-native build
+  present, a selector override that is not that build fails loudly (panic
+  naming both paths); with no worktree-native build and no selector set the
+  suite exits with exactly one loud actionable `SKIP` line, and with no
+  worktree-native build but a selector set it fails hard instead of
+  skipping — the probe is never silently skipped and never substituted
+  with a JVM run, and every case that executes runs against the
+  worktree-native binary
 
 ### Requirement: Native fix evidence
 
