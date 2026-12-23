@@ -2,8 +2,12 @@
 //!
 //! **Requires `integration-tests` feature:** `cargo test -p camel-test --features integration-tests`
 //! **Requires the xml-bridge binary.** Build it with:
-//!   `cd bridges/xml && ./build-native.sh`
-//! Or set `CAMEL_XML_BRIDGE_BINARY_PATH` / `XML_BRIDGE_PATH` to the binary path.
+//!   `cargo xtask build-xml-bridge`
+//! Or set `CAMEL_XML_BRIDGE_BINARY_PATH` to the binary path.
+//!
+//! With `CAMEL_XML_BRIDGE_BINARY_PATH` unset, the suite runs against
+//! `bridges/xml/build/native/xml-bridge` when present (built by
+//! `cargo xtask build-xml-bridge`) and skips with one `SKIP` line when absent.
 //!
 //! The schema-set cases below exercise `discover_schema_set` plus the real
 //! `XsdBridgeBackend` (native xml-bridge), not a mock: discovery reads the
@@ -319,8 +323,9 @@ async fn validate_until_replayed(
 #[tokio::test(flavor = "multi_thread")]
 async fn xsd_validation_valid_document_passes() {
     init_tracing();
-    // Requires CAMEL_XML_BRIDGE_BINARY_PATH (set by the test runner) so
-    // ValidatorComponent finds the binary without downloading from GitHub.
+    // The selector is honored first when set; when it is unset and the
+    // worktree-native build exists, ValidatorComponent resolves that build via
+    // the `camel-bridge` order (env → workspace build → cache → download).
     let _binary = require_worktree_native_bridge();
 
     let xsd = write_xsd();

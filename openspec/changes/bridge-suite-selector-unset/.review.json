@@ -1,0 +1,34 @@
+{
+  "change": "bridge-suite-selector-unset",
+  "verdict": "APPROVE-WITH-FINDINGS-REMEDIATED",
+  "reviewer": "reviewers/r_glm",
+  "holistic_round": 1,
+  "remediation_rounds": 2,
+  "findings_and_outcome": [
+    "MINOR README/proposal four-state row 1 omitted validator from the same-file exception list -> generalized to 'suites calling require_worktree_native_bridge (validator, xerces diagnostics, charset probe)' (eeef679d6, CONFIRMED by r_glm)",
+    "MINOR delta-spec gratuitous reflow in untouched ISO-8859-15 scenario -> first fix incomplete (second false-verification caught by r_glm confirmation round: sed range ended at first blank line); final fix joins '0xA4' onto the transform line; verified with awk full-block byte diff (heading to next #### Scenario:) = FULL-BLOCK-BYTES-MATCH, exit 0",
+    "MINOR charset_probe/xerces headers presented selector export as required -> unset-fallback + same-file sentence added + Run lead-in (6952... no: commits eeef679d6 + final commit); r_glm confirmed resolved, lead-in applied as its optional suggestion"
+  ],
+  "final_verification": "awk block diff FULL-BLOCK-BYTES-MATCH (exit 0); cargo fmt --check -p camel-test exit 0; openspec validate bridge-suite-selector-unset --type change --json 1/1 passed",
+  "gates": {
+    "fmt_check_all": 0,
+    "clippy_camel_test_integration_tests_all_targets_D_warnings": 0,
+    "camel_test_lib": 0,
+    "bridge_gating_support_test": "0 (34 passed: 15 new + 19 pre-existing support units)",
+    "lane_no_run_integration_tests": 0,
+    "hexagonal_architecture_boundaries": "0 (33 passed)",
+    "build_workspace": 0,
+    "test_workspace_lib": 0,
+    "gates_local_sh": "0 (systemd transient unit, 37m07s wall, 18.8G peak, in-turn polled; lint-commits/cargo-audit/doc-guide-test skipped per script default, CI-owned)",
+    "camel_test_lanes": "telemetry_emission_proof 7 passed; sql_deadline_ordering 5 passed; dev_watch_script 2 passed; dev_watch_proto 3 passed",
+    "openspec_validate": "1/1 passed",
+    "na_gates": "none fully N/A: .rs files changed so all Rust gates ran; doc-guide-test N/A (no docs/** changed); lint-commits + cargo-audit skipped locally by script default (CI owns)"
+  },
+  "holistic_reviewer_nonblocking": "gate cell unset+native-present->Run pinned by lib table + fake-binary proof for 4 of 6 suites (xj/xerces ride the identical shared gate fn) — tracked by rc-srbc2; cxf.rs:137 stale tail tracked by rc-l4d49",
+  "binding_hashes": {
+    "spec_bless": "sha256:b2f8f88c... -> final blessed sha256:6db0bef34a13ad5f19a32a269b3442de29934cc9b9584e58da353a2e8fb8b4c6 (e_glm r3, fold-ins applied)",
+    "plan_bless": "sha256:32adcafd29ec671e09b208ab7744acc844918a4da638a05361565ff7ea654038 (sha256sum of tasks.md, e_glm r3 binding, verified pre-commit)",
+    "impl_head_at_review": "eeef679d6 + final wrap commit"
+  },
+  "date": "2026-12-23"
+}

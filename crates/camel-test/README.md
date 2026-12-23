@@ -88,9 +88,10 @@ async fn test_route_fast() {
 
 ## xml-bridge integration tests
 
-`tests/mtls_bridge_test.rs` and other bridge-backed suites (`xml_bridge_xj_test`,
-`xml_bridge_xslt_test`) need the native xml-bridge binary. Provision it from the
-workspace root:
+The bridge-backed suites (`xml_bridge_xj_test`, `xml_bridge_xslt_test`,
+`xml_bridge_validator_test`, `xml_bridge_xerces_diagnostics_test`,
+`xml_bridge_charset_probe_test`, `mtls_bridge_test`) need the native
+xml-bridge binary. Provision it from the workspace root:
 
 ```sh
 cargo xtask build-xml-bridge
@@ -100,17 +101,25 @@ cargo test -p camel-test --features integration-tests --test mtls_bridge_test
 
 Semantics of `CAMEL_XML_BRIDGE_BINARY_PATH`:
 
-Only `mtls_bridge_test`'s two tests (`start_and_connect_mtls_handshake`,
-`wrong_ca_handshake_rejected`) skip-with-diagnostic when the variable is absent.
-`xml_bridge_xj_test` and `xml_bridge_xslt_test` call `require_xml_bridge_binary`
-and fail loudly when it is unset — unsetting the variable is not a general skip
-switch for all bridge-backed suites.
+The five gated xml suites share one suite gate: a suite runs when
+`CAMEL_XML_BRIDGE_BINARY_PATH` is set OR the worktree-native build at
+`bridges/xml/build/native/xml-bridge` is present; it prints one actionable
+`SKIP` line and exits 0 only when both are absent.
 
-| State | Behavior |
+| State | Outcome |
 |---|---|
-| Absent | `mtls_bridge_test` prints a `SKIP` line to stderr naming this env var and the provisioning command, then returns early. `xml_bridge_xj_test`/`xml_bridge_xslt_test` panic with the provisioning hint. |
-| Set to an existing file | The test runs its full assertions against that binary. |
-| Set but not an existing file (including empty) | Hard failure with the provisioning hint; a misconfigured value never degrades into a skip. |
+| Selector set, valid path | Run green against the selector path — except the suites calling `require_worktree_native_bridge` (validator, xerces diagnostics, charset probe), which additionally require the path to be the worktree-native build (same-file check; otherwise hard failure naming both paths). |
+| Selector set, invalid value (including empty) | Hard failure naming the selector and the offending value; never a skip and never a fallback. |
+| Selector unset, native build present | Run green against `bridges/xml/build/native/xml-bridge` (built by `cargo xtask build-xml-bridge`). |
+| Selector unset, native build absent | One actionable `SKIP <suite>:` line on stderr naming the selector, `cargo xtask build-xml-bridge`, and the export instruction; exit 0, zero cases. |
+
+`mtls_bridge_test`'s two tests (`start_and_connect_mtls_handshake`,
+`wrong_ca_handshake_rejected`) keep their env-only per-case skip: when
+`CAMEL_XML_BRIDGE_BINARY_PATH` is absent they print a `SKIP` line naming the
+variable and the provisioning command and return early, without consulting the
+worktree-native build; a set-but-invalid value still panics. The xml helpers
+honor no `XML_BRIDGE_PATH` alias, while the cxf helpers keep their
+`CXF_BRIDGE_PATH` alias alongside `CAMEL_CXF_BRIDGE_BINARY_PATH`.
 
 ## Artemis broker-side disposition query
 

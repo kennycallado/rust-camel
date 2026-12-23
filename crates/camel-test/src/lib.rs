@@ -7,6 +7,8 @@
 mod harness;
 mod time;
 
+/// Pure gating decision core for the six gated bridge suites.
+pub mod bridge_gating;
 pub mod security_fixture;
 
 pub use camel_component_mock::MockComponent;

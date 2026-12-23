@@ -2,8 +2,12 @@
 //!
 //! **Requires `integration-tests` feature:** `cargo test -p camel-test --features integration-tests`
 //! **Requires the xml-bridge binary.** Build it with:
-//!   `cd bridges/xml && ./build-native.sh`
-//! Or set `CAMEL_XML_BRIDGE_BINARY_PATH` / `XML_BRIDGE_PATH` to the binary path.
+//!   `cargo xtask build-xml-bridge`
+//! Or set `CAMEL_XML_BRIDGE_BINARY_PATH` to the binary path.
+//!
+//! With `CAMEL_XML_BRIDGE_BINARY_PATH` unset, the suite runs against
+//! `bridges/xml/build/native/xml-bridge` when present (built by
+//! `cargo xtask build-xml-bridge`) and skips with one `SKIP` line when absent.
 
 #![cfg(feature = "integration-tests")]
 

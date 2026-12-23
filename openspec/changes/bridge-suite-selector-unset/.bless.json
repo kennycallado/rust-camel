@@ -1,0 +1,14 @@
+{
+  "change": "bridge-suite-selector-unset",
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "experts/e_glm",
+  "expert_override": "owner channel per mission order 821 (e_gpt weekly quota exhausted; template policy allows e_glm for P3)",
+  "canonical_hash": "sha256:bda34045ae747778f8a6f5231f6ef8b3549b05446324017b5aed14b56fc4c374",
+  "binding_file_hash": "sha256:32adcafd29ec671e09b208ab7744acc844918a4da638a05361565ff7ea654038 (expert binding: sha256sum of tasks.md; verified match on worktree file before commit)",
+  "rounds": ["round1 BLESS-WITH-FIXES (I-1..I-3, M-1..M-7, N-1..N-3)", "round2 BLESS-WITH-FIXES (I-4, M-8, M-9 + 5 nits)", "round3 BLESSED; binding = sha256sum of tasks.md = 32adcafd..., verified"],
+  "review_loop": "r_glm two rounds, proceed-after-fixes",
+  "non_blocking_notes": "design.md:39 'keeps the mtls row unchanged' cites a nonexistent row (tasks.md:81 governs); cxf.rs:137 stale skip tail out of scope -> follow-up bd at park",
+  "validated": true,
+  "date": "2026-12-23"
+}

@@ -7,6 +7,12 @@
 //!
 //! **Requires `integration-tests` feature and the native binary:**
 //!   `cargo xtask build-xml-bridge`
+//!
+//! With the selector unset, the suite runs against the worktree-native build
+//! when present and skips with one line when absent; the selector, when set,
+//! must point at the worktree-native build (same-file check).
+//!
+//!   Run:
 //!   `CAMEL_XML_BRIDGE_BINARY_PATH=bridges/xml/build/native/xml-bridge \
 //!    cargo test -p camel-test --features integration-tests \
 //!    --test xml_bridge_charset_probe_test`
