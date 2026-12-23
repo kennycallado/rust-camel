@@ -1,0 +1,109 @@
+{
+  "kind": "spec",
+  "gate": "spec-bless",
+  "status": "rule-closed at spec gate \u2014 proceed STAGE 2",
+  "expert": "e_gpt",
+  "rounds": [
+    {
+      "round": 1,
+      "hash": "sha256:885a69329431222ae147d673234ff0f760d9ebb9d8bb394d9ccc02b6939db09b",
+      "verdict": "BLESS-WITH-FIXES",
+      "session": "ses_d5cfeb7d2fferIgwQbJKyX8oSC",
+      "findings": 6
+    },
+    {
+      "round": 2,
+      "hash": "sha256:6b77471c49e1fa9600d5d86286f0e1ccc46fd5c6edf15ac080fedef9bff1117e",
+      "verdict": "BLESS-WITH-FIXES",
+      "session": "ses_d5cfadc52ffeWZBZFV3xku77Ap",
+      "findings": 2
+    },
+    {
+      "round": 3,
+      "hash": "sha256:c36b7c29ff5105ecb23fea31710b689a94ae57f0501e4ac60b71532cad4bed",
+      "verdict": "BLESS-WITH-FIXES",
+      "session": "ses_d5cf700e1ffegTO4lu3cTY6fFw",
+      "findings": 3
+    },
+    {
+      "round": 4,
+      "hash": "sha256:8efea90b10a35d29584efe58dac5a87d0cf942bc6e431c881026b166d0a64c3b",
+      "verdict": "BLESS-WITH-FIXES",
+      "session": "ses_d5cf3f9ebffeB5HiMxiALiwXhU",
+      "findings": 1
+    }
+  ],
+  "cap": "first pass + 3 re-blesses consumed (4 dispatches); round-4 verdict requires a 4th re-bless \u2014 gate stopped per owner directive 2026-11-20 and mission-order blessing cap; never self-blessed",
+  "round4_remaining_finding": "important \u2014 design named the wrong walker: extend script_languages (typed DeclarativeStep walker used by BOTH the main sweep Parsed-row capability check and the guard) with a DeclarativeStep::Transacted arm recursing into steps; collect_parent_children (generic JSON walker for baseline step isolation) is NOT the fix site",
+  "post_cap_fix_applied": {
+    "applied": true,
+    "note": "the r4 finding was applied verbatim to design.md AFTER the cap so the parked artifacts are pick-up-ready; this edit is NOT expert-reviewed",
+    "hash": "sha256:d0d13f331fb978ccb58bf28bdbdf7115a781081c7a3212ba84bedff0eb04cd05",
+    "next_step": "one fresh e_gpt spec-bless dispatch at the post-fix hash; all earlier findings (6+2+3+1) verified resolved"
+  },
+  "change": "route-sweep-scenario-doc-exclusion",
+  "bd": "rc-l4kxi",
+  "recorded_at": "2026-12-23",
+  "verdict": "RULE-CLOSED (ruling-eopus-824)",
+  "hash": "sha256:d0d13f331fb978ccb58bf28bdbdf7115a781081c7a3212ba84bedff0eb04cd05",
+  "spec_dispatches": "4 (cap)",
+  "rule_close": {
+    "ruling": "ruling-eopus-824-2026-12-23",
+    "verified_hash": "sha256:d0d13f331fb978ccb58bf28bdbdf7115a781081c7a3212ba84bedff0eb04cd05",
+    "openspec_validate": "passed at postcap hash",
+    "delta_map": [
+      {
+        "file": "design.md",
+        "lines": "95-103",
+        "hunk": "walker-naming passage only: Script collection uses the TYPED walker collect_route_scripts -> script_languages (route_example_parser_sweep.rs:461-519)... extended with DeclarativeStep::Transacted arm... collect_parent_children ... NOT the fix site"
+      }
+    ],
+    "other_changes": "none \u2014 proposal.md and .openspec.yaml have no post-cap edits; only the walker-naming passage in design.md changed between hash_round4 and hash_postcap",
+    "advisory": "design cites :461-519 but typed walker starts at :462 \u2014 use :462-519 in tasks.md (do not edit design now; would change hash)"
+  },
+  "plan_gate": {
+    "kind": "plan",
+    "gate": "plan-bless",
+    "status": "rule-closed at plan gate (ruling-800 shape; mission-order resumed provision)",
+    "expert": "e_gpt (fresh sessions; spec sessions not reused)",
+    "rounds": [
+      {
+        "round": 1,
+        "hash": "sha256:c061c03ab12113b4a5c737008a4c8357449db087ef7a9a652d207eedc33998e5_dispatched_stale",
+        "session": "ses_d5c0403f5ffedTQR2cn06zanpv",
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": 5,
+        "note": "dispatched hash was stale (computed before r_glm review fixes landed on tasks.md); expert computed the true dir hash"
+      },
+      {
+        "round": 2,
+        "hash": "sha256:ec9ebe230a243951647baba5fb2755169234b8f5eb772bc1fa40e17e295040f9",
+        "session": "ses_d5c0070b4ffe7laDc9NPIWC6iA",
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": 3
+      },
+      {
+        "round": 3,
+        "hash": "sha256:c4c17877388e5ea5d6d061a25a787282312902e24e1fea11864812257e7ac937",
+        "session": "ses_d5bfe24c2ffeU0rXnowB3AeLoh",
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": 1
+      },
+      {
+        "round": 4,
+        "hash": "sha256:fb07ba0d16750f7ac7a24cdd0696099d75d471ea7315e47a18b818a7e1c57444",
+        "session": "ses_d5bfb6970ffelXVbe9iHZryeJY",
+        "verdict": "BLESS-WITH-FIXES",
+        "findings": 1
+      }
+    ],
+    "cap": "first pass + 3 re-blesses consumed (4 dispatches)",
+    "r4_remaining_finding": "exactly one mechanical expert-dictated fix: replace &languages() with languages() at the three Task 1.4 call sites (languages() already returns &LangMap; extra borrow trips clippy::needless_borrow under -D warnings)",
+    "post_cap_fix_applied": {
+      "applied": true,
+      "note": "the r4 finding was applied verbatim after the cap; per the resumed mission order this exact shape (one mechanical reviewer-dictated fix) rule-closes under ruling 800; this edit is not re-reviewed by e_gpt",
+      "hash": "sha256:600044aad8cac98a05a5e95e71468f01b170e5809551f0aa925e84c4b15a6130"
+    },
+    "r_glm_plan_review": "ses_d5c091b92ffe6yAPsijkYOW97Q \u2014 FINDINGS (1 critical + 2 important + 4 minor), all applied before round 1"
+  }
+}

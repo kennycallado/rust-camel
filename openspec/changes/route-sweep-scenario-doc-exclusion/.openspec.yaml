@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-12-23
+# skip_specs: tests-only change (sweep classifier in the camel-test
+# route_example_parser_sweep test target + baseline fixture comment). No
+# requirement, scenario, or capability surface changes: the route-example
+# parser sweep canon (language-value-boundary/spec.md:1553) already requires
+# "incomplete-fragment exclusions and unrelated failures SHALL be recorded" —
+# a recorded ScenarioDocumentExcluded ledger row satisfies that wording. See
+# design.md "Canon check".
+skip_specs: true

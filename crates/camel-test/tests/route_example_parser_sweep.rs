@@ -497,6 +497,14 @@ fn script_languages(steps: &[DeclarativeStep], out: &mut Vec<(String, String)>) 
                     script_languages(&finally.steps, out);
                 }
             }
+            // Without this arm a `transacted:`-wrapped `script:` step is
+            // invisible to the sweep's capability check. Corpus `transacted`
+            // fences (docs/src/sql-transactions.md, docs/src/components/
+            // database.md) carry only `to:` steps, so the addition changes no
+            // existing outcome. bd rc-l4kxi.
+            DeclarativeStep::Transacted(transacted) => {
+                script_languages(&transacted.steps, out);
+            }
             _ => {}
         }
     }
@@ -960,6 +968,26 @@ routes:
 }
 
 #[test]
+fn sweep_flags_transacted_scripts_are_collected() {
+    let yaml = r#"
+routes:
+  - id: t
+    from: "direct:start"
+    steps:
+      - transacted:
+          datasource: pg
+          steps:
+            - script:
+                language: simple
+                source: "${body}"
+"#;
+    assert_eq!(
+        parsed_scripts(yaml, DocKind::Yaml),
+        vec![("simple".to_string(), Capability::NonMutating)]
+    );
+}
+
+#[test]
 fn sweep_flags_accepts_mutating_script() {
     let yaml = r#"
 routes:
@@ -1161,6 +1189,8 @@ enum LedgerOutcome {
     PartialExcluded,
     /// Foreign Apache Camel syntax, untouched per the spec.
     ForeignExcluded,
+    /// A unit-tier camel-test scenario document fragment in a Markdown fence.
+    ScenarioDocumentExcluded,
 }
 
 impl LedgerOutcome {
@@ -1172,6 +1202,7 @@ impl LedgerOutcome {
             LedgerOutcome::ParseError(_) => "ParseError",
             LedgerOutcome::PartialExcluded => "PartialExcluded",
             LedgerOutcome::ForeignExcluded => "ForeignExcluded",
+            LedgerOutcome::ScenarioDocumentExcluded => "ScenarioDocumentExcluded",
         }
     }
 
@@ -1226,43 +1257,134 @@ fn kind_for_path(path: &std::path::Path) -> DocKind {
     }
 }
 
-/// Classify one collected site into a ledger outcome, keeping the two
-/// exclusion outcomes distinct from a change-related parse failure.
-fn ledger_outcome(site: &Site, languages: &LangMap) -> LedgerOutcome {
-    if sweep_io::is_foreign_excluded(&site.path) {
+/// Unit-tier scenario-document fragment heuristic mirroring the ADR-0062
+/// reserved-suffix grammar-ownership contract: a `docs/src/testing/`
+/// Markdown fence whose raw text is a YAML mapping carrying a top-level
+/// `routes` key alongside a unit-tier discriminator (`inputs`,
+/// `expectFailure`, `intercepts`) is a camel-test scenario document, not a
+/// route-DSL document. Membership is decided on the parsed mapping, never
+/// the line scanner; bd rc-l4kxi.
+fn is_scenario_document_excluded(rel_path: &str, fence: &FenceIndex, raw: &str) -> bool {
+    if !matches!(fence, FenceIndex::Fence(_)) {
+        return false;
+    }
+    if !rel_path.starts_with("docs/src/testing/") {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = parse_generic_value(raw, DocKind::Yaml) else {
+        return false;
+    };
+    map.contains_key("routes")
+        && (map.contains_key("inputs")
+            || map.contains_key("expectFailure")
+            || map.contains_key("intercepts"))
+}
+
+/// Classify one site's text into a ledger outcome, keeping the exclusion
+/// outcomes distinct from a change-related parse failure.
+fn ledger_outcome_for_text(
+    rel_path: &str,
+    fence_index: &FenceIndex,
+    raw: &str,
+    kind: DocKind,
+    languages: &LangMap,
+) -> LedgerOutcome {
+    if sweep_io::is_foreign_excluded(std::path::Path::new(rel_path)) {
         return LedgerOutcome::ForeignExcluded;
     }
-    let raw = sweep_io::read_site_text(site)
-        .unwrap_or_else(|| panic!("route sweep: cannot read site {}", site.path.display()));
 
-    match select_envelope(&raw, site.kind) {
-        Envelope::Ready(text) => match parse_normalized(&text, site.kind) {
-            Ok(routes) => {
-                let mut collected = Vec::new();
-                for route in &routes {
-                    collect_route_scripts(route, &mut collected);
-                }
-                let scripts = collected
-                    .into_iter()
-                    .map(|(language, source)| {
-                        let capability = capability(languages, &language, &source);
-                        (language, capability)
-                    })
-                    .collect();
-                LedgerOutcome::Parsed { scripts }
+    match select_envelope(raw, kind) {
+        Envelope::Ready(text) => {
+            if is_scenario_document_excluded(rel_path, fence_index, raw) {
+                return LedgerOutcome::ScenarioDocumentExcluded;
             }
-            Err(ref err) => match classify_parse_error(err) {
-                Classified::BareMap => LedgerOutcome::BareMap,
-                Classified::WrongType => LedgerOutcome::WrongType,
-                Classified::ParseError(message) => LedgerOutcome::ParseError(message),
-                Classified::Parsed { .. } => {
-                    unreachable!("classify_parse_error never yields Parsed")
+            match parse_normalized(&text, kind) {
+                Ok(routes) => {
+                    let mut collected = Vec::new();
+                    for route in &routes {
+                        collect_route_scripts(route, &mut collected);
+                    }
+                    let scripts = collected
+                        .into_iter()
+                        .map(|(language, source)| {
+                            let capability = capability(languages, &language, &source);
+                            (language, capability)
+                        })
+                        .collect();
+                    LedgerOutcome::Parsed { scripts }
                 }
-            },
-        },
+                Err(ref err) => match classify_parse_error(err) {
+                    Classified::BareMap => LedgerOutcome::BareMap,
+                    Classified::WrongType => LedgerOutcome::WrongType,
+                    Classified::ParseError(message) => LedgerOutcome::ParseError(message),
+                    Classified::Parsed { .. } => {
+                        unreachable!("classify_parse_error never yields Parsed")
+                    }
+                },
+            }
+        }
         Envelope::Partial => LedgerOutcome::PartialExcluded,
         Envelope::Invalid(message) => LedgerOutcome::ParseError(message),
     }
+}
+
+/// Classify one collected site into a ledger outcome, keeping the exclusion
+/// outcomes distinct from a change-related parse failure.
+fn ledger_outcome(site: &Site, languages: &LangMap) -> LedgerOutcome {
+    let rel_path = relative_path(&sweep_io::repo_root(), &site.path);
+    let raw = sweep_io::read_site_text(site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read site {}", site.path.display()));
+    ledger_outcome_for_text(&rel_path, &site.fence_index, &raw, site.kind, languages)
+}
+
+/// Violations of the embedded-routes guard for a document already classified
+/// `ScenarioDocumentExcluded`: the scenario text must carry a non-empty
+/// `routes` list that parses as a route document, and every embedded script
+/// must resolve to a `Mutating` capability. The only panic is the
+/// `serde_yml::to_string` internal invariant: re-rendering an already-parsed
+/// JSON value cannot fail in practice. bd rc-l4kxi.
+fn scenario_embedded_route_violations(
+    rel_path: &str,
+    raw: &str,
+    languages: &LangMap,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let Ok(serde_json::Value::Object(map)) = parse_generic_value(raw, DocKind::Yaml) else {
+        violations.push("scenario document is not a mapping".to_string());
+        return violations;
+    };
+    let Some(routes_value) = map.get("routes") else {
+        violations.push("no embedded routes".to_string());
+        return violations;
+    };
+    let yaml = serde_yml::to_string(routes_value).unwrap_or_else(|err| {
+        panic!("route sweep: cannot re-render embedded routes for {rel_path}: {err}")
+    });
+    let envelope = indent_block(&yaml, 2, "routes:");
+    match parse_normalized(&envelope, DocKind::Yaml) {
+        Err(err) => {
+            violations.push(format!("embedded routes do not parse: {err}"));
+        }
+        Ok(routes) => {
+            if routes.is_empty() {
+                violations.push("embedded routes are empty".to_string());
+            } else {
+                for route in &routes {
+                    let mut collected = Vec::new();
+                    collect_route_scripts(route, &mut collected);
+                    for (language, source) in collected {
+                        let cap = capability(languages, &language, &source);
+                        if cap != Capability::Mutating {
+                            violations.push(format!(
+                                "script language '{language}' is {cap:?}, not Mutating"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    violations
 }
 
 /// Render one ledger row as four tab-separated columns.
@@ -1590,8 +1712,151 @@ fn route_examples_parse_without_new_rejection() {
         );
     }
 
+    // Exactly one ledger entry is the unit-tier camel-test scenario document
+    // fragment in `docs/src/testing/camel-test.md` fence 8; it is never a
+    // baseline entry and carries no detail column.
+    let scenario_document_excluded: Vec<&LedgerEntry> = ledger
+        .iter()
+        .filter(|entry| matches!(entry.outcome, LedgerOutcome::ScenarioDocumentExcluded))
+        .collect();
+    assert_eq!(
+        scenario_document_excluded.len(),
+        1,
+        "route sweep: exactly one ledger entry must classify ScenarioDocumentExcluded"
+    );
+    let scenario_entry = scenario_document_excluded[0];
+    let scenario_key = (
+        "docs/src/testing/camel-test.md".to_string(),
+        "8".to_string(),
+    );
+    assert_eq!(
+        (
+            scenario_entry.path.clone(),
+            scenario_entry.fence_index.clone()
+        ),
+        scenario_key,
+        "route sweep: the single ScenarioDocumentExcluded entry must be camel-test.md fence 8"
+    );
+    assert_eq!(
+        scenario_entry.outcome.detail(),
+        "",
+        "route sweep: ScenarioDocumentExcluded detail column must be empty"
+    );
+    assert!(
+        !expected.contains(&scenario_key),
+        "route sweep: camel-test.md fence 8 must never be a baseline entry"
+    );
+
+    // FIXED family key-set pins over `docs/src/testing/**` rows (never a
+    // complement of the observed ledger).
+    let testing_rows: Vec<&LedgerEntry> = ledger
+        .iter()
+        .filter(|entry| entry.path.starts_with("docs/src/testing/"))
+        .collect();
+    assert_eq!(
+        testing_rows.len(),
+        33,
+        "route sweep: docs/src/testing/** must contribute exactly 33 ledger rows"
+    );
+
+    let family_scenario_document_excluded: BTreeSet<(String, String)> = testing_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::ScenarioDocumentExcluded => {
+                Some((entry.path.clone(), entry.fence_index.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_scenario_document_excluded,
+        BTreeSet::from([(
+            "docs/src/testing/camel-test.md".to_string(),
+            "8".to_string(),
+        )]),
+        "route sweep: ScenarioDocumentExcluded family key set"
+    );
+
+    let family_parsed: BTreeSet<(String, String)> = testing_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::Parsed { .. } => Some((entry.path.clone(), entry.fence_index.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_parsed,
+        BTreeSet::from([(
+            "docs/src/testing/scenario-redis.md".to_string(),
+            "1".to_string(),
+        )]),
+        "route sweep: Parsed family key set; the scenario-redis.md route fence still parses"
+    );
+
+    let family_parse_error: BTreeSet<(String, String)> = testing_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::ParseError(_) => Some((entry.path.clone(), entry.fence_index.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_parse_error,
+        BTreeSet::new(),
+        "route sweep: ParseError family key set must be empty"
+    );
+
+    let family_partial_excluded: BTreeSet<(String, String)> = testing_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::PartialExcluded => Some((entry.path.clone(), entry.fence_index.clone())),
+            _ => None,
+        })
+        .collect();
+    let expected_partial_excluded: BTreeSet<(String, String)> = [
+        ("docs/src/testing/camel-test.md", "0"),
+        ("docs/src/testing/camel-test.md", "1"),
+        ("docs/src/testing/camel-test.md", "2"),
+        ("docs/src/testing/camel-test.md", "3"),
+        ("docs/src/testing/camel-test.md", "4"),
+        ("docs/src/testing/camel-test.md", "5"),
+        ("docs/src/testing/camel-test.md", "6"),
+        ("docs/src/testing/camel-test.md", "7"),
+        ("docs/src/testing/camel-test.md", "9"),
+        ("docs/src/testing/camel-test.md", "10"),
+        ("docs/src/testing/camel-test.md", "11"),
+        ("docs/src/testing/scenario-documents.md", "0"),
+        ("docs/src/testing/scenario-documents.md", "1"),
+        ("docs/src/testing/scenario-documents.md", "2"),
+        ("docs/src/testing/scenario-documents.md", "3"),
+        ("docs/src/testing/scenario-documents.md", "4"),
+        ("docs/src/testing/scenario-documents.md", "5"),
+        ("docs/src/testing/scenario-documents.md", "6"),
+        ("docs/src/testing/scenario-documents.md", "7"),
+        ("docs/src/testing/scenario-redis.md", "0"),
+        ("docs/src/testing/scenario-redis.md", "2"),
+        ("docs/src/testing/scenario-redis.md", "3"),
+        ("docs/src/testing/scenario-redis.md", "4"),
+        ("docs/src/testing/scenario-sql.md", "0"),
+        ("docs/src/testing/scenario-sql.md", "1"),
+        ("docs/src/testing/scenario-sql.md", "2"),
+        ("docs/src/testing/scenario-sql.md", "3"),
+        ("docs/src/testing/scenario-surreal.md", "0"),
+        ("docs/src/testing/scenario-surreal.md", "1"),
+        ("docs/src/testing/scenario-surreal.md", "2"),
+        ("docs/src/testing/scenario-surreal.md", "3"),
+    ]
+    .into_iter()
+    .map(|(path, fence)| (path.to_string(), fence.to_string()))
+    .collect();
+    assert_eq!(
+        family_partial_excluded, expected_partial_excluded,
+        "route sweep: PartialExcluded family key set"
+    );
+
+    let scenario_document_excluded_count = scenario_document_excluded.len();
     println!(
-        "route sweep summary: {} sites, {} parsed, {} partial-excluded, {} foreign-excluded, {} baselined parse failures",
+        "route sweep summary: {} sites, {} parsed, {} partial-excluded, {} foreign-excluded, {} scenario-document-excluded, {} baselined parse failures",
         ledger.len(),
         ledger
             .iter()
@@ -1599,7 +1864,150 @@ fn route_examples_parse_without_new_rejection() {
             .count(),
         partial_excluded,
         foreign_excluded,
+        scenario_document_excluded_count,
         baseline.len()
+    );
+}
+
+#[test]
+fn sweep_flags_scenario_document_exclusion() {
+    let root = sweep_io::repo_root();
+    let fence8_site = Site {
+        path: root.join("docs/src/testing/camel-test.md"),
+        fence_index: FenceIndex::Fence(8),
+        kind: DocKind::Yaml,
+    };
+    let fence8_text = sweep_io::read_site_text(&fence8_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real fence-8 text"));
+    let redis_site = Site {
+        path: root.join("docs/src/testing/scenario-redis.md"),
+        fence_index: FenceIndex::Fence(1),
+        kind: DocKind::Yaml,
+    };
+    let redis_text = sweep_io::read_site_text(&redis_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real scenario-redis fence-1 text"));
+
+    assert!(
+        is_scenario_document_excluded(
+            "docs/src/testing/camel-test.md",
+            &FenceIndex::Fence(8),
+            &fence8_text
+        ),
+        "real fence-8 scenario document must be excluded"
+    );
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/testing/scenario-redis.md",
+            &FenceIndex::Fence(1),
+            &redis_text
+        ),
+        "the family's route-only fence must stay parsed, never excluded"
+    );
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/testing/camel-test.md",
+            &FenceIndex::File,
+            &fence8_text
+        ),
+        "whole-file sites never match the fence-only predicate"
+    );
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/eip/script.md",
+            &FenceIndex::Fence(8),
+            &fence8_text
+        ),
+        "path outside docs/src/testing/ never matches"
+    );
+    let no_discriminator = "routes:\n  - id: r\n    from: direct:x\n    steps:\n      - to: direct:out\nbeans:\n  boom:\n    kind: fail\n";
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/testing/fixture.md",
+            &FenceIndex::Fence(0),
+            no_discriminator
+        ),
+        "a mapping without a discriminator key is not a scenario document"
+    );
+    let route_shaped = "routes:\n  - id: r\n    from: direct:x\n    steps:\n      - to: direct:out";
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/testing/fixture.md",
+            &FenceIndex::Fence(0),
+            route_shaped
+        ),
+        "a route-shaped fence in the family must still parse"
+    );
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/testing/fixture.md",
+            &FenceIndex::Fence(0),
+            "- inputs: []"
+        ),
+        "a root sequence is not a mapping"
+    );
+    assert!(
+        !is_scenario_document_excluded(
+            "docs/src/testing/fixture.md",
+            &FenceIndex::Fence(0),
+            "rest:\n  - post: direct:x\ninputs: []"
+        ),
+        "rest + inputs without routes must not be excluded"
+    );
+    assert!(
+        is_scenario_document_excluded(
+            "docs/src/testing/fixture.md",
+            &FenceIndex::Fence(0),
+            "{routes: [{id: r, from: \"direct:x\", steps: [{to: \"direct:out\"}]}], inputs: []}"
+        ),
+        "one-line flow mapping keys must be read from the parsed mapping"
+    );
+}
+
+#[test]
+fn ledger_outcome_for_text_preserves_dispatch_outcomes() {
+    let languages = languages();
+    let root = sweep_io::repo_root();
+    let sites = sweep_io::collect_sites();
+
+    let mut ledger = Vec::with_capacity(sites.len());
+    for site in &sites {
+        let rel_path = relative_path(&root, &site.path);
+        let raw = sweep_io::read_site_text(site)
+            .unwrap_or_else(|| panic!("route sweep: cannot read site {}", site.path.display()));
+        let from_site = ledger_outcome(site, languages);
+        let from_text =
+            ledger_outcome_for_text(&rel_path, &site.fence_index, &raw, site.kind, languages);
+        assert_eq!(
+            from_site,
+            from_text,
+            "route sweep: {rel_path}#{} wrapper outcome must equal text-keyed outcome",
+            fence_label(site.fence_index)
+        );
+        ledger.push(LedgerEntry {
+            path: rel_path,
+            fence_index: fence_label(site.fence_index),
+            outcome: from_site,
+        });
+    }
+
+    assert_eq!(
+        ledger.len(),
+        sites.len(),
+        "route sweep: every collected site must be recorded in the ledger"
+    );
+
+    let excluded: BTreeSet<(String, String)> = ledger
+        .iter()
+        .filter(|entry| matches!(entry.outcome, LedgerOutcome::ScenarioDocumentExcluded))
+        .map(|entry| (entry.path.clone(), entry.fence_index.clone()))
+        .collect();
+    assert_eq!(
+        excluded,
+        BTreeSet::from([(
+            "docs/src/testing/camel-test.md".to_string(),
+            "8".to_string()
+        )]),
+        "route sweep: exactly one scenario-document exclusion must be recorded"
     );
 }
 
@@ -2233,5 +2641,145 @@ routes:
             .iter()
             .all(|class| matches!(class, Classified::Parsed { .. })),
         "literal value data must never be parsed as DSL; got {classes:?}"
+    );
+}
+
+#[test]
+fn scenario_document_exclusion_keeps_embedded_routes_parseable() {
+    let languages = languages();
+    let root = sweep_io::repo_root();
+    let sites = sweep_io::collect_sites();
+
+    let mut excluded: BTreeSet<(String, FenceIndex)> = BTreeSet::new();
+    for site in &sites {
+        if !matches!(
+            ledger_outcome(site, languages),
+            LedgerOutcome::ScenarioDocumentExcluded
+        ) {
+            continue;
+        }
+        let rel_path = relative_path(&root, &site.path);
+        let raw = sweep_io::read_site_text(site)
+            .unwrap_or_else(|| panic!("route sweep: cannot read site {}", site.path.display()));
+        excluded.insert((rel_path.clone(), site.fence_index));
+        let violations = scenario_embedded_route_violations(&rel_path, &raw, languages);
+        let fence = fence_label(site.fence_index);
+        assert!(
+            violations.is_empty(),
+            "route sweep guard: {rel_path}#{fence} embedded-route violations: {violations:?}"
+        );
+    }
+
+    assert_eq!(
+        excluded,
+        BTreeSet::from([(
+            "docs/src/testing/camel-test.md".to_string(),
+            FenceIndex::Fence(8)
+        )]),
+        "route sweep: exactly one scenario-document exclusion must remain"
+    );
+
+    let baseline = read_baseline();
+    assert!(
+        baseline
+            .iter()
+            .all(|entry| entry.path != "docs/src/testing/camel-test.md"),
+        "route sweep: docs/src/testing/camel-test.md must never be baselined: {baseline:?}"
+    );
+}
+
+#[test]
+fn sweep_flags_scenario_embedded_route_guard_bites() {
+    let languages = languages();
+    let rel_path = "docs/src/testing/fixture.md";
+    let fence = FenceIndex::Fence(0);
+
+    let empty = "inputs: []\nroutes: []\nexpectFailure: {}";
+    let malformed = "inputs: []\nroutes:\n  - id: broken\n    from: \"direct:x\"\n    bogus: 1\n    steps:\n      - to: \"direct:out\"\nexpectFailure: {}";
+    let non_mutating_script = "inputs: []\nroutes:\n  - id: ro\n    from: \"direct:x\"\n    steps:\n      - script:\n          language: simple\n          source: \"${body}\"\nexpectFailure: {}";
+    let transacted_non_mutating_script = "inputs: []\nroutes:\n  - id: ro\n    from: \"direct:x\"\n    steps:\n      - transacted:\n          datasource: pg\n          steps:\n            - script:\n                language: simple\n                source: \"${body}\"\nexpectFailure: {}";
+
+    let fixtures = [
+        ("empty", empty),
+        ("malformed", malformed),
+        ("non-mutating script", non_mutating_script),
+        (
+            "transacted non-mutating script",
+            transacted_non_mutating_script,
+        ),
+    ];
+    for (name, literal) in fixtures {
+        assert_eq!(
+            ledger_outcome_for_text(rel_path, &fence, literal, DocKind::Yaml, languages),
+            LedgerOutcome::ScenarioDocumentExcluded,
+            "fixture {name} must classify ScenarioDocumentExcluded"
+        );
+        let violations = scenario_embedded_route_violations(rel_path, literal, languages);
+        assert!(
+            !violations.is_empty(),
+            "fixture {name} must trip the embedded-route guard"
+        );
+        match name {
+            "empty" => assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation == "embedded routes are empty"),
+                "fixture {name} violation must be 'embedded routes are empty'; got {violations:?}"
+            ),
+            "malformed" => assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation.starts_with("embedded routes do not parse")),
+                "fixture {name} violation must name a parse failure; got {violations:?}"
+            ),
+            _ => assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation.contains("NonMutating")),
+                "fixture {name} violation must contain NonMutating; got {violations:?}"
+            ),
+        }
+    }
+
+    let fence8_site = Site {
+        path: sweep_io::repo_root().join("docs/src/testing/camel-test.md"),
+        fence_index: FenceIndex::Fence(8),
+        kind: DocKind::Yaml,
+    };
+    let fence8_text = sweep_io::read_site_text(&fence8_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real fence-8 text"));
+    let fence8_violations = scenario_embedded_route_violations(
+        "docs/src/testing/camel-test.md",
+        &fence8_text,
+        languages,
+    );
+    assert!(
+        fence8_violations.is_empty(),
+        "real fence-8 text must yield zero embedded-route violations; got {fence8_violations:?}"
+    );
+}
+
+#[test]
+fn sweep_scenario_exclusion_parse_error_mechanism_pinned() {
+    let languages = languages();
+    let fence8_site = Site {
+        path: sweep_io::repo_root().join("docs/src/testing/camel-test.md"),
+        fence_index: FenceIndex::Fence(8),
+        kind: DocKind::Yaml,
+    };
+    let fence8_text = sweep_io::read_site_text(&fence8_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real fence-8 text"));
+
+    assert!(
+        matches!(
+            select_envelope(&fence8_text, DocKind::Yaml),
+            Envelope::Ready(_)
+        ),
+        "real fence-8 text must select a ready envelope"
+    );
+    let classified = classify_text(&fence8_text, DocKind::Yaml, languages);
+    assert!(
+        matches!(&classified, Classified::ParseError(message) if message.contains("unknown field: inputs")),
+        "real fence-8 text must classify ParseError naming unknown field: inputs; got {classified:?}"
     );
 }

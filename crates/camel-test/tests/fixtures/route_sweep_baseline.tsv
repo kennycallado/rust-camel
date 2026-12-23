@@ -21,6 +21,10 @@
 # which rejects the job-only `execute:`/`args:` envelope. No fence-side fix can
 # keep the document truthful, so the entry stays until the sweep grows a
 # job-document lens.
+# docs/src/testing/camel-test.md fence 8 is a unit-tier camel-test scenario
+# document fragment (inputs/routes/beans/expectFailure). It is NOT a baseline
+# entry: the sweep records it as ScenarioDocumentExcluded and its embedded
+# routes stay guarded (bd rc-l4kxi). Never list it here.
 #
 # `docs/src/components/opensearch.md` fence 0 is deliberately absent: it is the
 # migrated B2 site from Task 1.4, its remaining pre-existing `set_header` map was

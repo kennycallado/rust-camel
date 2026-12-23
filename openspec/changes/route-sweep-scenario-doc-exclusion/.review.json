@@ -1,0 +1,28 @@
+{
+  "kind": "holistic",
+  "gate": "holistic-review",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "session": "ses_d5ba2e69dffekgMKfhWfVrS28t",
+  "findings": [
+    {
+      "severity": "minor-absurd",
+      "what": "design.md:194 says the EMPTY guard fixture names \"no embedded routes\"; the design's own implementation shape and the shipped code/tests correctly use \"embedded routes are empty\" (absent-key branch is unreachable for classified fixtures)",
+      "resolution": "errata note added to tasks.md header (design.md hash-frozen, not edited); already recorded as a bd rc-l4kxi advisory at plan review"
+    }
+  ],
+  "impl_diff": "a65c13318..d3a82addb plus tasks.md checkboxes/bless records (7 files: sweep test +606, fixture comments +4, change dir artifacts)",
+  "spec_contract": "frozen at sha256:d0d13f331fb978ccb58bf28bdbdf7115a781081c7a3212ba84bedff0eb04cd05 (rule-closed, ruling-eopus-824)",
+  "plan_contract": "rule-closed at sha256:600044aad8cac98a05a5e95e71468f01b170e5809551f0aa925e84c4b15a6130 (r1-r4 findings all applied, single r4 mechanical fix per ruling-800 provision)",
+  "gates": {
+    "sweep_test": "exit 0, 35 passed / 0 failed (BEFORE at a65c13318: exit 101, 28/1)",
+    "ledger_diff": "dispatch preservation: exactly one hunk (fence 8 ParseError -> ScenarioDocumentExcluded); 1.2 unchanged-ledger diff exit 0",
+    "build_workspace": 0, "workspace_lib": 0, "hexagonal": "33 passed, exit 0",
+    "clippy_integration_tests": 0, "fmt": 0,
+    "sql_deadline_ordering": "5 passed, exit 0", "telemetry_emission_proof_test": "7 passed, exit 0",
+    "dev_watch_suites": "2+3 passed, exit 0",
+    "gates_local": "GATES_EXIT=0, 91 PASS (docker lanes skipped per repo policy; network gates lint-commits/doc-guide-test/cargo-audit skipped by script default, CI-owned; doc-guide-test N/A - no docs changed)",
+    "openspec_validate": true
+  },
+  "recorded_at": "2026-12-23"
+}
