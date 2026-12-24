@@ -1460,6 +1460,8 @@ mod tests {
         }
     }
 
+    type CommitWitness = (Arc<AtomicU64>, Mutex<watch::Receiver<(u64, u64)>>);
+
     /// Test reload target with a committed source list that may grow on commit.
     ///
     /// `watch_sources` reports only the committed list. A commit installs the
@@ -1473,6 +1475,7 @@ mod tests {
         commits: Arc<AtomicUsize>,
         tracked_path: Mutex<PathBuf>,
         commit_payloads: Mutex<Vec<Vec<u8>>>,
+        commit_witness: Mutex<Option<CommitWitness>>,
     }
 
     impl FakeReloadTarget {
@@ -1485,11 +1488,17 @@ mod tests {
                 commits: Arc::new(AtomicUsize::new(0)),
                 tracked_path: Mutex::new(PathBuf::new()),
                 commit_payloads: Mutex::new(Vec::new()),
+                commit_witness: Mutex::new(None),
             })
         }
 
         fn set_tracked_path(&self, path: PathBuf) {
             *self.tracked_path.lock().expect("tracked path poisoned") = path;
+        }
+
+        fn set_commit_witness(&self, cell: Arc<AtomicU64>, rx: watch::Receiver<(u64, u64)>) {
+            *self.commit_witness.lock().expect("commit witness poisoned") =
+                Some((cell, Mutex::new(rx)));
         }
 
         fn as_dyn(self: &Arc<Self>) -> Arc<dyn TemplateReloadTarget> {
@@ -1528,6 +1537,20 @@ mod tests {
             let pending = self.pending.lock().expect("pending poisoned").clone();
             *self.sources.lock().expect("sources poisoned") = pending;
             self.generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(witness) = self
+                .commit_witness
+                .lock()
+                .expect("commit witness poisoned")
+                .as_ref()
+            {
+                let seq = witness
+                    .1
+                    .lock()
+                    .expect("commit witness poisoned")
+                    .borrow()
+                    .0;
+                witness.0.store(seq, Ordering::SeqCst);
+            }
             let tracked = self
                 .tracked_path
                 .lock()
@@ -4897,13 +4920,42 @@ mod tests {
         D: Fn() -> Vec<(String, Vec<(PathBuf, DevSourceKind)>)> + Send + Sync + 'static,
         P: Fn(&[String], &[String]) + Send + Sync + 'static,
     {
+        let (idle_tx, idle_rx) = watch::channel((0u64, 0u64));
+        let (shutdown, handle) = spawn_idle_watch_watcher_with_idle_tx(
+            watch_dirs,
+            discover_fn,
+            dev_provider,
+            publish_script_sources,
+            idle_tx,
+        )
+        .await;
+        (shutdown, idle_rx, handle)
+    }
+
+    /// Variant of [`spawn_idle_watch_watcher`] for tests that own the idle
+    /// channel themselves: forwards `idle_tx` to the factory watcher and
+    /// returns without creating or returning a receiver.
+    async fn spawn_idle_watch_watcher_with_idle_tx<F, D, P>(
+        watch_dirs: Vec<PathBuf>,
+        discover_fn: F,
+        dev_provider: D,
+        publish_script_sources: P,
+        idle_tx: watch::Sender<(u64, u64)>,
+    ) -> (
+        CancellationToken,
+        tokio::task::JoinHandle<Result<(), CamelError>>,
+    )
+    where
+        F: Fn() -> Result<Vec<RouteDefinition>, CamelError> + Send + Sync + 'static,
+        D: Fn() -> Vec<(String, Vec<(PathBuf, DevSourceKind)>)> + Send + Sync + 'static,
+        P: Fn(&[String], &[String]) + Send + Sync + 'static,
+    {
         let ctx = CamelContext::builder()
             .build()
             .await
             .expect("context build");
         let (ready_tx, ready_rx) = watch::channel(false);
         let (version_tx, _version_rx) = watch::channel(0u64);
-        let (idle_tx, idle_rx) = watch::channel((0u64, 0u64));
         let shutdown = CancellationToken::new();
         let handle = tokio::spawn(watch_and_reload_with_barriers_and_factory(
             watch_dirs,
@@ -4925,7 +4977,7 @@ mod tests {
             Some(idle_tx),
         ));
         await_ready(ready_rx).await;
-        (shutdown, idle_rx, handle)
+        (shutdown, handle)
     }
 
     /// 65 subdirs `d00`..`d64`, each holding a route yaml.
@@ -4941,6 +4993,11 @@ mod tests {
         route_files
     }
 
+    /// 65 folders, no trigger: zero passes in a quiet window.
+    ///
+    /// An FSEvents startup wave may legitimately move counters before the
+    /// drained ack, so the contract is no movement across the post-drain
+    /// window.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn over_64_folders_settles_zero_passes_in_quiet_window() {
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -4988,16 +5045,6 @@ mod tests {
         // Drained gate: the acknowledgment is sent only once the queue is
         // observed empty and the pending-rescan flag is clear.
         wait_for_condition(|| idle_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
-        assert_eq!(
-            pass_count.load(Ordering::SeqCst),
-            0,
-            "no reload pass may run before the quiet window"
-        );
-        assert_eq!(
-            discovery_count.load(Ordering::SeqCst),
-            0,
-            "no discovery may run before the quiet window"
-        );
 
         let (idle_seq_at_window_start, watermark_at_window_start) = *idle_rx.borrow();
         let pass_at_window_start = pass_count.load(Ordering::SeqCst);
@@ -5027,14 +5074,47 @@ mod tests {
         stop_watcher(shutdown, handle).await;
     }
 
+    /// 65 route folders, one edit must run exactly one pass.
+    ///
+    /// notify 8.2.1 FSEvents (`sinceWhen = kFSEventStreamEventIdSinceNow`,
+    /// `latency = 0.0`, `FileEvents | NoDefer`) may surface pre-registration
+    /// seed writes at stream start: per-file `Modify` flushes, `MustScanSubDirs`
+    /// → `Flag::Rescan`, or 65-delivery overflow of the 64-slot queue driving
+    /// recovery. Such a startup wave is bounded but may run one or more passes,
+    /// so baselines are taken behind a payload-consistency warm-up fence: the
+    /// warm-up edits the route's `DevTarget` source (`tracked.jinja`) and the
+    /// witness is a post-snapshot commit whose captured payload
+    /// (`FakeReloadTarget::commit_payloads`, read from `tracked_path` inside
+    /// `commit()`) equals the complete warm-up body — content observed
+    /// post-write, so a pre-write recovery commit (empty or other payload)
+    /// cannot qualify, while a post-write recovery commit that observed the
+    /// body is the accepted recovery-coverage case. The idle sequence is
+    /// stored inside every commit before the payload is published (and before
+    /// the `commits` increment), so observing a payload in the gate guarantees
+    /// the cell already holds the committing epoch's sequence; the strict gate
+    /// drains through that latest captured epoch (at or after the
+    /// body-observing commit) by requiring a strictly newer idle ack —
+    /// watermark-free because rescan notices bypass the queue. The drain covers
+    /// prior queued/debouncing/recovery work, not future OS delivery; a later
+    /// warm-up delivery moving only the idle sequence and watermark is the
+    /// documented after-fence residual.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_edit_runs_exactly_one_pass_over_65_folders() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let root = tmp.path().to_path_buf();
         let route_files = seed_65_route_folders(&root);
 
+        let (witness_tx, mut witness_rx) = tokio::sync::watch::channel((0u64, 0u64));
+        let edit_idle_rx = witness_rx.clone();
+        let commit_rx = witness_rx.clone();
+        let warmup_seq_cell = Arc::new(AtomicU64::new(0));
+
+        let tracked_path = root.join("tracked.jinja");
+        let warmup_body = "hello {{ 1 + 1 }}\n".repeat(4);
         let route_id = e2e_route_id();
-        let target = FakeReloadTarget::new(&route_id, vec![root.join("tracked.jinja")]);
+        let target = FakeReloadTarget::new(&route_id, vec![tracked_path.clone()]);
+        target.set_tracked_path(tracked_path.clone());
+        target.set_commit_witness(Arc::clone(&warmup_seq_cell), commit_rx);
         let _guard = TemplateReloadRegistry::global().register(target.as_dyn());
         let provider_route = route_id.clone();
         let dev_provider = move || {
@@ -5047,14 +5127,23 @@ mod tests {
             )
         };
 
+        let edited_seen = Arc::new(AtomicBool::new(false));
+        let edited_marker_seq = Arc::new(AtomicU64::new(0));
         let discovery_count = Arc::new(AtomicUsize::new(0));
         let discovery_files = route_files.clone();
         let discover = {
             let discovery_count = Arc::clone(&discovery_count);
+            let edited_seen = Arc::clone(&edited_seen);
+            let edited_marker_seq = Arc::clone(&edited_marker_seq);
             move || {
                 discovery_count.fetch_add(1, Ordering::SeqCst);
                 for path in &discovery_files {
                     let _read = fs::read(path);
+                }
+                let content = fs::read_to_string(&discovery_files[7]).unwrap_or_default();
+                if content.contains("edited: true") {
+                    edited_marker_seq.store(edit_idle_rx.borrow().0, Ordering::SeqCst);
+                    edited_seen.store(true, Ordering::SeqCst);
                 }
                 Ok(Vec::<RouteDefinition>::new())
             }
@@ -5068,27 +5157,92 @@ mod tests {
             }
         };
 
-        let (shutdown, idle_rx, handle) =
-            spawn_idle_watch_watcher(vec![root], discover, dev_provider, publish).await;
+        let (shutdown, handle) = spawn_idle_watch_watcher_with_idle_tx(
+            vec![root],
+            discover,
+            dev_provider,
+            publish,
+            witness_tx,
+        )
+        .await;
 
-        // Drained gate: the acknowledgment is sent only once the queue is
-        // observed empty and the pending-rescan flag is clear.
-        wait_for_condition(|| idle_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
-        let (idle_baseline, watermark_baseline) = *idle_rx.borrow();
+        // Payload-consistency warm-up fence: a startup wave may run passes, so
+        // baselines are taken only after a post-snapshot commit observed the
+        // complete warm-up body and a strictly newer idle ack drains that epoch.
+        wait_for_condition(|| witness_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
+        let _idle_seq_after_first_ack = witness_rx.borrow().0;
+        let commits_pre_warmup = target.commits.load(Ordering::SeqCst);
+
+        fs::write(&tracked_path, &warmup_body).expect("warm-up write");
+        wait_for_condition(
+            || {
+                target
+                    .commit_payloads
+                    .lock()
+                    .expect("commit payload log poisoned")
+                    .iter()
+                    .skip(commits_pre_warmup)
+                    .any(|payload| payload == warmup_body.as_bytes())
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            witness_rx.wait_for(|(s, _)| *s > warmup_seq_cell.load(Ordering::SeqCst)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => panic!("idle channel closed before the warm-up drain ack"),
+            Err(_) => panic!("no ack newer than the witnessed warm-up epoch within 5s"),
+        }
+
+        let (idle_baseline, watermark_baseline) = *witness_rx.borrow();
         let pass_baseline = pass_count.load(Ordering::SeqCst);
         let discovery_baseline = discovery_count.load(Ordering::SeqCst);
-        assert_eq!(pass_baseline, 0, "no reload pass may run before the edit");
+
+        tokio::time::sleep(Duration::from_secs(2)).await; // allow-test-sleep: measurement window
         assert_eq!(
-            discovery_baseline, 0,
-            "no discovery may run before the edit"
+            witness_rx.borrow().0,
+            idle_baseline,
+            "idle seq advanced in the post-drain window"
+        );
+        assert_eq!(
+            witness_rx.borrow().1,
+            watermark_baseline,
+            "watermark advanced in the post-drain window"
+        );
+        assert_eq!(
+            pass_count.load(Ordering::SeqCst),
+            pass_baseline,
+            "pass count moved in the post-drain window"
+        );
+        assert_eq!(
+            discovery_count.load(Ordering::SeqCst),
+            discovery_baseline,
+            "discovery count moved in the post-drain window"
         );
 
         fs::write(&route_files[7], "routes: []\nedited: true").expect("edit one route yaml");
         wait_for_condition(
-            || pass_count.load(Ordering::SeqCst) > pass_baseline,
+            || {
+                pass_count.load(Ordering::SeqCst) > pass_baseline
+                    && edited_seen.load(Ordering::SeqCst)
+            },
             Duration::from_secs(5),
         )
         .await;
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            witness_rx.wait_for(|(seq, _)| *seq > edited_marker_seq.load(Ordering::SeqCst)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => panic!("idle channel closed before the edit drain ack"),
+            Err(_) => panic!("no ack newer than the witnessed edit epoch within 5s"),
+        }
         assert_eq!(
             pass_count.load(Ordering::SeqCst),
             pass_baseline + 1,
@@ -5111,11 +5265,10 @@ mod tests {
             1,
             "discovery must not run again in the observation window"
         );
-        let (idle_seq_after, watermark_after) = *idle_rx.borrow();
-        assert_eq!(
-            idle_seq_after,
-            idle_baseline + 1,
-            "a second quiet period after the reload pass must increment the lifetime idle counter exactly once"
+        let (idle_seq_after, watermark_after) = *witness_rx.borrow();
+        assert!(
+            idle_seq_after > idle_baseline,
+            "a second quiet period after the reload pass must advance the lifetime idle counter at least once"
         );
         assert!(
             watermark_after > watermark_baseline,

@@ -1,0 +1,31 @@
+{
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_glm",
+  "session": "ses_d573dd52cffeEOeKpoFLMeroFa",
+  "date": "2026-12-24",
+  "scope": "holistic-whole-change",
+  "impl_commits": ["e7ac41543", "72bba2391", "41873cf19", "4149b4543"],
+  "bless_hash": "sha256:c8cc629b9465aeda8503f4cc4e7e7903b6e4c7c99cda7df06ad4310d4c9e0825",
+  "hash_post_rule_close": "sha256:d2177f97768266514a8191082032abd9db14fe91a45df825081142c66cb9cf55",
+  "hash_final_head": "sha256:ef7191ff9a41190557efb3d914645b8bf07d055179ccb574a6dd175fad63c6ed",
+  "findings": [
+    {
+      "severity": "important",
+      "summary": ".bless.json hash_final stale vs shipped artifacts (HEAD hashes to ef7191ff…, recorded nowhere); delta-map claim did not cover post-ruled review-fix hunks",
+      "resolution": "Amended hash-safely (append-only): .bless.json hash_post_review + notes attribution to r_gpt r1/r2 review fixes under the ruling's STAGE-3 clause with named-step bd notes; proof file Blessing & hashes line added. design/tasks/proposal untouched."
+    },
+    {
+      "severity": "minor",
+      "summary": "proof pristine-record is attr-count-equality rather than a recorded pristine green run (Task 1.1 step 0 intent)",
+      "resolution": "Accepted as-is by reviewer (equality check + 5x table satisfies intent; independently verified 69 attrs both sides)."
+    },
+    {
+      "severity": "absurd-nitpick-no-action",
+      "summary": "dead read _idle_seq_after_first_ack at reload_watcher.rs:5172 (design step 1 wording; bd-noted)",
+      "resolution": "None — reviewer marked explicitly no action needed."
+    }
+  ],
+  "named_checks": "A1 PASS, A2 PASS, A3 PASS, A4 PASS, zero-production-diff PASS (code review r_gpt r3 APPROVE; holistic r_glm cross-task drift: none; spec drift: none; coverage complete; docs/examples: none needed)",
+  "verification": "code review independently ran both idle-seam tests 2x + fmt/clippy + git diff --check; holistic independently re-ran openspec validate, one filter-suite run (69/0), hash replication at three commits, attr counts, rg probe823 (clean). Gates: gates-local 31 passed / 0 failed / 4 CI-owned skips (lint-commits lint-bridge-releases doc-guide-test cargo-audit), lanes 3/0/0/0, workspace build+lib rc 0, 5x filter 69/0, lanes hot_reload 7 + hexagonal 33 + test-support 1315 + sql_deadline_ordering 5 all rc 0.",
+  "notes": "macOS NOT verified on this Linux-only host: checked only on the next macOS Build+Smoke run after merge (ruling condition); if it fails there, follow-up bd issue with assert+counter+phase, no revert, no mission reopen. Test-only change: skip_specs true; no docs/examples/GLOSSARY impact."
+}

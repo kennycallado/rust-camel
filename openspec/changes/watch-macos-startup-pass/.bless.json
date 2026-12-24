@@ -1,0 +1,66 @@
+{
+  "verdict": "REJECTED",
+  "outcome": "superseded: RULE-CLOSED by ruling-eopus-828 \u2014 STAGE 3 proceeds",
+  "kind": "plan",
+  "expert": "@experts/e_gpt (rounds 0-3) / @experts/e_opus (ruling)",
+  "date": "2026-12-24",
+  "change": "watch-macos-startup-pass",
+  "bd": "rc-dt6wl",
+  "hash_final": "sha256:d2177f97768266514a8191082032abd9db14fe91a45df825081142c66cb9cf55",
+  "hash_ruled": "sha256:c8cc629b9465aeda8503f4cc4e7e7903b6e4c7c99cda7df06ad4310d4c9e0825",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-828-2026-12-24.md",
+  "plan": {
+    "verdict": "RULE-CLOSED (ruling-eopus-828)",
+    "plan_dispatches": "4 (cap)",
+    "ruled_hash": "sha256:c8cc629b9465aeda8503f4cc4e7e7903b6e4c7c99cda7df06ad4310d4c9e0825",
+    "amended_hash": "sha256:d2177f97768266514a8191082032abd9db14fe91a45df825081142c66cb9cf55",
+    "amendments": "A1-A4 only, per ruling"
+  },
+  "delta_map": {
+    "design.md \u00a7Test fix design / witness-mechanics paragraph (commit-time seq capture into AtomicU64 cell via Receiver clone passed into FakeReloadTarget; watch::wait_for re-evaluation note; test-owned watch::channel + Sender into spawn variant forwarding Some(tx); closure and target each capture own Receiver clone; removal of observation-time warmup_marker_seq read) ": "A1 + A2",
+    "design.md \u00a7Test fix design / fence-sequence steps 3-4 (cell-based drained gate, no observation-time read) ": "A1",
+    "design.md \u00a7Test fix design / step 6 (each stability assert names the moved counter) + new recovery-coverage-accepted / after-fence-residual paragraph (later warm-up delivery moves idle seq + watermark, pass/discovery unchanged) ": "A3",
+    "design.md \u00a7Test fix design / probe list (fence-closure ingress-hold bullet DELETED; delayed-observer bullet ADDED) ": "A4",
+    "tasks.md Task 1.1 step 1 (test-owned channel setup before closure construction; set_commit_witness setter + Option witness field defaulting None; commit() stores rx.borrow().0 before commits increment; spawn_idle_watch_watcher_with_idle_tx variant forwarding Some(tx)) ": "A1 + A2",
+    "tasks.md Task 1.1 step 2 (c)(d) (no observation-time read; drained gate on warmup_seq_cell.load(); re-evaluation note) ": "A1",
+    "tasks.md Task 1.1 step 2(f) (named-counter assert messages) ": "A3",
+    "tasks.md Task 1.1 step 4 doc comment (capture location + recovery-acceptance/residual wording) ": "A1 + A3",
+    "tasks.md Task 1.1 Tests bullet (variant scaffold + commit witness setup) ": "A2",
+    "tasks.md Task 1.2 step 2 (variant name in probe_target capture) ": "A2",
+    "tasks.md Task 1.2 step 3 (fence-closure ingress-hold probe DELETED; delayed-observer probe ADDED) ": "A4 + A1",
+    "tasks.md Task 1.2 step 4 / Tests / Acceptance (evidence contract: FAIL probes + delayed-observer COMPLETION probe) ": "A4"
+  },
+  "delta_map_note": "Only the hunks above changed vs the ruled hash c8cc629b\u20260825. Any other hunk would cancel the rule-close (ruling condition 2). proposal.md untouched.",
+  "rounds": [
+    {
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:e3a65f407f36866d36637d73751d9ca8f0283058859a78da04b846658345bf13",
+      "session": "ses_d5793b38effeYZRoQC0OJRwbr6",
+      "resolution": "all four findings fixed"
+    },
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:4753221276c30b3a08e6b310f56fde08829becc7f96d6eec7cf5d709f0c6e785",
+      "session": "ses_d578e0e44ffesRDcLVaGzDNiXk",
+      "resolution": "all three findings fixed"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:d112b512276653376f48ee185f02a7ebe910ad7721d06350855d1399bea55372",
+      "session": "ses_d57896fc8ffeGKn8Q3tIgaiIpI",
+      "resolution": "all fixed (commits witness v3 + ingress-hold probe)"
+    },
+    {
+      "round": 3,
+      "verdict": "REJECT",
+      "hash": "sha256:c8cc629b9465aeda8503f4cc4e7e7903b6e4c7c99cda7df06ad4310d4c9e0825",
+      "session": "ses_d57839ee3ffergWMxSvGrzV94C",
+      "resolution": "cap reached \u2192 parked \u2192 e_opus ruling rule-closed the gate with amendments A1-A4 (r3 findings 1-2 buildable as stated; finding 3 residual reclassified; ingress-hold probe dropped)"
+    }
+  ],
+  "notes": "Spec-bless dispatch skipped per skip_specs test-only precedent (rc-abx6t): zero delta specs exist. Reviewer loop (r_glm): r1 REJECT (second-ack wait) \u2192 fixed; r2 APPROVE-WITH-FINDINGS (2 doc minors) \u2192 fixed. Plan gate closed by ruling-eopus-828; no further e_gpt plan dispatches authorized. STAGE 3 verification per ruling condition 4 replaces a plan re-read. POST-RULE-CLOSE RECORD (holistic r2 amendment, hash-safe append): the shipped artifact hash at HEAD 4149b4543 is ef7191ff\u2026c6ed \u2014 beyond d2177f97\u2026cf55 it contains exactly the r_gpt r1/r2 review-fix artifact hunks (payload-consistency witness wording, publication-order sentence, named-counter asserts), sanctioned under the ruling's STAGE-3 clause with named-step bd notes on rc-dt6wl; rule-close binding updated accordingly. design.md/tasks.md/proposal.md deliberately untouched by this amendment.",
+  "hash_post_review": "sha256:ef7191ff9a41190557efb3d914645b8bf07d055179ccb574a6dd175fad63c6ed"
+}
