@@ -61,10 +61,10 @@ execute:
     headers:
       x-retries: "${arg:retries}"
 routes:
-  - from:
-      uri: "direct:report"
-      steps:
-        - to: "log:report"
+  - id: "report-route"
+    from: "direct:report"
+    steps:
+      - to: "log:report"
 ```
 
 Grammar rules, enforced at load:
