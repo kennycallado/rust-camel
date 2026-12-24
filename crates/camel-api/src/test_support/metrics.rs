@@ -919,7 +919,7 @@ mod tests {
         let wait_b_result = tokio::time::timeout(Duration::from_secs(2), wait_b).await;
         assert!(matches!(wait_b_result, Ok(())));
 
-        let mut fresh_wait = Box::pin(collector.wait_for_error("err-a"));
+        let mut fresh_wait = std::pin::pin!(collector.wait_for_error("err-a"));
         assert_eq!(
             std::future::Future::poll(fresh_wait.as_mut(), &mut cx_a),
             Poll::Ready(())
