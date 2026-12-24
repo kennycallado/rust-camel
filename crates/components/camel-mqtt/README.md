@@ -52,6 +52,8 @@ mqtt://my-broker/sensors/temp
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `qos` | `1` | Quality of Service: `0` (AtMostOnce), `1` (AtLeastOnce), `2` (ExactlyOnce). Invalid values produce an error. |
+| `confirmPublish` | `false` | Producer only: wait for the broker protocol confirmation before the publish succeeds — QoS 1 waits for PUBACK, QoS 2 waits for PUBCOMP; QoS 0 is unaffected. Strict `true`/`false`. Legacy fire-and-forget remains the default. |
+| `publishAckTimeoutMs` | `30000` | Producer only: bounded confirmation wait when `confirmPublish=true` (must be > 0). One deadline spans permit acquisition, channel admission and confirmation; expiry rejects the exchange with `CamelError::ProcessorError`. On failure delivery is unknown (no route retry, no connection close). |
 | `ackMode` | `auto` | Acknowledgement mode: `auto` (ack on delivery), `manual` (ack only after pipeline success). |
 | `cleanSession` | `true` | Start with a clean session. **Must be `false`** when using `ackMode=manual` with QoS 1 or 2. |
 | `retain` | `false` | Retain published messages on the broker. |
