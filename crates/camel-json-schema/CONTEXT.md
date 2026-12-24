@@ -100,7 +100,9 @@ and never spans compilations.
 Reads are bounded, never metadata-only: `read_bounded` asks for `limit + 1` bytes and
 rejects the resource when the extra byte arrives. A file that grows after an earlier
 check therefore still trips the cap. Every cap fails closed: `SchemaError::TooManyResources`
-and `SchemaError::TotalBudgetExceeded` name the limit they enforced.
+and `SchemaError::TotalBudgetExceeded` name the limit they enforced. Rejected admissions
+leave the resource budget unchanged: no path is recorded in `seen`, and neither the
+resource count nor total bytes advances.
 
 ## Inline-only retrieval
 

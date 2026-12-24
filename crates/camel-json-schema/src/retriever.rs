@@ -55,13 +55,17 @@ pub(crate) struct Budget {
 impl Budget {
     /// Admit one retrieved resource, counting it once per canonical path.
     ///
+    /// Rejected admissions leave the budget state unchanged: no path is added
+    /// to the seen set, and neither the resource count nor total bytes
+    /// advances.
+    ///
     /// # Errors
     ///
     /// Returns [`SchemaError::TooManyResources`] when a new canonical path
     /// would pass [`MAX_RESOURCES`], and [`SchemaError::TotalBudgetExceeded`]
     /// when its bytes would pass [`MAX_TOTAL_BYTES`].
     pub(crate) fn record(&mut self, canonical_path: &Path, bytes: u64) -> Result<(), SchemaError> {
-        if !self.seen.insert(canonical_path.to_path_buf()) {
+        if self.seen.contains(canonical_path) {
             return Ok(());
         }
 
@@ -76,7 +80,6 @@ impl Budget {
                 limit: MAX_RESOURCES,
             });
         }
-        self.resources = resources;
 
         let total_bytes =
             self.total_bytes
@@ -89,6 +92,9 @@ impl Budget {
                 limit: MAX_TOTAL_BYTES,
             });
         }
+
+        self.seen.insert(canonical_path.to_path_buf());
+        self.resources = resources;
         self.total_bytes = total_bytes;
         Ok(())
     }
@@ -334,5 +340,167 @@ impl jsonschema::Retrieve for ConfinedFileRetriever {
                 Err(Box::new(error))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use super::Budget;
+    use crate::MAX_RESOURCES;
+    use crate::MAX_TOTAL_BYTES;
+    use crate::SchemaError;
+
+    #[test]
+    fn record_too_many_resources_is_atomic() {
+        let mut budget = Budget::default();
+        for index in 0..MAX_RESOURCES {
+            let path = PathBuf::from(format!("/schema/r{index}.json"));
+            budget.record(&path, 1).expect("budget admission succeeds");
+        }
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_RESOURCES as u64);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES);
+
+        let extra = Path::new("/schema/extra.json");
+        let first = budget.record(extra, 1);
+        assert!(matches!(
+            first,
+            Err(SchemaError::TooManyResources { limit }) if limit == MAX_RESOURCES
+        ));
+        assert!(!budget.seen.contains(extra));
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_RESOURCES as u64);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES);
+
+        let second = budget.record(extra, 1);
+        assert!(matches!(
+            second,
+            Err(SchemaError::TooManyResources { limit }) if limit == MAX_RESOURCES
+        ));
+
+        let repeated_admitted = budget.record(Path::new("/schema/r0.json"), 1);
+        assert!(repeated_admitted.is_ok());
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_RESOURCES as u64);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES);
+    }
+
+    #[test]
+    fn record_total_budget_exceeded_is_atomic_and_allows_subsequent_within_budget() {
+        let mut budget = Budget::default();
+        let initial_count = MAX_RESOURCES - 2;
+        for index in 0..initial_count {
+            let path = PathBuf::from(format!("/schema/r{index}.json"));
+            budget.record(&path, 1).expect("budget admission succeeds");
+        }
+        let filler_bytes = MAX_TOTAL_BYTES - (initial_count as u64) - 100;
+        budget
+            .record(Path::new("/schema/r254.json"), filler_bytes)
+            .expect("budget admission succeeds");
+        assert_eq!(budget.resources, MAX_RESOURCES - 1);
+        assert_eq!(budget.total_bytes, MAX_TOTAL_BYTES - 100);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES - 1);
+
+        let too_big = Path::new("/schema/too_big.json");
+        let first = budget.record(too_big, 101);
+        assert!(matches!(
+            first,
+            Err(SchemaError::TotalBudgetExceeded { limit }) if limit == MAX_TOTAL_BYTES
+        ));
+        assert!(!budget.seen.contains(too_big));
+        assert_eq!(budget.resources, MAX_RESOURCES - 1);
+        assert_eq!(budget.total_bytes, MAX_TOTAL_BYTES - 100);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES - 1);
+
+        let second = budget.record(too_big, 101);
+        assert!(matches!(
+            second,
+            Err(SchemaError::TotalBudgetExceeded { limit }) if limit == MAX_TOTAL_BYTES
+        ));
+
+        let fits = Path::new("/schema/fits.json");
+        let admitted = budget.record(fits, 100);
+        assert!(admitted.is_ok());
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_TOTAL_BYTES);
+        assert!(budget.seen.contains(fits));
+        assert!(!budget.seen.contains(too_big));
+    }
+
+    #[test]
+    fn record_byte_overflow_is_atomic() {
+        let mut budget = Budget::default();
+        budget
+            .record(Path::new("/schema/root.json"), 1)
+            .expect("budget admission succeeds");
+        assert_eq!(budget.resources, 1);
+        assert_eq!(budget.total_bytes, 1);
+
+        let overflow = Path::new("/schema/overflow.json");
+        let first = budget.record(overflow, u64::MAX);
+        assert!(matches!(
+            first,
+            Err(SchemaError::TotalBudgetExceeded { limit }) if limit == MAX_TOTAL_BYTES
+        ));
+        assert!(!budget.seen.contains(overflow));
+        assert_eq!(budget.resources, 1);
+        assert_eq!(budget.total_bytes, 1);
+        assert_eq!(budget.seen.len(), 1);
+
+        let second = budget.record(overflow, u64::MAX);
+        assert!(matches!(
+            second,
+            Err(SchemaError::TotalBudgetExceeded { limit }) if limit == MAX_TOTAL_BYTES
+        ));
+
+        let ok_path = Path::new("/schema/ok.json");
+        let admitted = budget.record(ok_path, 10);
+        assert!(admitted.is_ok());
+        assert_eq!(budget.resources, 2);
+        assert_eq!(budget.total_bytes, 11);
+        assert!(budget.seen.contains(ok_path));
+    }
+
+    #[test]
+    fn record_both_limits_exceeded_reports_too_many_resources_without_mutation() {
+        let mut budget = Budget::default();
+        let initial_count = MAX_RESOURCES - 1;
+        for index in 0..initial_count {
+            let path = PathBuf::from(format!("/schema/r{index}.json"));
+            budget.record(&path, 1).expect("budget admission succeeds");
+        }
+        let filler_bytes = MAX_TOTAL_BYTES - (initial_count as u64);
+        budget
+            .record(Path::new("/schema/r255.json"), filler_bytes)
+            .expect("budget admission succeeds");
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_TOTAL_BYTES);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES);
+
+        let both_over = Path::new("/schema/both_over.json");
+        let first = budget.record(both_over, 1);
+        assert!(matches!(
+            first,
+            Err(SchemaError::TooManyResources { limit }) if limit == MAX_RESOURCES
+        ));
+        assert!(!budget.seen.contains(both_over));
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_TOTAL_BYTES);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES);
+
+        let second = budget.record(both_over, 1);
+        assert!(matches!(
+            second,
+            Err(SchemaError::TooManyResources { limit }) if limit == MAX_RESOURCES
+        ));
+
+        let repeated_admitted = budget.record(Path::new("/schema/r0.json"), 1);
+        assert!(repeated_admitted.is_ok());
+        assert_eq!(budget.resources, MAX_RESOURCES);
+        assert_eq!(budget.total_bytes, MAX_TOTAL_BYTES);
+        assert_eq!(budget.seen.len(), MAX_RESOURCES);
     }
 }
