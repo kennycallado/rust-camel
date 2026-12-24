@@ -166,6 +166,421 @@ fn sse_parser_bom_stripped_only_at_stream_start() {
 }
 
 #[test]
+fn sse_parser_bom_stripped_across_empty_and_split_chunks() {
+    let single_chunk = |stream: &[u8]| -> Vec<SseFrame> {
+        let mut parser = SseFrameParser::new(1024);
+        let frames = parser.push(stream).expect("single-chunk push must succeed");
+        let tail = parser.finish().expect("single-chunk finish must succeed");
+        assert!(tail.is_empty(), "finish must return empty vec: {tail:?}");
+        frames
+    };
+
+    let run_schedule = |chunks: &[&[u8]], expected: &[SseFrame]| {
+        let mut parser = SseFrameParser::new(1024);
+        let mut frames = Vec::new();
+        let mut pushed_bytes = 0usize;
+        for chunk in chunks {
+            pushed_bytes += chunk.len();
+            let out = parser.push(chunk).expect("chunk push must succeed");
+            if pushed_bytes <= 3 {
+                assert!(
+                    out.is_empty(),
+                    "partial-BOM push must return empty vec, got {out:?} for chunk {chunk:?}"
+                );
+            }
+            frames.extend(out);
+        }
+        let tail = parser.finish().expect("finish must succeed");
+        assert!(tail.is_empty(), "finish must return empty vec: {tail:?}");
+        assert_eq!(
+            frames, expected,
+            "chunked schedule {chunks:?} must match single-chunk baseline"
+        );
+    };
+
+    let stream_a = b"\xEF\xBB\xBFdata: hello\n\n";
+    let baseline_a = single_chunk(stream_a);
+    assert_eq!(only_event(baseline_a.clone()).data, "hello");
+
+    let stream_b = b"\xEF\xBB\xBF:ping\n";
+    let baseline_b = single_chunk(stream_b);
+    assert_eq!(baseline_b, vec![SseFrame::Comment]);
+
+    let stream_c = b"\xEF\xBB\xBF\r\ndata: ok\n\n";
+    let baseline_c = single_chunk(stream_c);
+    assert_eq!(only_event(baseline_c.clone()).data, "ok");
+
+    let stream_d = b"\xEF\xBB\xBF\ndata: lf\n\n";
+    let baseline_d = single_chunk(stream_d);
+    assert_eq!(only_event(baseline_d.clone()).data, "lf");
+
+    let stream_e = b"\xEF\xBB\xBF\rdata: cr\n\n";
+    let baseline_e = single_chunk(stream_e);
+    assert_eq!(only_event(baseline_e.clone()).data, "cr");
+
+    run_schedule(&[b"", b"\xEF\xBB\xBFdata: hello\n\n"], &baseline_a);
+    run_schedule(&[b"", b"", b"\xEF\xBB\xBFdata: hello\n\n"], &baseline_a);
+    run_schedule(&[b"\xEF", b"\xBB\xBFdata: hello\n\n"], &baseline_a);
+    run_schedule(&[b"\xEF\xBB", b"\xBFdata: hello\n\n"], &baseline_a);
+    run_schedule(
+        &[b"", b"\xEF", b"", b"\xBB", b"", b"\xBF", b"data: hello\n\n"],
+        &baseline_a,
+    );
+
+    run_schedule(&[b"\xEF", b"\xBB\xBF:ping\n"], &baseline_b);
+    run_schedule(&[b"\xEF", b"\xBB", b"\xBF", b":ping\n"], &baseline_b);
+
+    run_schedule(&[b"\xEF\xBB", b"\xBF\r", b"\ndata: ok\n\n"], &baseline_c);
+    let stream_c_bytes: Vec<&[u8]> = stream_c.chunks(1).collect();
+    run_schedule(&stream_c_bytes, &baseline_c);
+
+    run_schedule(&[b"\xEF", b"\xBB\xBF\n", b"data: lf\n\n"], &baseline_d);
+
+    run_schedule(&[b"\xEF\xBB", b"\xBF\r", b"data: cr\n\n"], &baseline_e);
+    run_schedule(
+        &[b"\xEF", b"\xBB", b"\xBF", b"\r", b"data: cr\n\n"],
+        &baseline_e,
+    );
+}
+
+#[test]
+fn sse_parser_consecutive_bom_strips_only_first() {
+    let single_chunk = |stream: &[u8]| -> Vec<SseFrame> {
+        let mut parser = SseFrameParser::new(1024);
+        let frames = parser.push(stream).expect("single-chunk push must succeed");
+        let tail = parser.finish().expect("single-chunk finish must succeed");
+        assert!(tail.is_empty(), "finish must return empty vec: {tail:?}");
+        frames
+    };
+
+    let run_schedule = |chunks: &[&[u8]], expected: &[SseFrame]| {
+        let mut parser = SseFrameParser::new(1024);
+        let mut frames = Vec::new();
+        for chunk in chunks {
+            frames.extend(parser.push(chunk).expect("chunk push must succeed"));
+        }
+        let tail = parser.finish().expect("finish must succeed");
+        assert!(tail.is_empty(), "finish must return empty vec: {tail:?}");
+        assert_eq!(
+            frames, expected,
+            "chunked schedule {chunks:?} must match single-chunk baseline"
+        );
+    };
+
+    let stream_a = b"\xEF\xBB\xBFdata: first\n\n\xEF\xBB\xBFdata: second\n\n";
+    let baseline_a = single_chunk(stream_a);
+    assert_eq!(only_event(baseline_a.clone()).data, "first");
+
+    let stream_b = b"\xEF\xBB\xBF\xEF\xBB\xBFdata: dropped\n\ndata: \xEF\xBB\xBFkept\n\n";
+    let baseline_b = single_chunk(stream_b);
+    assert_eq!(only_event(baseline_b.clone()).data, "\u{FEFF}kept");
+
+    let stream_c = b"\xEF\xBB\xBF\xEF\xBB\xBF:not-a-comment\n";
+    let baseline_c = single_chunk(stream_c);
+    assert!(
+        baseline_c.is_empty(),
+        "expected empty baseline: {baseline_c:?}"
+    );
+
+    run_schedule(
+        &[
+            b"\xEF",
+            b"\xBB\xBFdata: first\n\n\xEF\xBB\xBFdata: second\n\n",
+        ],
+        &baseline_a,
+    );
+
+    run_schedule(
+        &[
+            b"\xEF",
+            b"\xBB\xBF",
+            b"\xEF\xBB\xBFdata: dropped\n\ndata: \xEF\xBB\xBFkept\n\n",
+        ],
+        &baseline_b,
+    );
+    run_schedule(
+        &[
+            b"",
+            b"\xEF\xBB",
+            b"\xBF\xEF",
+            b"\xBB\xBFdata: dropped\n\ndata: \xEF\xBB\xBFkept\n\n",
+        ],
+        &baseline_b,
+    );
+    let stream_b_bytes: Vec<&[u8]> = stream_b.chunks(1).collect();
+    run_schedule(&stream_b_bytes, &baseline_b);
+
+    run_schedule(
+        &[b"\xEF\xBB", b"\xBF\xEF\xBB\xBF:not-a-comment\n"],
+        &baseline_c,
+    );
+
+    let mut double_bom = SseFrameParser::new(1024);
+    for chunk in [
+        b"\xEF".as_slice(),
+        b"\xBB",
+        b"\xBF",
+        b"\xEF",
+        b"\xBB",
+        b"\xBF",
+    ] {
+        let frames = double_bom
+            .push(chunk)
+            .expect("double-BOM byte push must succeed");
+        assert!(frames.is_empty(), "unterminated double BOM emits nothing");
+    }
+    assert_eq!(
+        double_bom.line_buf, b"\xEF\xBB\xBF",
+        "first BOM must be stripped and second BOM retained verbatim"
+    );
+}
+
+#[test]
+fn sse_parser_partial_non_bom_prefixes_match_single_chunk() {
+    let single_chunk = |stream: &[u8]| -> Vec<SseFrame> {
+        let mut parser = SseFrameParser::new(1024);
+        let frames = parser.push(stream).expect("single-chunk push must succeed");
+        let tail = parser.finish().expect("single-chunk finish must succeed");
+        assert!(tail.is_empty(), "finish must return empty vec: {tail:?}");
+        frames
+    };
+
+    let run_schedule = |chunks: &[&[u8]], expected: &[SseFrame]| {
+        let mut parser = SseFrameParser::new(1024);
+        let mut frames = Vec::new();
+        for chunk in chunks {
+            frames.extend(parser.push(chunk).expect("chunk push must succeed"));
+        }
+        let tail = parser.finish().expect("finish must succeed");
+        assert!(tail.is_empty(), "finish must return empty vec: {tail:?}");
+        assert_eq!(
+            frames, expected,
+            "chunked schedule {chunks:?} must match single-chunk baseline"
+        );
+    };
+
+    let stream_a = b"\xEF\x00\ndata: after-ef-nul\n\n";
+    let baseline_a = single_chunk(stream_a);
+    assert_eq!(only_event(baseline_a.clone()).data, "after-ef-nul");
+
+    let stream_b = b"\xEF\xBB\x00\ndata: after-efbb-nul\n\n";
+    let baseline_b = single_chunk(stream_b);
+    assert_eq!(only_event(baseline_b.clone()).data, "after-efbb-nul");
+
+    let stream_c = b"\xEF\r\ndata: after-ef-crlf\n\n";
+    let baseline_c = single_chunk(stream_c);
+    assert_eq!(only_event(baseline_c.clone()).data, "after-ef-crlf");
+
+    let stream_d = b"\xEF\xEF\xBB\xBFdata: not-stripped\n\ndata: ok\n\n";
+    let baseline_d = single_chunk(stream_d);
+    assert_eq!(only_event(baseline_d.clone()).data, "ok");
+
+    run_schedule(&[b"\xEF", b"\x00\ndata: after-ef-nul\n\n"], &baseline_a);
+
+    run_schedule(
+        &[b"\xEF\xBB", b"\x00\ndata: after-efbb-nul\n\n"],
+        &baseline_b,
+    );
+    run_schedule(
+        &[b"\xEF", b"\xBB", b"\x00\ndata: after-efbb-nul\n\n"],
+        &baseline_b,
+    );
+
+    run_schedule(&[b"\xEF", b"\r", b"\ndata: after-ef-crlf\n\n"], &baseline_c);
+    run_schedule(&[b"\xEF", b"\r\n", b"data: after-ef-crlf\n\n"], &baseline_c);
+
+    run_schedule(
+        &[b"\xEF", b"\xEF\xBB\xBFdata: not-stripped\n\ndata: ok\n\n"],
+        &baseline_d,
+    );
+    let stream_d_bytes: Vec<&[u8]> = stream_d.chunks(1).collect();
+    run_schedule(&stream_d_bytes, &baseline_d);
+
+    let mut divergent_be = SseFrameParser::new(1024);
+    for chunk in [b"\xEF".as_slice(), b"\xBB", b"\xBE"] {
+        let frames = divergent_be
+            .push(chunk)
+            .expect("divergent prefix push must succeed");
+        assert!(frames.is_empty(), "unterminated prefix emits nothing");
+    }
+    assert_eq!(divergent_be.line_buf, b"\xEF\xBB\xBE");
+
+    let mut divergent_ef = SseFrameParser::new(1024);
+    for chunk in [b"\xEF".as_slice(), b"\xEF", b"\xBB", b"\xBF"] {
+        let frames = divergent_ef
+            .push(chunk)
+            .expect("divergent prefix push must succeed");
+        assert!(frames.is_empty(), "unterminated prefix emits nothing");
+    }
+    assert_eq!(divergent_ef.line_buf, b"\xEF\xEF\xBB\xBF");
+}
+
+#[test]
+fn sse_parser_partial_bom_prefix_enforces_field_line_bound() {
+    let limit = super::MAX_FIELD_LINE_BYTES;
+
+    let mut exact = SseFrameParser::new(1024);
+    let prefix = exact
+        .push(b"\xEF\xBB")
+        .expect("partial BOM prefix push must succeed");
+    assert!(prefix.is_empty(), "partial prefix emits nothing");
+    let fill = vec![b'a'; limit - 2];
+    let rest = exact
+        .push(&fill)
+        .expect("exact-cap field line must succeed");
+    assert!(rest.is_empty(), "unterminated field line emits nothing");
+    assert_eq!(exact.line_buf.len(), limit);
+
+    let mut overflow_chunked = SseFrameParser::new(1024);
+    let prefix = overflow_chunked
+        .push(b"\xEF\xBB")
+        .expect("partial BOM prefix push must succeed");
+    assert!(prefix.is_empty(), "partial prefix emits nothing");
+    let overflow_fill = vec![b'a'; limit - 1];
+    let err = overflow_chunked
+        .push(&overflow_fill)
+        .expect_err("overflow chunked field line must error");
+    match err {
+        CamelError::Io(message) => assert_eq!(message, super::OVERSIZE_FIELD_LINE_MESSAGE),
+        other => panic!("expected CamelError::Io, got {other:?}"),
+    }
+    assert_eq!(overflow_chunked.line_buf.len(), limit + 1);
+
+    let mut overflow_single = SseFrameParser::new(1024);
+    let mut buf = Vec::with_capacity(limit + 1);
+    buf.extend_from_slice(b"\xEF\xBB");
+    buf.extend_from_slice(&overflow_fill);
+    let err = overflow_single
+        .push(&buf)
+        .expect_err("overflow single-chunk field line must error");
+    match err {
+        CamelError::Io(message) => assert_eq!(message, super::OVERSIZE_FIELD_LINE_MESSAGE),
+        other => panic!("expected CamelError::Io, got {other:?}"),
+    }
+    assert_eq!(overflow_single.line_buf.len(), limit + 1);
+}
+
+#[test]
+fn sse_parser_chunked_bom_preserves_strict_utf8_rejection() {
+    let schedules: &[&[&[u8]]] = &[
+        &[b"\xEF", b"\xBB\xBF", b"data: \xFF\xFE\n\n"],
+        &[b"", b"\xEF\xBB", b"\xBFdata: \xFF\xFE\n\n"],
+        &[b"\xEF", b"\xBB", b"\xBF", b"data: \xFF\xFE\n\n"],
+    ];
+
+    for schedule in schedules {
+        let mut parser = SseFrameParser::new(1024);
+        let (last, prefixes) = schedule
+            .split_last()
+            .expect("schedule must have at least one chunk");
+        for chunk in prefixes {
+            let frames = parser.push(chunk).expect("prefix push must succeed");
+            assert!(
+                frames.is_empty(),
+                "prefix push {chunk:?} must return empty vec: {frames:?}"
+            );
+        }
+        let err = parser
+            .push(last)
+            .expect_err("invalid UTF-8 data after chunked BOM must error");
+        match err {
+            CamelError::Io(message) => assert_eq!(message, super::INVALID_UTF8_MESSAGE),
+            other => panic!("expected CamelError::Io, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn sse_parser_eof_during_partial_bom_prefix_discards_cleanly() {
+    let mut parser_one = SseFrameParser::new(1024);
+    assert!(
+        parser_one
+            .push(b"\xEF")
+            .expect("push must succeed")
+            .is_empty()
+    );
+    assert!(parser_one.finish().expect("finish must succeed").is_empty());
+    assert!(
+        parser_one.line_buf.is_empty(),
+        "line_buf must be empty after finish"
+    );
+    let after_one = parser_one
+        .push(b"data: after\n\n")
+        .expect("post-finish push must succeed");
+    assert_eq!(only_event(after_one).data, "after");
+
+    let mut parser_two = SseFrameParser::new(1024);
+    assert!(
+        parser_two
+            .push(b"\xEF")
+            .expect("push must succeed")
+            .is_empty()
+    );
+    assert!(
+        parser_two
+            .push(b"\xBB")
+            .expect("push must succeed")
+            .is_empty()
+    );
+    assert!(parser_two.finish().expect("finish must succeed").is_empty());
+    assert!(
+        parser_two.line_buf.is_empty(),
+        "line_buf must be empty after finish"
+    );
+    let after_two = parser_two
+        .push(b"data: after\n\n")
+        .expect("post-finish push must succeed");
+    assert_eq!(only_event(after_two).data, "after");
+
+    let mut parser_three = SseFrameParser::new(1024);
+    for chunk in [b"".as_slice(), b"\xEF", b"", b"\xBB"] {
+        assert!(
+            parser_three
+                .push(chunk)
+                .expect("push must succeed")
+                .is_empty()
+        );
+    }
+    assert!(
+        parser_three
+            .finish()
+            .expect("finish must succeed")
+            .is_empty()
+    );
+    assert!(
+        parser_three.line_buf.is_empty(),
+        "line_buf must be empty after finish"
+    );
+    let after_three = parser_three
+        .push(b"\xEF\xBB\xBF")
+        .expect("post-finish BOM push must succeed");
+    assert!(after_three.is_empty(), "unterminated line emits nothing");
+    assert_eq!(
+        parser_three.line_buf, b"\xEF\xBB\xBF",
+        "finish must transition BomState to Done without re-arming BOM stripping"
+    );
+}
+
+#[test]
+fn sse_parser_non_bom_start_has_no_buffering_delay() {
+    let mut parser_one = SseFrameParser::new(1024);
+    let frames = parser_one
+        .push(b":\n")
+        .expect("2-byte comment push must succeed");
+    assert_eq!(frames, vec![SseFrame::Comment]);
+
+    let mut parser_two = SseFrameParser::new(1024);
+    let empty = parser_two
+        .push(b"")
+        .expect("empty leading push must succeed");
+    assert!(empty.is_empty(), "empty push must emit nothing");
+    let frames = parser_two
+        .push(b":\n")
+        .expect("2-byte comment push after empty chunk must succeed");
+    assert_eq!(frames, vec![SseFrame::Comment]);
+}
+
+#[test]
 fn sse_parser_split_across_pushes() {
     let mut parser = SseFrameParser::new(1024);
     let first = parser.push(b"data: he").expect("first push must succeed");

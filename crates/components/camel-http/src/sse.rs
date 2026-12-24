@@ -69,6 +69,19 @@ pub(crate) enum SseFrame {
     Comment,
 }
 
+/// Stream-initial UTF-8 BOM (`0xEF 0xBB 0xBF`) resolution state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BomState {
+    /// No non-empty stream bytes observed yet.
+    Start,
+    /// First non-empty stream byte was `0xEF`.
+    SawEf,
+    /// First two non-empty stream bytes were `0xEF, 0xBB`.
+    SawEfBb,
+    /// Stream-initial BOM check is resolved (stripped or ruled out).
+    Done,
+}
+
 /// Incremental SSE parser: tolerates arbitrary chunk boundaries.
 #[derive(Debug)]
 pub(crate) struct SseFrameParser {
@@ -83,8 +96,8 @@ pub(crate) struct SseFrameParser {
     retry_ms: Option<u64>,
     /// A `\r` terminated the previous line; a following `\n` belongs to it.
     cr_pending: bool,
-    /// The leading UTF-8 BOM is stripped from the very first chunk only.
-    first_chunk: bool,
+    /// Stream-initial UTF-8 BOM stripping state across arbitrary chunk boundaries.
+    bom_state: BomState,
 }
 
 impl SseFrameParser {
@@ -98,40 +111,65 @@ impl SseFrameParser {
             id_over_cap: false,
             retry_ms: None,
             cr_pending: false,
-            first_chunk: true,
+            bom_state: BomState::Start,
         }
     }
 
     /// Feeds raw body bytes and returns every frame dispatched by them.
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, CamelError> {
         let mut frames = Vec::new();
-        let mut bytes = chunk;
-        if self.first_chunk {
-            self.first_chunk = false;
-            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                bytes = &bytes[3..];
-            }
-        }
-        for &byte in bytes {
-            if self.cr_pending {
-                self.cr_pending = false;
-                if byte == b'\n' {
-                    continue;
+        for &byte in chunk {
+            match self.bom_state {
+                BomState::Done => self.feed_byte(byte, &mut frames)?,
+                BomState::Start => {
+                    if byte == 0xEF {
+                        self.bom_state = BomState::SawEf;
+                    } else {
+                        self.bom_state = BomState::Done;
+                        self.feed_byte(byte, &mut frames)?;
+                    }
                 }
-            }
-            match byte {
-                b'\r' => {
-                    self.take_line(&mut frames)?;
-                    self.cr_pending = true;
+                BomState::SawEf => {
+                    if byte == 0xBB {
+                        self.bom_state = BomState::SawEfBb;
+                    } else {
+                        self.bom_state = BomState::Done;
+                        self.feed_byte(0xEF, &mut frames)?;
+                        self.feed_byte(byte, &mut frames)?;
+                    }
                 }
-                b'\n' => self.take_line(&mut frames)?,
-                _ => {
-                    self.line_buf.push(byte);
-                    self.check_line_bound()?;
+                BomState::SawEfBb => {
+                    self.bom_state = BomState::Done;
+                    if byte != 0xBF {
+                        self.feed_byte(0xEF, &mut frames)?;
+                        self.feed_byte(0xBB, &mut frames)?;
+                        self.feed_byte(byte, &mut frames)?;
+                    }
                 }
             }
         }
         Ok(frames)
+    }
+
+    fn feed_byte(&mut self, byte: u8, frames: &mut Vec<SseFrame>) -> Result<(), CamelError> {
+        if self.cr_pending {
+            self.cr_pending = false;
+            if byte == b'\n' {
+                return Ok(());
+            }
+        }
+        match byte {
+            b'\r' => {
+                self.take_line(frames)?;
+                self.cr_pending = true;
+            }
+            b'\n' => self.take_line(frames)?,
+            _ => {
+                self.line_buf.push(byte);
+                self.check_line_bound()?;
+            }
+        }
+        Ok(())
     }
 
     /// EOF: discards the unterminated block and the partial line. Events
@@ -144,6 +182,7 @@ impl SseFrameParser {
         self.id_over_cap = false;
         self.retry_ms = None;
         self.cr_pending = false;
+        self.bom_state = BomState::Done;
         Ok(Vec::new())
     }
 
