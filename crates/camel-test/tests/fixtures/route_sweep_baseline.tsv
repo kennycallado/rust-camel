@@ -8,30 +8,25 @@
 # Lines starting with `#` are comments. `reason` is error text only, never a raw
 # variable value.
 #
-# This 1 entry is a pre-existing job-document grammar mismatch, tracked in bd
-# rc-fvkum. BareMap, WrongType, NonMutating, CreationError, Unresolved and
-# complete routes this change owns are never listed here.
+# The baseline's steady state is ZERO entries. Entries are transient: add one
+# only for a genuinely unrelated pre-existing parse failure, and remove it as
+# soon as that failure is fixed. Foreign-grammar fences (for example scenario
+# documents and `camel job` documents) are recorded as exclusion ledger rows,
+# never as baseline entries; BareMap, WrongType, NonMutating, CreationError,
+# Unresolved and complete routes this change owns are never listed here.
 #
 # The three `docs/src/components/ws-soap.md` entries and the other ten recorded
 # entries were fixed and removed from this baseline.
 #
-# `docs/src/cli/job.md` fence 0 is a job document: valid per the `camel job`
-# grammar (`crates/camel-cli/src/commands/job/document.rs`, which admits
-# `description`), but the sweep validates fences with the route-DSL parser,
-# which rejects the job-only `execute:`/`args:` envelope. No fence-side fix can
-# keep the document truthful, so the entry stays until the sweep grows a
-# job-document lens.
 # docs/src/testing/camel-test.md fence 8 is a unit-tier camel-test scenario
 # document fragment (inputs/routes/beans/expectFailure). It is NOT a baseline
 # entry: the sweep records it as ScenarioDocumentExcluded and its embedded
 # routes stay guarded (bd rc-l4kxi). Never list it here.
 #
+# docs/src/cli/job.md fence 0 is a `camel job` document, valid per the job
+# grammar but foreign to the route-DSL sweep lens. It is NOT a baseline entry:
+# the sweep records it as JobDocumentExcluded (bd rc-fvkum). Never list it here.
+#
 # `docs/src/components/opensearch.md` fence 0 is deliberately absent: it is the
 # migrated B2 site from Task 1.4, its remaining pre-existing `set_header` map was
 # repaired in the same change, and it classifies as Parsed.
-#
-# Fixed key-only scope (guard `baseline_entries_do_not_mask_change_owned_steps`):
-# these entries cannot yield an isolatable step, so they are checked by key only.
-# This is an explicit, fixed list, never a generic skip-on-error waiver:
-#   docs/src/cli/job.md 0
-docs/src/cli/job.md	0	YAML DSL error: YAML parse error: unknown field: description

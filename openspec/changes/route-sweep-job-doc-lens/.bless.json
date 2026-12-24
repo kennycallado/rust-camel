@@ -1,0 +1,37 @@
+{
+  "kind": "plan",
+  "change": "route-sweep-job-doc-lens",
+  "verdict": "BLESS",
+  "hash": "sha256:96bf164bcd5e8e7bd414069bc5c1531784752923589e143e459b3db233b6da04",
+  "expert": "experts/e_gpt",
+  "rounds": 2,
+  "dispatches": 2,
+  "supersedes_spec_bless": "sha256:5fb374d96c1aae001ffb845568e1bc497b108d7226b3dd23c11ab15cf15bad11",
+  "history": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:c5ea3c40f0e06d1af8229aadae93639e721615bd0d491528d49401cc59aff8e8",
+      "findings": [
+        "important: replace steps.is_empty() unconditional continue with per-entry assert; delete key binding",
+        "important: execute-only fixture needs direct !is_job_document_excluded assertion; tests line wording",
+        "minor: sentinel-omission assert needs fixed failure message (never print inputs/outcomes)",
+        "minor: remove stale 'This 1 entry' count line from baseline fixture rewrite"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS",
+      "hash": "sha256:96bf164bcd5e8e7bd414069bc5c1531784752923589e143e459b3db233b6da04",
+      "findings": []
+    }
+  ],
+  "plan_review": {
+    "reviewer": "reviewers/r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS",
+    "findings_applied": [
+      "legitimate-minor: step 5 names the in-loop isolated_total += 1 deletion",
+      "absurd-minor: sentinel wording in Task 1.2 acceptance"
+    ]
+  }
+}

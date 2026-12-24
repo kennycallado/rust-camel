@@ -1191,6 +1191,8 @@ enum LedgerOutcome {
     ForeignExcluded,
     /// A unit-tier camel-test scenario document fragment in a Markdown fence.
     ScenarioDocumentExcluded,
+    /// A `camel job` document fence in `docs/src/cli/**` (bd rc-fvkum).
+    JobDocumentExcluded,
 }
 
 impl LedgerOutcome {
@@ -1203,6 +1205,7 @@ impl LedgerOutcome {
             LedgerOutcome::PartialExcluded => "PartialExcluded",
             LedgerOutcome::ForeignExcluded => "ForeignExcluded",
             LedgerOutcome::ScenarioDocumentExcluded => "ScenarioDocumentExcluded",
+            LedgerOutcome::JobDocumentExcluded => "JobDocumentExcluded",
         }
     }
 
@@ -1280,6 +1283,33 @@ fn is_scenario_document_excluded(rel_path: &str, fence: &FenceIndex, raw: &str) 
             || map.contains_key("intercepts"))
 }
 
+/// `camel job` document fence heuristic mirroring the ADR-0062
+/// grammar-ownership contract: a `docs/src/cli/` Markdown fence whose raw
+/// text is a YAML mapping carrying a top-level `execute` key and exactly one
+/// route source (`routes`, `routeFiles`, `routeFilesFromRoot`) is a `camel
+/// job` document, not a route-DSL document. Job grammar rejects route-source
+/// conflicts (`crates/camel-cli/src/commands/job/document.rs`). Membership is
+/// decided on the parsed mapping, never the line scanner; bd rc-fvkum.
+fn is_job_document_excluded(rel_path: &str, fence: &FenceIndex, raw: &str) -> bool {
+    if !matches!(fence, FenceIndex::Fence(_)) {
+        return false;
+    }
+    if !rel_path.starts_with("docs/src/cli/") {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = parse_generic_value(raw, DocKind::Yaml) else {
+        return false;
+    };
+    if !map.contains_key("execute") {
+        return false;
+    }
+    ["routes", "routeFiles", "routeFilesFromRoot"]
+        .into_iter()
+        .filter(|key| map.contains_key(*key))
+        .count()
+        == 1
+}
+
 /// Classify one site's text into a ledger outcome, keeping the exclusion
 /// outcomes distinct from a change-related parse failure.
 fn ledger_outcome_for_text(
@@ -1297,6 +1327,9 @@ fn ledger_outcome_for_text(
         Envelope::Ready(text) => {
             if is_scenario_document_excluded(rel_path, fence_index, raw) {
                 return LedgerOutcome::ScenarioDocumentExcluded;
+            }
+            if is_job_document_excluded(rel_path, fence_index, raw) {
+                return LedgerOutcome::JobDocumentExcluded;
             }
             match parse_normalized(&text, kind) {
                 Ok(routes) => {
@@ -1370,6 +1403,68 @@ fn scenario_embedded_route_violations(
                 violations.push("embedded routes are empty".to_string());
             } else {
                 for route in &routes {
+                    let mut collected = Vec::new();
+                    collect_route_scripts(route, &mut collected);
+                    for (language, source) in collected {
+                        let cap = capability(languages, &language, &source);
+                        if cap != Capability::Mutating {
+                            violations.push(format!(
+                                "script language '{language}' is {cap:?}, not Mutating"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Violations of the extracted-inline-route guard for a document already
+/// classified `JobDocumentExcluded`: the job document's inline `routes` block
+/// must parse into a non-empty list of route-DSL routes whose `from` target is
+/// URI-loadable and whose embedded scripts resolve to `Mutating`. The only
+/// panic is the `serde_yml::to_string` internal invariant: re-rendering an
+/// already-parsed JSON value cannot fail in practice. bd rc-fvkum; the e_gpt
+/// round-3 directive of the rejected 822 gate (preserved in bd rc-82oh2).
+///
+/// The `from` URI failure message deliberately omits the raw URI and the
+/// parse-error text: a URI can carry credentials in query parameters, and
+/// `parse_uri`'s internal redaction must not be undone (the sweep's "never a
+/// raw variable value" rule).
+fn job_document_embedded_route_violations(
+    rel_path: &str,
+    raw: &str,
+    languages: &LangMap,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let Ok(serde_json::Value::Object(map)) = parse_generic_value(raw, DocKind::Yaml) else {
+        violations.push("job document is not a mapping".to_string());
+        return violations;
+    };
+    // Load-bearing: `rest`/`mcp` also trigger `Ready` (`select_envelope_yaml`),
+    // so an `execute` + `routeFiles` fence carrying a `rest`/`mcp` block is
+    // excluded without inline routes.
+    let Some(routes_value) = map.get("routes") else {
+        violations.push("no embedded routes".to_string());
+        return violations;
+    };
+    let yaml = serde_yml::to_string(routes_value).unwrap_or_else(|err| {
+        panic!("route sweep: cannot re-render embedded routes for {rel_path}: {err}")
+    });
+    let envelope = indent_block(&yaml, 2, "routes:");
+    match parse_normalized(&envelope, DocKind::Yaml) {
+        Err(err) => {
+            violations.push(format!("embedded routes do not parse: {err}"));
+        }
+        Ok(routes) => {
+            if routes.is_empty() {
+                violations.push("embedded routes are empty".to_string());
+            } else {
+                for route in &routes {
+                    if camel_endpoint::parse_uri(&route.from).is_err() {
+                        violations.push("embedded route has invalid from URI syntax".to_string());
+                    }
                     let mut collected = Vec::new();
                     collect_route_scripts(route, &mut collected);
                     for (language, source) in collected {
@@ -1747,6 +1842,107 @@ fn route_examples_parse_without_new_rejection() {
         "route sweep: camel-test.md fence 8 must never be a baseline entry"
     );
 
+    // Exactly one ledger entry is the `camel job` document fence in
+    // `docs/src/cli/job.md` fence 0; it is never a baseline entry and carries
+    // no detail column.
+    let job_document_excluded: Vec<&LedgerEntry> = ledger
+        .iter()
+        .filter(|entry| matches!(entry.outcome, LedgerOutcome::JobDocumentExcluded))
+        .collect();
+    assert_eq!(
+        job_document_excluded.len(),
+        1,
+        "route sweep: exactly one ledger entry must classify JobDocumentExcluded"
+    );
+    let job_entry = job_document_excluded[0];
+    let job_key = ("docs/src/cli/job.md".to_string(), "0".to_string());
+    assert_eq!(
+        (job_entry.path.clone(), job_entry.fence_index.clone()),
+        job_key,
+        "route sweep: the single JobDocumentExcluded entry must be job.md fence 0"
+    );
+    assert_eq!(
+        job_entry.outcome.detail(),
+        "",
+        "route sweep: JobDocumentExcluded detail column must be empty"
+    );
+    assert!(
+        !expected.contains(&job_key),
+        "route sweep: job.md fence 0 must never be a baseline entry"
+    );
+
+    // FIXED family key-set pins over `docs/src/cli/**` rows (never a
+    // complement of the observed ledger).
+    let cli_rows: Vec<&LedgerEntry> = ledger
+        .iter()
+        .filter(|entry| entry.path.starts_with("docs/src/cli/"))
+        .collect();
+    assert_eq!(
+        cli_rows.len(),
+        3,
+        "route sweep: docs/src/cli/** must contribute exactly 3 ledger rows"
+    );
+
+    let family_cli_parsed: BTreeSet<(String, String)> = cli_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::Parsed { .. } => Some((entry.path.clone(), entry.fence_index.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_cli_parsed,
+        BTreeSet::from([(
+            "docs/src/cli/openapi-plugin.md".to_string(),
+            "0".to_string(),
+        )]),
+        "route sweep: docs/src/cli/** Parsed family key set"
+    );
+
+    let family_cli_partial_excluded: BTreeSet<(String, String)> = cli_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::PartialExcluded => Some((entry.path.clone(), entry.fence_index.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_cli_partial_excluded,
+        BTreeSet::from([(
+            "docs/src/cli/openapi-plugin.md".to_string(),
+            "1".to_string(),
+        )]),
+        "route sweep: docs/src/cli/** PartialExcluded family key set"
+    );
+
+    let family_cli_job_document_excluded: BTreeSet<(String, String)> = cli_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::JobDocumentExcluded => {
+                Some((entry.path.clone(), entry.fence_index.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_cli_job_document_excluded,
+        BTreeSet::from([("docs/src/cli/job.md".to_string(), "0".to_string())]),
+        "route sweep: docs/src/cli/** JobDocumentExcluded family key set"
+    );
+
+    let family_cli_parse_error: BTreeSet<(String, String)> = cli_rows
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            LedgerOutcome::ParseError(_) => Some((entry.path.clone(), entry.fence_index.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        family_cli_parse_error,
+        BTreeSet::new(),
+        "route sweep: docs/src/cli/** ParseError family key set must be empty"
+    );
+
     // FIXED family key-set pins over `docs/src/testing/**` rows (never a
     // complement of the observed ledger).
     let testing_rows: Vec<&LedgerEntry> = ledger
@@ -1856,7 +2052,7 @@ fn route_examples_parse_without_new_rejection() {
 
     let scenario_document_excluded_count = scenario_document_excluded.len();
     println!(
-        "route sweep summary: {} sites, {} parsed, {} partial-excluded, {} foreign-excluded, {} scenario-document-excluded, {} baselined parse failures",
+        "route sweep summary: {} sites, {} parsed, {} partial-excluded, {} foreign-excluded, {} scenario-document-excluded, {} job-document-excluded, {} baselined parse failures",
         ledger.len(),
         ledger
             .iter()
@@ -1865,6 +2061,7 @@ fn route_examples_parse_without_new_rejection() {
         partial_excluded,
         foreign_excluded,
         scenario_document_excluded_count,
+        job_document_excluded.len(),
         baseline.len()
     );
 }
@@ -1960,6 +2157,124 @@ fn sweep_flags_scenario_document_exclusion() {
             "{routes: [{id: r, from: \"direct:x\", steps: [{to: \"direct:out\"}]}], inputs: []}"
         ),
         "one-line flow mapping keys must be read from the parsed mapping"
+    );
+}
+
+#[test]
+fn sweep_flags_job_document_exclusion() {
+    let root = sweep_io::repo_root();
+    let fence0_site = Site {
+        path: root.join("docs/src/cli/job.md"),
+        fence_index: FenceIndex::Fence(0),
+        kind: DocKind::Yaml,
+    };
+    let fence0_text = sweep_io::read_site_text(&fence0_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real job.md fence-0 text"));
+
+    assert!(
+        is_job_document_excluded("docs/src/cli/job.md", &FenceIndex::Fence(0), &fence0_text),
+        "real fence-0 job document must be excluded"
+    );
+    assert!(
+        !is_job_document_excluded(
+            "docs/src/eip/script.md",
+            &FenceIndex::Fence(0),
+            &fence0_text
+        ),
+        "path outside docs/src/cli/ never matches"
+    );
+    assert!(
+        !is_job_document_excluded("docs/src/cli/job.md", &FenceIndex::File, &fence0_text),
+        "whole-file sites never match the fence-only predicate"
+    );
+    let route_shaped = "routes:\n  - id: r\n    from: direct:x\n    steps:\n      - to: direct:out";
+    assert!(
+        !is_job_document_excluded(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            route_shaped
+        ),
+        "a route-shaped fence in the family must still parse"
+    );
+    assert!(
+        !is_job_document_excluded(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            "- execute: {}"
+        ),
+        "a root sequence is not a mapping"
+    );
+    let routes_only = "description: d\nargs: {}\nroutes:\n  - id: r\n    from: \"direct:x\"\n    steps:\n      - to: \"direct:out\"";
+    assert!(
+        !is_job_document_excluded(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            routes_only
+        ),
+        "routes-only without execute must not be excluded"
+    );
+    assert!(
+        is_job_document_excluded(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            "{description: d, execute: {mode: one-shot, timeout: 1s}, routes: [{id: r, from: \"direct:x\", steps: [{to: \"direct:out\"}]}]}"
+        ),
+        "one-line flow mapping keys must be read from the parsed mapping"
+    );
+
+    let execute_only = "description: d\nargs: {}\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\n    body: hi";
+    assert!(
+        !is_job_document_excluded(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            execute_only
+        ),
+        "execute-only fixture has no route source"
+    );
+    assert_eq!(
+        ledger_outcome_for_text(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            execute_only,
+            DocKind::Yaml,
+            languages()
+        ),
+        LedgerOutcome::PartialExcluded,
+        "execute-only fixture must classify PartialExcluded"
+    );
+    let route_files = "description: d\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\nrouteFiles:\n  - routes.yaml";
+    assert_eq!(
+        ledger_outcome_for_text(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            route_files,
+            DocKind::Yaml,
+            languages()
+        ),
+        LedgerOutcome::PartialExcluded,
+        "file-backed fixture must classify PartialExcluded"
+    );
+    let mixed_source = "description: d\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\nroutes:\n  - id: r\n    from: \"direct:x\"\n    steps:\n      - to: \"direct:out\"\nrouteFiles:\n  - routes.yaml";
+    assert!(
+        !is_job_document_excluded(
+            "docs/src/cli/fixture.md",
+            &FenceIndex::Fence(0),
+            mixed_source
+        ),
+        "mixed route sources must not be admitted"
+    );
+    assert!(
+        matches!(
+            ledger_outcome_for_text(
+                "docs/src/cli/fixture.md",
+                &FenceIndex::Fence(0),
+                mixed_source,
+                DocKind::Yaml,
+                languages()
+            ),
+            LedgerOutcome::ParseError(_)
+        ),
+        "mixed-source fixture must classify ParseError"
     );
 }
 
@@ -2069,22 +2384,6 @@ routes:
 // ---------------------------------------------------------------------------
 // Task 2.7 supplemental guard: baseline entries must not mask change-owned steps
 // ---------------------------------------------------------------------------
-
-/// Baseline entries exempt from the "at least one failing isolated step"
-/// assertion.
-///
-/// These documents cannot yield a locally failing step because their failure is
-/// at the envelope level: `docs/src/cli/job.md` fence 0 is a job document,
-/// valid per the `camel job` grammar but foreign to the route-DSL lens the
-/// sweep applies. The list is explicit and fixed — there is no blanket "skip
-/// on error" waiver. It is documented in
-/// `crates/camel-test/tests/fixtures/route_sweep_baseline.tsv`.
-fn key_only_baseline_keys() -> Vec<(String, String)> {
-    [("docs/src/cli/job.md", "0")]
-        .into_iter()
-        .map(|(path, fence)| (path.to_string(), fence.to_string()))
-        .collect()
-}
 
 /// Parse a document as a generic YAML/JSON value (`noyalib` is the workspace
 /// YAML shim; JSON uses `serde_json`). No hand-rolled parser.
@@ -2307,18 +2606,8 @@ fn baseline_entries_do_not_mask_change_owned_steps() {
     let languages = languages();
     let root = sweep_io::repo_root();
     let baseline = read_baseline();
-    assert!(
-        !baseline.is_empty(),
-        "route sweep guard: baseline must not be empty"
-    );
-
-    let key_only = key_only_baseline_keys();
-    let mut isolated_total = 0usize;
 
     for entry in &baseline {
-        let key = (entry.path.clone(), entry.fence_index.clone());
-        let is_key_only = key_only.contains(&key);
-
         let fence_index = if entry.fence_index == "file" {
             FenceIndex::File
         } else {
@@ -2353,14 +2642,12 @@ fn baseline_entries_do_not_mask_change_owned_steps() {
 
         let mut steps = Vec::new();
         collect_steps(&value, &mut steps);
-        if steps.is_empty() {
-            assert!(
-                is_key_only,
-                "route sweep guard: no isolatable step in non-key-only baseline {}#{}",
-                entry.path, entry.fence_index
-            );
-            continue;
-        }
+        assert!(
+            !steps.is_empty(),
+            "route sweep guard: baseline {}#{} has no isolatable step (an envelope-only failure must not be baselined)",
+            entry.path,
+            entry.fence_index
+        );
 
         let mut any_failure = false;
         for step in &steps {
@@ -2375,37 +2662,13 @@ fn baseline_entries_do_not_mask_change_owned_steps() {
                 );
             }
             any_failure |= isolated_step_fails(&class);
-            isolated_total += 1;
         }
         assert!(
-            any_failure || is_key_only,
+            any_failure,
             "route sweep guard: baseline {}#{} must have at least one failing isolated step (a whole-entry failure with no local failing step would prove an envelope issue, not a step issue)",
-            entry.path,
-            entry.fence_index
+            entry.path, entry.fence_index
         );
     }
-
-    // All ordinary baseline entries are repaired. Only the fixed key-only
-    // entries may remain without any steps to isolate.
-    assert!(
-        isolated_total > 0
-            || baseline
-                .iter()
-                .all(|entry| key_only.contains(&(entry.path.clone(), entry.fence_index.clone()))),
-        "route sweep guard: expected to isolate at least one step from the baseline"
-    );
-}
-
-#[test]
-fn sweep_flags_key_only_baseline_is_job_doc_only() {
-    // The fixed key-only list is exactly the job-document entry: every other
-    // former key-only site was fixed and removed from the baseline, and the
-    // former `exec.md` fence 0 generic-parse exemption is gone with the
-    // TOML+YAML fence split.
-    assert_eq!(
-        key_only_baseline_keys(),
-        vec![("docs/src/cli/job.md".to_string(), "0".to_string())]
-    );
 }
 
 #[test]
@@ -2689,6 +2952,47 @@ fn scenario_document_exclusion_keeps_embedded_routes_parseable() {
 }
 
 #[test]
+fn job_document_exclusion_keeps_embedded_routes_parseable() {
+    let languages = languages();
+    let root = sweep_io::repo_root();
+    let sites = sweep_io::collect_sites();
+
+    let mut excluded: BTreeSet<(String, FenceIndex)> = BTreeSet::new();
+    for site in &sites {
+        if !matches!(
+            ledger_outcome(site, languages),
+            LedgerOutcome::JobDocumentExcluded
+        ) {
+            continue;
+        }
+        let rel_path = relative_path(&root, &site.path);
+        let raw = sweep_io::read_site_text(site)
+            .unwrap_or_else(|| panic!("route sweep: cannot read site {}", site.path.display()));
+        excluded.insert((rel_path.clone(), site.fence_index));
+        let violations = job_document_embedded_route_violations(&rel_path, &raw, languages);
+        let fence = fence_label(site.fence_index);
+        assert!(
+            violations.is_empty(),
+            "route sweep guard: {rel_path}#{fence} embedded-route violations: {violations:?}"
+        );
+    }
+
+    assert_eq!(
+        excluded,
+        BTreeSet::from([("docs/src/cli/job.md".to_string(), FenceIndex::Fence(0))]),
+        "route sweep: exactly one job-document exclusion must remain"
+    );
+
+    let baseline = read_baseline();
+    assert!(
+        baseline
+            .iter()
+            .all(|entry| entry.path != "docs/src/cli/job.md"),
+        "route sweep: docs/src/cli/job.md must never be baselined: {baseline:?}"
+    );
+}
+
+#[test]
 fn sweep_flags_scenario_embedded_route_guard_bites() {
     let languages = languages();
     let rel_path = "docs/src/testing/fixture.md";
@@ -2781,5 +3085,109 @@ fn sweep_scenario_exclusion_parse_error_mechanism_pinned() {
     assert!(
         matches!(&classified, Classified::ParseError(message) if message.contains("unknown field: inputs")),
         "real fence-8 text must classify ParseError naming unknown field: inputs; got {classified:?}"
+    );
+}
+
+#[test]
+fn sweep_job_exclusion_parse_error_mechanism_pinned() {
+    let languages = languages();
+    let fence0_site = Site {
+        path: sweep_io::repo_root().join("docs/src/cli/job.md"),
+        fence_index: FenceIndex::Fence(0),
+        kind: DocKind::Yaml,
+    };
+    let fence0_text = sweep_io::read_site_text(&fence0_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real fence-0 text"));
+
+    assert!(
+        matches!(
+            select_envelope(&fence0_text, DocKind::Yaml),
+            Envelope::Ready(_)
+        ),
+        "real fence-0 text must select a ready envelope"
+    );
+    let classified = classify_text(&fence0_text, DocKind::Yaml, languages);
+    assert!(
+        matches!(&classified, Classified::ParseError(message) if message.contains("unknown field: description")),
+        "real fence-0 text must classify ParseError naming unknown field: description; got {classified:?}"
+    );
+}
+
+#[test]
+fn sweep_flags_job_embedded_route_guard_bites() {
+    let languages = languages();
+    let rel_path = "docs/src/cli/fixture.md";
+    let fence = FenceIndex::Fence(0);
+
+    let empty = "description: d\nargs: {}\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\n    body: hi\nroutes: []";
+    let missing_id = "description: d\nargs: {}\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\n    body: hi\nroutes:\n  - from: \"direct:x\"\n    steps:\n      - to: \"direct:out\"";
+    let unloadable_endpoint = "description: d\nargs: {}\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\n    body: hi\nroutes:\n  - id: broken-uri\n    from: \"not-an-endpoint?password=route-sweep-needle\"\n    steps:\n      - to: \"direct:out\"";
+    let non_mutating_script = "description: d\nargs: {}\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\n    body: hi\nroutes:\n  - id: ro\n    from: \"direct:x\"\n    steps:\n      - script:\n          language: simple\n          source: \"${body}\"";
+    let rest_carrying_file_backed = "description: d\nexecute:\n  mode: one-shot\n  timeout: 1s\n  send:\n    to: \"direct:x\"\nrouteFiles:\n  - routes.yaml\nrest:\n  - get: /x";
+
+    let fixtures = [
+        ("empty", empty),
+        ("missing id", missing_id),
+        ("unloadable endpoint", unloadable_endpoint),
+        ("non-mutating script", non_mutating_script),
+        ("rest-carrying file-backed", rest_carrying_file_backed),
+    ];
+    for (name, literal) in fixtures {
+        assert_eq!(
+            ledger_outcome_for_text(rel_path, &fence, literal, DocKind::Yaml, languages),
+            LedgerOutcome::JobDocumentExcluded,
+            "fixture {name} must classify JobDocumentExcluded"
+        );
+        let violations = job_document_embedded_route_violations(rel_path, literal, languages);
+        match name {
+            "empty" => assert_eq!(
+                violations,
+                vec!["embedded routes are empty".to_string()],
+                "fixture {name} violation must be embedded routes are empty"
+            ),
+            "missing id" => assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation.starts_with("embedded routes do not parse")),
+                "fixture {name} violation must name a parse failure"
+            ),
+            "unloadable endpoint" => {
+                assert!(
+                    violations.iter().any(|violation| violation
+                        .contains("embedded route has invalid from URI syntax")),
+                    "route sweep guard: unloadable endpoint fixture must report invalid from URI syntax"
+                );
+                assert!(
+                    !violations.iter().any(|v| v.contains("route-sweep-needle")),
+                    "route sweep guard: embedded-route violations must not echo the raw endpoint URI"
+                );
+            }
+            "non-mutating script" => assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation.contains("NonMutating")),
+                "fixture {name} violation must contain NonMutating"
+            ),
+            "rest-carrying file-backed" => assert_eq!(
+                violations,
+                vec!["no embedded routes".to_string()],
+                "fixture {name} violation must be no embedded routes"
+            ),
+            _ => unreachable!("route sweep: all fixtures are pinned"),
+        }
+    }
+
+    let fence0_site = Site {
+        path: sweep_io::repo_root().join("docs/src/cli/job.md"),
+        fence_index: FenceIndex::Fence(0),
+        kind: DocKind::Yaml,
+    };
+    let fence0_text = sweep_io::read_site_text(&fence0_site)
+        .unwrap_or_else(|| panic!("route sweep: cannot read real fence-0 text"));
+    let fence0_violations =
+        job_document_embedded_route_violations("docs/src/cli/job.md", &fence0_text, languages);
+    assert!(
+        fence0_violations.is_empty(),
+        "real fence-0 text must yield zero embedded-route violations; got {fence0_violations:?}"
     );
 }

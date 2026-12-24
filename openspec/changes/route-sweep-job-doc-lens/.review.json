@@ -1,0 +1,22 @@
+{
+  "kind": "holistic-review",
+  "change": "route-sweep-job-doc-lens",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d57c42aa5ffe3ykHoSkPGVOfDv",
+  "findings": [],
+  "impl_hash": {
+    "change_dir": "sha256:96bf164bcd5e8e7bd414069bc5c1531784752923589e143e459b3db233b6da04",
+    "head": "f966ad152cb6561a6c8e0d075847e3dc6f6542e1",
+    "merge_base": "8d48b958c"
+  },
+  "plan_bless": "sha256:96bf164bcd5e8e7bd414069bc5c1531784752923589e143e459b3db233b6da04",
+  "scope": "complete diff 8d48b958c...f966ad152 (7 files, ~925 insertions: sweep test + baseline fixture + openspec change dir)",
+  "notes": [
+    "cross-task composition exact: guard runs over exactly the classified set; no overlap/gap between predicate and guard",
+    "removal hygiene clean: key_only/isolated_total/sweep_flags_key_only zero matches; ParseError==baseline guard retained with both sides empty",
+    "no public API changed (test-binary-private symbols only) — no examples/CONTEXT/GLOSSARY alignment needed; lint-context-citations + lint-doc-links green",
+    "scenario-guard mirror duplication justified (frozen scenario half; shared abstraction would change frozen code)",
+    "out-of-scope residual: frozen scenario guard does not run parse_uri on its embedded routes (blessed asymmetry) — candidate bd follow-up, NOT this change"
+  ]
+}
