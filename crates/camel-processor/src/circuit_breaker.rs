@@ -85,6 +85,94 @@ impl SharedBreakerState {
             Err(_) => HalfOpenTransition::LostRace,
         }
     }
+
+    /// Transition atomically from either HalfOpen substate (`HELD` or `FREE`)
+    /// to `target` (`STATE_OPEN` or `STATE_CLOSED`) under the `opened_at`
+    /// transition mutex.
+    ///
+    /// Because lockless probe admission (`FREE -> HELD`) is the sole writer to
+    /// `state` without holding `opened_at`, and every exit from `HELD` holds
+    /// `opened_at`, the strong CAS loop terminates in at most 2 iterations.
+    #[inline]
+    fn transition_from_half_open(
+        &self,
+        target: u8,
+        mut on_before_cas: impl FnMut(u8),
+        on_commit: impl FnOnce(&mut Option<clock::Instant>),
+    ) -> bool {
+        self.with_transition(|opened_at| {
+            let mut s = self.state.load(Ordering::Acquire);
+            if !matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
+                return false;
+            }
+            if target == STATE_CLOSED {
+                // Publish zero failures before publishing STATE_CLOSED so any
+                // lock-free Acquire observer of STATE_CLOSED sees 0.
+                self.consecutive_failures.store(0, Ordering::Release);
+            }
+            while matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
+                on_before_cas(s);
+                match self
+                    .state
+                    .compare_exchange(s, target, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        on_commit(opened_at);
+                        return true;
+                    }
+                    Err(actual) => s = actual,
+                }
+            }
+            false
+        })
+    }
+
+    fn try_reopen_from_half_open(&self) -> bool {
+        self.transition_from_half_open(
+            STATE_OPEN,
+            |_| {},
+            |opened_at| *opened_at = Some(clock::now()),
+        )
+    }
+
+    fn try_close_from_half_open(&self) -> bool {
+        self.transition_from_half_open(STATE_CLOSED, |_| {}, |_| {})
+    }
+
+    /// Record a non-business failure while `state` is `STATE_CLOSED` using
+    /// overflow-safe saturating increment. Returns `true` iff the circuit
+    /// transitioned `Closed -> Open` (and updated `opened_at` under the mutex).
+    fn record_closed_failure(&self, failure_threshold: u32) -> bool {
+        self.with_transition(|opened_at| {
+            if self.state.load(Ordering::Acquire) != STATE_CLOSED {
+                return false;
+            }
+            let next = match self.consecutive_failures.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |c| c.checked_add(1),
+            ) {
+                Ok(prev) => prev.saturating_add(1),
+                Err(cur) => cur,
+            };
+            if next >= failure_threshold
+                && self
+                    .state
+                    .compare_exchange(
+                        STATE_CLOSED,
+                        STATE_OPEN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                *opened_at = Some(clock::now());
+                true
+            } else {
+                false
+            }
+        })
+    }
 }
 
 // ── Layer ──────────────────────────────────────────────────────────────
@@ -297,107 +385,27 @@ where
                     state.consecutive_failures.swap(0, Ordering::Release);
                     return result;
                 }
-                if matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
-                    // Recovery runs under the transition lock: the counter
-                    // reset and the Close CAS are serialized against every
-                    // other slow-path transition, so an observer of CLOSED
-                    // never sees a stale pre-open failure count.
-                    state.with_transition(|_opened_at| {
-                        // The CAS can only lose to the lockless probe admission
-                        // (FREE -> HELD): every other HALF-code mutation holds
-                        // this same lock. A lost recovery is retried so a
-                        // concurrent admission cannot silently drop a completed
-                        // probe's recovery; the log fires only when the
-                        // transition happened.
-                        let mut recovered = false;
-                        for _ in 0..3 {
-                            let s = state.state.load(Ordering::Acquire);
-                            if s != STATE_HALF_OPEN_PROBE_HELD && s != STATE_HALF_OPEN_PROBE_FREE {
-                                break; // state moved to OPEN/CLOSED — nothing to recover
-                            }
-                            if state
-                                .state
-                                .compare_exchange(
-                                    s,
-                                    STATE_CLOSED,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_ok()
-                            {
-                                state.consecutive_failures.swap(0, Ordering::Release);
-                                recovered = true;
-                                break;
-                            }
-                            // CAS lost only to the lockless probe admission
-                            // (FREE -> HELD); reload and retry.
-                        }
-                        if recovered {
-                            tracing::info!("Circuit breaker transitioning from HalfOpen to Closed");
-                        }
-                        recovered
-                    });
+                if matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE)
+                    && state.try_close_from_half_open()
+                {
+                    tracing::info!("Circuit breaker transitioning from HalfOpen to Closed");
                 }
                 // s == STATE_OPEN: leave untouched — success does not close
                 // an open circuit.
+            } else if current_is_half_open {
+                // Half-open failure → reopen circuit.
+                if state.try_reopen_from_half_open() {
+                    tracing::warn!(
+                        "Circuit breaker transitioning from HalfOpen to Open (probe failed)"
+                    );
+                }
             } else {
-                if current_is_half_open {
-                    // Half-open failure → reopen circuit.
-                    state.with_transition(|opened_at| {
-                        let s = state.state.load(Ordering::Acquire);
-                        if !matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
-                            return false;
-                        }
-                        tracing::warn!(
-                            "Circuit breaker transitioning from HalfOpen to Open (probe failed)"
-                        );
-                        *opened_at = Some(clock::now());
-                        let _ = state.state.compare_exchange(
-                            s,
-                            STATE_OPEN,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        true
-                    });
-                } else {
-                    let s = state.state.load(Ordering::Acquire);
-                    if s == STATE_CLOSED {
-                        // Slow-path transitions serialize on the opened_at
-                        // lock: qualification, timestamp publication, and
-                        // the state CAS hold the lock together, and recovery
-                        // (probe success) takes the same lock, so a threshold
-                        // qualification can never be split across an
-                        // open/expiry/recovery cycle — the invariant the old
-                        // mutex gave per after_result call.
-                        state.with_transition(|opened_at| {
-                                let s = state.state.load(Ordering::Acquire);
-                                if s != STATE_CLOSED {
-                                    return false;
-                                }
-                                let prev =
-                                    state.consecutive_failures.fetch_add(1, Ordering::AcqRel);
-                                if prev + 1 >= config.failure_threshold {
-                                    *opened_at = Some(clock::now());
-                                    if state
-                                        .state
-                                        .compare_exchange(
-                                            STATE_CLOSED,
-                                            STATE_OPEN,
-                                            Ordering::AcqRel,
-                                            Ordering::Acquire,
-                                        )
-                                        .is_ok()
-                                    {
-                                        tracing::warn!(
-                                            threshold = config.failure_threshold,
-                                            "Circuit breaker transitioning from Closed to Open (failure threshold reached)"
-                                        );
-                                    }
-                                }
-                                true
-                            });
-                    }
+                let s = state.state.load(Ordering::Acquire);
+                if s == STATE_CLOSED && state.record_closed_failure(config.failure_threshold) {
+                    tracing::warn!(
+                        threshold = config.failure_threshold,
+                        "Circuit breaker transitioning from Closed to Open (failure threshold reached)"
+                    );
                 }
             }
 
@@ -562,100 +570,28 @@ impl CircuitBreakerGate {
                 self.state.consecutive_failures.swap(0, Ordering::Release);
                 return;
             }
-            if matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
-                // Recovery runs under the transition lock: the counter reset
-                // and the Close CAS are serialized against every other
-                // slow-path transition, so an observer of CLOSED never sees
-                // a stale pre-open failure count.
-                self.state.with_transition(|_opened_at| {
-                    // The CAS can only lose to the lockless probe admission
-                    // (FREE -> HELD): every other HALF-code mutation holds
-                    // this same lock. A lost recovery is retried so a
-                    // concurrent admission cannot silently drop a completed
-                    // probe's recovery; the log fires only when the
-                    // transition happened.
-                    let mut recovered = false;
-                    for _ in 0..3 {
-                        let s = self.state.state.load(Ordering::Acquire);
-                        if s != STATE_HALF_OPEN_PROBE_HELD && s != STATE_HALF_OPEN_PROBE_FREE {
-                            break; // state moved to OPEN/CLOSED — nothing to recover
-                        }
-                        if self
-                            .state
-                            .state
-                            .compare_exchange(s, STATE_CLOSED, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            self.state.consecutive_failures.swap(0, Ordering::Release);
-                            recovered = true;
-                            break;
-                        }
-                        // CAS lost only to the lockless probe admission
-                        // (FREE -> HELD); reload and retry.
-                    }
-                    if recovered {
-                        tracing::info!("Circuit breaker gate: HalfOpen → Closed");
-                    }
-                    recovered
-                });
+            if matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE)
+                && self.state.try_close_from_half_open()
+            {
+                tracing::info!("Circuit breaker gate: HalfOpen → Closed");
             }
             // s == STATE_OPEN: leave untouched — success does not close an
             // open circuit.
         } else {
             let s = self.state.state.load(Ordering::Acquire);
             if matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
-                self.state.with_transition(|opened_at| {
-                    let s = self.state.state.load(Ordering::Acquire);
-                    if !matches!(s, STATE_HALF_OPEN_PROBE_HELD | STATE_HALF_OPEN_PROBE_FREE) {
-                        return false;
-                    }
+                if self.state.try_reopen_from_half_open() {
                     tracing::warn!("Circuit breaker gate: HalfOpen → Open (probe failed)");
-                    *opened_at = Some(clock::now());
-                    let _ = self.state.state.compare_exchange(
-                        s,
-                        STATE_OPEN,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    true
-                });
-            } else if s == STATE_CLOSED {
-                // Slow-path transitions serialize on the opened_at lock:
-                // qualification, timestamp publication, and the state CAS
-                // hold the lock together, and recovery (probe success) takes
-                // the same lock, so a threshold qualification can never be
-                // split across an open/expiry/recovery cycle — the invariant
-                // the old mutex gave per after_result call.
-                self.state.with_transition(|opened_at| {
-                    let s = self.state.state.load(Ordering::Acquire);
-                    if s != STATE_CLOSED {
-                        return false;
-                    }
-                    let prev = self
-                        .state
-                        .consecutive_failures
-                        .fetch_add(1, Ordering::AcqRel);
-                    if prev + 1 >= self.config.failure_threshold {
-                        *opened_at = Some(clock::now());
-                        if self
-                            .state
-                            .state
-                            .compare_exchange(
-                                STATE_CLOSED,
-                                STATE_OPEN,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            tracing::warn!(
-                                threshold = self.config.failure_threshold,
-                                "Circuit breaker gate: Closed → Open (failure threshold reached)"
-                            );
-                        }
-                    }
-                    true
-                });
+                }
+            } else if s == STATE_CLOSED
+                && self
+                    .state
+                    .record_closed_failure(self.config.failure_threshold)
+            {
+                tracing::warn!(
+                    threshold = self.config.failure_threshold,
+                    "Circuit breaker gate: Closed → Open (failure threshold reached)"
+                );
             }
         }
     }
@@ -1736,5 +1672,578 @@ mod tests {
             },
             "a half-open probe ending in a carried business error must close the breaker"
         );
+    }
+
+    // ── circuit-breaker-cas-race (Task 1.1): HalfOpen CAS races ───────────
+
+    #[test]
+    fn half_open_reopen_commits_across_free_to_held_race() {
+        let gate = gate_with(
+            CircuitBreakerConfig::new()
+                .failure_threshold(1)
+                .open_duration(Duration::from_secs(60)),
+        );
+        gate.state
+            .state
+            .store(STATE_HALF_OPEN_PROBE_FREE, Ordering::Release);
+        *gate
+            .state
+            .opened_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        let mut seen = Vec::new();
+        let mut raced = false;
+        let committed = gate.state.transition_from_half_open(
+            STATE_OPEN,
+            |s| {
+                seen.push(s);
+                if !raced {
+                    raced = true;
+                    assert!(
+                        matches!(gate.before_call(), CircuitBreakerDecision::Allow),
+                        "lockless FREE -> HELD probe admission must succeed"
+                    );
+                }
+            },
+            |opened_at| *opened_at = Some(clock::now()),
+        );
+
+        assert!(committed, "HalfOpen -> Open must commit on retry");
+        assert_eq!(
+            seen,
+            vec![STATE_HALF_OPEN_PROBE_FREE, STATE_HALF_OPEN_PROBE_HELD],
+            "CAS loop must observe FREE then HELD"
+        );
+        assert_eq!(
+            observe(&gate.state),
+            ObservedState::Open,
+            "breaker must settle in Open (never wedged in HalfOpen)"
+        );
+        assert!(
+            gate.state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "opened_at must be populated on commit"
+        );
+    }
+
+    #[test]
+    fn half_open_reopen_noop_when_not_half_open_preserves_opened_at_and_silent() {
+        let cfg = || {
+            CircuitBreakerConfig::new()
+                .failure_threshold(1)
+                .open_duration(Duration::from_secs(60))
+        };
+
+        let control_gate = gate_with(cfg());
+        control_gate
+            .state
+            .state
+            .store(STATE_HALF_OPEN_PROBE_HELD, Ordering::Release);
+
+        let open_gate = gate_with(cfg());
+        let sentinel = clock::now();
+        open_gate.state.state.store(STATE_OPEN, Ordering::Release);
+        *open_gate
+            .state
+            .opened_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sentinel);
+
+        let closed_gate = gate_with(cfg());
+        *closed_gate
+            .state
+            .opened_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        // Positive control: prove HalfOpen → Open log callsite is captured.
+        let ((), control_events, _) =
+            crate::test_log_capture::capture_debugs_with_span_records(|| {
+                tracing::callsite::rebuild_interest_cache();
+                control_gate.after_result(&Err(CamelError::ProcessorError("probe".into())));
+            });
+        assert_eq!(
+            observe(&control_gate.state),
+            ObservedState::Open,
+            "positive control must transition HalfOpen -> Open"
+        );
+        assert_eq!(
+            control_events
+                .iter()
+                .filter(|e| e.contains("HalfOpen → Open"))
+                .count(),
+            1,
+            "positive control must emit exactly one HalfOpen → Open event, got: {control_events:?}"
+        );
+
+        // Negative cases: non-HalfOpen states must be no-op, preserve opened_at, and emit no log.
+        let ((open_reopened, closed_reopened), events, _) =
+            crate::test_log_capture::capture_debugs_with_span_records(|| {
+                tracing::callsite::rebuild_interest_cache();
+                let open_reopened = open_gate.state.try_reopen_from_half_open();
+                let closed_reopened = closed_gate.state.try_reopen_from_half_open();
+                open_gate.after_result(&Err(CamelError::ProcessorError("late".into())));
+                (open_reopened, closed_reopened)
+            });
+
+        assert!(
+            !open_reopened,
+            "try_reopen_from_half_open on STATE_OPEN must return false"
+        );
+        assert!(
+            !closed_reopened,
+            "try_reopen_from_half_open on STATE_CLOSED must return false"
+        );
+        assert_eq!(
+            observe(&open_gate.state),
+            ObservedState::Open,
+            "STATE_OPEN gate must remain Open"
+        );
+        assert_eq!(
+            *open_gate
+                .state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(sentinel),
+            "STATE_OPEN gate must retain its exact prior opened_at timestamp"
+        );
+        assert_eq!(
+            observe(&closed_gate.state),
+            ObservedState::Closed {
+                consecutive_failures: 0
+            },
+            "STATE_CLOSED gate must remain Closed with 0 failures"
+        );
+        assert!(
+            closed_gate
+                .state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "STATE_CLOSED gate must keep opened_at == None"
+        );
+        assert!(
+            events.iter().all(|e| !e.contains("HalfOpen")),
+            "non-HalfOpen reopen attempts must emit zero HalfOpen events, got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn half_open_recovery_commits_across_free_to_held_race() {
+        let gate = gate_with(
+            CircuitBreakerConfig::new()
+                .failure_threshold(2)
+                .open_duration(Duration::from_secs(60)),
+        );
+        gate.state
+            .state
+            .store(STATE_HALF_OPEN_PROBE_FREE, Ordering::Release);
+        gate.state.consecutive_failures.store(5, Ordering::Release);
+
+        let mut seen = Vec::new();
+        let mut raced = false;
+        let committed = gate.state.transition_from_half_open(
+            STATE_CLOSED,
+            |s| {
+                seen.push(s);
+                if !raced {
+                    raced = true;
+                    assert!(
+                        matches!(gate.before_call(), CircuitBreakerDecision::Allow),
+                        "lockless FREE -> HELD probe admission must succeed"
+                    );
+                }
+            },
+            |_| {},
+        );
+
+        assert!(committed, "HalfOpen -> Closed must commit on retry");
+        assert_eq!(
+            seen,
+            vec![STATE_HALF_OPEN_PROBE_FREE, STATE_HALF_OPEN_PROBE_HELD],
+            "CAS loop must observe FREE then HELD"
+        );
+        assert_eq!(
+            observe(&gate.state),
+            ObservedState::Closed {
+                consecutive_failures: 0
+            },
+            "breaker must settle in Closed with consecutive_failures == 0"
+        );
+    }
+
+    #[test]
+    fn half_open_recovery_noop_when_not_half_open_emits_no_log() {
+        let cfg = || {
+            CircuitBreakerConfig::new()
+                .failure_threshold(1)
+                .open_duration(Duration::from_secs(60))
+        };
+
+        let control_gate = gate_with(cfg());
+        control_gate
+            .state
+            .state
+            .store(STATE_HALF_OPEN_PROBE_HELD, Ordering::Release);
+
+        let open_gate = gate_with(cfg());
+        open_gate.state.state.store(STATE_OPEN, Ordering::Release);
+
+        let closed_gate = gate_with(cfg());
+
+        // Positive control: prove HalfOpen → Closed log callsite is captured.
+        let ((), control_events, _) =
+            crate::test_log_capture::capture_debugs_with_span_records(|| {
+                tracing::callsite::rebuild_interest_cache();
+                control_gate.after_result(&Ok(make_exchange()));
+            });
+        assert_eq!(
+            observe(&control_gate.state),
+            ObservedState::Closed {
+                consecutive_failures: 0
+            },
+            "positive control must transition HalfOpen -> Closed"
+        );
+        assert_eq!(
+            control_events
+                .iter()
+                .filter(|e| e.contains("HalfOpen → Closed"))
+                .count(),
+            1,
+            "positive control must emit exactly one HalfOpen → Closed event, got: {control_events:?}"
+        );
+
+        // Negative cases: non-HalfOpen states must be no-op and emit no log.
+        let ((open_closed, closed_closed), events, _) =
+            crate::test_log_capture::capture_debugs_with_span_records(|| {
+                tracing::callsite::rebuild_interest_cache();
+                let open_closed = open_gate.state.try_close_from_half_open();
+                let closed_closed = closed_gate.state.try_close_from_half_open();
+                open_gate.after_result(&Ok(make_exchange()));
+                (open_closed, closed_closed)
+            });
+
+        assert!(
+            !open_closed,
+            "try_close_from_half_open on STATE_OPEN must return false"
+        );
+        assert!(
+            !closed_closed,
+            "try_close_from_half_open on STATE_CLOSED must return false"
+        );
+        assert_eq!(
+            observe(&open_gate.state),
+            ObservedState::Open,
+            "STATE_OPEN gate must remain Open"
+        );
+        assert_eq!(
+            observe(&closed_gate.state),
+            ObservedState::Closed {
+                consecutive_failures: 0
+            },
+            "STATE_CLOSED gate must remain Closed with 0 failures"
+        );
+        assert!(
+            events.iter().all(|e| !e.contains("HalfOpen")),
+            "non-HalfOpen recovery attempts must emit zero HalfOpen events, got: {events:?}"
+        );
+    }
+
+    // ── circuit-breaker-cas-race (Task 1.2): saturating Closed failure counting ──
+
+    #[tokio::test]
+    async fn closed_failure_at_u32_max_minus_one_increments_and_opens_gate_and_service() {
+        let cfg = || {
+            CircuitBreakerConfig::new()
+                .failure_threshold(u32::MAX)
+                .open_duration(Duration::from_secs(60))
+        };
+
+        // Gate path
+        let gate = gate_with(cfg());
+        gate.state
+            .consecutive_failures
+            .store(u32::MAX - 1, Ordering::Release);
+        gate.after_result(&Err(CamelError::ProcessorError("boom".into())));
+
+        assert_eq!(
+            gate.state.consecutive_failures.load(Ordering::Acquire),
+            u32::MAX,
+            "gate consecutive_failures must reach u32::MAX"
+        );
+        assert_eq!(
+            observe(&gate.state),
+            ObservedState::Open,
+            "gate must open at u32::MAX threshold"
+        );
+        assert!(
+            gate.state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "gate opened_at must be set on Open commit"
+        );
+
+        // Service path
+        let layer = CircuitBreakerLayer::new(cfg(), Arc::from("test"), None);
+        let mut svc = layer.layer(failing_processor());
+        svc.state
+            .consecutive_failures
+            .store(u32::MAX - 1, Ordering::Release);
+        let res = svc
+            .ready()
+            .await
+            .expect("ready")
+            .call(make_exchange())
+            .await;
+        assert!(res.is_err(), "failing_processor must return Err");
+
+        assert_eq!(
+            svc.state.consecutive_failures.load(Ordering::Acquire),
+            u32::MAX,
+            "service consecutive_failures must reach u32::MAX"
+        );
+        assert_eq!(
+            observe(&svc.state),
+            ObservedState::Open,
+            "service must open at u32::MAX threshold"
+        );
+        assert!(
+            svc.state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "service opened_at must be set on Open commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_failure_at_u32_max_saturates_without_panic_or_wrap_gate_and_service() {
+        let cfg = || {
+            CircuitBreakerConfig::new()
+                .failure_threshold(u32::MAX)
+                .open_duration(Duration::from_secs(60))
+        };
+
+        // Gate path
+        let gate = gate_with(cfg());
+        gate.state
+            .consecutive_failures
+            .store(u32::MAX, Ordering::Release);
+        gate.after_result(&Err(CamelError::ProcessorError("boom".into())));
+
+        assert_eq!(
+            gate.state.consecutive_failures.load(Ordering::Acquire),
+            u32::MAX,
+            "gate consecutive_failures must saturate at u32::MAX without wrap"
+        );
+        assert_eq!(
+            observe(&gate.state),
+            ObservedState::Open,
+            "gate must open when saturated counter meets u32::MAX threshold"
+        );
+        assert!(
+            gate.state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "gate opened_at must be set on Open commit"
+        );
+
+        // Service path
+        let layer = CircuitBreakerLayer::new(cfg(), Arc::from("test"), None);
+        let mut svc = layer.layer(failing_processor());
+        svc.state
+            .consecutive_failures
+            .store(u32::MAX, Ordering::Release);
+        let res = svc
+            .ready()
+            .await
+            .expect("ready")
+            .call(make_exchange())
+            .await;
+        assert!(res.is_err(), "failing_processor must return Err");
+
+        assert_eq!(
+            svc.state.consecutive_failures.load(Ordering::Acquire),
+            u32::MAX,
+            "service consecutive_failures must saturate at u32::MAX without wrap"
+        );
+        assert_eq!(
+            observe(&svc.state),
+            ObservedState::Open,
+            "service must open when saturated counter meets u32::MAX threshold"
+        );
+        assert!(
+            svc.state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "service opened_at must be set on Open commit"
+        );
+    }
+
+    #[test]
+    fn closed_failure_below_threshold_increments_without_opening() {
+        let gate = gate_with(
+            CircuitBreakerConfig::new()
+                .failure_threshold(3)
+                .open_duration(Duration::from_secs(60)),
+        );
+
+        gate.after_result(&Err(CamelError::ProcessorError("boom".into())));
+        gate.after_result(&Err(CamelError::ProcessorError("boom".into())));
+
+        assert_eq!(
+            observe(&gate.state),
+            ObservedState::Closed {
+                consecutive_failures: 2
+            },
+            "two failures below threshold 3 must keep circuit Closed with count 2"
+        );
+        assert!(
+            gate.state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "opened_at must remain None below threshold"
+        );
+    }
+
+    // ── circuit-breaker-cas-race (Task 1.3): multi-threaded barrier races ──
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_half_open_reopen_never_wedges_under_free_to_held_race() {
+        const ROUNDS: usize = 200;
+
+        let gate = gate_with(
+            CircuitBreakerConfig::new()
+                .failure_threshold(1)
+                .open_duration(Duration::from_secs(60)),
+        );
+
+        for round in 0..ROUNDS {
+            *gate
+                .state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            gate.state
+                .state
+                .store(STATE_HALF_OPEN_PROBE_FREE, Ordering::Release);
+            let before_round = clock::now();
+
+            let barrier = Arc::new(Barrier::new(2));
+
+            let gate_a = gate.clone();
+            let barrier_a = Arc::clone(&barrier);
+            let handle_a = tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(5), barrier_a.wait())
+                    .await
+                    .expect("barrier wait (task A) must not deadlock");
+                let _ = gate_a.before_call();
+            });
+
+            let gate_b = gate.clone();
+            let barrier_b = Arc::clone(&barrier);
+            let handle_b = tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(5), barrier_b.wait())
+                    .await
+                    .expect("barrier wait (task B) must not deadlock");
+                gate_b.after_result(&Err(CamelError::ProcessorError("probe fail".into())));
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), handle_a)
+                .await
+                .expect("task A join must not time out")
+                .expect("task A must not panic");
+            tokio::time::timeout(Duration::from_secs(5), handle_b)
+                .await
+                .expect("task B join must not time out")
+                .expect("task B must not panic");
+
+            assert_eq!(
+                observe(&gate.state),
+                ObservedState::Open,
+                "round {round}: breaker must settle in Open (never wedged in HalfOpen)"
+            );
+            let opened_at = *gate
+                .state
+                .opened_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ts = opened_at
+                .unwrap_or_else(|| panic!("round {round}: opened_at must be Some on Open commit"));
+            assert!(
+                ts >= before_round,
+                "round {round}: opened_at must be refreshed (>= before_round)"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_half_open_recovery_always_reaches_closed_under_free_to_held_race() {
+        const ROUNDS: usize = 200;
+
+        let gate = gate_with(
+            CircuitBreakerConfig::new()
+                .failure_threshold(1)
+                .open_duration(Duration::from_secs(60)),
+        );
+
+        for round in 0..ROUNDS {
+            gate.state.consecutive_failures.store(3, Ordering::Release);
+            gate.state
+                .state
+                .store(STATE_HALF_OPEN_PROBE_FREE, Ordering::Release);
+
+            let barrier = Arc::new(Barrier::new(2));
+
+            let gate_a = gate.clone();
+            let barrier_a = Arc::clone(&barrier);
+            let handle_a = tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(5), barrier_a.wait())
+                    .await
+                    .expect("barrier wait (task A) must not deadlock");
+                let _ = gate_a.before_call();
+            });
+
+            let gate_b = gate.clone();
+            let barrier_b = Arc::clone(&barrier);
+            let handle_b = tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(5), barrier_b.wait())
+                    .await
+                    .expect("barrier wait (task B) must not deadlock");
+                gate_b.after_result(&Ok(make_exchange()));
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), handle_a)
+                .await
+                .expect("task A join must not time out")
+                .expect("task A must not panic");
+            tokio::time::timeout(Duration::from_secs(5), handle_b)
+                .await
+                .expect("task B join must not time out")
+                .expect("task B must not panic");
+
+            assert_eq!(
+                observe(&gate.state),
+                ObservedState::Closed {
+                    consecutive_failures: 0
+                },
+                "round {round}: breaker must settle in Closed with consecutive_failures == 0"
+            );
+        }
     }
 }
