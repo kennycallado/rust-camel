@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -303,6 +304,14 @@ impl Drop for ConsumerProfileGuard {
 // ── CxfBridgePool ────────────────────────────────────────────────────────────
 
 const MAX_RESTART_ATTEMPTS: u32 = 10;
+
+/// Failure carrier for the injected refresh connect step. `refresh_slot_channel`
+/// maps `BridgeError` into this shape so `finalize_refresh` can log the failure
+/// neutrally without claiming that a demotion happened.
+struct RefreshConnectFailure {
+    message: String,
+    endpoint: String,
+}
 
 pub struct CxfBridgePool {
     pub(crate) slots: DashMap<String, Arc<BridgeSlot>>,
@@ -776,26 +785,87 @@ impl CxfBridgePool {
         }
     }
 
-    pub async fn refresh_slot_channel(&self, key: &str) -> Result<(), CxfError> {
-        let slot = self.slots.get(key).ok_or_else(|| CxfError::Bridge {
-            message: format!("no slot for key '{}'", key),
-            slot_key: key.to_string(),
-            source: None,
-        })?;
+    /// Single entry-gate authority for slot refresh recovery. The caller holds
+    /// the slot process lock across this decision, so monitor-owned states
+    /// delegate without connecting or writing, a successful connect against a
+    /// `Ready` slot publishes the refreshed channel, and a failed connect
+    /// against a `Ready` slot demotes it exactly once. Every path returns
+    /// success so callers never escalate a stale generation.
+    async fn finalize_refresh(
+        slot: &Arc<BridgeSlot>,
+        connector: impl Future<Output = Result<Channel, RefreshConnectFailure>> + Send,
+    ) -> Result<(), CxfError> {
+        // Entry gate: read and clone before awaiting; never hold the watch
+        // borrow guard across the connector await.
+        let state = slot.state_rx.borrow().clone();
+        // Non-Ready delegates: the enum is closed and in-crate; a future
+        // variant must revisit the delta spec (cxf-slot-recovery-ownership)
+        // before silently delegating.
+        if !matches!(state, BridgeState::Ready { .. }) {
+            return Ok(());
+        }
 
-        // Lock is held during connect() (TLS handshake + retries) — widened from
-        // the old grpc_port() read. Bounded: localhost TLS (~10ms typical), per-slot
-        // lock. Acceptable trade-off vs exposing pub(crate) TLS material.
-        let guard = slot.process.lock().await;
-        if let Some(process) = guard.as_ref() {
-            let channel = process.connect().await.map_err(|e| CxfError::Transport {
-                message: e.to_string(),
-                endpoint: format!("grpc://127.0.0.1:{}", process.grpc_port()),
-                source: None,
-            })?;
-            let _ = slot.state_tx.send(BridgeState::Ready { channel });
+        match connector.await {
+            Ok(channel) => {
+                slot.state_tx.send_if_modified(|state| {
+                    if matches!(state, BridgeState::Ready { .. }) {
+                        *state = BridgeState::Ready {
+                            channel: channel.clone(),
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    message = %failure.message,
+                    endpoint = %camel_api::redact::redact_url(&failure.endpoint),
+                    "CXF refresh connect failed"
+                );
+                slot.state_tx.send_if_modified(|state| {
+                    if matches!(state, BridgeState::Ready { .. }) {
+                        *state = BridgeState::Restarting {
+                            attempt: 0,
+                            next_at: Instant::now(),
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
         }
         Ok(())
+    }
+
+    pub async fn refresh_slot_channel(&self, key: &str) -> Result<(), CxfError> {
+        let slot = self
+            .slots
+            .get(key)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| CxfError::Bridge {
+                message: format!("no slot for key '{}'", key),
+                slot_key: key.to_string(),
+                source: None,
+            })?;
+
+        // Lock is held during the whole decision (connect includes TLS
+        // handshake + retries). Derivation preconditions only: ownership of
+        // monitor states and the atomic state gate live in finalize_refresh.
+        let guard = slot.process.lock().await;
+        let Some(process) = guard.as_ref() else {
+            return Ok(());
+        };
+        let endpoint = format!("grpc://127.0.0.1:{}", process.grpc_port());
+        let connector = async move {
+            process.connect().await.map_err(|e| RefreshConnectFailure {
+                message: e.to_string(),
+                endpoint,
+            })
+        };
+        Self::finalize_refresh(&slot, connector).await
     }
 
     async fn await_ready_channel(&self, slot: &Arc<BridgeSlot>) -> Result<Channel, CxfError> {
@@ -1145,5 +1215,261 @@ mod tests {
         // Releasing the lock does not resurrect a process: the slot holds none.
         drop(guard);
         assert!(pool.listener_info().await.is_none(), "no process => None");
+    }
+
+    fn lazy_channel() -> Channel {
+        Endpoint::from_shared("http://127.0.0.1:1")
+            .expect("valid lazy endpoint uri")
+            .connect_lazy()
+    }
+
+    #[tokio::test]
+    async fn refresh_delegates_when_monitor_owns_restart() {
+        let slot = Arc::new(BridgeSlot::new_ready_for_test(lazy_channel()));
+        let _ = slot.state_tx.send(BridgeState::Restarting {
+            attempt: 7,
+            next_at: Instant::now(),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_connector = Arc::clone(&calls);
+        let connector = async move {
+            calls_for_connector.fetch_add(1, Ordering::SeqCst);
+            panic!("connector must not be polled for monitor-owned states");
+        };
+
+        let mut rx = slot.state_rx.clone();
+        rx.borrow_and_update();
+
+        let result = CxfBridgePool::finalize_refresh(&slot, connector).await;
+        assert!(result.is_ok(), "expected Ok(()) for monitor-owned state");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(rx.has_changed(), Ok(false)),
+            "no state write expected on monitor-owned state"
+        );
+        let state = slot.state_rx.borrow().clone();
+        assert!(
+            matches!(state, BridgeState::Restarting { attempt: 7, .. }),
+            "attempt must not be reset, got: {state:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_delegates_when_degraded_or_stopped_or_starting() {
+        let initial_states = [
+            BridgeState::Degraded("x".to_string()),
+            BridgeState::Stopped,
+            BridgeState::Starting,
+        ];
+        for initial in initial_states {
+            let slot = Arc::new(BridgeSlot::new_ready_for_test(lazy_channel()));
+            let _ = slot.state_tx.send(initial.clone());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_connector = Arc::clone(&calls);
+            let connector = async move {
+                calls_for_connector.fetch_add(1, Ordering::SeqCst);
+                panic!("connector must not be polled for monitor-owned states");
+            };
+
+            let mut rx = slot.state_rx.clone();
+            rx.borrow_and_update();
+
+            let result = CxfBridgePool::finalize_refresh(&slot, connector).await;
+            assert!(result.is_ok(), "expected Ok(()) for initial {initial:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(
+                matches!(rx.has_changed(), Ok(false)),
+                "no state write expected for initial {initial:?}"
+            );
+            let state = slot.state_rx.borrow().clone();
+            match &initial {
+                BridgeState::Degraded(msg) => {
+                    assert!(
+                        matches!(&state, BridgeState::Degraded(actual) if actual == msg),
+                        "degraded state must be unchanged, got: {state:?}"
+                    );
+                }
+                BridgeState::Stopped => {
+                    assert!(
+                        matches!(state, BridgeState::Stopped),
+                        "stopped state must be unchanged, got: {state:?}"
+                    );
+                }
+                BridgeState::Starting => {
+                    assert!(
+                        matches!(state, BridgeState::Starting),
+                        "starting state must be unchanged, got: {state:?}"
+                    );
+                }
+                other => panic!("unexpected initial state: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_on_ready_without_connector_returns_ok() {
+        let pool = Arc::new(CxfBridgePool::from_config(test_pool_config()).expect("valid config"));
+        let key = CxfBridgePool::slot_key();
+        pool.insert_slot_for_test(key.clone(), BridgeSlot::new_ready_for_test(lazy_channel()));
+        let slot = Arc::clone(pool.slots.get(&key).expect("slot exists").value());
+
+        let mut rx = slot.state_rx.clone();
+        rx.borrow_and_update();
+
+        let result = pool.refresh_slot_channel(&key).await;
+        assert!(result.is_ok(), "expected Ok(()) with no process present");
+        assert!(
+            matches!(rx.has_changed(), Ok(false)),
+            "no state write expected when process is absent"
+        );
+        let state = slot.state_rx.borrow().clone();
+        assert!(matches!(state, BridgeState::Ready { .. }));
+    }
+
+    #[tokio::test]
+    async fn ready_plus_connect_failure_demotes_exactly_once() {
+        let slot = Arc::new(BridgeSlot::new_ready_for_test(lazy_channel()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_connector = Arc::clone(&calls);
+        let connector = async move {
+            calls_for_connector.fetch_add(1, Ordering::SeqCst);
+            Err::<Channel, RefreshConnectFailure>(RefreshConnectFailure {
+                message: "connect refused".to_string(),
+                endpoint: "grpc://127.0.0.1:1".to_string(),
+            })
+        };
+
+        let mut rx = slot.state_rx.clone();
+        rx.borrow_and_update();
+
+        let result = CxfBridgePool::finalize_refresh(&slot, connector).await;
+        assert!(result.is_ok(), "refresh must report success to the caller");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let state = slot.state_rx.borrow().clone();
+        assert!(
+            matches!(state, BridgeState::Restarting { attempt: 0, .. }),
+            "expected Restarting attempt 0, got: {state:?}"
+        );
+        assert!(matches!(rx.has_changed(), Ok(true)));
+    }
+
+    #[tokio::test]
+    async fn delayed_stale_recovery_against_live_replacement() {
+        // (a) delayed refresh against a live replacement publishes Ready and
+        // never demotes.
+        {
+            let slot = Arc::new(BridgeSlot::new_ready_for_test(lazy_channel()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_connector = Arc::clone(&calls);
+            let connector = async move {
+                calls_for_connector.fetch_add(1, Ordering::SeqCst);
+                Ok::<Channel, RefreshConnectFailure>(lazy_channel())
+            };
+
+            let mut rx = slot.state_rx.clone();
+            rx.borrow_and_update();
+
+            let result = CxfBridgePool::finalize_refresh(&slot, connector).await;
+            assert!(result.is_ok(), "refresh must report success");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(
+                matches!(rx.has_changed(), Ok(true)),
+                "publication write must fire"
+            );
+            let state = slot.state_rx.borrow().clone();
+            assert!(
+                matches!(state, BridgeState::Ready { .. }),
+                "expected Ready after successful connect, got: {state:?}"
+            );
+            assert!(!matches!(state, BridgeState::Restarting { .. }));
+        }
+
+        // (b) a new failed connect against the replacement is a new dead
+        // generation and legally demotes.
+        {
+            let slot = Arc::new(BridgeSlot::new_ready_for_test(lazy_channel()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_connector = Arc::clone(&calls);
+            let connector = async move {
+                calls_for_connector.fetch_add(1, Ordering::SeqCst);
+                Err::<Channel, RefreshConnectFailure>(RefreshConnectFailure {
+                    message: "replacement refused".to_string(),
+                    endpoint: "grpc://127.0.0.1:1".to_string(),
+                })
+            };
+
+            let result = CxfBridgePool::finalize_refresh(&slot, connector).await;
+            assert!(result.is_ok(), "refresh must report success");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let state = slot.state_rx.borrow().clone();
+            assert!(
+                matches!(state, BridgeState::Restarting { attempt: 0, .. }),
+                "expected Restarting attempt 0, got: {state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_wins_during_connect_suppresses_writes() {
+        for succeed in [true, false] {
+            let slot = Arc::new(BridgeSlot::new_ready_for_test(lazy_channel()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared_rx = Arc::new(std::sync::Mutex::new(slot.state_rx.clone()));
+
+            let slot_for_connector = Arc::clone(&slot);
+            let shared_for_connector = Arc::clone(&shared_rx);
+            let calls_for_connector = Arc::clone(&calls);
+            let connector = async move {
+                calls_for_connector.fetch_add(1, Ordering::SeqCst);
+                let _ = slot_for_connector
+                    .state_tx
+                    .send(BridgeState::Degraded("health".to_string()));
+                {
+                    let mut rx = shared_for_connector.lock().expect("shared receiver lock");
+                    rx.borrow_and_update();
+                }
+                if succeed {
+                    Ok::<Channel, RefreshConnectFailure>(lazy_channel())
+                } else {
+                    Err(RefreshConnectFailure {
+                        message: "connect refused".to_string(),
+                        endpoint: "grpc://127.0.0.1:1".to_string(),
+                    })
+                }
+            };
+
+            let result = CxfBridgePool::finalize_refresh(&slot, connector).await;
+            assert!(
+                result.is_ok(),
+                "refresh must report success (succeed={succeed})"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let state = slot.state_rx.borrow().clone();
+            assert!(
+                matches!(state, BridgeState::Degraded(_)),
+                "Degraded must win (succeed={succeed}), got: {state:?}"
+            );
+            let rx = shared_rx.lock().expect("shared receiver lock");
+            assert!(
+                matches!(rx.has_changed(), Ok(false)),
+                "refresh must not write after monitor won (succeed={succeed})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_slot_from_ready_demotes_once() {
+        let pool = Arc::new(CxfBridgePool::from_config(test_pool_config()).expect("valid config"));
+        let key = CxfBridgePool::slot_key();
+        pool.insert_slot_for_test(key.clone(), BridgeSlot::new_ready_for_test(lazy_channel()));
+
+        pool.restart_slot(&key);
+
+        let slot = pool.slots.get(&key).expect("slot exists");
+        let state = slot.state_rx.borrow().clone();
+        assert!(
+            matches!(state, BridgeState::Restarting { attempt: 0, .. }),
+            "expected Restarting attempt 0, got: {state:?}"
+        );
     }
 }

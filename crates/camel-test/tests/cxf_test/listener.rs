@@ -1036,6 +1036,42 @@ async fn cxf_consumer_mutual_tls_restart_preserves_ca_and_port() {
     // CA + client identity succeeds again on the NEW announced port.
     let client = mutual_tls_client(&material);
     wait_mutual_get_ready(&client, new_soap_port).await;
+    // GET 200 does not imply a reattached consumer stream: the SOAP publisher
+    // answers GET without consulting the stream, while POST answers 503 until
+    // the stream is back. Prove attachment with a deliberately invalid POST:
+    // a detached stream hits the pre-stream gate (503 + Retry-After), whereas
+    // an attached stream reaches the bridge's SOAP envelope check and faults
+    // with 500 "no SOAP Body".
+    let probe_client = mutual_tls_client(&material);
+    wait_until(
+        "consumer stream reattached",
+        Duration::from_secs(30),
+        Duration::from_millis(250),
+        || {
+            let client = probe_client.clone();
+            async move {
+                let url = format!("https://127.0.0.1:{new_soap_port}/cxf/test_profile");
+                match client
+                    .post(&url)
+                    .header("content-type", "text/xml; charset=utf-8")
+                    .header("soapaction", "sayHello")
+                    .body("<not-soap/>")
+                    .send()
+                    .await
+                {
+                    Ok(res) if res.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
+                        match res.text().await {
+                            Ok(body) => Ok(body.contains("no SOAP Body")),
+                            Err(_) => Ok(false),
+                        }
+                    }
+                    Ok(_) | Err(_) => Ok(false),
+                }
+            }
+        },
+    )
+    .await
+    .expect("consumer stream must reattach to the restarted bridge");
     let response = tokio::time::timeout(
         Duration::from_secs(15),
         client
