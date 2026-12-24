@@ -1,0 +1,49 @@
+{
+  "change": "file-watch-reload-loop",
+  "gates": {
+    "spec": {
+      "kind": "spec",
+      "expert": "experts/e_gpt (4 dispatches) then RULE-CLOSED by e_opus",
+      "verdict": "RULE-CLOSED BLESSED (hash sha256:473612ff52ff7b1cc8909178e7da57fa93c5598bed7940784844efc0e9c5b850; commit dfcc4defc)"
+    },
+    "plan": {
+      "kind": "plan",
+      "expert": "experts/e_gpt (5 dispatches: 4 cap cycle + 1 owner-authorized) then RULE-CLOSED by e_opus ruling-eopus-823b (2026-12-24)",
+      "verdict": "RULE-CLOSED (ruling-eopus-823b)",
+      "plan_dispatches": "6 (cap + owner window)",
+      "hashes": {
+        "initial": "sha256:c23d180c22aa1123a8890121eeea63e58f4adc3fd6ca63da7a6976d090f10435",
+        "round1": "sha256:af36117480fdec13373a0f3671d9c2551f0aa514ac7040385d8737529e92c7ff",
+        "round2": "sha256:0889918331aefb806b12c6b816449f8a0f97c55146d5e8b235d145a508c97e2c",
+        "round3": "sha256:5e159bad2563615712b5e363a9d3829b8cfe7f747aafbd98a040037ad5001492",
+        "authorized_dispatch_input": "sha256:334bdd4a4aecbc4748c45826fbcd6b6539671fe9593afd72c9a3454d7ae0e3e2",
+        "post_reject": "sha256:7550bec6687cf2f2c34e5fe84595236a178bb20d9dee0ac0a8f34e1112147a99",
+        "rule_closed_input": "sha256:7550bec6687cf2f2c34e5fe84595236a178bb20d9dee0ac0a8f34e1112147a99",
+        "amendments_a1_a2": "sha256:3861ad8cdfc10a896cb4aabd1db1b089bd0742f584c720eb239d597f25333789 (commit ce6ccdf5a)"
+      },
+      "delta_map": {
+        "d6dd5924b (post-REJECT fixes) -> REJECT findings": {
+          "hunk 1 (tasks.md step 5, idle seam)": "REJECT finding 1 — shutdown-safe drain: is_cancelled checked on every try_recv drain iteration; drain never blocks",
+          "hunk 2 (sustained test overall asserts)": "REJECT finding 2 — settlement observed with the channel OPEN (bounded advance without dropping tx, pass_count stays 8) before shutdown",
+          "hunk 3 (deferred_recovery ROUTE-FILE discovery)": "REJECT finding 2 — deferred FULL pass discovery of a dropped route-file edit",
+          "hunk 4 (warns-once capture mechanics)": "REJECT finding 3 — with_default scoping",
+          "hunk 5 (rescan wake assertion)": "REJECT finding 3 — bounded (1 s timeout) stored-wake check"
+        },
+        "ce6ccdf5a (ruling amendments) -> A1/A2 only": {
+          "hunk A1 (warns-once test)": "amendment A1 — start_paused retained; ensure_global_tracing_default(); tracing_subscriber Layer on_event -> Arc<Mutex<Vec<(Level, String)>>>; registry().with(layer) wrapped in tracing::Dispatch; join(loop_fut, driver).with_subscriber(dispatch).await with scoped use tracing::instrument::WithSubscriber; loop future polled inside the join, never tokio::spawn; ~3857 reference removed",
+          "hunk A2 (deferred_recovery route-file discovery)": "amendment A2 — reload_pass reads <tmp>/routes/a.yaml via fs::read_to_string, pushes (pass_index, content); route-edit-marker written before arm 6; 20 ms check asserts no marker entry; post-deadline asserts pass 6's entry contains it"
+        },
+        "other_hunks": "NONE — any hunk outside the five d6dd5924b fixes and the two A1/A2 hunks would cancel rule-close (per ruling); diff-stat at ce6ccdf5a: 25 insertions/17 deletions confined to the two test blocks"
+      },
+      "outstanding_findings": [
+        "REJECT blockers (1)(2)(3) — dictated fixes in d6dd5924b, ruled closed by ruling-eopus-823b",
+        "A1/A2 applied per ruling (ce6ccdf5a)"
+      ],
+      "resume_path": "STAGE 3 proceeds under ruling-eopus-823b; no more plan dispatches; option C rejected."
+    }
+  },
+  "plan_review_provenance": "r_glm plan review 3 rounds (all resolved+verified); plan bless cycle 5 dispatches; e_opus rulings 823 (spec) and 823b (plan) closed both gates.",
+  "date": "2026-12-24",
+  "mission": 823,
+  "bd": "rc-95r90"
+}

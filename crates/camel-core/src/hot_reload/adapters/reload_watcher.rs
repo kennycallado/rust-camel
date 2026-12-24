@@ -138,6 +138,7 @@ where
                 notify::Config::default(),
             )?))
         },
+        None,
     )
     .await
 }
@@ -186,6 +187,7 @@ where
                 notify::Config::default(),
             )?))
         },
+        None,
     )
     .await
 }
@@ -205,6 +207,7 @@ pub(crate) async fn watch_and_reload_with_barriers_and_factory<F, D, P, Fw>(
     ready_tx: watch::Sender<bool>,
     reconciliation_tx: watch::Sender<u64>,
     factory: Fw,
+    idle_tx: Option<watch::Sender<(u64, u64)>>,
 ) -> Result<(), CamelError>
 where
     F: Fn() -> Result<Vec<RouteDefinition>, CamelError> + Send + Sync + 'static,
@@ -229,6 +232,7 @@ where
         Some(ready_tx),
         Some(reconciliation_tx),
         factory,
+        idle_tx,
     )
     .await
 }
@@ -246,6 +250,7 @@ async fn watch_and_reload_inner<F, D, P, Fw>(
     ready_tx: Option<watch::Sender<bool>>,
     reconciliation_tx: Option<watch::Sender<u64>>,
     factory: Fw,
+    idle_tx: Option<watch::Sender<(u64, u64)>>,
 ) -> Result<(), CamelError>
 where
     F: Fn() -> Result<Vec<RouteDefinition>, CamelError> + Send + Sync + 'static,
@@ -445,6 +450,7 @@ where
         Arc::clone(&overflow_flag),
         Arc::clone(&overflow_wake),
         debounce,
+        idle_tx,
     );
     let reconciliation = run_subscription_reconciliation(
         watcher_box,
@@ -715,6 +721,14 @@ pub(crate) fn derive_removed_route_ids(
 /// overflow (the flag swap at the loop top) the loop instead runs a full rescan
 /// pass and conservatively dispatches every surviving route with a registered
 /// template/proto reload target.
+///
+/// Recovery remains unconditional: an overflow always runs a recovery pass.
+/// Consecutive recoveries with no classified batch in between are counted; from
+/// the sixth consecutive recovery onward each next recovery defers by
+/// `max(debounce, 50 ms)`. The pending-rescan flag stays armed across the
+/// deferral and is consumed only by the swap that runs the deferred recovery,
+/// so a notice arriving during the backoff does not restart the deadline. A
+/// classified batch resets the consecutive-recovery count.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_reload_loop(
     mut event_rx: mpsc::Receiver<notify::Result<Event>>,
@@ -729,9 +743,19 @@ pub(crate) async fn run_reload_loop(
     overflow_flag: Arc<AtomicBool>,
     overflow_wake: Arc<Notify>,
     debounce: Duration,
+    idle_tx: Option<watch::Sender<(u64, u64)>>,
 ) -> Result<(), CamelError> {
+    const MAX_CONSECUTIVE_RECOVERIES: u32 = 5;
+    const RECOVERY_BACKOFF_FLOOR: Duration = Duration::from_millis(50);
     let is_cancelled = || shutdown.as_ref().map(|t| t.is_cancelled()).unwrap_or(false);
     let mut dev_map = dev_provider();
+    // Lifetime idle sequence and receive watermark: period boundaries reset
+    // the per-period ack marker, never these counters, so each re-ack advances
+    // the sequence by exactly one and carries the total received-event count.
+    let mut idle_seq: u64 = 0;
+    let mut received_count: u64 = 0;
+    let mut consecutive_recoveries: u32 = 0;
+    let mut backoff_warned = false;
 
     loop {
         if is_cancelled() {
@@ -740,8 +764,56 @@ pub(crate) async fn run_reload_loop(
         }
 
         // Single recovery trigger: a confirmed overflow (flag swap) runs one
-        // full rescan pass plus a conservative template dispatch.
-        if overflow_flag.swap(false, Ordering::AcqRel) {
+        // full rescan pass plus a conservative template dispatch. From the
+        // sixth consecutive recovery with no classified batch in between, the
+        // flag stays armed through a fixed deferral of
+        // `max(debounce, RECOVERY_BACKOFF_FLOOR)` and is consumed only by the
+        // swap after the sleep completes, so a notice arriving during the
+        // backoff cannot extend the deadline.
+        let run_recovery = if consecutive_recoveries >= MAX_CONSECUTIVE_RECOVERIES {
+            if overflow_flag.load(Ordering::Acquire) {
+                let backoff = debounce.max(RECOVERY_BACKOFF_FLOOR);
+                if !backoff_warned {
+                    tracing::warn!(
+                        "hot-reload: overflow recovery deferred after {} consecutive recoveries (threshold {MAX_CONSECUTIVE_RECOVERIES}); backing off by max(debounce, {}ms)",
+                        consecutive_recoveries,
+                        RECOVERY_BACKOFF_FLOOR.as_millis()
+                    );
+                    backoff_warned = true;
+                } else {
+                    tracing::debug!(
+                        "hot-reload: overflow recovery deferred after {} consecutive recoveries; backing off by max(debounce, {}ms)",
+                        consecutive_recoveries,
+                        RECOVERY_BACKOFF_FLOOR.as_millis()
+                    );
+                }
+                let mut cancelled = false;
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(token) = shutdown.as_ref() {
+                            token.cancelled().await
+                        } else {
+                            std::future::pending::<()>().await
+                        }
+                    } => {
+                        cancelled = true;
+                    }
+                    _ = tokio::time::sleep(backoff) => {} // allow-test-sleep: production recovery backoff deferral
+                }
+                if cancelled {
+                    tracing::debug!("hot-reload: shutdown requested — stopping watcher");
+                    return Ok(());
+                }
+                overflow_flag.swap(false, Ordering::AcqRel)
+            } else {
+                false
+            }
+        } else {
+            overflow_flag.swap(false, Ordering::AcqRel)
+        };
+
+        if run_recovery {
             let mut rebuilt: HashSet<String> = HashSet::new();
             match reload_pass().await {
                 Ok(outcome) => {
@@ -774,16 +846,26 @@ pub(crate) async fn run_reload_loop(
                 dispatch_reload,
             )
             .await;
+            consecutive_recoveries += 1;
         }
 
-        // Wait for the first classified event. The select only produces the
-        // next message; loop control stays outside so `break`/`continue` are
-        // never captured by the select macro.
+        // Wait for the first classified event through one shared cancellable
+        // receive loop. Production (`idle_tx` is `None`) has only the shutdown,
+        // receive and wake branches — no timer, no drain, no extra polled
+        // branch. The test-only idle seam guards one quiesce-timer branch and
+        // its acknowledgment bookkeeping: the timer firing with no received
+        // event means the queue stayed empty for the whole quiesce window.
+        // Nothing ever calls `try_recv`, so receiving stays cooperative and
+        // the select only produces the next message; loop control stays outside
+        // so `break`/`continue` are never captured by the select macro.
+        let quiesce = Duration::from_millis(50);
+        let mut ack_sent = false;
         let mut overflow_exit: bool;
         let mut batch: Vec<(EventClass, Event)> = loop {
             overflow_exit = false;
             let mut overflow_interrupt = false;
             let mut cancelled = false;
+            let mut quiesced = false;
             let msg = tokio::select! {
                 biased;
                 _ = async {
@@ -798,7 +880,14 @@ pub(crate) async fn run_reload_loop(
                 }
                 msg = event_rx.recv() => Some(msg),
                 _ = overflow_wake.notified() => {
+                    if idle_tx.is_some() {
+                        ack_sent = false;
+                    }
                     overflow_interrupt = overflow_flag.load(Ordering::Acquire);
+                    None
+                }
+                _ = async { tokio::time::sleep(quiesce).await }, if idle_tx.is_some() => { // allow-test-sleep: test-only idle quiesce timer branch, lazily constructed only when idle_tx is Some
+                    quiesced = true;
                     None
                 }
             };
@@ -807,9 +896,20 @@ pub(crate) async fn run_reload_loop(
                 tracing::debug!("hot-reload: shutdown requested — stopping watcher");
                 return Ok(());
             }
+            if quiesced {
+                if let Some(idle_tx) = idle_tx.as_ref()
+                    && !ack_sent
+                    && !overflow_flag.load(Ordering::Acquire)
+                {
+                    idle_seq += 1;
+                    let _ = idle_tx.send((idle_seq, received_count));
+                    ack_sent = true;
+                }
+                continue;
+            }
             if overflow_interrupt {
-                // Flag true: exit batch building with no batch and return to
-                // the outer top; the swap there runs recovery.
+                // Flag true: exit batch building with no batch and return
+                // to the outer top; the swap there runs recovery.
                 overflow_exit = true;
                 break Vec::new();
             }
@@ -818,6 +918,9 @@ pub(crate) async fn run_reload_loop(
                 // overflow. Resume waiting for an event.
                 continue;
             };
+            if idle_tx.is_some() {
+                ack_sent = false;
+            }
 
             match msg {
                 None => return Ok(()), // channel closed — watcher dropped
@@ -825,6 +928,7 @@ pub(crate) async fn run_reload_loop(
                     tracing::warn!("hot-reload: watcher error: {e}");
                 }
                 Some(Ok(event)) => {
+                    received_count += 1;
                     if let Some(class) = classify_event(&event, &dev_map, &route_roots) {
                         break vec![(class, event)];
                     }
@@ -881,6 +985,7 @@ pub(crate) async fn run_reload_loop(
 
             match received {
                 Ok(Some(Ok(event))) => {
+                    received_count += 1;
                     if let Some(class) = classify_event(&event, &dev_map, &route_roots) {
                         batch.push((class, event));
                     }
@@ -904,6 +1009,9 @@ pub(crate) async fn run_reload_loop(
         }
 
         let mut rebuilt: HashSet<String> = HashSet::new();
+        // A classified batch breaks any consecutive-overflow recovery streak.
+        consecutive_recoveries = 0;
+        backoff_warned = false;
         if has_full_pass_trigger {
             tracing::info!("hot-reload: file change detected — reloading routes");
             match reload_pass().await {
@@ -1221,18 +1329,43 @@ fn classify_event(
 
 /// Deliver one watcher event to the reload channel without blocking.
 ///
-/// When the bounded channel is full (or closed), coalesce the drop into the
-/// shared pending-rescan flag and store a wake so the consumer observes it
-/// even after draining and parking.
+/// Three lanes:
+/// * A rescan notice (`need_rescan()`, e.g. notify's kernel queue-overflow
+///   mapping) arms the shared pending-rescan flag and stores a wake; it is
+///   never queued.
+/// * A kind-rejected event (any kind outside create, modify and remove) is
+///   dropped at the source: it is never queued and never arms the flag.
+/// * Create/modify/remove events and watcher errors are queued without
+///   blocking. When the bounded channel is full (or closed), the drop is
+///   coalesced into the shared pending-rescan flag plus a stored wake so the
+///   consumer observes it even after draining and parking.
 fn forward_watch_event(
     tx: &mpsc::Sender<notify::Result<Event>>,
     res: notify::Result<Event>,
     overflow_flag: &AtomicBool,
     overflow_wake: &Notify,
 ) {
-    if tx.try_send(res).is_err() {
-        overflow_flag.store(true, Ordering::Release);
-        overflow_wake.notify_one();
+    match res {
+        Ok(event) => {
+            if event.need_rescan() {
+                overflow_flag.store(true, Ordering::Release);
+                overflow_wake.notify_one();
+                return;
+            }
+            if !is_reload_kind(&event) {
+                return;
+            }
+            if tx.try_send(Ok(event)).is_err() {
+                overflow_flag.store(true, Ordering::Release);
+                overflow_wake.notify_one();
+            }
+        }
+        Err(err) => {
+            if tx.try_send(Err(err)).is_err() {
+                overflow_flag.store(true, Ordering::Release);
+                overflow_wake.notify_one();
+            }
+        }
     }
 }
 
@@ -1292,7 +1425,9 @@ mod tests {
         TemplateReloadRegistry, TemplateReloadStaged, TemplateReloadTarget,
     };
     use futures::future::BoxFuture;
-    use notify::{Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
+    use notify::{
+        Event, EventHandler, EventKind, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind,
+    };
     use tokio::sync::{Notify, mpsc, watch};
     use tokio_util::sync::CancellationToken;
 
@@ -1557,6 +1692,7 @@ mod tests {
                     let watcher = SaturationWatcher::with_state(Box::new(handler), state.clone());
                     Ok(Box::new(watcher) as Box<dyn Watcher + Send>)
                 },
+                None,
             ));
             completion_tx
                 .send(result)
@@ -1731,6 +1867,60 @@ mod tests {
         if INIT.set(()).is_ok() {
             let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         }
+    }
+
+    /// Capture layer recording `(level, message)` pairs for WARN/DEBUG events.
+    struct BackoffCaptureLayer {
+        events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+    }
+
+    struct MessageVisitor<'a> {
+        message: &'a mut String,
+    }
+
+    impl tracing::field::Visit for MessageVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                *self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for BackoffCaptureLayer
+    where
+        S: tracing::Subscriber,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let level = *event.metadata().level();
+            if level != tracing::Level::WARN && level != tracing::Level::DEBUG {
+                return;
+            }
+            let mut message = String::new();
+            event.record(&mut MessageVisitor {
+                message: &mut message,
+            });
+            self.events
+                .lock()
+                .expect("tracing capture poisoned")
+                .push((level, message));
+        }
+    }
+
+    fn backoff_recovery_messages(
+        events: &[(tracing::Level, String)],
+        level: tracing::Level,
+    ) -> Vec<String> {
+        events
+            .iter()
+            .filter(|(event_level, message)| {
+                *event_level == level && message.contains("overflow recovery deferred")
+            })
+            .map(|(_, message)| message.clone())
+            .collect()
     }
 
     /// Dispatch bound the loop tests exercise: the production bound helper
@@ -2215,6 +2405,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2271,6 +2462,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2325,6 +2517,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2415,6 +2608,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2502,6 +2696,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2588,6 +2783,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2776,6 +2972,442 @@ mod tests {
         );
     }
 
+    #[test]
+    fn forward_watch_event_drops_access_events_without_arming_overflow() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flag = AtomicBool::new(false);
+        let wake = Notify::new();
+
+        forward_watch_event(
+            &tx,
+            Ok(make_event(
+                &["routes/route.yaml"],
+                EventKind::Access(notify::event::AccessKind::Open(
+                    notify::event::AccessMode::Any,
+                )),
+            )),
+            &flag,
+            &wake,
+        );
+
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "kind-rejected events must be dropped at the source, not queued"
+        );
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "kind-rejected events must not arm the pending-rescan flag"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forward_watch_event_rescan_notice_arms_recovery_and_is_not_queued() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flag = AtomicBool::new(false);
+        let wake = Notify::new();
+
+        forward_watch_event(
+            &tx,
+            Ok(Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)),
+            &flag,
+            &wake,
+        );
+
+        assert!(
+            flag.load(Ordering::Acquire),
+            "a rescan notice must arm the pending-rescan flag"
+        );
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "a rescan notice must never be queued as an event"
+        );
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("rescan notice must store a wake");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rescan_notice_runs_one_recovery_pass() {
+        let h = BackoffHarness::new(Duration::from_millis(20)).await;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        // Deliver a rescan notice through the production callback: it arms the
+        // flag and wake without queueing an event.
+        forward_watch_event(
+            &tx,
+            Ok(Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)),
+            &h.flag,
+            &h.wake,
+        );
+        assert!(
+            h.flag.load(Ordering::Acquire),
+            "a rescan notice must arm the pending-rescan flag"
+        );
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "a rescan notice must never be queued as an event"
+        );
+
+        let loop_fut = h.loop_fut(rx);
+        let driver = async {
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                1,
+                "a rescan notice must run exactly one recovery pass"
+            );
+            assert!(
+                !h.flag.load(Ordering::Acquire),
+                "the recovery must consume the pending-rescan flag"
+            );
+            // Channel remains open: recovery settles with no second pass.
+            tokio::time::sleep(Duration::from_millis(100)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                1,
+                "the loop must settle after one recovery while the channel stays open"
+            );
+            assert!(!tx.is_closed(), "watcher must stay parked, not exit early");
+            drop(tx);
+            settle().await;
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+        assert_eq!(h.pass_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn forward_watch_event_still_forwards_create_modify_remove_and_errors() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flag = AtomicBool::new(false);
+        let wake = Notify::new();
+
+        let create = make_event(
+            &["routes/create.yaml"],
+            EventKind::Create(notify::event::CreateKind::File),
+        );
+        let modify = make_event(&["routes/modify.yaml"], modify_content());
+        let remove = make_event(
+            &["routes/remove.yaml"],
+            EventKind::Remove(notify::event::RemoveKind::File),
+        );
+
+        forward_watch_event(&tx, Ok(create.clone()), &flag, &wake);
+        forward_watch_event(&tx, Ok(modify.clone()), &flag, &wake);
+        forward_watch_event(&tx, Ok(remove.clone()), &flag, &wake);
+        forward_watch_event(
+            &tx,
+            Err(notify::Error::generic("test watcher error")),
+            &flag,
+            &wake,
+        );
+
+        assert_eq!(
+            rx.try_recv()
+                .expect("create event queued")
+                .expect("create event Ok"),
+            create,
+            "create events must be queued in order"
+        );
+        assert_eq!(
+            rx.try_recv()
+                .expect("modify event queued")
+                .expect("modify event Ok"),
+            modify,
+            "modify events must be queued in order"
+        );
+        assert_eq!(
+            rx.try_recv()
+                .expect("remove event queued")
+                .expect("remove event Ok"),
+            remove,
+            "remove events must be queued in order"
+        );
+        let err = rx.try_recv().expect("watcher error queued");
+        assert!(
+            err.is_err(),
+            "watcher errors must be queued unchanged after CRMR events"
+        );
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "queued CRMR events and errors must not arm the flag"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_overflow_via_failed_send_recovers_exactly_once() {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+        let debounce = Duration::from_millis(20);
+        let dev_map = DevTargetMap::default();
+        let provider = move || dev_map.clone();
+        let pass_calls = Arc::new(AtomicUsize::new(0));
+        let reload_pass = reload_pass_counter(Arc::clone(&pass_calls), Vec::new());
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let token = CancellationToken::new();
+        let dispatch = dispatch_logger(Arc::clone(&dispatched), token.clone());
+        let flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let (tx, rx) = mpsc::channel(8);
+        for i in 0..8 {
+            forward_watch_event(
+                &tx,
+                Ok(make_event(&[&format!("/noise/{i}")], modify_content())),
+                &flag,
+                &wake,
+            );
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "8 eligible events fit in capacity 8 without arming overflow"
+        );
+        forward_watch_event(
+            &tx,
+            Ok(make_event(&["/noise/overflow"], modify_content())),
+            &flag,
+            &wake,
+        );
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the 9th failed send must arm the pending-rescan flag"
+        );
+
+        let (parents_tx, _parents_rx) = watch::channel(Vec::new());
+        let loop_fut = run_reload_loop(
+            rx,
+            vec![PathBuf::from("routes")],
+            ctx.runtime_execution_handle(),
+            &provider,
+            &reload_pass,
+            &noop_publish,
+            &dispatch,
+            parents_tx,
+            Some(token.clone()),
+            Arc::clone(&flag),
+            Arc::clone(&wake),
+            debounce,
+            None,
+        );
+
+        let driver = async {
+            settle().await;
+            // Geometry (rc-03kjn): the overflow swap precedes the first
+            // receive, so recovery runs first while the noise events drain.
+            tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                pass_calls.load(Ordering::SeqCst),
+                1,
+                "one overflow must run exactly one recovery pass"
+            );
+            tokio::time::advance(debounce).await;
+            settle().await;
+            assert_eq!(
+                pass_calls.load(Ordering::SeqCst),
+                1,
+                "one overflow must run exactly one recovery pass"
+            );
+            // A further bounded advance with the channel open must not run a
+            // second recovery pass.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle().await;
+            assert_eq!(
+                pass_calls.load(Ordering::SeqCst),
+                1,
+                "the pending-rescan flag must not re-arm after recovery"
+            );
+            assert!(
+                !flag.load(Ordering::Acquire),
+                "recovery must have cleared the pending-rescan flag"
+            );
+            token.cancel();
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+        assert_eq!(pass_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Spawn the direct `run_reload_loop` harness on the current runtime with a
+    /// 20 ms debounce, a 64-slot channel, and inert classification input. The
+    /// returned sender feeds the loop; the caller blocks to receive its events.
+    async fn spawn_direct_reload_loop(
+        idle_tx: Option<watch::Sender<(u64, u64)>>,
+    ) -> (
+        CancellationToken,
+        mpsc::Sender<notify::Result<Event>>,
+        tokio::task::JoinHandle<Result<(), CamelError>>,
+    ) {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+        let (tx, rx) = mpsc::channel(64);
+        let token = CancellationToken::new();
+        let shutdown = token.clone();
+        let handle = tokio::spawn(async move {
+            let dev_map = DevTargetMap::default();
+            let provider = move || dev_map.clone();
+            let pass_calls = Arc::new(AtomicUsize::new(0));
+            let reload_pass = reload_pass_counter(Arc::clone(&pass_calls), Vec::new());
+            let dispatched = Arc::new(Mutex::new(Vec::new()));
+            let dispatch = dispatch_logger(Arc::clone(&dispatched), shutdown.clone());
+            let flag = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(Notify::new());
+            let (parents_tx, _parents_rx) = watch::channel(Vec::new());
+            run_reload_loop(
+                rx,
+                vec![PathBuf::from("routes")],
+                ctx.runtime_execution_handle(),
+                &provider,
+                &reload_pass,
+                &noop_publish,
+                &dispatch,
+                parents_tx,
+                Some(shutdown),
+                flag,
+                wake,
+                Duration::from_millis(20),
+                idle_tx,
+            )
+            .await
+        });
+        (token, tx, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_responsive_under_inert_event_stream() {
+        // Phase 1 — traffic-consumed proof on the test-only idle seam: the loop
+        // runs concurrently with a 1 ms inert stream. More than 64 successful
+        // sends proves the receiver consumed capacity at least once; after the
+        // producer is stopped and joined, an ack whose receive watermark covers
+        // its final send proves every sent event was consumed before the ack
+        // published.
+        {
+            let (idle_tx, idle_rx) = watch::channel((0u64, 0u64));
+            let (token, tx, loop_handle) = spawn_direct_reload_loop(Some(idle_tx)).await;
+            let keepalive = tx.clone();
+            let stop_producer = CancellationToken::new();
+            let producer_stop = stop_producer.clone();
+            let sent_count = Arc::new(AtomicU64::new(0));
+            let producer_sent = Arc::clone(&sent_count);
+            let producer = tokio::spawn(async move {
+                loop {
+                    if producer_stop.is_cancelled() {
+                        break;
+                    }
+                    if tx
+                        .send(Ok(make_event(&["/noise/n"], modify_content())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    producer_sent.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: inert stream cadence
+                }
+            });
+
+            // Channel capacity is 64: >64 successful sends prove the loop is
+            // actively receiving. A loop that never polls `recv()` stalls at 64
+            // and fails here instead of passing vacuously.
+            wait_for_condition(
+                || sent_count.load(Ordering::SeqCst) > 64,
+                Duration::from_secs(5),
+            )
+            .await;
+            let idle_seq_before_stop = idle_rx.borrow().0;
+            stop_producer.cancel();
+            tokio::time::timeout(Duration::from_secs(2), producer)
+                .await
+                .expect("inert producer must stop")
+                .expect("inert producer panicked");
+            let final_sent = sent_count.load(Ordering::SeqCst);
+            // Send one final inert probe strictly after the producer stopped
+            // and joined. The loop is parked idle (the channel has capacity),
+            // so a timing-out send means the loop is not consuming.
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                keepalive.send(Ok(make_event(&["/noise/post-stop"], modify_content()))),
+            )
+            .await
+            .expect("post-stop probe send must complete while the loop is parked")
+            .expect("post-stop probe channel must be open");
+            let target_watermark = final_sent + 1;
+            // The keepalive sender keeps the channel open so the loop parks
+            // after draining the consumed stream and the post-stop probe. An
+            // ack covering that probe is post-stop by construction; requiring
+            // a strictly newer sequence rejects any earlier quiet period.
+            wait_for_condition(
+                || {
+                    let (seq, watermark) = *idle_rx.borrow();
+                    watermark >= target_watermark && seq > idle_seq_before_stop
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            token.cancel();
+            let loop_result = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+                .await
+                .expect("watcher must shut down within 2s after consuming the stream")
+                .expect("loop task panicked");
+            assert!(
+                loop_result.is_ok(),
+                "loop returned an error: {loop_result:?}"
+            );
+            drop(keepalive);
+        }
+
+        // Phase 2 — production shape (`idle_tx: None`): >64 successful sends
+        // prove the loop is concurrently polling `recv()`, then cancellation is
+        // requested mid-stream; the producer keeps running until the watcher
+        // returns and closes the receiver.
+        {
+            let (token, tx, loop_handle) = spawn_direct_reload_loop(None).await;
+            let sent_count = Arc::new(AtomicU64::new(0));
+            let producer_sent = Arc::clone(&sent_count);
+            let producer = tokio::spawn(async move {
+                loop {
+                    if tx
+                        .send(Ok(make_event(&["/noise/n"], modify_content())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    producer_sent.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: inert stream cadence
+                }
+            });
+
+            wait_for_condition(
+                || sent_count.load(Ordering::SeqCst) > 64,
+                Duration::from_secs(5),
+            )
+            .await;
+            token.cancel();
+            let loop_result = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+                .await
+                .expect("watcher must shut down within 2s under an inert event stream")
+                .expect("loop task panicked");
+            assert!(
+                loop_result.is_ok(),
+                "loop returned an error: {loop_result:?}"
+            );
+            let producer_result = tokio::time::timeout(Duration::from_secs(2), producer)
+                .await
+                .expect("producer must stop after the loop returns");
+            assert!(producer_result.is_ok(), "producer task panicked");
+        }
+    }
+
     #[tokio::test]
     async fn run_reload_loop_recovers_overflow_without_queued_event() {
         let ctx = CamelContext::builder()
@@ -2809,6 +3441,7 @@ mod tests {
             Arc::clone(&flag),
             Arc::clone(&wake),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2870,6 +3503,7 @@ mod tests {
             Arc::clone(&flag),
             Arc::clone(&wake),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -2880,11 +3514,12 @@ mod tests {
             flag.store(true, Ordering::Release);
             wake.notify_one();
             settle().await;
-            wait_for_condition(
-                || pass_calls.load(Ordering::SeqCst) >= 1,
-                Duration::from_secs(2),
-            )
-            .await;
+            tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert!(
+                pass_calls.load(Ordering::SeqCst) >= 1,
+                "recovery wake must run at least one pass"
+            );
             assert!(
                 dispatch_calls
                     .lock()
@@ -3013,6 +3648,7 @@ mod tests {
             flag,
             wake,
             debounce,
+            None,
         );
 
         let driver = async {
@@ -3380,6 +4016,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -3536,6 +4173,7 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(Notify::new()),
                 Duration::from_millis(20),
+                None,
             )
             .await
         });
@@ -3647,6 +4285,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             debounce,
+            None,
         );
 
         let driver = async {
@@ -4236,5 +4875,1098 @@ mod tests {
         }
 
         stop_watcher(shutdown, handle).await;
+    }
+
+    /// Spawn the factory watcher with a real notify watcher and the test-only
+    /// loop-idle quiesce-timer seam, awaiting the readiness barrier before
+    /// returning. Production paths pass `None` for that seam and stay on the
+    /// original `recv().await` select without a timer branch. The idle payload
+    /// is `(ack_sequence, received_watermark)`.
+    async fn spawn_idle_watch_watcher<F, D, P>(
+        watch_dirs: Vec<PathBuf>,
+        discover_fn: F,
+        dev_provider: D,
+        publish_script_sources: P,
+    ) -> (
+        CancellationToken,
+        watch::Receiver<(u64, u64)>,
+        tokio::task::JoinHandle<Result<(), CamelError>>,
+    )
+    where
+        F: Fn() -> Result<Vec<RouteDefinition>, CamelError> + Send + Sync + 'static,
+        D: Fn() -> Vec<(String, Vec<(PathBuf, DevSourceKind)>)> + Send + Sync + 'static,
+        P: Fn(&[String], &[String]) + Send + Sync + 'static,
+    {
+        let ctx = CamelContext::builder()
+            .build()
+            .await
+            .expect("context build");
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let (version_tx, _version_rx) = watch::channel(0u64);
+        let (idle_tx, idle_rx) = watch::channel((0u64, 0u64));
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(watch_and_reload_with_barriers_and_factory(
+            watch_dirs,
+            ctx.runtime_execution_handle(),
+            discover_fn,
+            dev_provider,
+            publish_script_sources,
+            Some(shutdown.clone()),
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+            ready_tx,
+            version_tx,
+            |handler| {
+                Ok(Box::new(RecommendedWatcher::new(
+                    handler,
+                    notify::Config::default(),
+                )?))
+            },
+            Some(idle_tx),
+        ));
+        await_ready(ready_rx).await;
+        (shutdown, idle_rx, handle)
+    }
+
+    /// 65 subdirs `d00`..`d64`, each holding a route yaml.
+    fn seed_65_route_folders(root: &Path) -> Vec<PathBuf> {
+        let mut route_files = Vec::with_capacity(65);
+        for i in 0..65 {
+            let dir = root.join(format!("d{i:02}"));
+            fs::create_dir_all(&dir).expect("create subdir");
+            let route_file = dir.join("route.yaml");
+            fs::write(&route_file, "routes: []").expect("seed route");
+            route_files.push(route_file);
+        }
+        route_files
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn over_64_folders_settles_zero_passes_in_quiet_window() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().to_path_buf();
+        let route_files = seed_65_route_folders(&root);
+
+        let route_id = e2e_route_id();
+        let target = FakeReloadTarget::new(&route_id, vec![root.join("tracked.jinja")]);
+        let _guard = TemplateReloadRegistry::global().register(target.as_dyn());
+        let provider_route = route_id.clone();
+        let dev_provider = move || {
+            template_kind_sources(
+                TemplateReloadRegistry::global()
+                    .route_watch_sources()
+                    .into_iter()
+                    .filter(|(route, _)| route.as_str() == provider_route.as_str())
+                    .collect::<Vec<(String, Vec<PathBuf>)>>(),
+            )
+        };
+
+        let discovery_count = Arc::new(AtomicUsize::new(0));
+        let discovery_files = route_files.clone();
+        let discover = {
+            let discovery_count = Arc::clone(&discovery_count);
+            move || {
+                discovery_count.fetch_add(1, Ordering::SeqCst);
+                for path in &discovery_files {
+                    let _read = fs::read(path);
+                }
+                Ok(Vec::<RouteDefinition>::new())
+            }
+        };
+
+        let pass_count = Arc::new(AtomicUsize::new(0));
+        let publish = {
+            let pass_count = Arc::clone(&pass_count);
+            move |_rebuilt: &[String], _removed: &[String]| {
+                pass_count.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        let (shutdown, idle_rx, handle) =
+            spawn_idle_watch_watcher(vec![root], discover, dev_provider, publish).await;
+
+        // Drained gate: the acknowledgment is sent only once the queue is
+        // observed empty and the pending-rescan flag is clear.
+        wait_for_condition(|| idle_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
+        assert_eq!(
+            pass_count.load(Ordering::SeqCst),
+            0,
+            "no reload pass may run before the quiet window"
+        );
+        assert_eq!(
+            discovery_count.load(Ordering::SeqCst),
+            0,
+            "no discovery may run before the quiet window"
+        );
+
+        let (idle_seq_at_window_start, watermark_at_window_start) = *idle_rx.borrow();
+        let pass_at_window_start = pass_count.load(Ordering::SeqCst);
+        let discovery_at_window_start = discovery_count.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await; // allow-test-sleep: measurement window
+        assert_eq!(
+            idle_rx.borrow().0,
+            idle_seq_at_window_start,
+            "the idle sequence must stay fresh and unchanged across the quiet window"
+        );
+        assert_eq!(
+            idle_rx.borrow().1,
+            watermark_at_window_start,
+            "the receive watermark must stay unchanged across the quiet window"
+        );
+        assert_eq!(
+            pass_count.load(Ordering::SeqCst),
+            pass_at_window_start,
+            "quiet window must run zero reload passes"
+        );
+        assert_eq!(
+            discovery_count.load(Ordering::SeqCst),
+            discovery_at_window_start,
+            "quiet window must run zero discovery passes"
+        );
+
+        stop_watcher(shutdown, handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_edit_runs_exactly_one_pass_over_65_folders() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().to_path_buf();
+        let route_files = seed_65_route_folders(&root);
+
+        let route_id = e2e_route_id();
+        let target = FakeReloadTarget::new(&route_id, vec![root.join("tracked.jinja")]);
+        let _guard = TemplateReloadRegistry::global().register(target.as_dyn());
+        let provider_route = route_id.clone();
+        let dev_provider = move || {
+            template_kind_sources(
+                TemplateReloadRegistry::global()
+                    .route_watch_sources()
+                    .into_iter()
+                    .filter(|(route, _)| route.as_str() == provider_route.as_str())
+                    .collect::<Vec<(String, Vec<PathBuf>)>>(),
+            )
+        };
+
+        let discovery_count = Arc::new(AtomicUsize::new(0));
+        let discovery_files = route_files.clone();
+        let discover = {
+            let discovery_count = Arc::clone(&discovery_count);
+            move || {
+                discovery_count.fetch_add(1, Ordering::SeqCst);
+                for path in &discovery_files {
+                    let _read = fs::read(path);
+                }
+                Ok(Vec::<RouteDefinition>::new())
+            }
+        };
+
+        let pass_count = Arc::new(AtomicUsize::new(0));
+        let publish = {
+            let pass_count = Arc::clone(&pass_count);
+            move |_rebuilt: &[String], _removed: &[String]| {
+                pass_count.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        let (shutdown, idle_rx, handle) =
+            spawn_idle_watch_watcher(vec![root], discover, dev_provider, publish).await;
+
+        // Drained gate: the acknowledgment is sent only once the queue is
+        // observed empty and the pending-rescan flag is clear.
+        wait_for_condition(|| idle_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
+        let (idle_baseline, watermark_baseline) = *idle_rx.borrow();
+        let pass_baseline = pass_count.load(Ordering::SeqCst);
+        let discovery_baseline = discovery_count.load(Ordering::SeqCst);
+        assert_eq!(pass_baseline, 0, "no reload pass may run before the edit");
+        assert_eq!(
+            discovery_baseline, 0,
+            "no discovery may run before the edit"
+        );
+
+        fs::write(&route_files[7], "routes: []\nedited: true").expect("edit one route yaml");
+        wait_for_condition(
+            || pass_count.load(Ordering::SeqCst) > pass_baseline,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            pass_count.load(Ordering::SeqCst),
+            pass_baseline + 1,
+            "one route-file edit must run exactly one pass"
+        );
+        assert_eq!(
+            discovery_count.load(Ordering::SeqCst) - discovery_baseline,
+            1,
+            "one route-file edit must run discovery exactly once"
+        );
+
+        tokio::time::sleep(Duration::from_millis(500)).await; // allow-test-sleep: measurement window
+        assert_eq!(
+            pass_count.load(Ordering::SeqCst),
+            pass_baseline + 1,
+            "the pass counter must stay at baseline+1 across the observation window"
+        );
+        assert_eq!(
+            discovery_count.load(Ordering::SeqCst) - discovery_baseline,
+            1,
+            "discovery must not run again in the observation window"
+        );
+        let (idle_seq_after, watermark_after) = *idle_rx.borrow();
+        assert_eq!(
+            idle_seq_after,
+            idle_baseline + 1,
+            "a second quiet period after the reload pass must increment the lifetime idle counter exactly once"
+        );
+        assert!(
+            watermark_after > watermark_baseline,
+            "the edit's events must have been consumed (watermark {watermark_baseline} -> {watermark_after})"
+        );
+
+        stop_watcher(shutdown, handle).await;
+    }
+
+    // ── Task 1.2: recovery backoff ──────────────────────────────────────────
+
+    /// Shared direct-drive scaffold for the recovery-backoff tests: a
+    /// `CamelContext`, the standard `r1`/`/tmpl/a.html` dev map, a pass counter
+    /// and timestamp recorder, a dispatch logger, the overflow flag/wake, and a
+    /// cancellation token. Scenario-specific parts (reload pass, provider,
+    /// dispatch) can be replaced on the harness before driving the loop.
+    struct BackoffHarness {
+        ctx: CamelContext,
+        debounce: Duration,
+        pass_count: Arc<AtomicUsize>,
+        pass_timestamps: Arc<Mutex<Vec<tokio::time::Instant>>>,
+        dispatched: Arc<Mutex<Vec<String>>>,
+        flag: Arc<AtomicBool>,
+        wake: Arc<Notify>,
+        token: CancellationToken,
+        provider: Box<dyn Fn() -> DevTargetMap + Send + Sync>,
+        reload_pass: ReloadPass,
+        dispatch: DispatchReload,
+    }
+
+    impl BackoffHarness {
+        async fn new(debounce: Duration) -> Self {
+            let ctx = CamelContext::builder()
+                .build()
+                .await
+                .expect("context build");
+            let dev_map = make_dev_map(&[("r1", &["/tmpl/a.html"])]);
+            let pass_count = Arc::new(AtomicUsize::new(0));
+            let pass_timestamps: Arc<Mutex<Vec<tokio::time::Instant>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let reload_pass: ReloadPass = {
+                let pass_count = Arc::clone(&pass_count);
+                let pass_timestamps = Arc::clone(&pass_timestamps);
+                Box::new(move || {
+                    let pass_count = Arc::clone(&pass_count);
+                    let pass_timestamps = Arc::clone(&pass_timestamps);
+                    Box::pin(async move {
+                        pass_count.fetch_add(1, Ordering::SeqCst);
+                        pass_timestamps
+                            .lock()
+                            .expect("pass times poisoned")
+                            .push(tokio::time::Instant::now());
+                        Ok(PassOutcome {
+                            rebuilt: vec!["r1".to_string()],
+                            removed: Vec::new(),
+                            aborted: false,
+                        })
+                    })
+                })
+            };
+            let dispatched = Arc::new(Mutex::new(Vec::new()));
+            let token = CancellationToken::new();
+            let dispatch = dispatch_logger(Arc::clone(&dispatched), token.clone());
+            Self {
+                ctx,
+                debounce,
+                pass_count,
+                pass_timestamps,
+                dispatched,
+                flag: Arc::new(AtomicBool::new(false)),
+                wake: Arc::new(Notify::new()),
+                token,
+                provider: Box::new(move || dev_map.clone()),
+                reload_pass,
+                dispatch,
+            }
+        }
+
+        async fn loop_fut(
+            &self,
+            rx: mpsc::Receiver<notify::Result<Event>>,
+        ) -> Result<(), CamelError> {
+            let (parents_tx, _parents_rx) = watch::channel(Vec::new());
+            run_reload_loop(
+                rx,
+                vec![PathBuf::from("routes")],
+                self.ctx.runtime_execution_handle(),
+                self.provider.as_ref(),
+                self.reload_pass.as_ref(),
+                &noop_publish,
+                self.dispatch.as_ref(),
+                parents_tx,
+                Some(self.token.clone()),
+                Arc::clone(&self.flag),
+                Arc::clone(&self.wake),
+                self.debounce,
+                None,
+            )
+            .await
+        }
+
+        /// Fire arms 1..=5 sequentially: each below-threshold arm must complete
+        /// its immediate recovery before the next arm fires.
+        async fn fire_arms_one_to_five(&self) {
+            for k in 1..=5usize {
+                self.flag.store(true, Ordering::Release);
+                self.wake.notify_one();
+                settle().await;
+                tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+                settle().await;
+                assert_eq!(
+                    self.pass_count.load(Ordering::SeqCst),
+                    k,
+                    "arm {k} below the threshold must recover immediately"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_overflow_recoveries_are_backed_off_not_spinning() {
+        let h = BackoffHarness::new(Duration::from_millis(20)).await;
+
+        let (tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+        let driver = async {
+            settle().await;
+            h.fire_arms_one_to_five().await;
+
+            // Arm 6: first threshold arm — deferred by max(debounce 20 ms, floor 50 ms).
+            let arm6_fire = tokio::time::Instant::now();
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                5,
+                "arm 6 must stay deferred at 20 ms; a non-deferred recovery would already be pass 6"
+            );
+            assert!(
+                h.flag.load(Ordering::Acquire),
+                "the pending-rescan flag must stay armed through the deferral"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                6,
+                "arm 6 must run its deferred recovery past the 50 ms deadline"
+            );
+            let pass6_gap = {
+                let times = h.pass_timestamps.lock().expect("pass times poisoned");
+                times[5] - arm6_fire
+            };
+            assert!(
+                pass6_gap >= Duration::from_millis(50) && pass6_gap <= Duration::from_millis(75),
+                "pass 6 must run ~50 ms after arm 6 fired, got {pass6_gap:?}"
+            );
+
+            // Arms 7 and 8 are fresh threshold arms, fired only after the prior
+            // pass completed: each proves its own deferral.
+            for k in 7..=8usize {
+                h.flag.store(true, Ordering::Release);
+                h.wake.notify_one();
+                settle().await;
+                tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+                settle().await;
+                assert_eq!(
+                    h.pass_count.load(Ordering::SeqCst),
+                    k - 1,
+                    "fresh arm {k} must still be inside its own backoff at 20 ms"
+                );
+                tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+                settle().await;
+                assert_eq!(
+                    h.pass_count.load(Ordering::SeqCst),
+                    k,
+                    "fresh arm {k} must complete its deferred recovery past the deadline"
+                );
+            }
+
+            // Settlement with the channel open: no further recovery while the
+            // channel stays connected and no new arm fires.
+            tokio::time::sleep(Duration::from_millis(200)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                8,
+                "recovery must stay settled at 8 passes while the channel remains open"
+            );
+
+            drop(tx);
+            settle().await;
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+        assert_eq!(h.pass_count.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_warns_once_then_debug_and_deadline_does_not_restart() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+
+        ensure_global_tracing_default();
+
+        let h = BackoffHarness::new(Duration::from_millis(20)).await;
+
+        let (_tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+
+        let captured: Arc<Mutex<Vec<(tracing::Level, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let layer = BackoffCaptureLayer {
+            events: Arc::clone(&captured),
+        };
+        let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+
+        let driver = async {
+            settle().await;
+            h.fire_arms_one_to_five().await;
+
+            // Arm 6: first threshold arm — WARN once at the deferral.
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 5);
+            tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 6);
+
+            {
+                let events = captured.lock().expect("tracing capture poisoned");
+                let warns = backoff_recovery_messages(&events, tracing::Level::WARN);
+                let debugs = backoff_recovery_messages(&events, tracing::Level::DEBUG);
+                assert_eq!(
+                    warns.len(),
+                    1,
+                    "the threshold deferral must WARN exactly once: {events:?}"
+                );
+                assert!(
+                    warns[0].contains("threshold 5") && warns[0].contains("deferred"),
+                    "the WARN must name the threshold and the deferral: {}",
+                    warns[0]
+                );
+                assert!(
+                    debugs.is_empty(),
+                    "the first deferral must not emit a DEBUG hit: {events:?}"
+                );
+            }
+
+            // Fresh arm 7: a later threshold hit logs DEBUG, not WARN.
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                6,
+                "fresh arm 7 must still be in its backoff at 20 ms"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 7);
+            {
+                let events = captured.lock().expect("tracing capture poisoned");
+                assert_eq!(
+                    backoff_recovery_messages(&events, tracing::Level::WARN).len(),
+                    1,
+                    "subsequent threshold recoveries must not repeat the WARN: {events:?}"
+                );
+                assert!(
+                    !backoff_recovery_messages(&events, tracing::Level::DEBUG).is_empty(),
+                    "subsequent threshold recoveries must log DEBUG: {events:?}"
+                );
+            }
+
+            // Arm 8: a notice during the backoff must not restart the deadline.
+            let arm8_fire = tokio::time::Instant::now();
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                7,
+                "arm 8 must still be inside its backoff at 20 ms"
+            );
+            assert!(
+                h.flag.load(Ordering::Acquire),
+                "the flag must stay armed during arm 8's deferral"
+            );
+            // Mid-deferral notice: the flag is already armed; the stored wake
+            // must not extend the fixed deadline.
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 7);
+            tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 8);
+            assert!(
+                !h.flag.load(Ordering::Acquire),
+                "the flag must be consumed only by the deferred recovery swap"
+            );
+            let pass8_gap = {
+                let times = h.pass_timestamps.lock().expect("pass times poisoned");
+                times[7] - arm8_fire
+            };
+            assert!(
+                pass8_gap >= Duration::from_millis(50) && pass8_gap <= Duration::from_millis(51),
+                "the mid-deferral notice must not extend the fixed 50 ms deadline, got {pass8_gap:?}"
+            );
+
+            h.token.cancel();
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver)
+            .with_subscriber(subscriber)
+            .await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_uses_debounce_when_above_floor() {
+        let h = BackoffHarness::new(Duration::from_millis(300)).await;
+
+        let (tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+        let driver = async {
+            settle().await;
+            // Arms 1..=5: each below-threshold arm recovers immediately; the
+            // final arm skips the trailing advance so the pass 5 -> pass 6 gap
+            // measures the 300 ms debounce alone.
+            for k in 1..=5usize {
+                h.flag.store(true, Ordering::Release);
+                h.wake.notify_one();
+                settle().await;
+                assert_eq!(h.pass_count.load(Ordering::SeqCst), k);
+                if k < 5 {
+                    tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+                    settle().await;
+                }
+            }
+
+            // Arm 6: debounce 300 ms is above the 50 ms floor, so it IS the backoff.
+            let arm6_fire = tokio::time::Instant::now();
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                5,
+                "arm 6 must still be backed off at 20 ms"
+            );
+            tokio::time::sleep(Duration::from_millis(290)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                6,
+                "arm 6 must run after the 300 ms debounce backoff"
+            );
+            let gap = {
+                let times = h.pass_timestamps.lock().expect("pass times poisoned");
+                times[5] - times[4]
+            };
+            assert!(
+                gap >= Duration::from_millis(300) && gap <= Duration::from_millis(305),
+                "pass 5 -> pass 6 gap must equal the 300 ms debounce backoff, got {gap:?}"
+            );
+            let from_fire = {
+                let times = h.pass_timestamps.lock().expect("pass times poisoned");
+                times[5] - arm6_fire
+            };
+            assert!(
+                from_fire >= Duration::from_millis(300) && from_fire <= Duration::from_millis(305),
+                "deferred recovery must start 300 ms after arm 6 fired, got {from_fire:?}"
+            );
+
+            drop(tx);
+            settle().await;
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_resets_after_classified_batch_route_file() {
+        let h = BackoffHarness::new(Duration::from_millis(20)).await;
+
+        let (tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+        let driver = async {
+            settle().await;
+            h.fire_arms_one_to_five().await;
+
+            // Arm 6: deferred by the 50 ms floor.
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 5);
+            tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 6);
+
+            // Classified RouteFile batch resets the consecutive count; its own
+            // full pass consumes pass slot 7.
+            tx.send(Ok(route_file_event("routes/a.yaml")))
+                .await
+                .expect("send classified route-file event");
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(25)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                7,
+                "the classified batch's own full pass must be pass 7"
+            );
+
+            // Overflow #7 after the classified batch: immediate recovery (no floor).
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 8);
+            let gap = {
+                let times = h.pass_timestamps.lock().expect("pass times poisoned");
+                times[7] - times[6]
+            };
+            assert!(
+                gap < Duration::from_millis(45),
+                "classified RouteFile batch must reset the backoff count: pass 7 -> pass 8 gap was {gap:?}"
+            );
+
+            drop(tx);
+            settle().await;
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_resets_after_classified_batch_dev_target() {
+        let mut h = BackoffHarness::new(Duration::from_millis(20)).await;
+        let reg = fresh_registry();
+        let target = FakeReloadTarget::new("r1", vec![PathBuf::from("/tmpl/a.html")]);
+        let _guard = reg.register(target.as_dyn());
+        h.provider = Box::new(move || {
+            DevTargetMap::from_sources(&template_kind_sources(reg.route_watch_sources()))
+        });
+        h.reload_pass = {
+            let pass_count = Arc::clone(&h.pass_count);
+            let pass_timestamps = Arc::clone(&h.pass_timestamps);
+            Box::new(move || {
+                let pass_count = Arc::clone(&pass_count);
+                let pass_timestamps = Arc::clone(&pass_timestamps);
+                Box::pin(async move {
+                    pass_count.fetch_add(1, Ordering::SeqCst);
+                    pass_timestamps
+                        .lock()
+                        .expect("pass times poisoned")
+                        .push(tokio::time::Instant::now());
+                    Ok(PassOutcome {
+                        rebuilt: Vec::new(),
+                        removed: Vec::new(),
+                        aborted: false,
+                    })
+                })
+            })
+        };
+        let dispatch_calls = Arc::clone(&h.dispatched);
+        let dispatch_log = Arc::clone(&h.dispatched);
+        let shutdown = h.token.clone();
+        let dispatch: DispatchReload = Box::new(move |route_id: &str| {
+            let dispatch_log = Arc::clone(&dispatch_log);
+            let route_id = route_id.to_string();
+            let shutdown = shutdown.clone();
+            Box::pin(async move {
+                let bound = test_dispatch_bound(&route_id);
+                bounded_dispatch(
+                    async move {
+                        dispatch_log
+                            .lock()
+                            .expect("dispatch log poisoned")
+                            .push(route_id.clone());
+                        reg.reload_route(&route_id).await
+                    },
+                    bound,
+                    Some(&shutdown),
+                )
+                .await
+            })
+        });
+        h.dispatch = dispatch;
+
+        let (tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+        let driver = async {
+            settle().await;
+            h.fire_arms_one_to_five().await;
+
+            // Arm 6: deferred by the 50 ms floor.
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 5);
+            tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(h.pass_count.load(Ordering::SeqCst), 6);
+
+            let l = dispatch_calls.lock().expect("dispatch log poisoned").len();
+            assert_eq!(
+                l, 6,
+                "recoveries 1..=6 must each have logged r1 in the dispatch log"
+            );
+
+            // Classified DevTarget batch: resets the consecutive count. The
+            // simulated advance covers the 20 ms debounce window, so the
+            // dispatch has completed at this checkpoint.
+            tx.send(Ok(modify_event("/tmpl/a.html")))
+                .await
+                .expect("send classified dev-target event");
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(25)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            let after_batch = dispatch_calls.lock().expect("dispatch log poisoned").len();
+            assert!(
+                after_batch > l,
+                "classified DevTarget batch must dispatch past the recovery baseline: {l} -> {after_batch}"
+            );
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                6,
+                "a DevTarget batch must not run a full reload pass"
+            );
+
+            // Overflow #7 after the classified batch: immediate recovery.
+            let arm7_fire = tokio::time::Instant::now();
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                7,
+                "overflow #7 after the classified DevTarget batch must recover immediately"
+            );
+            let gap = {
+                let times = h.pass_timestamps.lock().expect("pass times poisoned");
+                times[6] - arm7_fire
+            };
+            assert!(
+                gap < Duration::from_millis(45),
+                "classified DevTarget batch must reset the backoff count: recovery gap was {gap:?}"
+            );
+
+            drop(tx);
+            settle().await;
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_recovery_picks_up_edit_dropped_under_pressure() {
+        let mut h = BackoffHarness::new(Duration::from_millis(20)).await;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let route_dir = tmp.path().join("routes");
+        fs::create_dir_all(&route_dir).expect("create routes dir");
+        let route_file = route_dir.join("a.yaml");
+        fs::write(&route_file, "routes: []").expect("seed route file");
+        let tracked = tmp.path().join("tmpl").join("a.html");
+        fs::create_dir_all(tracked.parent().expect("tracked parent")).expect("create tmpl dir");
+        fs::write(&tracked, "initial-template").expect("seed tracked template");
+
+        let reg = fresh_registry();
+        let target = FakeReloadTarget::new("r1", vec![tracked.clone()]);
+        target.set_tracked_path(tracked.clone());
+        let commits = Arc::clone(&target.commits);
+        let target_for_dispatch = Arc::clone(&target);
+        let _guard = reg.register(target.as_dyn());
+        h.provider = Box::new(move || {
+            DevTargetMap::from_sources(&template_kind_sources(reg.route_watch_sources()))
+        });
+
+        let route_reads: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let pass_count = Arc::clone(&h.pass_count);
+        h.reload_pass = {
+            let route_reads = Arc::clone(&route_reads);
+            let route_file = route_file.clone();
+            Box::new(move || {
+                let pass_count = Arc::clone(&pass_count);
+                let route_reads = Arc::clone(&route_reads);
+                let route_file = route_file.clone();
+                Box::pin(async move {
+                    let pass_index = pass_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let content = fs::read_to_string(&route_file).unwrap_or_default();
+                    route_reads
+                        .lock()
+                        .expect("route read log poisoned")
+                        .push((pass_index, content));
+                    Ok(PassOutcome {
+                        rebuilt: Vec::new(),
+                        removed: Vec::new(),
+                        aborted: false,
+                    })
+                })
+            })
+        };
+
+        let dispatched = Arc::clone(&h.dispatched);
+        let shutdown = h.token.clone();
+        let dispatch: DispatchReload = Box::new(move |route_id: &str| {
+            let dispatched = Arc::clone(&dispatched);
+            let route_id = route_id.to_string();
+            let shutdown = shutdown.clone();
+            let target = Arc::clone(&target_for_dispatch);
+            Box::pin(async move {
+                let bound = test_dispatch_bound(&route_id);
+                bounded_dispatch(
+                    async move {
+                        dispatched
+                            .lock()
+                            .expect("dispatch log poisoned")
+                            .push(route_id);
+                        target.commit(Box::new(FakeStaged));
+                        Ok(())
+                    },
+                    bound,
+                    Some(&shutdown),
+                )
+                .await
+            })
+        });
+        h.dispatch = dispatch;
+
+        let (_tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+        let driver =
+            async {
+                settle().await;
+
+                for k in 1..=5usize {
+                    h.flag.store(true, Ordering::Release);
+                    h.wake.notify_one();
+                    settle().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await; // allow-test-sleep: paused-clock advance
+                    settle().await;
+                    assert!(
+                        commits.load(Ordering::SeqCst) >= k,
+                        "arm {k} must have completed its own dispatch commit"
+                    );
+                }
+                assert!(
+                    h.pass_count.load(Ordering::SeqCst) >= 5,
+                    "arms 1..=5 must have run at least five recovery passes"
+                );
+                assert!(
+                    target
+                        .commit_payloads
+                        .lock()
+                        .expect("commit payload log poisoned")
+                        .iter()
+                        .all(|payload| !String::from_utf8_lossy(payload)
+                            .contains("dropped-edit-marker")),
+                    "pre-edit commits cannot carry the dropped edit marker"
+                );
+
+                // Edits whose notifications are never delivered through the
+                // channel: they are consumed as overflow arm 6.
+                fs::write(&tracked, "dropped-edit-marker").expect("edit tracked template");
+                fs::write(&route_file, "route-edit-marker").expect("edit route file");
+
+                h.flag.store(true, Ordering::Release);
+                h.wake.notify_one();
+                settle().await;
+                tokio::time::sleep(Duration::from_millis(20)).await; // allow-test-sleep: paused-clock advance
+                settle().await;
+                assert_eq!(
+                    h.pass_count.load(Ordering::SeqCst),
+                    5,
+                    "arm 6 must still be deferred at 20 ms"
+                );
+                assert!(
+                    target
+                        .commit_payloads
+                        .lock()
+                        .expect("commit payload log poisoned")
+                        .iter()
+                        .all(|payload| !String::from_utf8_lossy(payload)
+                            .contains("dropped-edit-marker")),
+                    "no marker commit may happen before the deferred recovery"
+                );
+                assert!(
+                    route_reads
+                        .lock()
+                        .expect("route read log poisoned")
+                        .iter()
+                        .all(|(_, content)| !content.contains("route-edit-marker")),
+                    "no route-file read may see the dropped route edit before the deferred recovery"
+                );
+
+                tokio::time::sleep(Duration::from_millis(40)).await; // allow-test-sleep: paused-clock advance
+                settle().await;
+                assert_eq!(
+                    h.pass_count.load(Ordering::SeqCst),
+                    6,
+                    "arm 6 must run the deferred recovery past the 50 ms deadline"
+                );
+                assert!(
+                    target
+                        .commit_payloads
+                        .lock()
+                        .expect("commit payload log poisoned")
+                        .iter()
+                        .any(|payload| String::from_utf8_lossy(payload)
+                            .contains("dropped-edit-marker")),
+                    "deferred recovery must commit the dropped template edit marker"
+                );
+                let reads = route_reads.lock().expect("route read log poisoned").clone();
+                assert!(
+                    reads.iter().any(|(pass_index, content)| *pass_index == 6
+                        && content.contains("route-edit-marker")),
+                    "deferred full pass must discover the dropped route-file edit: {reads:?}"
+                );
+
+                h.token.cancel();
+            };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_runs_after_in_flight_batch_settles() {
+        let mut h = BackoffHarness::new(Duration::from_millis(20)).await;
+        let reg = fresh_registry();
+        let target = FakeReloadTarget::new("r1", vec![PathBuf::from("/tmpl/a.html")]);
+        let _guard = reg.register(target.as_dyn());
+        h.provider = Box::new(move || {
+            DevTargetMap::from_sources(&template_kind_sources(reg.route_watch_sources()))
+        });
+
+        let pass_count = Arc::clone(&h.pass_count);
+        h.reload_pass = {
+            let pass_count = Arc::clone(&pass_count);
+            Box::new(move || {
+                let pass_count = Arc::clone(&pass_count);
+                Box::pin(async move {
+                    pass_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(PassOutcome {
+                        rebuilt: Vec::new(),
+                        removed: Vec::new(),
+                        aborted: false,
+                    })
+                })
+            })
+        };
+
+        let dispatch_log: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = h.token.clone();
+        let dispatch: DispatchReload = {
+            let dispatch_log = Arc::clone(&dispatch_log);
+            let shutdown = shutdown.clone();
+            Box::new(move |route_id: &str| {
+                let dispatch_log = Arc::clone(&dispatch_log);
+                let pass_count = Arc::clone(&pass_count);
+                let route_id = route_id.to_string();
+                let shutdown = shutdown.clone();
+                Box::pin(async move {
+                    let bound = test_dispatch_bound(&route_id);
+                    bounded_dispatch(
+                        async move {
+                            let at = pass_count.load(Ordering::SeqCst);
+                            dispatch_log
+                                .lock()
+                                .expect("dispatch log poisoned")
+                                .push((route_id, at));
+                            Ok(())
+                        },
+                        bound,
+                        Some(&shutdown),
+                    )
+                    .await
+                })
+            })
+        };
+        h.dispatch = dispatch;
+
+        let (tx, rx) = mpsc::channel(8);
+        let loop_fut = h.loop_fut(rx);
+        let driver = async {
+            settle().await;
+            tx.send(Ok(route_file_event("routes/a.yaml")))
+                .await
+                .expect("send in-flight batch event");
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(5)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                0,
+                "the consumer must be parked in the debounce drain with no pass yet"
+            );
+
+            h.flag.store(true, Ordering::Release);
+            h.wake.notify_one();
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(15)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                2,
+                "the batch's own pass and the subsequent recovery must both have run"
+            );
+
+            let entries = dispatch_log.lock().expect("dispatch log poisoned").clone();
+            assert_eq!(
+                entries,
+                vec![("r1".to_string(), 2)],
+                "recovery must dispatch after the batch pass (pass_count_at_dispatch == 2); preemption would sample 1"
+            );
+
+            tokio::time::sleep(Duration::from_millis(50)).await; // allow-test-sleep: paused-clock advance
+            settle().await;
+            assert_eq!(
+                h.pass_count.load(Ordering::SeqCst),
+                2,
+                "a further bounded advance with the channel open must not run more passes"
+            );
+            h.token.cancel();
+        };
+
+        let (loop_result, ()) = futures::future::join(loop_fut, driver).await;
+        assert!(loop_result.is_ok(), "loop must end with Ok(())");
     }
 }

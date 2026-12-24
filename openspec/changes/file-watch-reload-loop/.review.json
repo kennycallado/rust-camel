@@ -1,0 +1,31 @@
+{
+  "change": "file-watch-reload-loop",
+  "kind": "holistic",
+  "reviewer": "reviewers/r_gpt",
+  "verdict": "APPROVE",
+  "impl_commit": "e66f5270f",
+  "impl_hash": "sha256:7550bec6687cf2f2c34e5fe84595236a178bb20d9dee0ac0a8f34e1112147a99 (plan artifacts, rule-closed by ruling-eopus-823b; see .bless.json for the full hash chain incl. amendments 3861ad8c…3789)",
+  "date": "2026-12-24",
+  "rounds": [
+    "round 1: REJECT — missing loop-level rescan→recovery test (spec owner) + idle-seam receive-loop duplication",
+    "round 2: REJECT — disabled select branch still constructed the quiesce timer (panic without time driver); rescan test lacked a parked-channel proof",
+    "round 3: APPROVE — async-block lazy timer construction verified (select! never polls the disabled branch body); !tx.is_closed() distinguishes parking from early exit"
+  ],
+  "task_review_rounds": {
+    "task_1_1": "5 rounds (REJECT×4: try_recv production scheduling; vacuous shutdown test; idle_seq reset; receipt proof) then APPROVE",
+    "task_1_2": "3 rounds (REJECT×2: wall-clock wait in paused test; wait_for_condition stragglers + arm-5 schedule) then APPROVE",
+    "task_1_3": "conductor-executed verification (command runs, no code)"
+  },
+  "evidence": {
+    "red_green": {
+      "filter_reverted": "over_64_folders_settles_zero_passes_in_quiet_window FAILED ('condition not met within 5s' — drained gate never settles)",
+      "backoff_reverted": "sustained_overflow_recoveries_are_backed_off_not_spinning FAILED (deferral assert, reload_watcher.rs:5258)"
+    },
+    "flake_check": "5/5 runs of both real-fs tests, consistent timings",
+    "lanes": "hot_reload 7 ok; hexagonal 33 ok; lib+test-support 1315 ok; sql_deadline_ordering 5 ok (camel-test/camel-core/camel-component-sql rows share the command)",
+    "gate_sweep": "bash scripts/gates-local.sh (transient systemd unit, polled in-turn) EXIT 0 — 90 PASS, 0 FAIL; skipped-by-default: lint-commits, lint-bridge-releases, doc-guide-test (docs/ unchanged), cargo-audit (CI-owned)",
+    "workspace": "cargo build --workspace ok; cargo test --workspace --lib 74 binaries ok, exit 0",
+    "lints": "clippy -p camel-core --all-targets -D warnings clean; fmt --check clean; lint-test-sleep 471/471 ceiling respected; lint-unbounded-wait 0"
+  },
+  "probe823": "deleted; rg probe823 crates/ returns nothing"
+}
