@@ -1,0 +1,111 @@
+{
+  "kind": "spec",
+  "change": "mqtt-producer-puback-wait",
+  "bd": "rc-926so",
+  "expert": "e_gpt",
+  "verdict": "REJECTED",
+  "outcome": "blocked: blessing-loop",
+  "round": 3,
+  "dispatches_used": 4,
+  "cap": "first pass + 3 re-blesses (owner directive 2026-11-20); exhausted \u2014 no further expert dispatch, no self-bless",
+  "final_hash": "sha256:9256958eb1141b07ae0fb6ad29ad912d6fe17852f31e2c58fd6cdc439beac985",
+  "ruling": {
+    "ref": ".opencode/fleet/inbox/reference/ruling-eopus-829-2026-12-24.md",
+    "disposition": "(d) apply F1-F4 dictated fixes, one confirmation dispatch",
+    "window": "confirmation-829",
+    "budget": 1,
+    "hunk_map": {
+      "F1": [
+        "design.md Approach (producer.rs bullet): wait_completion_async -> wait_async + deadline-first helper + variant-matched interpretation (QoS1 accepts only Qos1(_), QoS2 only Qos2Completed(_)) + mismatch error contract line",
+        "design.md Tests: added 'Mismatched acknowledgment' bullet",
+        "spec.md Requirement 1: added scenario 'QoS 2 publish answered with PUBACK is not success'"
+      ],
+      "F2": [
+        "design.md Approach (helper paragraph): deadline checked FIRST \u2014 now >= deadline returns bounded-wait error whatever the inner result; only before deadline interpret Ok/Err/mismatch",
+        "design.md Tests: 'Deadline-first accept/reject (unit)' bullet extended (ready success AND ready error at/after expiry -> bounded-wait failure; before expiry -> success / confirmation-failure error)",
+        "spec.md scenario 'Confirmation observed after expiration is rejected': GIVEN/WHEN/THEN rewritten per ruling"
+      ],
+      "F3": [
+        "design.md Tests: 'QoS-0 saturation regression (staged)' bullet \u2014 prefill 16 completed enqueues, then 16 admission-blocked holders",
+        "spec.md scenario 'Confirmed publish fails bounded when fire-and-forget callers hold all permits': GIVEN rewritten with prefill staging; THEN unchanged"
+      ],
+      "F4": [
+        "design.md probe item 5: '(may still be delivered \u2014 at-least-once)' -> '(delivery is unknown; see the error contract)'; no other at-least-once delivery claim remains in artifacts (grep verified; only .bless.json history mentions them)"
+      ]
+    },
+    "confirmation_hash": "sha256:4f4c5d427e8f7fd4a5e413f4be739ed84542b8cc612752d68292a68da1a7ef38"
+  },
+  "confirmation_verdict": {
+    "verdict": "BLESSED",
+    "expert": "e_gpt",
+    "session": "ses_d56c5840cffepKNkGVIpZX8IoI",
+    "window": "confirmation-829",
+    "budget_used": "1/1",
+    "f1_f4": "all APPLIED-CORRECTLY",
+    "advisory": [
+      "design.md:26-34 conflates requests queued in the channel with publishes already in flight \u2014 non-blocking; staged tests withhold CONNACK before request selection (eventloop.rs:1023-1038)"
+    ],
+    "final_hash": "sha256:4f4c5d427e8f7fd4a5e413f4be739ed84542b8cc612752d68292a68da1a7ef38"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "hash": "sha256:436d687ac8ff463e1be42e562078f9a701eacc92e8672e051d7b7647ca2a6367",
+      "verdict": "REJECTED",
+      "findings": [
+        "semantic: deadline must cover channel admission (publish_tracked().await awaits bounded-channel capacity; 17th publish blocks before any per-phase timer)",
+        "semantic: reconnect/replay claim wrong for default cleanSession=true \u2014 fresh CONNACK resets session, pending tracked publishes fail with SessionReset (eventloop.rs:375-385/682)",
+        "wording: confirmation = broker protocol milestone, not subscriber delivery; remove README aside",
+        "wording: publish_tracked citation + strict true/false parse rule mirrored in design"
+      ]
+    },
+    {
+      "round": 1,
+      "hash": "sha256:6d60755dfc3ad1f2fb576903024cb1bb423eb99c3d7f4f34195c11893f642ab8",
+      "verdict": "REJECTED",
+      "findings": [
+        "semantic: semaphore acquire must sit inside the deadline (legacy QoS 0 callers can hold all permits on channel admission; confirmed call would hang behind them)",
+        "semantic: saturation scenario exercised the semaphore, not channel admission (rumqttc protocol window 100 > channel 16) \u2014 two-wave fixture required",
+        "semantic: admission timeout cannot guarantee non-delivery (channel send can complete concurrently with the Elapsed result; drop cannot revoke)",
+        "structural: recovery/cancellation scenarios must exhaust all 16 permits before asserting release"
+      ]
+    },
+    {
+      "round": 2,
+      "hash": "sha256:830a95682720abc26a1973cac86cc5dbc18302d4d0c1b1f65563d45e8a1c284a",
+      "verdict": "REJECTED",
+      "findings": [
+        "semantic: Tokio polls the wrapped future before the timer (time/timeout.rs:210-222) \u2014 late success must be rejected (fail-closed expiry check, deadline anchored at Service::call entry)",
+        "semantic: metadata.rs catalog registration mandatory \u2014 R-URI-KNOWN route lint (ruriknown.rs:319-326) reports unregistered URI options as unknown-option errors",
+        "structural: cancellation scenario needs a progress witness (unique topic observed+PUBACKed by broker, 17th succeeds while long-deadline holders keep permits)",
+        "wording: delivery-after-failure must be 'unknown', not 'at-least-once' (spec fixed; design.md still carries the claim \u2014 round-3 NOT-RESOLVED item)"
+      ]
+    },
+    {
+      "round": 3,
+      "hash": "sha256:9256958eb1141b07ae0fb6ad29ad912d6fe17852f31e2c58fd6cdc439beac985",
+      "verdict": "REJECTED",
+      "findings": [
+        "semantic: wait_completion_async() discards PublishResult \u2014 rumqttc PUBACK handler matches outstanding pkid without QoS check (state.rs:1168-1203), so a PUBACK for a QoS 2 publish can report success without PUBCOMP; use wait_async() and require the result variant to match the resolved QoS, add a mismatched-ack scenario",
+        "semantic: expiry check must precede inner-result interpretation \u2014 a ready SessionReset polled at expiry returns the reset error while the spec requires any late result to become the timeout failure; test both a ready success and a ready error at the boundary",
+        "structural: QoS 0 saturation fixture needs channel prefill \u2014 the first 16 legacy publishes complete their enqueues and RELEASE permits; only the next 16 QoS 0 callers (blocked on full-channel admission) hold all permits; prefill, then stage, then start the confirmed call",
+        "wording: design.md:54-58 still says 'at-least-once' \u2014 remove the claim (spec.md already corrected)"
+      ]
+    }
+  ],
+  "remediation_for_resume": "Apply the 4 round-3 fixes to design.md + delta spec (variant-matched wait_async contract, expiry-before-interpretation precedence, QoS-0 prefill staging, design wording), validate, and run a FRESH spec-bless gate (new cap). The probe conclusions and contract shape are stable across all rounds; rounds 0-2 fixes are applied and verified. Do not re-run rounds 0-2 questions.",
+  "plan_bless": {
+    "verdict": "BLESSED",
+    "expert": "e_gpt",
+    "rounds": 4,
+    "budget_used": "4/4 (plan gate)",
+    "round_history": [
+      "round1 REJECTED (BLESS-WITH-FIXES 5 findings: fixture compile, cancellation vacuous, --noreport, combined-URI advisory, deadline wording)",
+      "round2 BLESS-WITH-FIXES (deadline anchor, two-wave proof, traceability; +3 important: late phase errors, topic ownership, broker handshake)",
+      "round3 BLESS-WITH-FIXES (traceability full-message equality; +3 important: branch circularity, 300ms test evidence, handshake helper)",
+      "round4 BLESSED \u2014 4/4 resolved, 0 new findings, 0 fixes remaining"
+    ],
+    "final_plan_hash": "sha256:cb2093917b60f826fd22a8ee31cfd3640c28ae83047b6a4d32a46fb8922affd2",
+    "reviewer_loop": "r_glm REJECT->5 fixes->APPROVE-WITH-FINDINGS->1 minor fix; then e_gpt plan gate rounds 1-4"
+  }
+}

@@ -8,7 +8,7 @@
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,18 +16,19 @@ use bytes::BytesMut;
 use rumqttc::QoS;
 use rumqttc::mqttbytes::Error;
 use rumqttc::mqttbytes::v4::{
-    ConnAck, Connect, ConnectReturnCode, Packet, PubAck, Publish, SubAck, Subscribe,
-    SubscribeReasonCode,
+    ConnAck, Connect, ConnectReturnCode, Packet, PubAck, PubComp, PubRec, PubRel, Publish, SubAck,
+    Subscribe, SubscribeReasonCode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 const MAX_PACKET_SIZE: usize = 262_144;
 const INNER_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const TOPIC: &str = "drain/test";
+const SILENCE_WINDOW: Duration = Duration::from_millis(300);
 
 // ─── Wire helpers ──────────────────────────────────────────────────────────
 
@@ -324,6 +325,309 @@ async fn join_bounded(handle: &mut JoinHandle<Result<(), String>>) -> Result<(),
     }
 }
 
+// ─── Producer harness ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReceivedPublish {
+    pub topic: String,
+    pub pkid: Option<u16>,
+    pub qos: QoS,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProducerScript {
+    /// CONNACK; PUBACK echoing each QoS 1 PUBLISH's pkid; ignore PUBREL/others.
+    AckQos1,
+    /// PUBREC(pkid) on each QoS 2 PUBLISH; PUBCOMP(pkid) on each PUBREL.
+    CompleteQos2,
+    /// CONNACK; never ack any publish.
+    WithholdPubAck,
+    /// PUBREC(pkid) on QoS 2 PUBLISH; never PUBCOMP (even after PUBREL);
+    /// record each received PUBREL pkid.
+    PubRecNoPubComp,
+    /// Respond PUBACK(pkid) to a QoS 2 PUBLISH (mismatched ack fixture).
+    PubAckForQos2,
+    /// Read CONNECT; never respond.
+    WithholdConnack,
+    /// First accepted connection: CONNACK, record publishes, close once
+    /// `drop_after` publishes arrived (no acks); later connections behave
+    /// like `AckQos1`.
+    DropThenAck { drop_after: u16 },
+    /// PUBACK QoS 1 publishes whose topic is listed in `ack_topics`; withhold
+    /// acknowledgement for every other publish.
+    WithholdPubAckExcept { ack_topics: Vec<String> },
+}
+
+pub(crate) struct ProducerBroker {
+    addr: SocketAddr,
+    listener: Arc<TcpListener>,
+    publishes: Arc<Mutex<Vec<ReceivedPublish>>>,
+    pubrels: Arc<Mutex<Vec<u16>>>,
+    connections: Arc<AtomicU16>,
+}
+
+impl ProducerBroker {
+    pub(crate) async fn bind() -> Self {
+        let listener = match timeout(INNER_TIMEOUT, TcpListener::bind(("127.0.0.1", 0))).await {
+            Ok(Ok(listener)) => listener,
+            Ok(Err(err)) => panic!("producer broker bind failed: {err}"),
+            Err(_) => panic!("producer broker bind timed out"),
+        };
+        let addr = listener.local_addr().expect("producer broker local addr");
+        Self {
+            addr,
+            listener: Arc::new(listener),
+            publishes: Arc::new(Mutex::new(Vec::new())),
+            pubrels: Arc::new(Mutex::new(Vec::new())),
+            connections: Arc::new(AtomicU16::new(0)),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn received_publishes(&self) -> Vec<ReceivedPublish> {
+        self.publishes.lock().expect("publishes lock").clone()
+    }
+
+    pub(crate) fn received_pubrels(&self) -> Vec<u16> {
+        self.pubrels.lock().expect("pubrels lock").clone()
+    }
+
+    pub(crate) fn serve(&self, script: ProducerScript) -> JoinHandle<Result<(), String>> {
+        let listener = Arc::clone(&self.listener);
+        let publishes = Arc::clone(&self.publishes);
+        let pubrels = Arc::clone(&self.pubrels);
+        let connections = Arc::clone(&self.connections);
+
+        tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            loop {
+                let (stream, _peer) = match timeout(INNER_TIMEOUT, listener.accept()).await {
+                    Ok(Ok(accepted)) => accepted,
+                    Ok(Err(err)) => return Err(format!("producer broker accept failed: {err}")),
+                    Err(_) => return Err("producer broker accept timed out".to_string()),
+                };
+                let connection_index = connections.fetch_add(1, Ordering::SeqCst);
+                let publishes = Arc::clone(&publishes);
+                let pubrels = Arc::clone(&pubrels);
+                tasks.spawn(run_producer_connection(
+                    stream,
+                    connection_index,
+                    script.clone(),
+                    publishes,
+                    pubrels,
+                ));
+                while tasks.try_join_next().is_some() {}
+            }
+        })
+    }
+}
+
+async fn run_producer_connection(
+    mut stream: TcpStream,
+    connection_index: u16,
+    script: ProducerScript,
+    publishes: Arc<Mutex<Vec<ReceivedPublish>>>,
+    pubrels: Arc<Mutex<Vec<u16>>>,
+) -> Result<(), String> {
+    let effective = match script {
+        ProducerScript::DropThenAck { .. } if connection_index > 0 => ProducerScript::AckQos1,
+        other => other,
+    };
+    let mut read_buf = BytesMut::with_capacity(4096);
+    let mut publish_count: u16 = 0;
+
+    loop {
+        loop {
+            let packet = match Packet::read(&mut read_buf, MAX_PACKET_SIZE) {
+                Ok(packet) => packet,
+                Err(Error::InsufficientBytes(_)) => break,
+                Err(err) => return Err(format!("producer broker decode failed: {err}")),
+            };
+            match packet {
+                Packet::Connect(_) => {
+                    if !matches!(&effective, ProducerScript::WithholdConnack) {
+                        let response = encode_connack();
+                        write_bounded(&mut stream, &response, "producer connack").await?;
+                    }
+                }
+                Packet::Publish(publish) => {
+                    let pkid = publish.pkid;
+                    let qos = publish.qos;
+                    let topic = String::from_utf8_lossy(&publish.topic).into_owned();
+                    let received = ReceivedPublish {
+                        topic: topic.clone(),
+                        pkid: (pkid != 0).then_some(pkid),
+                        qos,
+                    };
+                    publishes.lock().expect("publishes lock").push(received);
+                    publish_count = publish_count.saturating_add(1);
+                    match &effective {
+                        ProducerScript::AckQos1 => {
+                            if qos == QoS::AtLeastOnce {
+                                let response = encode_puback(pkid);
+                                write_bounded(&mut stream, &response, "producer puback").await?;
+                            }
+                        }
+                        ProducerScript::CompleteQos2 | ProducerScript::PubRecNoPubComp => {
+                            if qos == QoS::ExactlyOnce {
+                                let response = encode_pubrec(pkid);
+                                write_bounded(&mut stream, &response, "producer pubrec").await?;
+                            }
+                        }
+                        ProducerScript::WithholdPubAck | ProducerScript::WithholdConnack => {}
+                        ProducerScript::PubAckForQos2 => {
+                            if qos == QoS::ExactlyOnce {
+                                let response = encode_puback(pkid);
+                                write_bounded(&mut stream, &response, "producer puback for qos2")
+                                    .await?;
+                            }
+                        }
+                        ProducerScript::DropThenAck { drop_after } => {
+                            if connection_index == 0 && publish_count >= *drop_after {
+                                return Ok(());
+                            }
+                        }
+                        ProducerScript::WithholdPubAckExcept { ack_topics } => {
+                            if qos == QoS::AtLeastOnce
+                                && ack_topics
+                                    .iter()
+                                    .any(|ack_topic| ack_topic.as_str() == topic.as_str())
+                            {
+                                let response = encode_puback(pkid);
+                                write_bounded(&mut stream, &response, "producer puback except")
+                                    .await?;
+                            }
+                        }
+                    }
+                }
+                Packet::PubRel(pubrel) => match &effective {
+                    ProducerScript::CompleteQos2 => {
+                        let response = encode_pubcomp(pubrel.pkid);
+                        write_bounded(&mut stream, &response, "producer pubcomp").await?;
+                    }
+                    ProducerScript::PubRecNoPubComp => {
+                        pubrels.lock().expect("pubrels lock").push(pubrel.pkid);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        match timeout(INNER_TIMEOUT, stream.read_buf(&mut read_buf)).await {
+            Ok(Ok(0)) => {
+                if read_buf.is_empty() {
+                    return Ok(());
+                }
+                return Err("eof with partial packet buffered".to_string());
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(format!("producer broker socket read failed: {err}")),
+            Err(_) => return Err("producer broker read timed out".to_string()),
+        }
+    }
+}
+
+fn encode_puback(pkid: u16) -> BytesMut {
+    let mut buf = BytesMut::new();
+    PubAck::new(pkid).write(&mut buf).expect("puback encode");
+    buf
+}
+
+fn encode_pubrec(pkid: u16) -> BytesMut {
+    let mut buf = BytesMut::new();
+    PubRec::new(pkid).write(&mut buf).expect("pubrec encode");
+    buf
+}
+
+fn encode_pubcomp(pkid: u16) -> BytesMut {
+    let mut buf = BytesMut::new();
+    PubComp::new(pkid).write(&mut buf).expect("pubcomp encode");
+    buf
+}
+
+fn encode_pubrel(pkid: u16) -> BytesMut {
+    let mut buf = BytesMut::new();
+    PubRel::new(pkid).write(&mut buf).expect("pubrel encode");
+    buf
+}
+
+fn encode_connect(client_id: &str) -> BytesMut {
+    let mut buf = BytesMut::new();
+    Connect::new(client_id)
+        .write(&mut buf)
+        .expect("connect encode");
+    buf
+}
+
+fn encode_client_publish(topic: &str, qos: QoS, pkid: u16, payload: &str) -> BytesMut {
+    let mut buf = BytesMut::new();
+    let mut publish = Publish::new(topic, qos, payload.to_string());
+    publish.pkid = pkid;
+    publish.write(&mut buf).expect("client publish encode");
+    buf
+}
+
+enum ReadOutcome {
+    Packet(Packet),
+    Eof,
+}
+
+async fn read_packet_or_eof(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+) -> Result<ReadOutcome, String> {
+    loop {
+        match Packet::read(buf, MAX_PACKET_SIZE) {
+            Ok(packet) => return Ok(ReadOutcome::Packet(packet)),
+            Err(Error::InsufficientBytes(_)) => {}
+            Err(err) => return Err(format!("client decode failed: {err}")),
+        }
+        match stream.read_buf(buf).await {
+            Ok(0) => return Ok(ReadOutcome::Eof),
+            Ok(_) => {}
+            Err(err) => return Err(format!("client read failed: {err}")),
+        }
+    }
+}
+
+async fn read_packet_bounded(stream: &mut TcpStream, buf: &mut BytesMut, label: &str) -> Packet {
+    match timeout(TEST_TIMEOUT, read_packet_or_eof(stream, buf)).await {
+        Ok(Ok(ReadOutcome::Packet(packet))) => packet,
+        Ok(Ok(ReadOutcome::Eof)) => panic!("{label}: unexpected eof from broker"),
+        Ok(Err(err)) => panic!("{label}: {err}"),
+        Err(_) => panic!("{label}: timed out waiting for broker packet"),
+    }
+}
+
+async fn connect_and_connack(stream: &mut TcpStream, client_id: &str) {
+    let connect = encode_connect(client_id);
+    write_client_packets(stream, &connect, "connect").await;
+    let mut buf = BytesMut::new();
+    match read_packet_bounded(stream, &mut buf, "connack").await {
+        Packet::ConnAck(_) => {}
+        other => panic!("{client_id}: expected CONNACK as first packet, got {other:?}"),
+    }
+}
+
+async fn wait_until_bounded(mut done: impl FnMut() -> bool, label: &str) {
+    let poll = async {
+        loop {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    match timeout(TEST_TIMEOUT, poll).await {
+        Ok(()) => {}
+        Err(_) => panic!("{label}: timed out waiting for broker state"),
+    }
+}
+
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 #[test]
@@ -444,4 +748,256 @@ async fn broker_smoke_one_by_one_mode() {
     assert!(broker.closed(), "broker observed clean EOF");
     assert_eq!(broker.health(), Some(Ok(())));
     assert_eq!(broker.pubacks(), vec![1, 2]);
+}
+
+// ─── Producer harness tests ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn producer_harness_ackqos1_echoes_pkid() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::AckQos1);
+
+    let mut client = connect_client(broker.addr()).await;
+    connect_and_connack(&mut client, "ack-qos1").await;
+
+    let publish = encode_client_publish("p/t", QoS::AtLeastOnce, 7, "hello");
+    write_client_packets(&mut client, &publish, "publish").await;
+
+    let mut buf = BytesMut::new();
+    match read_packet_bounded(&mut client, &mut buf, "puback").await {
+        Packet::PubAck(ack) => assert_eq!(ack.pkid, 7, "PUBACK echoes the publish pkid"),
+        other => panic!("expected PUBACK, got {other:?}"),
+    }
+
+    assert_eq!(
+        broker.received_publishes(),
+        vec![ReceivedPublish {
+            topic: "p/t".to_string(),
+            pkid: Some(7),
+            qos: QoS::AtLeastOnce,
+        }],
+        "exactly one publish recorded"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_puback_for_qos2_fixture() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::PubAckForQos2);
+
+    let mut client = connect_client(broker.addr()).await;
+    connect_and_connack(&mut client, "puback-qos2").await;
+
+    let publish = encode_client_publish("p/t", QoS::ExactlyOnce, 3, "mismatch");
+    write_client_packets(&mut client, &publish, "qos2 publish").await;
+
+    let mut buf = BytesMut::new();
+    match read_packet_bounded(&mut client, &mut buf, "puback for qos2").await {
+        Packet::PubAck(ack) => assert_eq!(ack.pkid, 3, "PUBACK echoes the QoS 2 pkid"),
+        other => panic!("expected PUBACK, got {other:?}"),
+    }
+
+    let received = broker.received_publishes();
+    assert_eq!(received.len(), 1, "one publish recorded");
+    assert_eq!(received[0].pkid, Some(3));
+    assert_eq!(received[0].qos, QoS::ExactlyOnce);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_completeqos2_pubrec_then_pubcomp() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::CompleteQos2);
+
+    let mut client = connect_client(broker.addr()).await;
+    connect_and_connack(&mut client, "complete-qos2").await;
+
+    let publish = encode_client_publish("p/t", QoS::ExactlyOnce, 5, "qos2");
+    write_client_packets(&mut client, &publish, "qos2 publish").await;
+
+    let mut buf = BytesMut::new();
+    match read_packet_bounded(&mut client, &mut buf, "pubrec").await {
+        Packet::PubRec(rec) => assert_eq!(rec.pkid, 5, "PUBREC carries the publish pkid"),
+        other => panic!("expected PUBREC, got {other:?}"),
+    }
+
+    let pubrel = encode_pubrel(5);
+    write_client_packets(&mut client, &pubrel, "pubrel").await;
+
+    match read_packet_bounded(&mut client, &mut buf, "pubcomp").await {
+        Packet::PubComp(comp) => assert_eq!(comp.pkid, 5, "PUBCOMP carries the pubrel pkid"),
+        other => panic!("expected PUBCOMP, got {other:?}"),
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_withhold_connack_silent() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::WithholdConnack);
+
+    let mut client = connect_client(broker.addr()).await;
+    let connect = encode_connect("withhold-connack");
+    write_client_packets(&mut client, &connect, "connect").await;
+
+    let mut buf = BytesMut::new();
+    let result = timeout(SILENCE_WINDOW, read_packet_or_eof(&mut client, &mut buf)).await;
+    assert!(
+        result.is_err(),
+        "WithholdConnack must not answer CONNECT within the silence window"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_withhold_puback_silent() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::WithholdPubAck);
+
+    let mut client = connect_client(broker.addr()).await;
+    connect_and_connack(&mut client, "withhold-puback").await;
+
+    let publish = encode_client_publish("p/t", QoS::AtLeastOnce, 9, "silent");
+    write_client_packets(&mut client, &publish, "publish").await;
+
+    let mut buf = BytesMut::new();
+    let result = timeout(SILENCE_WINDOW, read_packet_or_eof(&mut client, &mut buf)).await;
+    assert!(
+        result.is_err(),
+        "WithholdPubAck must not send PUBACK within the silence window"
+    );
+
+    wait_until_bounded(
+        || {
+            broker
+                .received_publishes()
+                .iter()
+                .any(|publish| publish.pkid == Some(9))
+        },
+        "withhold puback recorded publish",
+    )
+    .await;
+    assert_eq!(broker.received_publishes().len(), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_pubrecnopubcomp_records_pubrel() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::PubRecNoPubComp);
+
+    let mut client = connect_client(broker.addr()).await;
+    connect_and_connack(&mut client, "pubrec-nopubcomp").await;
+
+    let publish = encode_client_publish("p/t", QoS::ExactlyOnce, 4, "qos2");
+    write_client_packets(&mut client, &publish, "qos2 publish").await;
+
+    let mut buf = BytesMut::new();
+    match read_packet_bounded(&mut client, &mut buf, "pubrec").await {
+        Packet::PubRec(rec) => assert_eq!(rec.pkid, 4, "PUBREC carries the publish pkid"),
+        other => panic!("expected PUBREC, got {other:?}"),
+    }
+
+    let pubrel = encode_pubrel(4);
+    write_client_packets(&mut client, &pubrel, "pubrel").await;
+
+    wait_until_bounded(
+        || broker.received_pubrels() == vec![4],
+        "pubrec-nopubcomp recorded pubrel",
+    )
+    .await;
+
+    let result = timeout(SILENCE_WINDOW, read_packet_or_eof(&mut client, &mut buf)).await;
+    assert!(
+        result.is_err(),
+        "PubRecNoPubComp must not send PUBCOMP within the silence window"
+    );
+    assert_eq!(broker.received_pubrels(), vec![4]);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_drop_then_ack_serves_reconnect() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::DropThenAck { drop_after: 1 });
+
+    // Connection 1: handshake, publish, then the broker drops the socket.
+    let mut first = connect_client(broker.addr()).await;
+    connect_and_connack(&mut first, "drop-then-ack-1").await;
+    let publish = encode_client_publish("p/t", QoS::AtLeastOnce, 1, "first");
+    write_client_packets(&mut first, &publish, "first publish").await;
+
+    let mut first_buf = BytesMut::new();
+    let outcome = timeout(TEST_TIMEOUT, read_packet_or_eof(&mut first, &mut first_buf)).await;
+    match outcome {
+        Ok(Ok(ReadOutcome::Eof)) => {}
+        Ok(Ok(_)) => panic!("expected EOF after drop_after publishes, got a packet"),
+        Ok(Err(err)) => panic!("first connection read failed: {err}"),
+        Err(_) => panic!("first connection EOF read timed out"),
+    }
+
+    // Connection 2: fresh-session reconnect gets normal QoS 1 acks.
+    let mut second = connect_client(broker.addr()).await;
+    connect_and_connack(&mut second, "drop-then-ack-2").await;
+    let publish = encode_client_publish("p/t", QoS::AtLeastOnce, 1, "second");
+    write_client_packets(&mut second, &publish, "second publish").await;
+
+    let mut second_buf = BytesMut::new();
+    match read_packet_bounded(&mut second, &mut second_buf, "reconnect puback").await {
+        Packet::PubAck(ack) => assert_eq!(ack.pkid, 1, "reconnected session acks QoS 1"),
+        other => panic!("expected PUBACK on reconnect, got {other:?}"),
+    }
+
+    wait_until_bounded(
+        || broker.received_publishes().len() == 2,
+        "drop-then-ack two recorded publishes",
+    )
+    .await;
+    assert_eq!(
+        broker.received_publishes().len(),
+        2,
+        "one publish per connection"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn producer_harness_withhold_puback_except_selective() {
+    let broker = ProducerBroker::bind().await;
+    let handle = broker.serve(ProducerScript::WithholdPubAckExcept {
+        ack_topics: vec!["ack/me".to_string()],
+    });
+
+    let mut client = connect_client(broker.addr()).await;
+    connect_and_connack(&mut client, "withhold-puback-except").await;
+
+    let ack_publish = encode_client_publish("ack/me", QoS::AtLeastOnce, 11, "acked");
+    write_client_packets(&mut client, &ack_publish, "listed publish").await;
+
+    let mut buf = BytesMut::new();
+    match read_packet_bounded(&mut client, &mut buf, "selective puback").await {
+        Packet::PubAck(ack) => assert_eq!(ack.pkid, 11, "listed topic gets its PUBACK"),
+        other => panic!("expected PUBACK for listed topic, got {other:?}"),
+    }
+
+    let withheld_publish = encode_client_publish("hold/me", QoS::AtLeastOnce, 12, "withheld");
+    write_client_packets(&mut client, &withheld_publish, "unlisted publish").await;
+
+    let mut buf = BytesMut::new();
+    let result = timeout(SILENCE_WINDOW, read_packet_or_eof(&mut client, &mut buf)).await;
+    assert!(
+        result.is_err(),
+        "WithholdPubAckExcept must not PUBACK an unlisted topic within the silence window"
+    );
+
+    wait_until_bounded(
+        || broker.received_publishes().len() == 2,
+        "withhold-puback-except recorded publishes",
+    )
+    .await;
+    let received = broker.received_publishes();
+    assert_eq!(received[0].topic, "ack/me");
+    assert_eq!(received[1].topic, "hold/me");
+    handle.abort();
 }

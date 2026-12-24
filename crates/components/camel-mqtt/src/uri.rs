@@ -79,6 +79,23 @@ pub fn parse_mqtt_uri(uri: &str) -> Result<MqttEndpointConfig, CamelError> {
 
     let retain = matches!(params.get("retain"), Some("true"));
 
+    let confirm_publish = match params.get("confirmPublish") {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(v) => {
+            return Err(CamelError::Config(format!(
+                "mqtt: invalid confirmPublish={v}"
+            )));
+        }
+    };
+
+    let publish_ack_timeout_ms = match params.get("publishAckTimeoutMs") {
+        Some(v) => v
+            .parse::<u64>()
+            .map_err(|_| CamelError::Config(format!("mqtt: invalid publishAckTimeoutMs={v}")))?,
+        None => 30_000,
+    };
+
     let keep_alive_secs = params
         .get("keepAliveSecs")
         .and_then(|v| v.parse::<u64>().ok())
@@ -99,6 +116,8 @@ pub fn parse_mqtt_uri(uri: &str) -> Result<MqttEndpointConfig, CamelError> {
         ack_mode,
         clean_session,
         retain,
+        confirm_publish,
+        publish_ack_timeout_ms,
         keep_alive_secs,
         max_payload_bytes,
         client_id_override,
@@ -264,6 +283,44 @@ mod tests {
     #[test]
     fn parse_rejects_invalid_ack_mode() {
         assert!(parse_mqtt_uri("mqtt://local?topics=x&ackMode=fast").is_err());
+    }
+
+    #[test]
+    fn parse_confirm_publish_true_false_and_rejects_other() {
+        let cfg = parse_mqtt_uri("mqtt://local/out?confirmPublish=true").unwrap();
+        assert!(cfg.confirm_publish);
+
+        let cfg = parse_mqtt_uri("mqtt://local/out?confirmPublish=false").unwrap();
+        assert!(!cfg.confirm_publish);
+
+        let err = parse_mqtt_uri("mqtt://local/out?confirmPublish=maybe").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid confirmPublish"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_publish_ack_timeout_ms_strict() {
+        let cfg = parse_mqtt_uri("mqtt://local/out?publishAckTimeoutMs=250").unwrap();
+        assert_eq!(cfg.publish_ack_timeout_ms, 250);
+
+        let cfg = parse_mqtt_uri("mqtt://local/out").unwrap();
+        assert_eq!(cfg.publish_ack_timeout_ms, 30_000);
+
+        let err = parse_mqtt_uri("mqtt://local/out?publishAckTimeoutMs=abc").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid publishAckTimeoutMs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_combined_confirm_uri_matches_spec_given() {
+        let cfg = parse_mqtt_uri("mqtt://broker/out?confirmPublish=true&publishAckTimeoutMs=250")
+            .unwrap();
+        assert!(cfg.confirm_publish);
+        assert_eq!(cfg.publish_ack_timeout_ms, 250);
     }
 
     #[test]

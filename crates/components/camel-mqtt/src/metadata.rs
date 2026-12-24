@@ -25,6 +25,12 @@ pub(super) struct MqttMetadataDescriptor {
     #[uri_param(name = "retain", default = "false")]
     pub _retain: bool,
 
+    #[uri_param(name = "confirmPublish", default = "false")]
+    pub _confirm_publish: bool,
+
+    #[uri_param(name = "publishAckTimeoutMs", default = "30000")]
+    pub _publish_ack_timeout_ms: u64,
+
     #[uri_param(name = "keepAliveSecs", default = "60")]
     pub _keep_alive_secs: u64,
 
@@ -50,8 +56,10 @@ mod tests {
             "ackMode",
             "cleanSession",
             "clientId",
+            "confirmPublish",
             "keepAliveSecs",
             "maxPayloadBytes",
+            "publishAckTimeoutMs",
             "qos",
             "retain",
             "topics",
@@ -73,6 +81,28 @@ mod tests {
             qos.default_value.as_deref(),
             Some("1"),
             "qos must carry default = \"1\" (matches parser AtLeastOnce default)"
+        );
+
+        let confirm_publish = meta
+            .uri_options
+            .iter()
+            .find(|o| o.name == "confirmPublish")
+            .expect("confirmPublish must be present");
+        assert_eq!(
+            confirm_publish.default_value.as_deref(),
+            Some("false"),
+            "confirmPublish must carry default = \"false\""
+        );
+
+        let publish_ack_timeout_ms = meta
+            .uri_options
+            .iter()
+            .find(|o| o.name == "publishAckTimeoutMs")
+            .expect("publishAckTimeoutMs must be present");
+        assert_eq!(
+            publish_ack_timeout_ms.default_value.as_deref(),
+            Some("30000"),
+            "publishAckTimeoutMs must carry default = \"30000\""
         );
     }
 }

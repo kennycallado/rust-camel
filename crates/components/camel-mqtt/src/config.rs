@@ -147,6 +147,8 @@ pub struct MqttEndpointConfig {
     pub ack_mode: AckMode,
     pub clean_session: bool,
     pub retain: bool,
+    pub confirm_publish: bool,
+    pub publish_ack_timeout_ms: u64,
     pub keep_alive_secs: u64,
     pub max_payload_bytes: usize,
     pub client_id_override: Option<String>,
@@ -165,6 +167,8 @@ impl Default for MqttEndpointConfig {
             ack_mode: AckMode::Auto,
             clean_session: true,
             retain: false,
+            confirm_publish: false,
+            publish_ack_timeout_ms: 30_000,
             keep_alive_secs: 60,
             max_payload_bytes: 256 * 1024,
             client_id_override: None,
@@ -188,6 +192,11 @@ impl MqttEndpointConfig {
                 "mqtt: ackMode=manual with QoS 1/2 requires cleanSession=false \
                  (with cleanSession=true, broker may discard unacked messages on reconnect)"
                     .into(),
+            ));
+        }
+        if self.publish_ack_timeout_ms == 0 {
+            return Err(CamelError::Config(
+                "mqtt: publishAckTimeoutMs must be greater than 0".into(),
             ));
         }
         if self.keep_alive_secs > u64::from(u16::MAX) {
@@ -446,6 +455,30 @@ mod tests {
             err.to_string().contains("keepAliveSecs must be <= 65535"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn endpoint_config_rejects_zero_publish_ack_timeout() {
+        let mut cfg = MqttEndpointConfig::default();
+        cfg.broker_name = "primary".to_string();
+        cfg.publish_ack_timeout_ms = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("publishAckTimeoutMs must be greater than 0"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn endpoint_config_defaults_fire_and_forget() {
+        let mut cfg = MqttEndpointConfig::default();
+        cfg.broker_name = "primary".to_string();
+        assert!(!cfg.confirm_publish);
+        assert_eq!(cfg.publish_ack_timeout_ms, 30_000);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

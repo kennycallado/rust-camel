@@ -1,0 +1,21 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "r_glm",
+  "kind": "holistic",
+  "change": "mqtt-producer-puback-wait",
+  "bd": "rc-926so",
+  "impl_hash": "bb598be123e648c43fc5d0155d73e2d39ff1f138",
+  "head_at_review": "3c889ca48",
+  "spec_bless": "sha256:4f4c5d427e8f7fd4a5e413f4be739ed84542b8cc612752d68292a68da1a7ef38 (confirmation dispatch, e_gpt)",
+  "plan_bless": "sha256:cb2093917b60f826fd22a8ee31cfd3640c28ae83047b6a4d32a46fb8922affd2 (round 4, e_gpt)",
+  "findings": [
+    {
+      "severity": "minor",
+      "kind": "master-mirror",
+      "note": "crates/components/camel-mqtt/README.md:54-57 URI parameter table lacks confirmPublish/publishAckTimeoutMs rows and a confirmation-semantics sentence. docs/** edits were forbidden by the mission order; this is under-documentation, not invalidation. Master mirror item: add two README table rows + one semantics sentence."
+    }
+  ],
+  "coverage": "all 16 delta-spec scenarios mapped to named green tests (see review trace); legacy path byte-identical to merge-base; metadata parity complete (10 options = 10 parser keys); error strings char-for-char code==design==tests",
+  "test_evidence": "92 lib + 4 integration, 3x runs + 2 reviewer runs, zero flakes",
+  "gates": "gates-local.sh EXIT_0 (~16 min): 30 registry gates PASS + lane camel-component-mqtt PASS + conductor additions (build --workspace, workspace --lib, hexagonal 33) PASS on final tree; skipped (justified): lint-commits (conductor rule, remote fetch), lint-bridge-releases + cargo-audit (network, CI), doc-guide-test (N/A, no docs/** changed)"
+}
