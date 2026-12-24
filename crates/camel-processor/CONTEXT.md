@@ -264,8 +264,8 @@ If a concrete design question about divergence from Camel emerges for either EIP
 ## ADR-0012 log-policy sites
 
 The table is the full census of `// log-policy:` markers in `crates/camel-processor/src/`
-(`grep -rn "log-policy:" crates/camel-processor/src/`, 28 hits, bd `rc-zmj25`). Twenty-eight
-sites: fourteen **(a) handler-owned** — eleven `warn!` sites because the route ErrorHandler owns
+(`grep -rn "log-policy:" crates/camel-processor/src/`, 30 hits, bd `rc-zmj25`). Thirty
+sites: sixteen **(a) handler-owned** — thirteen `warn!` sites because the route ErrorHandler owns
 ERROR responsibility, plus three `debug!` skip sites classified by bd `rc-f62hz`; thirteen
 **system-broken** sites use `error!`; one post-ack best-effort site uses `warn!` and reports a
 metric under ADR-0029. The three `cache_eip.rs` skip sites are category (a) handler-owned
@@ -302,6 +302,8 @@ row (a), bd `rc-f62hz`), with markers renamed from the retired unclassified cach
 | `resequencer/batch.rs` | `BatchPolicy::accept`, per-bucket cap reached | (a) handler-owned | `// log-policy: handler-owned` — per-bucket cap reached, dropping exchange |
 | `resequencer/batch.rs` | `BatchPolicy::accept`, timeout-task cap reached | (a) handler-owned | `// log-policy: handler-owned` — timeout-task cap reached; bucket relies on size/flush completion |
 | `wire_tap.rs` | `fn run_tap`, endpoint poll_ready failed | (a) handler-owned | `// log-policy: handler-owned` — WireTap endpoint poll_ready failed |
+| `resequencer/stream.rs` | `StreamPolicy::insert_bounded`, zero-capacity drop | (a) handler-owned | `// log-policy: handler-owned` — capacity is zero, dropping incoming exchange |
+| `resequencer/stream.rs` | `StreamPolicy::insert_bounded`, capacity exceeded | (a) handler-owned | `// log-policy: handler-owned` — capacity exceeded, dropping incoming exchange |
 
 The `log` step (`LogProcessor`, `DynamicLog` in `log.rs`) is **not** an annotated site. It is a
 user-output mechanism: the route author selects the level, so `level: error` emits `error!`

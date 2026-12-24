@@ -17,6 +17,24 @@ use tokio_util::sync::CancellationToken;
 
 use super::ResequencePolicy;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SequenceCursor {
+    /// Expecting this specific sequence number.
+    Expected(u64),
+    /// Sequence space exhausted (advanced past `u64::MAX`).
+    /// Strictly greater than every `Expected(u64)`.
+    Exhausted,
+}
+
+impl SequenceCursor {
+    fn after(seq: u64) -> Self {
+        match seq.checked_add(1) {
+            Some(next) => Self::Expected(next),
+            None => Self::Exhausted,
+        }
+    }
+}
+
 /// Stream resequencing policy.
 ///
 /// Uses a `BTreeMap<u64, Exchange>` as a priority queue keyed by sequence
@@ -37,8 +55,8 @@ pub struct StreamPolicy {
     /// Priority queue keyed by sequence number (min-first via BTreeMap).
     queue: Mutex<BTreeMap<u64, Exchange>>,
 
-    /// Next expected sequence number.
-    next_expected: Mutex<u64>,
+    /// Next expected sequence cursor.
+    next_expected: Mutex<SequenceCursor>,
 
     /// Gap cancellation tokens, keyed by the missing sequence number.
     gap_tokens: Mutex<HashMap<u64, CancellationToken>>,
@@ -72,7 +90,7 @@ impl StreamPolicy {
             dedup,
             weak_self: weak.clone(),
             queue: Mutex::new(BTreeMap::new()),
-            next_expected: Mutex::new(1),
+            next_expected: Mutex::new(SequenceCursor::Expected(1)),
             gap_tokens: Mutex::new(HashMap::new()),
             gap_handles: Mutex::new(HashMap::new()),
             driver_tx: Mutex::new(None),
@@ -104,14 +122,20 @@ impl StreamPolicy {
         }
     }
 
-    /// Get the next expected sequence number.
-    fn next_expected(&self) -> u64 {
+    /// Get the next expected sequence cursor.
+    fn next_expected(&self) -> SequenceCursor {
         *self.next_expected.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Set the next expected sequence number.
-    fn set_next_expected(&self, v: u64) {
-        *self.next_expected.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    /// Monotonically advance the next expected sequence cursor.
+    ///
+    /// Updates only when `candidate > *guard`, preventing stale gap timers or
+    /// late-only drains from regressing the cursor or leaving `Exhausted`.
+    fn advance_next_expected(&self, candidate: SequenceCursor) {
+        let mut guard = self.next_expected.lock().unwrap_or_else(|e| e.into_inner());
+        if candidate > *guard {
+            *guard = candidate;
+        }
     }
 
     /// Drain the contiguous tail from the queue, starting at `next_expected`.
@@ -121,24 +145,27 @@ impl StreamPolicy {
         let mut expected = *self.next_expected.lock().unwrap_or_else(|e| e.into_inner());
         let mut emitted = Vec::new();
 
-        while let Some(ex) = queue.remove(&expected) {
+        while let SequenceCursor::Expected(seq) = expected {
+            let Some(ex) = queue.remove(&seq) else {
+                break;
+            };
             // Cancel any gap timer for this sequence
-            self.cancel_gap_timer(expected);
+            self.cancel_gap_timer(seq);
             emitted.push(ex);
-            expected += 1;
+            expected = SequenceCursor::after(seq);
         }
 
-        *self.next_expected.lock().unwrap_or_else(|e| e.into_inner()) = expected;
+        self.advance_next_expected(expected);
         emitted
     }
 
     /// Drain ALL held exchanges from the queue in sequence order, returning
     /// `(held_exchanges, max_seq)` where `max_seq` is the largest sequence
-    /// number drained (0 if empty).
-    fn drain_all_with_max(&self) -> (Vec<Exchange>, u64) {
+    /// number drained (`None` if empty).
+    fn drain_all_with_max(&self) -> (Vec<Exchange>, Option<u64>) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<u64> = queue.keys().copied().collect();
-        let max_seq = keys.iter().max().copied().unwrap_or(0);
+        let max_seq = keys.last().copied();
         let mut held = Vec::new();
         for k in keys {
             if let Some(ex) = queue.remove(&k) {
@@ -227,7 +254,7 @@ impl StreamPolicy {
                     // Advance past the missing sequence, then drain only the
                     // contiguous run from the new position. Preserves
                     // resequencing purity: intermediate gaps stay held.
-                    policy.set_next_expected(missing_seq + 1);
+                    policy.advance_next_expected(SequenceCursor::after(missing_seq));
                     let emitted = policy.drain_contiguous();
 
                     if emitted.is_empty() {
@@ -245,13 +272,11 @@ impl StreamPolicy {
                 // DropAndLog and any future variant clean up held exchanges
                 // without violating resequencing order (drop + log).
                 _ => {
-                    let (held, max_seq) = policy.drain_all_with_max();
-
-                    if held.is_empty() {
+                    let (held, Some(max_seq)) = policy.drain_all_with_max() else {
                         return;
-                    }
+                    };
 
-                    policy.set_next_expected(max_seq + 1);
+                    policy.advance_next_expected(SequenceCursor::after(max_seq));
 
                     for ex in &held {
                         tracing::warn!(
@@ -279,6 +304,54 @@ impl StreamPolicy {
             handles.insert(missing_seq, handle);
         }
     }
+
+    /// Insert `(seq, input)` into `queue`, enforcing `self.capacity` and
+    /// `self.on_capacity_exceeded`. Returns `true` if inserted, `false` if dropped.
+    fn insert_bounded(
+        &self,
+        queue: &mut BTreeMap<u64, Exchange>,
+        seq: u64,
+        input: Exchange,
+    ) -> bool {
+        if self.capacity == 0 {
+            // log-policy: handler-owned
+            tracing::warn!(
+                seq = seq,
+                capacity = self.capacity,
+                "StreamPolicy: capacity is zero, dropping incoming exchange"
+            );
+            return false;
+        }
+
+        if !queue.contains_key(&seq) && queue.len() >= self.capacity {
+            match self.on_capacity_exceeded {
+                CapacityPolicy::DropOldest => {
+                    if let Some(oldest) = queue.keys().next().copied() {
+                        let dropped = queue.remove(&oldest);
+                        self.cancel_gap_timer(oldest);
+                        tracing::debug!(
+                            dropped_seq = oldest,
+                            "StreamPolicy: capacity exceeded, dropped oldest exchange"
+                        );
+                        drop(dropped);
+                    }
+                }
+                // LogAndDrop and any future variant drop the incoming exchange.
+                _ => {
+                    // log-policy: handler-owned
+                    tracing::warn!(
+                        seq = seq,
+                        capacity = self.capacity,
+                        "StreamPolicy: capacity exceeded, dropping incoming exchange"
+                    );
+                    return false;
+                }
+            }
+        }
+
+        queue.insert(seq, input);
+        true
+    }
 }
 
 #[async_trait]
@@ -298,86 +371,61 @@ impl ResequencePolicy for StreamPolicy {
 
         let expected = self.next_expected();
 
-        if seq == expected {
-            // C1: Cancel any gap timer that was armed for this expected sequence
-            // (e.g. next_expected=1, seq 2 arrived and armed timer for 1,
-            //  then seq 1 arrives — cancel the stale timer before draining).
-            self.cancel_gap_timer(expected);
-            // Advance next_expected past this sequence BEFORE draining
-            self.set_next_expected(seq + 1);
-            let mut emitted = vec![input];
-            emitted.append(&mut self.drain_contiguous());
-            emitted
-        } else if seq < expected {
-            // Late or duplicate
-            if self.dedup {
-                // Ignore duplicate
-                tracing::debug!(
-                    seq = seq,
-                    expected = expected,
-                    "StreamPolicy: ignoring duplicate/late sequence (dedup enabled)"
-                );
-                return vec![];
+        match expected {
+            SequenceCursor::Expected(exp) if seq == exp => {
+                // C1: Cancel any gap timer that was armed for this expected sequence
+                // (e.g. next_expected=1, seq 2 arrived and armed timer for 1,
+                //  then seq 1 arrives — cancel the stale timer before draining).
+                self.cancel_gap_timer(exp);
+                // Advance next_expected past this sequence BEFORE draining
+                self.advance_next_expected(SequenceCursor::after(seq));
+                let mut emitted = vec![input];
+                emitted.append(&mut self.drain_contiguous());
+                emitted
             }
-            // dedup=false: insert anyway (Camel 4.x behavior)
-            {
-                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                queue.insert(seq, input);
-            }
-            vec![]
-        } else {
-            // seq > expected: insert into queue + arm gap timer
-            {
-                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                let queue_len = queue.len();
+            SequenceCursor::Expected(exp) if seq > exp => {
+                // seq > expected: insert into queue + arm gap timer
+                let inserted = {
+                    let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
 
-                // I1: dedup check for held future seqs — redelivered held seq
-                // should be ignored when dedup is enabled.
-                if self.dedup && queue.contains_key(&seq) {
+                    // I1: dedup check for held future seqs — redelivered held seq
+                    // should be ignored when dedup is enabled.
+                    if self.dedup && queue.contains_key(&seq) {
+                        tracing::debug!(
+                            seq = seq,
+                            "StreamPolicy: ignoring redelivered held sequence (dedup enabled)"
+                        );
+                        return vec![];
+                    }
+
+                    self.insert_bounded(&mut queue, seq, input)
+                };
+
+                // Arm a gap timer for the expected (missing) sequence if inserted and not already armed
+                if inserted && !self.has_gap_timer(exp) {
+                    self.spawn_gap_timer(exp);
+                }
+
+                vec![]
+            }
+            _ => {
+                // Late, duplicate, or post-exhaustion
+                if self.dedup {
+                    // Ignore duplicate
                     tracing::debug!(
                         seq = seq,
-                        "StreamPolicy: ignoring redelivered held sequence (dedup enabled)"
+                        expected = ?expected,
+                        "StreamPolicy: ignoring duplicate/late sequence (dedup enabled)"
                     );
                     return vec![];
                 }
-
-                // Capacity overflow check
-                if queue_len >= self.capacity {
-                    match self.on_capacity_exceeded {
-                        CapacityPolicy::DropOldest => {
-                            // Remove the smallest seq in the queue
-                            let oldest_key = queue.keys().next().copied();
-                            if let Some(oldest) = oldest_key {
-                                let dropped = queue.remove(&oldest);
-                                self.cancel_gap_timer(oldest);
-                                tracing::debug!(
-                                    dropped_seq = oldest,
-                                    "StreamPolicy: capacity exceeded, dropped oldest exchange"
-                                );
-                                let _ = dropped;
-                            }
-                        }
-                        // LogAndDrop and any future variant drop the incoming exchange.
-                        _ => {
-                            tracing::warn!(
-                                seq = seq,
-                                capacity = self.capacity,
-                                "StreamPolicy: capacity exceeded, dropping incoming exchange"
-                            );
-                            return vec![];
-                        }
-                    }
+                // dedup=false: bounded insert (Camel 4.x behavior, bounded by self.capacity)
+                {
+                    let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    self.insert_bounded(&mut queue, seq, input);
                 }
-
-                queue.insert(seq, input);
+                vec![]
             }
-
-            // Arm a gap timer for the expected (missing) sequence if not already armed
-            if !self.has_gap_timer(expected) {
-                self.spawn_gap_timer(expected);
-            }
-
-            vec![]
         }
     }
 
@@ -435,11 +483,23 @@ mod tests {
     }
 
     fn mk_exchange(seq: u64) -> Exchange {
-        let mut ex = Exchange::new(Message::new(camel_api::body::Body::Text(format!(
-            "msg-{seq}"
-        ))));
+        mk_exchange_with_body(seq, &format!("msg-{seq}"))
+    }
+
+    fn mk_exchange_with_body(seq: u64, body: &str) -> Exchange {
+        let mut ex = Exchange::new(Message::new(camel_api::body::Body::Text(body.to_string())));
         ex.set_property("seq", serde_json::json!(seq));
         ex.pattern = ExchangePattern::InOnly;
+        ex
+    }
+
+    fn mk_exchange_with_claim(
+        seq: u64,
+        body: &str,
+        gauge: &Arc<camel_api::InFlightGauge>,
+    ) -> Exchange {
+        let mut ex = mk_exchange_with_body(seq, body);
+        ex.in_flight_claim = Some(camel_api::InFlightClaim::attach(gauge));
         ex
     }
 
@@ -525,7 +585,7 @@ mod tests {
         // next_expected should have advanced past the gap to max(2,3) + 1 = 4
         assert_eq!(
             policy.next_expected(),
-            4,
+            SequenceCursor::Expected(4),
             "next_expected should advance past gap to max(drained)+1"
         );
     }
@@ -688,7 +748,7 @@ mod tests {
         // Advance past seq 1,2,3 by setting next_expected to 5
         {
             let mut ne = policy_dedup.next_expected.lock().unwrap();
-            *ne = 5;
+            *ne = SequenceCursor::Expected(5);
         }
 
         // seq 3 < 5, dedup=true → ignored
@@ -710,7 +770,7 @@ mod tests {
 
         {
             let mut ne = policy_no_dedup.next_expected.lock().unwrap();
-            *ne = 5;
+            *ne = SequenceCursor::Expected(5);
         }
 
         // seq 3 < 5, dedup=false → inserted into queue
@@ -806,5 +866,581 @@ mod tests {
             assert_eq!(queue.len(), 1, "queue should still have exactly one entry");
             assert!(queue.contains_key(&5), "seq 5 should still be in queue");
         }
+    }
+
+    #[tokio::test]
+    async fn stream_accept_u64_max_advances_to_exhausted_without_wrap() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            true,
+        );
+        {
+            let mut ne = policy.next_expected.lock().expect("lock next_expected");
+            *ne = SequenceCursor::Expected(u64::MAX);
+        }
+
+        let first = policy.accept(mk_exchange(u64::MAX)).await;
+        let seqs: Vec<u64> = first.iter().map(seq_of).collect();
+        assert_eq!(seqs, vec![u64::MAX]);
+        assert_eq!(policy.next_expected(), SequenceCursor::Exhausted);
+
+        let second = policy.accept(mk_exchange(0)).await;
+        assert!(second.is_empty(), "seq 0 must not be treated as expected");
+    }
+
+    #[tokio::test]
+    async fn stream_drain_contiguous_across_u64_max_preserves_buffered_zero() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        {
+            let mut ne = policy.next_expected.lock().expect("lock next_expected");
+            *ne = SequenceCursor::Expected(u64::MAX - 1);
+        }
+        {
+            let mut queue = policy.queue.lock().expect("lock queue");
+            queue.insert(0, mk_exchange(0));
+            queue.insert(u64::MAX, mk_exchange(u64::MAX));
+        }
+
+        let emitted = policy.accept(mk_exchange(u64::MAX - 1)).await;
+        let seqs: Vec<u64> = emitted.iter().map(seq_of).collect();
+        assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
+        assert_eq!(policy.next_expected(), SequenceCursor::Exhausted);
+
+        let queue = policy.queue.lock().expect("lock queue");
+        assert!(queue.contains_key(&0), "buffered seq 0 must remain");
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_emit_partial_timeout_at_u64_max_minus_one_drains_and_exhausts() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            50,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        let (tx, mut rx) = mpsc::channel::<Exchange>(16);
+        policy.set_timeout_tx(tx);
+        {
+            let mut ne = policy.next_expected.lock().expect("lock next_expected");
+            *ne = SequenceCursor::Expected(u64::MAX - 1);
+        }
+
+        assert!(policy.accept(mk_exchange(u64::MAX)).await.is_empty());
+
+        let handle = policy
+            .gap_handles
+            .lock()
+            .expect("lock gap_handles")
+            .remove(&(u64::MAX - 1))
+            .expect("gap handle for u64::MAX - 1 must exist");
+        let join_res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("gap timer should complete within timeout");
+        assert!(join_res.is_ok(), "gap timer task panicked: {join_res:?}");
+
+        let emitted = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("recv should not time out")
+            .expect("should emit u64::MAX");
+        assert_eq!(seq_of(&emitted), u64::MAX);
+        assert_eq!(policy.next_expected(), SequenceCursor::Exhausted);
+        assert_eq!(policy.buffered(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_emit_partial_timeout_at_u64_max_exhausts_without_panic() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            50,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        let (tx, mut rx) = mpsc::channel::<Exchange>(16);
+        policy.set_timeout_tx(tx);
+        {
+            let mut ne = policy.next_expected.lock().expect("lock next_expected");
+            *ne = SequenceCursor::Expected(u64::MAX);
+        }
+
+        policy.spawn_gap_timer(u64::MAX);
+        let handle = policy
+            .gap_handles
+            .lock()
+            .expect("lock gap_handles")
+            .remove(&u64::MAX)
+            .expect("gap handle for u64::MAX must exist");
+        let join_res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("gap timer should complete within timeout");
+        assert!(join_res.is_ok(), "gap timer task panicked: {join_res:?}");
+        assert_eq!(policy.next_expected(), SequenceCursor::Exhausted);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_drop_and_log_timeout_with_u64_max_exhausts_without_wrap() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            50,
+            GapPolicy::DropAndLog,
+            CapacityPolicy::LogAndDrop,
+            true,
+        );
+
+        assert!(policy.accept(mk_exchange(u64::MAX)).await.is_empty());
+
+        let handle = policy
+            .gap_handles
+            .lock()
+            .expect("lock gap_handles")
+            .remove(&1)
+            .expect("gap handle for 1 must exist");
+        let join_res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("gap timer should complete within timeout");
+        assert!(join_res.is_ok(), "gap timer task panicked: {join_res:?}");
+        assert_eq!(policy.buffered(), 0);
+        assert_eq!(policy.next_expected(), SequenceCursor::Exhausted);
+        assert!(policy.accept(mk_exchange(0)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_post_exhausted_arrivals_treated_as_late_for_dedup_on_and_off() {
+        let policy_dedup = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            true,
+        );
+        let policy_no_dedup = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        *policy_dedup
+            .next_expected
+            .lock()
+            .expect("lock next_expected") = SequenceCursor::Exhausted;
+        *policy_no_dedup
+            .next_expected
+            .lock()
+            .expect("lock next_expected") = SequenceCursor::Exhausted;
+
+        assert!(policy_dedup.accept(mk_exchange(0)).await.is_empty());
+        assert!(policy_dedup.accept(mk_exchange(u64::MAX)).await.is_empty());
+        assert!(policy_no_dedup.accept(mk_exchange(0)).await.is_empty());
+        assert!(
+            policy_no_dedup
+                .accept(mk_exchange(u64::MAX))
+                .await
+                .is_empty()
+        );
+
+        assert!(
+            policy_dedup
+                .gap_tokens
+                .lock()
+                .expect("lock gap_tokens")
+                .is_empty()
+        );
+        assert!(
+            policy_no_dedup
+                .gap_tokens
+                .lock()
+                .expect("lock gap_tokens")
+                .is_empty()
+        );
+
+        assert_eq!(policy_dedup.queue.lock().expect("lock queue").len(), 0);
+        {
+            let queue = policy_no_dedup.queue.lock().expect("lock queue");
+            assert_eq!(queue.len(), 2);
+            assert!(queue.contains_key(&0));
+            assert!(queue.contains_key(&u64::MAX));
+        }
+
+        assert_eq!(policy_dedup.next_expected(), SequenceCursor::Exhausted);
+        assert_eq!(policy_no_dedup.next_expected(), SequenceCursor::Exhausted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_stale_gap_timer_after_exhausted_preserves_exhausted_cursor() {
+        let policy_emit = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            50,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        let policy_drop = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            10,
+            50,
+            GapPolicy::DropAndLog,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+
+        policy_drop
+            .queue
+            .lock()
+            .expect("lock queue")
+            .insert(2, mk_exchange(2));
+
+        policy_emit.spawn_gap_timer(1);
+        policy_drop.spawn_gap_timer(1);
+
+        let handle_emit = policy_emit
+            .gap_handles
+            .lock()
+            .expect("lock gap_handles")
+            .remove(&1)
+            .expect("gap handle for emit must exist");
+        let handle_drop = policy_drop
+            .gap_handles
+            .lock()
+            .expect("lock gap_handles")
+            .remove(&1)
+            .expect("gap handle for drop must exist");
+
+        *policy_emit
+            .next_expected
+            .lock()
+            .expect("lock next_expected") = SequenceCursor::Exhausted;
+        *policy_drop
+            .next_expected
+            .lock()
+            .expect("lock next_expected") = SequenceCursor::Exhausted;
+
+        let res_emit = tokio::time::timeout(Duration::from_secs(5), handle_emit)
+            .await
+            .expect("emit gap timer should complete within timeout");
+        let res_drop = tokio::time::timeout(Duration::from_secs(5), handle_drop)
+            .await
+            .expect("drop gap timer should complete within timeout");
+
+        assert!(res_emit.is_ok(), "emit timer panicked: {res_emit:?}");
+        assert!(res_drop.is_ok(), "drop timer panicked: {res_drop:?}");
+        assert_eq!(policy_emit.next_expected(), SequenceCursor::Exhausted);
+        assert_eq!(policy_drop.next_expected(), SequenceCursor::Exhausted);
+    }
+
+    #[tokio::test]
+    async fn stream_late_arrival_dedup_false_within_capacity_buffers_without_gap_timer() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            2,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        *policy.next_expected.lock().expect("lock next_expected") = SequenceCursor::Expected(5);
+
+        let emitted = policy.accept(mk_exchange(3)).await;
+        assert!(emitted.is_empty());
+        {
+            let queue = policy.queue.lock().expect("lock queue");
+            assert_eq!(queue.len(), 1);
+            assert!(queue.contains_key(&3));
+        }
+        assert!(
+            policy
+                .gap_tokens
+                .lock()
+                .expect("lock gap_tokens")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_late_arrival_dedup_false_capacity_log_and_drop() {
+        let gauge = Arc::new(camel_api::InFlightGauge::new());
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            2,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+        *policy.next_expected.lock().expect("lock next_expected") = SequenceCursor::Expected(5);
+
+        assert!(
+            policy
+                .accept(mk_exchange_with_claim(1, "msg-1", &gauge))
+                .await
+                .is_empty()
+        );
+        assert!(
+            policy
+                .accept(mk_exchange_with_claim(2, "msg-2", &gauge))
+                .await
+                .is_empty()
+        );
+        assert_eq!(policy.queue.lock().expect("lock queue").len(), 2);
+        assert_eq!(gauge.total(), 2);
+
+        let emitted = policy
+            .accept(mk_exchange_with_claim(3, "msg-3", &gauge))
+            .await;
+        assert!(emitted.is_empty());
+        {
+            let queue = policy.queue.lock().expect("lock queue");
+            assert_eq!(queue.len(), 2);
+            assert!(queue.contains_key(&1));
+            assert!(queue.contains_key(&2));
+            assert!(!queue.contains_key(&3));
+        }
+        assert_eq!(gauge.total(), 2, "dropped incoming claim must be released");
+        assert!(
+            policy
+                .gap_tokens
+                .lock()
+                .expect("lock gap_tokens")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_late_arrival_dedup_false_capacity_drop_oldest() {
+        let gauge = Arc::new(camel_api::InFlightGauge::new());
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            2,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::DropOldest,
+            false,
+        );
+        *policy.next_expected.lock().expect("lock next_expected") = SequenceCursor::Expected(5);
+
+        assert!(
+            policy
+                .accept(mk_exchange_with_claim(6, "msg-6", &gauge))
+                .await
+                .is_empty()
+        );
+        assert!(
+            policy
+                .accept(mk_exchange_with_claim(7, "msg-7", &gauge))
+                .await
+                .is_empty()
+        );
+        assert_eq!(gauge.total(), 2);
+
+        let emitted = policy
+            .accept(mk_exchange_with_claim(3, "msg-3", &gauge))
+            .await;
+        assert!(emitted.is_empty());
+        {
+            let queue = policy.queue.lock().expect("lock queue");
+            assert_eq!(queue.len(), 2);
+            assert!(!queue.contains_key(&6), "oldest seq 6 must be evicted");
+            assert!(queue.contains_key(&3));
+            assert!(queue.contains_key(&7));
+        }
+        assert_eq!(gauge.total(), 2, "evicted seq 6 claim must be released");
+        {
+            let tokens = policy.gap_tokens.lock().expect("lock gap_tokens");
+            assert_eq!(tokens.len(), 1);
+            assert!(tokens.contains_key(&5));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_late_arrival_overwrite_at_capacity_preserves_len_and_releases_claim() {
+        for cap_policy in [CapacityPolicy::LogAndDrop, CapacityPolicy::DropOldest] {
+            let gauge = Arc::new(camel_api::InFlightGauge::new());
+            let policy = StreamPolicy::new_cyclic(
+                Arc::new(PropExpr("seq".into())),
+                2,
+                5000,
+                GapPolicy::EmitPartial,
+                cap_policy,
+                false,
+            );
+            *policy.next_expected.lock().expect("lock next_expected") = SequenceCursor::Expected(5);
+
+            assert!(
+                policy
+                    .accept(mk_exchange_with_claim(2, "v2", &gauge))
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                policy
+                    .accept(mk_exchange_with_claim(3, "v3-old", &gauge))
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(policy.queue.lock().expect("lock queue").len(), 2);
+            assert_eq!(gauge.total(), 2);
+
+            let emitted = policy
+                .accept(mk_exchange_with_claim(3, "v3-new", &gauge))
+                .await;
+            assert!(emitted.is_empty());
+            {
+                let queue = policy.queue.lock().expect("lock queue");
+                assert_eq!(queue.len(), 2, "len preserved for {cap_policy:?}");
+                assert!(
+                    queue.contains_key(&2),
+                    "key 2 not evicted for {cap_policy:?}"
+                );
+                let ex3 = queue.get(&3).expect("key 3 must remain in queue");
+                assert_eq!(
+                    ex3.input.body.as_text(),
+                    Some("v3-new"),
+                    "key 3 body must be replaced for {cap_policy:?}"
+                );
+            }
+            assert_eq!(
+                gauge.total(),
+                2,
+                "replaced claim must be released for {cap_policy:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_capacity_zero_drop_oldest_drops_future_and_late_and_releases_claims() {
+        let gauge = Arc::new(camel_api::InFlightGauge::new());
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            0,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::DropOldest,
+            false,
+        );
+        *policy.next_expected.lock().expect("lock next_expected") = SequenceCursor::Expected(5);
+
+        assert!(
+            policy
+                .accept(mk_exchange_with_claim(6, "msg-6", &gauge))
+                .await
+                .is_empty()
+        );
+        assert!(
+            policy
+                .accept(mk_exchange_with_claim(3, "msg-3", &gauge))
+                .await
+                .is_empty()
+        );
+
+        assert_eq!(policy.queue.lock().expect("lock queue").len(), 0);
+        assert!(
+            policy
+                .gap_tokens
+                .lock()
+                .expect("lock gap_tokens")
+                .is_empty()
+        );
+        assert_eq!(gauge.total(), 0, "both dropped claims must be released");
+    }
+
+    #[tokio::test]
+    async fn stream_capacity_zero_emits_expected_immediately() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            0,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            false,
+        );
+
+        let emitted = policy.accept(mk_exchange(1)).await;
+        let seqs: Vec<u64> = emitted.iter().map(seq_of).collect();
+        assert_eq!(seqs, vec![1]);
+        assert_eq!(policy.next_expected(), SequenceCursor::Expected(2));
+        assert_eq!(policy.queue.lock().expect("lock queue").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_dedup_held_future_seq_preserves_original_payload() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            2,
+            5000,
+            GapPolicy::EmitPartial,
+            CapacityPolicy::LogAndDrop,
+            true,
+        );
+
+        assert!(
+            policy
+                .accept(mk_exchange_with_body(5, "first"))
+                .await
+                .is_empty()
+        );
+        let second = policy.accept(mk_exchange_with_body(5, "second")).await;
+        assert!(second.is_empty());
+
+        let queue = policy.queue.lock().expect("lock queue");
+        assert_eq!(queue.len(), 1);
+        let held = queue.get(&5).expect("seq 5 must remain held");
+        assert_eq!(held.input.body.as_text(), Some("first"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_drop_and_log_late_only_drain_does_not_regress_cursor() {
+        let policy = StreamPolicy::new_cyclic(
+            Arc::new(PropExpr("seq".into())),
+            1,
+            50,
+            GapPolicy::DropAndLog,
+            CapacityPolicy::DropOldest,
+            false,
+        );
+        *policy.next_expected.lock().expect("lock next_expected") = SequenceCursor::Expected(5);
+
+        assert!(policy.accept(mk_exchange(6)).await.is_empty());
+        let handle = policy
+            .gap_handles
+            .lock()
+            .expect("lock gap_handles")
+            .remove(&5)
+            .expect("gap handle for 5 must exist");
+
+        assert!(policy.accept(mk_exchange(3)).await.is_empty());
+
+        let join_res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("gap timer should complete within timeout");
+        assert!(join_res.is_ok(), "gap timer task panicked: {join_res:?}");
+        assert_eq!(policy.queue.lock().expect("lock queue").len(), 0);
+        assert_eq!(
+            policy.next_expected(),
+            SequenceCursor::Expected(5),
+            "late-only drain must not regress cursor to Expected(4)"
+        );
     }
 }
