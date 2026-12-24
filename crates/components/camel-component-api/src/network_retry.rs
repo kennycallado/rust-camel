@@ -75,6 +75,23 @@ where
     Ok(Duration::from_millis(ms))
 }
 
+fn duration_from_millis_u128(millis: u128) -> Duration {
+    let secs = millis / 1_000;
+    let rem_ms = (millis % 1_000) as u32;
+    match u64::try_from(secs) {
+        Ok(s) => Duration::new(s, rem_ms * 1_000_000),
+        Err(_) => Duration::MAX,
+    }
+}
+
+fn sanitize_multiplier(multiplier: f64) -> f64 {
+    if multiplier.is_nan() || multiplier < 0.0 {
+        1.0
+    } else {
+        multiplier
+    }
+}
+
 /// Reconnection and backoff policy for networked components.
 ///
 /// Used in component config structs as a `reconnect` field:
@@ -159,27 +176,59 @@ impl NetworkRetryPolicy {
     /// Formula: `clamp(initial * multiplier^attempt, 0, max_delay)` with random jitter.
     #[must_use]
     pub fn delay_for(&self, attempt: u32) -> Duration {
-        let base_ms = self.initial_delay.as_millis() as f64;
-        let exp = self.multiplier.powi(attempt as i32);
-        let computed_ms = (base_ms * exp).min(self.max_delay.as_millis() as f64);
+        if self.max_delay.is_zero() || self.initial_delay.as_millis() == 0 {
+            return Duration::ZERO;
+        }
+        let exp = i32::try_from(attempt).unwrap_or(i32::MAX);
+        let raw_ms =
+            self.initial_delay.as_millis() as f64 * sanitize_multiplier(self.multiplier).powi(exp);
+        if raw_ms <= 0.0 {
+            return Duration::ZERO;
+        }
+        let max_ms = self.max_delay.as_millis();
+        if max_ms == 0 {
+            return self.max_delay;
+        }
+        let max_ms_f64 = max_ms as f64;
+        let computed_ms = if !raw_ms.is_finite() || raw_ms >= max_ms_f64 {
+            max_ms_f64
+        } else {
+            raw_ms
+        };
 
         // Apply random jitter: uniform in [-jitter_range/2, +jitter_range/2].
         // Uses rand to avoid thundering herd when multiple consumers reconnect.
-        let jitter_range = computed_ms * self.jitter_factor;
-        let jitter = if jitter_range > 0.0 {
-            let mut rng = rand::rng();
-            let lo = -jitter_range / 2.0;
-            let hi = jitter_range / 2.0;
-            debug_assert!(lo < hi, "jitter bounds are valid when jitter_range > 0");
-            let dist = Uniform::new(lo, hi).unwrap(); // allow-unwrap
-            rng.sample(dist)
+        let jitter = if computed_ms.is_finite()
+            && computed_ms > 0.0
+            && self.jitter_factor.is_finite()
+            && self.jitter_factor > 0.0
+        {
+            let jitter_range = computed_ms * self.jitter_factor;
+            if jitter_range.is_finite() && jitter_range > 0.0 {
+                let lo = -jitter_range / 2.0;
+                let hi = jitter_range / 2.0;
+                if lo.is_finite() && hi.is_finite() && lo < hi {
+                    Uniform::new(lo, hi)
+                        .ok()
+                        .map_or(0.0, |dist| rand::rng().sample(dist))
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
 
-        let final_ms = (computed_ms + jitter).max(0.0) as u64;
-        let max_delay_ms = u64::try_from(self.max_delay.as_millis()).unwrap_or(u64::MAX);
-        Duration::from_millis(final_ms.min(max_delay_ms))
+        let final_f64 = computed_ms + jitter;
+        if final_f64.is_nan() || final_f64 <= 0.0 {
+            return Duration::ZERO;
+        }
+        if !final_f64.is_finite() || final_f64 >= max_ms_f64 {
+            return self.max_delay;
+        }
+        duration_from_millis_u128((final_f64 as u128).min(max_ms)).min(self.max_delay)
     }
 
     /// Returns `true` if another retry should be attempted.

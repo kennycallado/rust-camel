@@ -1200,3 +1200,203 @@ async fn none_metrics_is_fine() {
 
     assert!(result.is_err(), "error must be returned unchanged");
 }
+
+#[test]
+fn delay_for_high_attempt_does_not_wrap_negative() {
+    let policy_exact = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(100),
+        multiplier: 2.0,
+        max_delay: Duration::from_secs(30),
+        jitter_factor: 0.0,
+        ..NetworkRetryPolicy::default()
+    };
+    let policy_jitter = NetworkRetryPolicy {
+        jitter_factor: 0.2,
+        ..policy_exact.clone()
+    };
+
+    for attempt in [(i32::MAX as u32) + 1, u32::MAX] {
+        assert_eq!(policy_exact.delay_for(attempt), Duration::from_secs(30));
+        let d = policy_jitter.delay_for(attempt);
+        assert!(
+            (Duration::from_secs(27)..=Duration::from_secs(30)).contains(&d),
+            "expected delay in 27s..=30s for attempt {attempt}, got {d:?}"
+        );
+    }
+}
+
+#[test]
+fn delay_for_zero_initial_or_zero_max_returns_zero() {
+    let policy_zero_init = NetworkRetryPolicy {
+        initial_delay: Duration::ZERO,
+        multiplier: 2.0,
+        max_delay: Duration::from_secs(30),
+        jitter_factor: 0.2,
+        ..NetworkRetryPolicy::default()
+    };
+    let policy_zero_max = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(100),
+        multiplier: 2.0,
+        max_delay: Duration::ZERO,
+        jitter_factor: 0.2,
+        ..NetworkRetryPolicy::default()
+    };
+
+    for a in [0, 2000, u32::MAX] {
+        assert_eq!(policy_zero_init.delay_for(a), Duration::ZERO);
+    }
+    for a in [0, 1, u32::MAX] {
+        assert_eq!(policy_zero_max.delay_for(a), Duration::ZERO);
+    }
+}
+
+#[test]
+fn delay_for_non_finite_and_negative_multiplier_bounds() {
+    for mult in [f64::NAN, -2.0, f64::NEG_INFINITY] {
+        let policy = NetworkRetryPolicy {
+            initial_delay: Duration::from_millis(100),
+            multiplier: mult,
+            max_delay: Duration::from_secs(30),
+            jitter_factor: 0.0,
+            ..NetworkRetryPolicy::default()
+        };
+        for a in [0, 1, 2, u32::MAX] {
+            assert_eq!(policy.delay_for(a), Duration::from_millis(100));
+        }
+    }
+
+    let policy_pos_inf = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(100),
+        multiplier: f64::INFINITY,
+        max_delay: Duration::from_secs(30),
+        jitter_factor: 0.0,
+        ..NetworkRetryPolicy::default()
+    };
+    assert_eq!(policy_pos_inf.delay_for(0), Duration::from_millis(100));
+    assert_eq!(policy_pos_inf.delay_for(1), Duration::from_secs(30));
+    assert_eq!(policy_pos_inf.delay_for(u32::MAX), Duration::from_secs(30));
+
+    for mult in [-0.0, 0.0] {
+        let policy = NetworkRetryPolicy {
+            initial_delay: Duration::from_millis(100),
+            multiplier: mult,
+            max_delay: Duration::from_secs(30),
+            jitter_factor: 0.0,
+            ..NetworkRetryPolicy::default()
+        };
+        assert_eq!(policy.delay_for(0), Duration::from_millis(100));
+        assert_eq!(policy.delay_for(1), Duration::ZERO);
+    }
+
+    let policy_half = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(100),
+        multiplier: 0.5,
+        max_delay: Duration::from_secs(30),
+        jitter_factor: 0.0,
+        ..NetworkRetryPolicy::default()
+    };
+    assert_eq!(policy_half.delay_for(0), Duration::from_millis(100));
+    assert_eq!(policy_half.delay_for(1), Duration::from_millis(50));
+    assert_eq!(policy_half.delay_for(2), Duration::from_millis(25));
+}
+
+#[test]
+fn delay_for_overflowing_jitter_range_falls_back_to_zero_jitter_without_panic() {
+    for jf in [f64::MAX, f64::INFINITY] {
+        let policy = NetworkRetryPolicy {
+            initial_delay: Duration::from_millis(100),
+            multiplier: 2.0,
+            max_delay: Duration::MAX,
+            jitter_factor: jf,
+            ..NetworkRetryPolicy::default()
+        };
+        let d0 = policy.delay_for(0);
+        let d_max = policy.delay_for(u32::MAX);
+        assert_eq!(d0, Duration::from_millis(100));
+        assert_eq!(d_max, Duration::MAX);
+        assert!((Duration::ZERO..=Duration::MAX).contains(&d0));
+        assert!((Duration::ZERO..=Duration::MAX).contains(&d_max));
+    }
+}
+
+#[test]
+fn delay_for_subnormal_jitter_collapse_falls_back_to_zero_jitter_without_panic() {
+    let policy = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(1),
+        multiplier: 1.0,
+        max_delay: Duration::from_secs(10),
+        jitter_factor: f64::from_bits(1),
+        ..NetworkRetryPolicy::default()
+    };
+    assert_eq!(policy.delay_for(0), Duration::from_millis(1));
+}
+
+#[test]
+fn delay_for_nan_and_negative_jitter_factor_falls_back_to_zero_jitter() {
+    for jf in [f64::NAN, -0.5, f64::NEG_INFINITY] {
+        let policy = NetworkRetryPolicy {
+            initial_delay: Duration::from_millis(100),
+            multiplier: 2.0,
+            max_delay: Duration::from_secs(30),
+            jitter_factor: jf,
+            ..NetworkRetryPolicy::default()
+        };
+        assert_eq!(policy.delay_for(1), Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn delay_for_duration_max_cap_with_valid_and_zero_jitter_remains_bounded() {
+    let policy_jitter = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(100),
+        multiplier: 2.0,
+        max_delay: Duration::MAX,
+        jitter_factor: 0.2,
+        ..NetworkRetryPolicy::default()
+    };
+    let policy_exact = NetworkRetryPolicy {
+        jitter_factor: 0.0,
+        ..policy_jitter.clone()
+    };
+
+    for _ in 0..16 {
+        let d = policy_jitter.delay_for(u32::MAX);
+        assert!(
+            Duration::from_millis(u64::MAX) <= d && d <= Duration::MAX,
+            "expected delay in u64::MAX ms..=Duration::MAX, got {d:?}"
+        );
+    }
+    assert_eq!(
+        policy_exact.delay_for(60),
+        Duration::new(115_292_150_460_684_697, 600_000_000)
+    );
+    assert_eq!(policy_exact.delay_for(u32::MAX), Duration::MAX);
+}
+
+#[test]
+fn delay_for_sub_millisecond_max_delay_saturates_to_max_delay() {
+    let sub_ms = Duration::from_micros(500);
+    let policy = NetworkRetryPolicy {
+        initial_delay: Duration::from_millis(100),
+        multiplier: 2.0,
+        max_delay: sub_ms,
+        jitter_factor: 0.2,
+        ..NetworkRetryPolicy::default()
+    };
+    assert_eq!(policy.delay_for(0), sub_ms);
+    assert_eq!(policy.delay_for(1), sub_ms);
+    assert_eq!(policy.delay_for(u32::MAX), sub_ms);
+
+    let policy_inf = NetworkRetryPolicy {
+        multiplier: f64::INFINITY,
+        ..policy.clone()
+    };
+    assert_eq!(policy_inf.delay_for(1), sub_ms);
+
+    let policy_zero_mult = NetworkRetryPolicy {
+        multiplier: 0.0,
+        ..policy
+    };
+    assert_eq!(policy_zero_mult.delay_for(0), sub_ms);
+    assert_eq!(policy_zero_mult.delay_for(1), Duration::ZERO);
+}
