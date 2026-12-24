@@ -5,6 +5,8 @@ pub mod endpoint;
 pub mod headers;
 pub(crate) mod metadata;
 pub mod producer;
+#[cfg(test)]
+mod test_broker;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod uri;

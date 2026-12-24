@@ -1,0 +1,25 @@
+{
+  "change": "mqtt-manual-ack-drain",
+  "bd": "rc-fas4x",
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_glm",
+  "session": "ses_d58fcaba3ffe0WtszWwLKKkl1K",
+  "date": "2026-12-24",
+  "head_sha": "fbd83e450",
+  "base_sha": "29c796db9",
+  "impl_hash_change_dir": "sha256:3df7ce4752c2f7b73bf6f17c088cd8dc0291dd60cf96c4b964a7f374e8443a9b (plan-bless digest; change dir additionally carries .bless.json + tasks.md ticks committed after)",
+  "findings": [
+    {
+      "severity": "MINOR",
+      "disposition": "follow-up cleanup, explicitly NOT this merge (structure blessed at plan re-bless-2)",
+      "text": "Three near-identical borrowed-join helpers (join_loop_bounded / join_pipeline_bounded / join_broker_bounded + test_broker join_bounded) could fold into one generic join_bounded; ~40 lines saved. bd follow-up filed."
+    },
+    {
+      "severity": "ABSURD-MINOR",
+      "disposition": "discarded",
+      "text": "3 commit subjects exceed the soft 72-char cap; no gate enforces length; history rewrite rejected."
+    }
+  ],
+  "verification": "Reviewer read the full 1849-line diff, 5 blessed artifacts, baseline ledger, .bless.json; conductor-verified gate table: gates-local.sh EXIT 0 (incl. camel-component-mqtt local lane + workspace clippy variants), cargo build --workspace EXIT 0, cargo test --workspace --lib EXIT 0, hexagonal_architecture_boundaries_test EXIT 0, fmt EXIT 0, cargo test -p camel-component-mqtt EXIT 0, openspec validate 1 passed / 0 failed. Clippy exit-101 anomaly (2026-12-23 sweep) triaged: fresh standalone run EXIT 0 on the same tree; sccache process-spawn flake, no lint diagnostic ever emitted. CI-owned gates skipped locally by contract: lint-commits, doc-guide-test, cargo-audit."
+}

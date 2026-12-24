@@ -1,0 +1,145 @@
+{
+  "change": "mqtt-manual-ack-drain",
+  "bd": "rc-fas4x",
+  "kind": "spec",
+  "gate": "spec-bless",
+  "window": "confirmation-825",
+  "budget": 1,
+  "final_verdict": "REJECT (round 3) — superseded by e_opus ruling disposition (d): dictated fixes applied, one confirmation dispatch to a NEW e_gpt session",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-825-2026-12-23.md",
+  "expert": "experts/e_gpt",
+  "hash_history": [
+    "sha256:b656e02cf5e9359f2392d2880e32bc8a5419abe9a2654b3a57a2fd70c514264f (initial dispatch)",
+    "sha256:02483a4b38d670f2d28d7a4e27a0a2fc18ed8a6bbd6ff83978a705449df23a23 (after r1 fixes)",
+    "sha256:d3dfcf332312a341ceee0d3e3291fd5bd3e0a00524bd0caa84eb9d1cbc396928 (after r2 fixes; REJECT)",
+    "sha256:bc8081dfcc52a4038df66417c74a2550c9fb5cfdd5fd552fd3517f4e704a06d8 (after ruling-dictated F1/F2/F3; confirmation dispatch)"
+  ],
+  "dispatch_count_correction": "The park report said '4 dispatches'; in fact 3 e_gpt sessions were dispatched for this gate (initial + re-bless-1 + re-bless-2), matching the 3 recorded rounds. The cap counts as reached either way (REJECT at round 3, max 3 re-blesses).",
+  "rounds": [
+    {
+      "round": "initial",
+      "hash": "sha256:b656e02cf5e9359f2392d2880e32bc8a5419abe9a2654b3a57a2fd70c514264f",
+      "verdict": "BLESS-WITH-FIXES",
+      "session": "ses_d5be94b97ffeBPHxVJyiTHl9Fy",
+      "fixes_applied": [
+        "narrow progress guarantee to request-channel stalls; name PUBACK/PUBREC/no-ack-QoS0",
+        "burst regression determinism (controlled transport)",
+        "separate enqueue / wire delivery / redelivery in failure fixture",
+        "correct auto-mode claim (state-machine PUBACKs on wire) and memory claim (both queues unbounded)"
+      ]
+    },
+    {
+      "round": "re-bless-1",
+      "hash": "sha256:02483a4b38d670f2d28d7a4e27a0a2fc18ed8a6bbd6ff83978a705449df23a23",
+      "verdict": "BLESS-WITH-FIXES",
+      "session": "ses_d5be6b4b2ffex1oEUJlXW9iQLf",
+      "fixes_applied": [
+        "remove capacity-10 from post-fix scenario GIVEN; 25 publishes pkid 1..25",
+        "controlled transport: SUBACK+burst in one contiguous buffer, one write_all, before broker reads PUBACKs",
+        "scope rule to publishes dispatched to pipeline; enqueue-after-success not guaranteed wire delivery; preserve QoS2 duplicate handling",
+        "proposal.md aligned with design"
+      ]
+    },
+    {
+      "round": "re-bless-2",
+      "hash": "sha256:d3dfcf332312a341ceee0d3e3291fd5bd3e0a00524bd0caa84eb9d1cbc396928",
+      "verdict": "REJECT",
+      "session": "ses_d5be4a2a7ffezOmbE9YFWJTgfP",
+      "findings": [
+        "baseline claim impossible (10 queued acks, 0 wire PUBACKs; one write_all does not guarantee one read batch)",
+        "failure fixture proves wire-absence + close, not enqueue-after-success; test ordering separately or narrow stated coverage",
+        "proposal.md auto-mode PUBACK claim not limited to fixture packet ids"
+      ]
+    },
+    {
+      "round": "confirmation-825",
+      "hash": "sha256:bc8081dfcc52a4038df66417c74a2550c9fb5cfdd5fd552fd3517f4e704a06d8",
+      "verdict": "BLESSED",
+      "session": "ses_d5bdea5afffe8KnN3uKrGpoR2v",
+      "scope": "confirm F1/F2/F3 applied per e_opus dictated text; accept or refute finding-3 argument; FROZEN: .unbounded(), single-task loop, three-scenario matrix, spec.md text; advisory items labelled ADVISORY and non-blocking",
+      "outcome": "gate closed under ruling disposition (d) budget 1; proceeding to STAGE 2"
+    }
+  ],
+  "delta_map_ruling_d": {
+    "files_allowed": ["design.md", "proposal.md"],
+    "spec_md_edits": "NONE (verified: git diff names only design.md + proposal.md; grep count for specs/mqtt/spec.md in diff = 0)",
+    "hunks": [
+      {
+        "file": "design.md",
+        "hunk": "A: 'Deadlock-freedom argument' closing sentence reworded (window. Pre-fix, the 11th enqueue parks...) ",
+        "maps_to": "F1",
+        "dictated": ":51-53 reword to clearly describe pre-fix behavior"
+      },
+      {
+        "file": "design.md",
+        "hunk": "B1: broker script block — RED baseline rewritten (11 dispatched, acks 1-10 queued in control_requests, 0 wire PUBACKs, 11th enqueue parked, bounded timeout fires; captured once, not shipped; non-stall rerun max 3; never-stalls report does not block) + batching precondition (effective_read_batch_size max(1,50,8)=50 capped 16 while requests pending; now_or_never; one write_all != one read batch)",
+        "maps_to": "F1",
+        "dictated": ":130-133 rewrite"
+      },
+      {
+        "file": "design.md",
+        "hunk": "B2: broker script block — failure-fixture stated coverage narrowed (Err returned, no wire PUBACK pkid 3, connection closed) + finding-3 argument with consumer.rs:281-283 structural guarantee + no hold/release fixture",
+        "maps_to": "F2",
+        "dictated": ":133-136 rewrite"
+      },
+      {
+        "file": "design.md",
+        "hunk": "C: matrix item 1 — pre-fix behavior line reworded as RED baseline (11 dispatched / 10 queued / 0 wire / parked 11th / timeout)",
+        "maps_to": "F1",
+        "dictated": ":149-150 reword"
+      },
+      {
+        "file": "design.md",
+        "hunk": "D: matrix item 2 — coverage narrowed + structural-guarantee cross-reference",
+        "maps_to": "F2",
+        "dictated": ":151-154 rewrite"
+      },
+      {
+        "file": "proposal.md",
+        "hunk": "E: acceptance criteria — ack-after-success restated as structural property (code review) with fixture proving Err/no-wire-PUBACK/close; auto-mode claim limited to 'exactly one PUBACK per fixture packet id 1..25'",
+        "maps_to": "F2 + F3",
+        "dictated": ":38-40 (F2) and :41-43 (F3)"
+      }
+    ],
+    "unmapped_hunks": "none"
+  },
+  "cap": "cap treated as reached under mission order; confirmation-825 runs under e_opus ruling budget 1; never self-blessed",
+  "plan_gate": {
+    "kind": "plan",
+    "window": "stage2-plan-825",
+    "budget": 4,
+    "expert": "experts/e_gpt (fresh session per ruling)",
+    "dispatches_used": 4,
+    "rounds": [
+      {
+        "round": "initial",
+        "hash": "sha256:56483ecbe6a7b50148fb774f8ccde41a48542f80cc1430aeef75df2719eaf59d",
+        "verdict": "BLESS-WITH-FIXES",
+        "session": "ses_d5bd43d88ffe8qBEnu7SXaOfCC",
+        "fixes_applied": "6 findings (make 1.1 pass own gate incl. smoke tests + listener ownership; inner deadlines + abort/bounded-join; both dispatch paths counted; exact-error + final-wire-trace + clean-EOF assertions; F1 acceptance non-blocking per-attempt ledger; execution ledger checkboxes, verification-only 1.4, repo-relative grep"
+      },
+      {
+        "round": "re-bless-1",
+        "hash": "sha256:dbfd00c14d168c92b1f7c27170c0e0e3dec2ee5ac42f1545fa194d8b9a24bf7b",
+        "verdict": "BLESS-WITH-FIXES",
+        "session": "ses_d5bd05d65ffeyD7rSuMGEXrtAZ",
+        "fixes_applied": "3 findings (ledger out of test, written post-classification; conditional flip-to-PASS wording; conclusive clean EOF incl. partial-packet rule; S2 explicit args; borrowed joins incl. success path)"
+      },
+      {
+        "round": "re-bless-2",
+        "hash": "sha256:2dcc0b0819f1fc97b4444d2e5d569dd9fddf015d9011f60f9ff43893e5d73fb6",
+        "verdict": "BLESS-WITH-FIXES",
+        "session": "ses_d5bc85123ffeH0t1x4rvI1IlMa",
+        "fixes_applied": "4 findings (inner 60s deadlines inside spawned tasks; uniform cleanup helper retiring completed handles; smoke asserts after broker join + closed() used in 1.1; ledger moved to target/mqtt-manual-ack-drain/ outside the blessing hash)"
+      },
+      {
+        "round": "re-bless-3 (final)",
+        "hash": "sha256:3df7ce4752c2f7b73bf6f17c088cd8dc0291dd60cf96c4b964a7f374e8443a9b",
+        "verdict": "BLESS",
+        "session": "ses_d5bc53fefffeP4aNrL135ayy2r"
+      }
+    ],
+    "reviewer_loop": "r_glm round 1: 1 important + 5 minor (all applied); round 2: CLEAN"
+  },
+  "note": "No round-3 finding questions the core decision (unbounded request channel); ruling freezes .unbounded(), single-task loop, three-scenario matrix, and spec.md text."
+}

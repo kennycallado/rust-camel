@@ -238,7 +238,12 @@ async fn run_consumer_loop(
         ));
     }
 
-    let (client, mut eventloop) = AsyncClient::builder(mqtt_opts).capacity(10).build();
+    // Unbounded client queues: in manual-ack mode `client.ack().await` enqueues into
+    // `control_requests`, and `EventLoop::select()` returns buffered publishes before
+    // draining requests. With the former capacity-10 bound, the sole polling task
+    // parks once ≥10 acks queue — deadlock at 11 messages (bd rc-fas4x). Memory stays
+    // bounded by read batching, control-drain cadence, and subscription count.
+    let (client, mut eventloop) = AsyncClient::builder(mqtt_opts).unbounded().build();
 
     let mut net_opts = NetworkOptions::new();
     net_opts.set_connection_timeout(10);
@@ -318,7 +323,15 @@ async fn run_consumer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AckMode, MqttEndpointConfig};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use camel_component_api::{ExchangeEnvelope, NoopRuntimeObservability};
+
+    use crate::config::{AckMode, MqttBrokerConfig, MqttEndpointConfig, QosLevel};
+    use crate::test_broker::{AfterSubAck, FakeMqttBroker};
     use rumqttc::QoS;
 
     #[test]
@@ -391,5 +404,461 @@ mod tests {
         assert!(check_payload_len(100, 50).is_err());
         assert!(check_payload_len(50, 50).is_ok());
         assert!(check_payload_len(0, 50).is_ok());
+    }
+
+    // ── Manual ack drain regression harness ──────────────────────────────
+
+    const TASK_TIMEOUT: Duration = Duration::from_secs(60);
+    const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+    const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+    type LoopResult = Result<(), CamelError>;
+    type BrokerResult = Result<(), String>;
+    type DrainOutcome = Result<(LoopResult, BrokerResult), String>;
+
+    fn manual_qos1_config(ack_mode: AckMode) -> MqttEndpointConfig {
+        MqttEndpointConfig {
+            subscriptions: vec!["drain/test".to_string()],
+            qos: QosLevel::AtLeastOnce,
+            ack_mode,
+            clean_session: false,
+            keep_alive_secs: 60,
+            max_payload_bytes: 256 * 1024,
+            ..MqttEndpointConfig::default()
+        }
+    }
+
+    fn broker_config(addr: SocketAddr) -> MqttBrokerConfig {
+        MqttBrokerConfig {
+            url: format!("mqtt://{addr}"),
+            username: None,
+            password: None,
+            tls_ca_cert: None,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Pipeline {
+        SucceedAll,
+        FailAt(u16, &'static str),
+    }
+
+    fn spawn_pipeline(
+        mut rx: mpsc::Receiver<ExchangeEnvelope>,
+        counter: Arc<AtomicUsize>,
+        mode: Pipeline,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ordinal: u16 = 0;
+            loop {
+                let envelope = match timeout(TASK_TIMEOUT, rx.recv()).await {
+                    Ok(Some(envelope)) => envelope,
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
+                ordinal = ordinal.saturating_add(1);
+                let ExchangeEnvelope {
+                    exchange, reply_tx, ..
+                } = envelope;
+                let fail_marker = match mode {
+                    Pipeline::SucceedAll => None,
+                    Pipeline::FailAt(target, marker) if target == ordinal => Some(marker),
+                    Pipeline::FailAt(..) => None,
+                };
+                match reply_tx {
+                    Some(reply) => {
+                        let payload = match fail_marker {
+                            Some(marker) => Err(CamelError::ProcessorError(marker.to_string())),
+                            None => Ok(exchange),
+                        };
+                        if reply.send(payload).is_ok() {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    None => {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        })
+    }
+
+    async fn drive_loop(
+        config: MqttEndpointConfig,
+        broker: MqttBrokerConfig,
+        cancel: CancellationToken,
+        mode: Pipeline,
+    ) -> (
+        JoinHandle<Result<(), CamelError>>,
+        JoinHandle<()>,
+        Arc<AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::channel(64);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ctx = ConsumerContext::new(tx, cancel.clone(), "route".to_string());
+        let pipeline_handle = spawn_pipeline(rx, Arc::clone(&counter), mode);
+        let loop_handle = tokio::spawn(run_consumer_loop(
+            config,
+            broker,
+            "test-client".to_string(),
+            NetworkRetryPolicy::default(),
+            ctx,
+            cancel,
+            Arc::new(NoopRuntimeObservability),
+            "route".to_string(),
+        ));
+        (loop_handle, pipeline_handle, counter)
+    }
+
+    async fn poll_until_bounded(duration: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let wait = async move {
+            loop {
+                if condition() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(duration, wait).await.is_ok()
+    }
+
+    async fn join_loop_bounded(
+        slot: &mut Option<JoinHandle<Result<(), CamelError>>>,
+        duration: Duration,
+    ) -> Result<Result<(), CamelError>, String> {
+        let Some(handle) = slot.as_mut() else {
+            return Err("loop handle already joined".to_string());
+        };
+        match timeout(duration, &mut *handle).await {
+            Ok(Ok(result)) => {
+                *slot = None;
+                Ok(result)
+            }
+            Ok(Err(join_err)) => {
+                *slot = None;
+                Err(format!("loop task join failed: {join_err}"))
+            }
+            Err(_) => Err("loop join timed out".to_string()),
+        }
+    }
+
+    async fn join_pipeline_bounded(
+        slot: &mut Option<JoinHandle<()>>,
+        duration: Duration,
+    ) -> Result<(), String> {
+        let Some(handle) = slot.as_mut() else {
+            return Err("pipeline handle already joined".to_string());
+        };
+        match timeout(duration, &mut *handle).await {
+            Ok(Ok(())) => {
+                *slot = None;
+                Ok(())
+            }
+            Ok(Err(join_err)) => {
+                *slot = None;
+                Err(format!("pipeline task join failed: {join_err}"))
+            }
+            Err(_) => Err("pipeline join timed out".to_string()),
+        }
+    }
+
+    async fn join_broker_bounded(
+        slot: &mut Option<JoinHandle<Result<(), String>>>,
+        duration: Duration,
+    ) -> Result<Result<(), String>, String> {
+        let Some(handle) = slot.as_mut() else {
+            return Err("broker handle already joined".to_string());
+        };
+        match timeout(duration, &mut *handle).await {
+            Ok(Ok(result)) => {
+                *slot = None;
+                Ok(result)
+            }
+            Ok(Err(join_err)) => {
+                *slot = None;
+                Err(format!("broker task join failed: {join_err}"))
+            }
+            Err(_) => Err("broker join timed out".to_string()),
+        }
+    }
+
+    async fn cleanup_all(
+        loop_handle: &mut Option<JoinHandle<Result<(), CamelError>>>,
+        pipeline_handle: &mut Option<JoinHandle<()>>,
+        broker_handle: &mut Option<JoinHandle<Result<(), String>>>,
+    ) {
+        if let Some(handle) = loop_handle.as_mut() {
+            handle.abort();
+            if timeout(JOIN_TIMEOUT, &mut *handle).await.is_ok() {
+                *loop_handle = None;
+            }
+        }
+        if let Some(handle) = pipeline_handle.as_mut() {
+            handle.abort();
+            if timeout(JOIN_TIMEOUT, &mut *handle).await.is_ok() {
+                *pipeline_handle = None;
+            }
+        }
+        if let Some(handle) = broker_handle.as_mut() {
+            handle.abort();
+            if timeout(JOIN_TIMEOUT, &mut *handle).await.is_ok() {
+                *broker_handle = None;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_ack_drains_more_than_ten_inflight() {
+        let broker = FakeMqttBroker::bind().await;
+        let mut broker_handle = Some(broker.serve_handshake_then(AfterSubAck::Burst(25)));
+        let cancel = CancellationToken::new();
+        let (loop_handle, pipeline_handle, counter) = drive_loop(
+            manual_qos1_config(AckMode::Manual),
+            broker_config(broker.addr()),
+            cancel.clone(),
+            Pipeline::SucceedAll,
+        )
+        .await;
+        let mut loop_handle = Some(loop_handle);
+        let mut pipeline_handle = Some(pipeline_handle);
+
+        let expected_acks: Vec<u16> = (1..=25).collect();
+        let outcome: DrainOutcome = async {
+            // (a) 25 pipeline deliveries
+            if !poll_until_bounded(DELIVERY_TIMEOUT, || counter.load(Ordering::SeqCst) == 25).await
+            {
+                return Err("stage (a): wait for 25 pipeline deliveries".to_string());
+            }
+            // (b) 25 wire PUBACKs in order
+            if !poll_until_bounded(JOIN_TIMEOUT, || broker.pubacks() == expected_acks).await {
+                return Err("stage (b): wait for 25 wire PUBACKs".to_string());
+            }
+            // (c) cancel
+            cancel.cancel();
+            // (d) loop returns Ok(())
+            let loop_result = join_loop_bounded(&mut loop_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage (d): {reason}"))?;
+            // (e) broker observes clean EOF
+            if !poll_until_bounded(JOIN_TIMEOUT, || broker.closed()).await {
+                return Err("stage (e): wait for broker clean EOF".to_string());
+            }
+            // (f) broker script join
+            let broker_result = join_broker_bounded(&mut broker_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage (f): {reason}"))?;
+            // (g) pipeline join
+            join_pipeline_bounded(&mut pipeline_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage (g): {reason}"))?;
+            Ok((loop_result, broker_result))
+        }
+        .await;
+
+        if let Err(reason) = &outcome {
+            eprintln!(
+                "manual_ack_drains_more_than_ten_inflight diagnostics: \
+                 stage_reached={reason}, dispatched={}, wire_pubacks={:?}, \
+                 broker_closed={}, fixture_health={:?}",
+                counter.load(Ordering::SeqCst),
+                broker.pubacks(),
+                broker.closed(),
+                broker.health(),
+            );
+            cleanup_all(&mut loop_handle, &mut pipeline_handle, &mut broker_handle).await;
+        }
+        assert!(
+            outcome.is_ok(),
+            "manual_ack_drains_more_than_ten_inflight failed: {}",
+            outcome
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("unknown failure")
+        );
+        let (loop_result, broker_result) = outcome.expect("asserted Ok above");
+        assert!(
+            matches!(loop_result, Ok(())),
+            "consumer loop must return Ok(()) after cancel, got {loop_result:?}"
+        );
+        assert_eq!(broker_result, Ok(()), "broker script must end cleanly");
+        assert_eq!(
+            broker.health(),
+            Some(Ok(())),
+            "fixture health must be clean"
+        );
+        assert_eq!(
+            broker.pubacks(),
+            expected_acks,
+            "final wire PUBACK trace must be exactly 1..=25 in order"
+        );
+        assert!(broker.closed(), "broker must observe clean EOF");
+    }
+
+    #[tokio::test]
+    async fn pipeline_failure_closes_without_wire_ack() {
+        let broker = FakeMqttBroker::bind().await;
+        let mut broker_handle = Some(broker.serve_handshake_then(AfterSubAck::OneByOneAfterAcks {
+            first_two: [1, 2],
+            then: 3,
+        }));
+        let cancel = CancellationToken::new();
+        let (loop_handle, pipeline_handle, counter) = drive_loop(
+            manual_qos1_config(AckMode::Manual),
+            broker_config(broker.addr()),
+            cancel.clone(),
+            Pipeline::FailAt(3, "inject-fail-3"),
+        )
+        .await;
+        let mut loop_handle = Some(loop_handle);
+        let mut pipeline_handle = Some(pipeline_handle);
+
+        let outcome: DrainOutcome = async {
+            let loop_result = join_loop_bounded(&mut loop_handle, DELIVERY_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage wait-for-loop-return: {reason}"))?;
+            if !matches!(
+                &loop_result,
+                Err(CamelError::ProcessorError(message)) if message == "inject-fail-3"
+            ) {
+                return Err(format!(
+                    "stage validate-loop-error: unexpected result {loop_result:?}"
+                ));
+            }
+            if !poll_until_bounded(JOIN_TIMEOUT, || broker.closed()).await {
+                return Err("stage wait-for-broker-eof: broker closed".to_string());
+            }
+            let broker_result = join_broker_bounded(&mut broker_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-broker: {reason}"))?;
+            join_pipeline_bounded(&mut pipeline_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-pipeline: {reason}"))?;
+            Ok((loop_result, broker_result))
+        }
+        .await;
+
+        if let Err(reason) = &outcome {
+            eprintln!(
+                "pipeline_failure_closes_without_wire_ack diagnostics: \
+                 stage_reached={reason}, dispatched={}, wire_pubacks={:?}, \
+                 broker_closed={}, fixture_health={:?}",
+                counter.load(Ordering::SeqCst),
+                broker.pubacks(),
+                broker.closed(),
+                broker.health(),
+            );
+            cleanup_all(&mut loop_handle, &mut pipeline_handle, &mut broker_handle).await;
+        }
+        assert!(
+            outcome.is_ok(),
+            "pipeline_failure_closes_without_wire_ack failed: {}",
+            outcome
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("unknown failure")
+        );
+        let (loop_result, broker_result) = outcome.expect("asserted Ok above");
+        assert!(
+            matches!(
+                &loop_result,
+                Err(CamelError::ProcessorError(message)) if message == "inject-fail-3"
+            ),
+            "loop must return the injected pipeline error, got {loop_result:?}"
+        );
+        assert_eq!(broker_result, Ok(()), "broker script must end cleanly");
+        assert_eq!(
+            broker.health(),
+            Some(Ok(())),
+            "fixture health must be clean"
+        );
+        assert_eq!(
+            broker.pubacks(),
+            vec![1, 2],
+            "wire PUBACK trace must contain only 1 and 2 (no ack for failed 3)"
+        );
+        assert!(broker.closed(), "broker must observe clean EOF");
+    }
+
+    #[tokio::test]
+    async fn auto_ack_mode_drains_and_state_machine_acks() {
+        let broker = FakeMqttBroker::bind().await;
+        let mut broker_handle = Some(broker.serve_handshake_then(AfterSubAck::Burst(25)));
+        let cancel = CancellationToken::new();
+        let (loop_handle, pipeline_handle, counter) = drive_loop(
+            manual_qos1_config(AckMode::Auto),
+            broker_config(broker.addr()),
+            cancel.clone(),
+            Pipeline::SucceedAll,
+        )
+        .await;
+        let mut loop_handle = Some(loop_handle);
+        let mut pipeline_handle = Some(pipeline_handle);
+
+        let expected_acks: Vec<u16> = (1..=25).collect();
+        let outcome: DrainOutcome = async {
+            if !poll_until_bounded(DELIVERY_TIMEOUT, || counter.load(Ordering::SeqCst) == 25).await
+            {
+                return Err("stage (a): wait for 25 pipeline deliveries".to_string());
+            }
+            if !poll_until_bounded(JOIN_TIMEOUT, || broker.pubacks() == expected_acks).await {
+                return Err("stage (b): wait for 25 wire PUBACKs".to_string());
+            }
+            cancel.cancel();
+            let loop_result = join_loop_bounded(&mut loop_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage (d): {reason}"))?;
+            if !poll_until_bounded(JOIN_TIMEOUT, || broker.closed()).await {
+                return Err("stage (e): wait for broker clean EOF".to_string());
+            }
+            let broker_result = join_broker_bounded(&mut broker_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage (f): {reason}"))?;
+            join_pipeline_bounded(&mut pipeline_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage (g): {reason}"))?;
+            Ok((loop_result, broker_result))
+        }
+        .await;
+
+        if let Err(reason) = &outcome {
+            eprintln!(
+                "auto_ack_mode_drains_and_state_machine_acks diagnostics: \
+                 stage_reached={reason}, dispatched={}, wire_pubacks={:?}, \
+                 broker_closed={}, fixture_health={:?}",
+                counter.load(Ordering::SeqCst),
+                broker.pubacks(),
+                broker.closed(),
+                broker.health(),
+            );
+            cleanup_all(&mut loop_handle, &mut pipeline_handle, &mut broker_handle).await;
+        }
+        assert!(
+            outcome.is_ok(),
+            "auto_ack_mode_drains_and_state_machine_acks failed: {}",
+            outcome
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("unknown failure")
+        );
+        let (loop_result, broker_result) = outcome.expect("asserted Ok above");
+        assert!(
+            matches!(loop_result, Ok(())),
+            "consumer loop must return Ok(()) after cancel, got {loop_result:?}"
+        );
+        assert_eq!(broker_result, Ok(()), "broker script must end cleanly");
+        assert_eq!(
+            broker.health(),
+            Some(Ok(())),
+            "fixture health must be clean"
+        );
+        assert_eq!(
+            broker.pubacks(),
+            expected_acks,
+            "final wire PUBACK trace must be exactly 1..=25 in order"
+        );
+        assert!(broker.closed(), "broker must observe clean EOF");
     }
 }
