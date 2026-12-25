@@ -313,6 +313,11 @@ jobs:
           fi
         shell: bash
 
+      - name: Verify static linking (musl only)
+        if: ${{ contains(matrix.target, 'musl') && (!inputs.dev-profile || matrix.in-dev-profile) }}
+        shell: bash
+        run: bash scripts/verify-static-linking.sh "target/${{ matrix.target }}/release/camel${{ matrix.bin-suffix }}"
+
       - name: Pack tarball and sidecar
         if: ${{ (!inputs.dev-profile || matrix.in-dev-profile) && matrix.upload != false }}
         run: |
