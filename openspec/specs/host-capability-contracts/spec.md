@@ -101,7 +101,7 @@ only the first):
 | `Multicast` | `parallel` → `ParallelBranches`; branch timeout → `AsyncSleep`; custom strategy unclassified; nested steps walked |
 | `Aggregate` | `BackgroundTasks` (completion driver) + `MonotonicClock` (bucket age) + `SharedState` (buckets); correlation and completion expressions walked; closure forms unclassified |
 | `Resequence` | `BackgroundTasks` (driver and gap timers) + `SharedState` (ordering buffer) |
-| `IdempotentConsumer` | `SharedState` (repository); key expression walked; nested steps walked |
+| `IdempotentConsumer` | `eager: true` → `MonotonicClock` (abandoned-token takeover deadlines); the bound named repository's declared requirements, resolved through the repository-carrier rule (`Unknown` when the name resolves to nothing); key expression walked; nested steps walked |
 | `ClaimCheck` | `SharedState` (repository); key expression walked |
 | `Cache` | `SharedState` (repository) + `WallClock` (entry expiry); key expression walked; `on_miss` steps walked |
 | `CachePeekStale`, `CacheInvalidate`, `CacheClear`, `CacheStats` | `SharedState` (repository); expression keys walked |
@@ -270,6 +270,7 @@ normative table:
 | Splitter expressions | the splitter configuration's bound claim; lapses when the expression is replaced |
 | Error-handler matchers, `on_steps` pipelines, circuit-breaker fallbacks, security policies and authenticators | the route definition's extension declaration; replacing the handler, a fallback-carrying breaker, or a security setting resets it |
 | Beans, custom languages | the registry entry: an additive classified registration records the declaration together with the object; registering without one records `Unknown`; an unregistered name resolves to `Unknown`; the profile holds no name-keyed table |
+| Named idempotent repositories | the registry entry (the repository object plus its `HostRequirements`): the plain `register_idempotent_repository` records `Unknown`; an additive `register_idempotent_repository_classified` records the declaration together with the object; the context builder's default `memory` registration and camel-config's `redb`/`redis` registrations use the classified form; an unregistered name resolves to `Unknown`; the profile holds no name-keyed table |
 | Built-in languages and named enrichment strategies (a fixed engine set) | the engine, per the language table in the walk requirement |
 | Layers (`LayerFactory`) and anonymous custom strategies | no carrier — always unknown |
 | Registry-resolved security policies (`ref`, `wasm`, `permission`) | unknown unless their host declaration says otherwise |
@@ -313,6 +314,31 @@ Code the walk cannot see into is `Unknown` unless declared otherwise.
 - **WHEN** a route with its own handler is validated
 - **THEN** the global declaration is not consulted; a route without its own
   handler is validated against the host's declaration
+
+#### Scenario: a named repository's declaration follows its registry entry
+
+- **GIVEN** two contexts under the same restricted profile that provides
+  `SharedState` and `MonotonicClock`; context 1 registered an idempotent
+  repository under the name `store` through the classified form declaring
+  exactly what it reads, context 2 registered a different implementation
+  under the same name through the plain form (registries accept no
+  in-place replacement — a new registry is a new host)
+- **WHEN** an idempotent route binding `store` by name is validated in each
+  context
+- **THEN** it passes host admission in context 1 and is rejected as
+  unclassified in context 2 — the plain registration records `Unknown`, so
+  neither the name nor the spelling grants a claim
+
+#### Scenario: a failed duplicate registration preserves object and declaration
+
+- **GIVEN** a context whose `store` idempotent repository was registered
+  through the classified form with a declared requirement set
+- **WHEN** a second registration under the same name is attempted (classified
+  or plain)
+- **THEN** the registration fails with the existing already-registered error,
+  and the route walk afterwards still consults the ORIGINAL object and its
+  original declaration — a duplicate attempt can never replace the object or
+  rewrite its claim
 
 ### Requirement: State capabilities are distinct
 
@@ -707,4 +733,112 @@ the cost of it.
 - **THEN** all runs' numbers are recorded with this change and the default
   mode's per-exchange behaviour is otherwise unchanged from the native
   baseline
+
+### Requirement: Idempotent consumer clock capability
+
+The system SHALL declare, in the host-capability walk, the clock the
+idempotent consumer actually reads. An `idempotent_consumer` step with
+`eager: true` SHALL need `MonotonicClock` for its process-local
+abandoned-token registry (takeover deadlines and abandon marks, ADR-0105);
+the lazy path (`eager: false`) SHALL add no clock of its own. The bound named
+idempotent repository SHALL contribute its registry-entry declaration in
+place of a fixed state proxy, and the built-in registrations SHALL carry
+these classifications: the context builder's default `memory` registration
+`MonotonicClock` + `SharedState` (its clock is read on `add`, `claim`,
+`take_over`, `commit` and `release` for expired-claim-is-absent and cap
+eviction), the `redb` registration `WallClock` + `SharedState` (claim expiry
+as Unix wall-clock milliseconds), and the `redis` registration `SharedState`
+only (claim expiry is server-side, delegated to the Redis `PX` TTL). A
+plain registration SHALL record `Unknown`, and a restricted profile SHALL
+reject a route bound to it as an unclassified extension point naming the
+repository — an unmet need of the entry is never silently waived. A
+restricted profile SHALL reject a route whose idempotent consumer needs a
+clock the profile does not provide with the typed `CamelError::HostCapability`
+at every admission seam (registration, direct compilation, hot-reload
+prepare, dry run); `accepting_unclassified` SHALL NOT waive such a rejection,
+because a known capability need is never waived; the native profile SHALL
+admit every idempotent route, and this requirement SHALL add no load-time
+rejection on native.
+
+#### Scenario: an eager idempotent route without the clock capability is rejected
+
+- **GIVEN** a restricted profile that provides `SharedState` but neither
+  clock capability, and a route with an `eager: true` idempotent consumer
+  bound to the built-in memory repository
+- **WHEN** the route is admitted through `CamelContext::add_route_definition`
+- **THEN** registration fails with `CamelError::HostCapability` whose
+  violation names the `MonotonicClock` capability at the idempotent step's
+  location, and the same route is rejected identically on the direct
+  compilation, hot-reload prepare and dry run seams
+
+#### Scenario: no clock need is claimed beyond what the code reads
+
+- **GIVEN** a restricted profile that provides every capability except
+  `WallClock`, and an eager idempotent route bound to the memory repository
+- **WHEN** the route is admitted
+- **THEN** it passes host admission: the eager step claims only
+  `MonotonicClock` and the memory entry claims `MonotonicClock` +
+  `SharedState`, so withholding the wall clock does not reject it
+
+#### Scenario: a lazy memory-backed idempotent route also needs the monotonic clock
+
+- **GIVEN** a restricted profile that provides `SharedState` but no clock
+  capability, and a route with an `eager: false` idempotent consumer bound to
+  the memory repository
+- **WHEN** the route is admitted
+- **THEN** it is rejected with the typed host-capability error naming
+  `MonotonicClock`, because the repository's `add` reads the monotonic clock
+  on the lazy path as well
+
+#### Scenario: a Redis-backed lazy idempotent route needs no host clock
+
+- **GIVEN** a restricted profile that provides `SharedState` but no clock
+  capability, and a route with a lazy idempotent consumer bound to a
+  Redis-registered repository
+- **WHEN** the route is admitted
+- **THEN** it passes host admission: the Redis entry declares no clock, its
+  claims expire server-side
+
+#### Scenario: a lazy redb-backed route needs the wall clock but not the monotonic clock
+
+- **GIVEN** a route with an `eager: false` idempotent consumer bound to a
+  `redb`-registered repository
+- **WHEN** the route is admitted against a restricted profile that provides
+  `SharedState` and `MonotonicClock` but not `WallClock`
+- **THEN** it is rejected with the typed host-capability error naming
+  `WallClock`
+- **WHEN** the same route is admitted against a restricted profile that
+  provides `SharedState` and `WallClock` but not `MonotonicClock`
+- **THEN** it passes host admission: the lazy path claims only the entry's
+  `WallClock` + `SharedState`
+
+#### Scenario: an eager Redis-backed route still needs the monotonic clock
+
+- **GIVEN** a restricted profile that provides `SharedState` but no clock
+  capability, and a route with an `eager: true` idempotent consumer bound to
+  a Redis-registered repository
+- **WHEN** the route is admitted
+- **THEN** it is rejected with the typed host-capability error naming
+  `MonotonicClock`: the entry declares no clock, but the eager step's
+  abandoned-token registry does, independently of the backend
+
+#### Scenario: accepting unclassified code does not waive the eager clock
+
+- **GIVEN** a restricted profile configured to accept unclassified code and
+  providing `SharedState` but not `MonotonicClock`, and a route with an
+  `eager: true` idempotent consumer bound to a plain-registered (undeclared)
+  repository
+- **WHEN** the route is admitted
+- **THEN** the repository's unknown requirement produces no violation, but
+  the route is still rejected with the typed host-capability error naming
+  `MonotonicClock`: acceptance waives only unknown requirements, never a
+  known unmet capability
+
+#### Scenario: the native profile admits every idempotent route
+
+- **GIVEN** `HostProfile::native()` and an eager idempotent route bound to
+  any built-in repository
+- **WHEN** the route is registered and compiled
+- **THEN** host admission passes and runtime behaviour is unchanged; the
+  walk change never rejects on native
 
