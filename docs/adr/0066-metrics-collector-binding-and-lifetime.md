@@ -296,7 +296,7 @@ Components opt in with the `components` lever, default off.
 | `crates/components/camel-redis/src/producer.rs:21-23` | `("redis","command")` |
 | `crates/camel-processor/src/aggregator.rs:371` | TTL sweep `ttl / 2`, min 50ms |
 | `crates/camel-processor/src/aggregator.rs:31` | 250ms queue-depth sampler |
-| `crates/components/camel-component-seda/src/lib.rs:43` | 250ms queue-depth sampler |
+| `crates/components/camel-component-seda/src/depth.rs:17` (`QUEUE_DEPTH_SAMPLE_INTERVAL`), `depth.rs:80` (`spawn_queue_depth_sampler`) | 250ms queue-depth sampler |
 | `crates/camel-processor/src/resequencer/mod.rs:202-211` | post-accept publish |
 
 ### Gauge A/B lever cost (bench-era-2)

@@ -1,6 +1,6 @@
 # ADR-0092: Bounded scalar expressions in Simple
 
-- Status: Accepted (amended 2026-10-31)
+- Status: Accepted (amended 2026-10-31; amended 2026-12-25)
 - Source: bd `rc-p8aqm`; camel-112 Simple corpus
   (`camel-112-simple-corpus-2026-10-28.md`)
 - Ruling: e_gpt, 2026-10-28 (mission order 428)
@@ -74,6 +74,8 @@ range is a parse error. This rule keeps `-9223372036854775808` expressible
 without a silent wrap.
 
 ### The five calls
+
+Superseded in count by the seven-name amendment below.
 
 | Call | Arity | Behaviour |
 | --- | --- | --- |
@@ -297,3 +299,11 @@ Keep these in rhai:
   stay payload-free.
 - rhai remains the scripting path. The boundary is explicit: scalar policy
   in Simple, scripting in rhai.
+
+## Amendment: seven-name call set (2026-12-25)
+
+Amended 2026-12-25 (owner-delegated e_opus ruling, bd `rc-0k79h`): the closed
+call set is `int`, `string`, `default`, `min`, `max`, `has_header`,
+`has_property`. `has_header` and `has_property` take 1 argument. The source is
+the language-value-boundary change, commit `ddc6ce7d4`, and
+`openspec/specs/simple-language/spec.md`.
