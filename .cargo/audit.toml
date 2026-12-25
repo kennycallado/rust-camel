@@ -37,32 +37,38 @@
 # `rsa@0.9.10`. Before removing the ignore, also confirm that
 # `Cargo.lock` contains no `rsa` version affected by RUSTSEC-2023-0071.
 #
-# RUSTSEC-2026-0249 (smartstring, unmaintained) — transitive, non-applicable in
-# rust-camel. `smartstring 1.0.1` is a MANDATORY (non-optional) dependency of
-# `rhai 1.25.1` (the latest 1.x), pulled via camel-language-rhai. Unmaintained is
-# informational, not a vulnerability; no feature combination avoids it. Remove this
-# entry once a rhai release drops smartstring.
 # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability) — transitive,
-# non-applicable in rust-camel. Chain: surrealdb-core 3.2.4 -> jsonwebtoken 10.4.0
-# -> p384 -> primeorder -> elliptic-curve -> crypto-bigint 0.5.5. The advisory is
-# about variable-time scalar arithmetic leaking secret key material during P-384
-# ECDSA operations. rust-camel's own JWT path uses jsonwebtoken 11 with
-# aws_lc_rs and only RS256 (camel-auth), so it never reaches this crate. The
-# surrealdb copy exists because the component's SurrealDB client links
-# jsonwebtoken for token verification against an operator-configured, trusted
-# instance: rust-camel handles no P-384 private key, and verification uses
-# public material. The fix requires crypto-bigint >= 0.7.6, which the
-# elliptic-curve 0.13 line cannot take; cargo update cannot cross it.
-# Upgrade path was measured (2026-10-24): surrealdb 3.3.4 STILL pulls
-# crypto-bigint 0.5.5 and additionally pulls quick-xml 0.39.4
-# (RUSTSEC-2026-0194/0195), so bumping trades one advisory for three.
-# Remove this entry once surrealdb's jsonwebtoken/p384 chain reaches
-# crypto-bigint >= 0.7.6 (tracked in bd rc-83l5f / rc-h7huz).
+# absent from the reviewed native dependency graphs. Host graphs do not contain crypto-bigint 0.5.5:
+# both `cargo tree -i crypto-bigint@0.5.5 --workspace` and the same command
+# with `--all-features` print nothing (exit 0). On wasm32 it is reached through
+# jsonwebtoken 11.1.0's rust_crypto feature, which surrealdb-core and
+# surrealdb-expr 4.1.0 enable under cfg(target_family = "wasm"): chain
+# jsonwebtoken 11.1.0 -> p256 0.13.2 / p384 0.13.1 -> ecdsa 0.16.9 /
+# primeorder 0.13.6 -> elliptic-curve 0.13.8 -> crypto-bigint 0.5.5. On that
+# target workspace feature unification puts aws_lc_rs and rust_crypto on the
+# same jsonwebtoken node, so camel-auth also reaches crypto-bigint 0.5.5 in the
+# wasm32 dependency graph — the old "camel-auth never reaches it" statement is
+# wrong for that graph.
+# camel-auth non-test code only verifies JWTs with public keys: jwt.rs uses
+# DecodingKey::from_rsa_pem / from_rsa_components, Validation::new(Algorithm::RS256),
+# and decode/decode_header. EncodingKey and encode occur only inside cfg(test)
+# modules (jwt.rs, token_authenticator.rs, authn_cache.rs); non-test code has
+# no signing path.
+# The advisory is about variable-time scalar arithmetic leaking secret key
+# material during P-384 ECDSA operations. SurrealQL queries can supply JWT access
+# definitions and issuer keys, including to embedded mem:// instances, so absence
+# of P-384 private keys is not guaranteed. This ignore relies on crypto-bigint
+# 0.5.5 being absent from the reviewed native graphs (default and all workspace
+# features). Reassess before supporting affected wasm32 builds.
+# The fix requires crypto-bigint >= 0.7.6, which the elliptic-curve 0.13 line
+# cannot take; cargo update cannot cross it. Remove this entry once
+# jsonwebtoken's p256/p384 chain reaches crypto-bigint >= 0.7.6 (tracked in bd
+# rc-83l5f / rc-h7huz).
 # RUSTSEC-2026-0459 (libsqlite3-sys 0.30.1 via C SQLite CVE-2026-119375,
 # uninitialized WAL page cache, 6.8) — bundled precondition confirmed TRUE, exposure
-# judged not reachable in rust-camel. Chain: camel-component-sql -> sqlx 0.9.0 ->
-# sqlx-sqlite -> libsqlite3-sys 0.30.1 (single entry path, verified with
-# `cargo tree -i libsqlite3-sys`). sqlx 0.9 FORCES bundling: its manifest defines
+# judged not reachable in rust-camel. Chain: camel-component-sql -> sqlx 0.9.1 ->
+# sqlx-sqlite 0.9.1 -> libsqlite3-sys 0.30.1 (single entry path, verified with
+# `cargo tree -i libsqlite3-sys@0.30.1`). sqlx 0.9 FORCES bundling: its manifest defines
 # `sqlite = ["sqlite-bundled", ...]` and `sqlite-bundled = ["_sqlite",
 # "sqlx-sqlite/bundled", ...]`, so the plain `sqlite` feature this workspace uses
 # compiles C SQLite into the binary; only the opt-in `sqlite-unbundled` (buildtime
@@ -73,12 +79,13 @@
 # untrusted request input: the writer of the data directory and the opener are the
 # same trust domain, so reaching the vector requires a local attacker who can
 # already write into the operator's data directory — a pre-existing compromise that
-# dominates this disclosure's impact. No upgrade path today (2026-11-09): sqlx
-# 0.9.0 is the newest line and pins `libsqlite3-sys ^0.30`; the fix needs
-# >= 0.39.0. This entry is removed when sqlx ships a release compatible with
-# `libsqlite3-sys >= 0.39.0`, or when the workspace moves camel-component-sql to
-# `sqlite-unbundled` against a system SQLite >= 3.54.0 (tracked in bd rc-xobmp).
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0249", "RUSTSEC-2026-0387", "RUSTSEC-2026-0459", "RUSTSEC-2026-0620"]
+# dominates this disclosure's impact. sqlx-sqlite 0.9.1 allows
+# libsqlite3-sys >=0.30.1, <0.41.0, which covers patched releases >=0.39.0;
+# `cargo update -p libsqlite3-sys --dry-run` resolves 0.40.0 but the lock still
+# pins 0.30.1. The upgrade is tracked in bd rc-u5tld; remove this entry there.
+# It is also removable when the workspace moves camel-component-sql to
+# sqlite-unbundled against a system SQLite >= 3.54.0 (tracked in bd rc-xobmp).
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0459", "RUSTSEC-2026-0620"]
 informational_warnings = ["unmaintained"]
 
 # RUSTSEC-2026-0620 (curve25519-dalek, AVX-512 scalar multiplication) -
@@ -89,7 +96,13 @@ informational_warnings = ["unmaintained"]
 # rust-camel pins channel = "stable" in rust-toolchain.toml and sets no RUSTFLAGS,
 # no target-cpu and no curve25519_dalek_backend cfg locally or in CI, so no build
 # here can select that backend. The 5.0.0 instance was also bumped to 5.1.0
-# (the fixed release) for hygiene; the remaining 4.1.3 comes only through
-# surrealdb-core -> jsonwebtoken 10.4.0 -> ed25519-dalek 2.2.0, which pins ^4, so
-# 5.1.0 cannot satisfy it. Remove this entry once surrealdb moves to
-# jsonwebtoken 11 / ed25519-dalek 3.
+# (the fixed release) for hygiene; the remaining 4.1.3 resolves through
+# jsonwebtoken 11.1.0 -> ed25519-dalek 2.2.0 (which pins curve25519-dalek ^4) on
+# wasm32, where jsonwebtoken's rust_crypto feature is enabled by surrealdb-core
+# and surrealdb-expr 4.1.0; by workspace feature unification camel-auth also
+# reaches it on wasm32 through the shared jsonwebtoken node. The 5.1.0 instance
+# comes from ed25519-dalek 3.0.0 via camel-cli and cannot satisfy
+# ed25519-dalek 2.2.0's ^4 requirement. RUSTSEC-2026-0620 is patched at
+# curve25519-dalek >= 5.1.0. Remove this entry once jsonwebtoken no longer
+# resolves ed25519-dalek 2.2.0 / curve25519-dalek 4.1.3 (i.e. when it moves to
+# ed25519-dalek 3 / a release resolving curve25519-dalek >= 5.1.0).
