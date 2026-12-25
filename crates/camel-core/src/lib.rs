@@ -124,6 +124,19 @@ pub mod supervising_route_controller {
     pub use crate::lifecycle::adapters::controller_actor::spawn_supervision_task;
 }
 
+/// Verification-oracle entry point for the pure route lifecycle replay and
+/// compaction core (ADR-0107, ADR-0018).
+///
+/// Hidden from public docs; exposed solely for the workspace-excluded
+/// `verification/` differential oracle.
+#[doc(hidden)]
+pub mod lifecycle_replay_core {
+    pub use crate::lifecycle::domain::replay::{
+        CompactCutoffs, ReplayState, apply_route_event, compact_cutoffs, compact_entries,
+        replay_log, replay_step,
+    };
+}
+
 pub mod reload_watcher {
     pub use crate::hot_reload::adapters::reload_watcher::*;
     pub use crate::hot_reload::application::FunctionReloadContext;

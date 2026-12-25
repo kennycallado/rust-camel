@@ -39,3 +39,11 @@ Accepted. It makes `Starting` visible and requires more projection reconciliatio
 - Repository writes must use `save_if_version` or an atomic unit-of-work port with the same expected-version semantics.
 - Projection updates after non-unit-of-work writes must reconcile from aggregate state; failure to persist compensation is a system-broken inconsistency requiring manual reconciliation.
 - Hot reload and route-supervised Consumer failure remain Route lifecycle events, not data-plane mutations.
+
+## Amendment (2026-12-25): Idempotent no-op version invariance and saturating arithmetic
+
+`RouteRuntimeAggregate::apply_command` MUST NOT increment `version` when an idempotent command returns `Ok(vec![])`, matching `begin_start` and `confirm_start`. The commands covered are `Start` on `Started`, `Stop` on `Stopped`, `Suspend` on `Suspended`, and `Resume` on `Started`. A no-op emits no event, so replaying the journal can never advance the version, and the live aggregate must agree.
+
+All live aggregate transitions and journal replay transitions now share one pure synchronous event-application step, `apply_route_event` in `crates/camel-core/src/lifecycle/domain/replay.rs`. That step advances `version` with `saturating_add(1)` everywhere, so `u64::MAX` saturates without a debug panic, a release wraparound, or live-versus-replay drift. The same module holds the pure replay functions (`replay_step`, `replay_log`) and the pure compaction functions (`CompactCutoffs`, `compact_cutoffs`, `compact_entries`). `InMemoryRuntimeStore` recovery and `RedbRuntimeEventJournal::compact` delegate to them without changing the redb schema or the `JournalEntry` encoding.
+
+This amendment is the first pilot step of [ADR-0107](0107-tiered-formal-verification-strategy.md) and is tracked in bd `rc-cp3ds.3`.

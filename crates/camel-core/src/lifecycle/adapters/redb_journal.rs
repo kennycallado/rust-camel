@@ -23,6 +23,7 @@ use camel_api::CamelError;
 
 use crate::lifecycle::adapters::runtime_event_record::runtime_event_serde;
 use crate::lifecycle::application::ports::RuntimeEventJournalPort;
+use crate::lifecycle::domain::replay::CompactCutoffs;
 use crate::lifecycle::domain::{DomainError, RuntimeEvent};
 
 // ── Table definitions ─────────────────────────────────────────────────────────
@@ -268,7 +269,7 @@ impl RedbRuntimeEventJournal {
     ///   dropped — a removed route contributes nothing until it is re-registered.
     /// - **Register checkpoint:** every event with `seq < last RouteRegistered
     ///   seq` is dropped. Replaying a RouteRegistered resets the aggregate to a
-    ///   fresh `Registered` v0 (see `apply_replayed_event`), so all prior history
+    ///   fresh `Registered` v0 (see `apply_route_event`), so all prior history
     ///   for that route is redundant. This bounds journal growth under
     ///   adopt-on-recovery, where declarative routes re-append their
     ///   `[Registered, StartRequested, Started]` generation on every boot.
@@ -283,10 +284,7 @@ impl RedbRuntimeEventJournal {
                 .map_err(|e| CamelError::Io(format!("redb open events: {e}")))?;
 
             // Pass 1: find the last RouteRemoved and last RouteRegistered seq per route.
-            let mut last_removed_seq: std::collections::HashMap<String, u64> =
-                std::collections::HashMap::new();
-            let mut last_registered_seq: std::collections::HashMap<String, u64> =
-                std::collections::HashMap::new();
+            let mut cutoffs = CompactCutoffs::default();
             for result in table
                 .iter()
                 .map_err(|e| CamelError::Io(format!("redb iter: {e}")))?
@@ -295,18 +293,10 @@ impl RedbRuntimeEventJournal {
                 let seq = k.value();
                 let entry: JournalEntry = serde_json::from_slice(v.value())
                     .map_err(|e| CamelError::Io(format!("journal deserialize: {e}")))?;
-                match entry.event {
-                    RuntimeEvent::RouteRemoved { .. } => {
-                        last_removed_seq.insert(entry.event.route_id().to_string(), seq);
-                    }
-                    RuntimeEvent::RouteRegistered { .. } => {
-                        last_registered_seq.insert(entry.event.route_id().to_string(), seq);
-                    }
-                    _ => {}
-                }
+                cutoffs.observe(seq, &entry.event);
             }
 
-            if last_removed_seq.is_empty() && last_registered_seq.is_empty() {
+            if cutoffs.is_empty() {
                 drop(table);
                 tx.commit()
                     .map_err(|e| CamelError::Io(format!("redb commit compact: {e}")))?;
@@ -323,14 +313,7 @@ impl RedbRuntimeEventJournal {
                 let seq = k.value();
                 let entry: JournalEntry = serde_json::from_slice(v.value())
                     .map_err(|e| CamelError::Io(format!("journal deserialize: {e}")))?;
-                let route_id = entry.event.route_id().to_string();
-                let removed = last_removed_seq
-                    .get(&route_id)
-                    .is_some_and(|&cutoff| seq <= cutoff);
-                let superseded = last_registered_seq
-                    .get(&route_id)
-                    .is_some_and(|&checkpoint| seq < checkpoint);
-                if removed || superseded {
+                if cutoffs.should_drop(seq, &entry.event) {
                     to_delete.push(seq);
                 }
             }
@@ -344,29 +327,6 @@ impl RedbRuntimeEventJournal {
         tx.commit()
             .map_err(|e| CamelError::Io(format!("redb commit compact: {e}")))?;
         Ok(())
-    }
-}
-
-// ── RuntimeEvent helper ───────────────────────────────────────────────────────
-
-/// Extension to extract the `route_id` field from any `RuntimeEvent` variant.
-trait RuntimeEventExt {
-    fn route_id(&self) -> &str;
-}
-
-impl RuntimeEventExt for RuntimeEvent {
-    fn route_id(&self) -> &str {
-        match self {
-            RuntimeEvent::RouteRegistered { route_id }
-            | RuntimeEvent::RouteStartRequested { route_id }
-            | RuntimeEvent::RouteStarted { route_id }
-            | RuntimeEvent::RouteFailed { route_id, .. }
-            | RuntimeEvent::RouteStopped { route_id }
-            | RuntimeEvent::RouteSuspended { route_id }
-            | RuntimeEvent::RouteResumed { route_id }
-            | RuntimeEvent::RouteReloaded { route_id }
-            | RuntimeEvent::RouteRemoved { route_id } => route_id,
-        }
     }
 }
 
@@ -1238,5 +1198,113 @@ mod tests {
             start.elapsed() < OPEN_LOCK_RETRY_BACKOFF,
             "non-lock error must fail fast without retrying"
         );
+    }
+
+    #[tokio::test]
+    async fn redb_compact_preserves_replay_equivalence_with_in_memory_store() {
+        use crate::lifecycle::adapters::InMemoryRuntimeStore;
+        use crate::lifecycle::application::ports::{
+            ProjectionStorePort, RouteRepositoryPort, RuntimeUnitOfWorkPort,
+        };
+        use crate::lifecycle::domain::replay::replay_log;
+
+        let dir = tempdir().unwrap();
+        let journal = RedbRuntimeEventJournal::new(
+            dir.path().join("parity.db"),
+            RedbJournalOptions {
+                durability: JournalDurability::Eventual,
+                compaction_threshold_events: 1_000,
+            },
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..3 {
+            journal
+                .append_batch(&[
+                    RuntimeEvent::RouteRegistered {
+                        route_id: "declarative".to_string(),
+                    },
+                    RuntimeEvent::RouteStartRequested {
+                        route_id: "declarative".to_string(),
+                    },
+                    RuntimeEvent::RouteStarted {
+                        route_id: "declarative".to_string(),
+                    },
+                ])
+                .await
+                .unwrap();
+        }
+        journal
+            .append_batch(&[
+                RuntimeEvent::RouteRegistered {
+                    route_id: "gone".to_string(),
+                },
+                RuntimeEvent::RouteStarted {
+                    route_id: "gone".to_string(),
+                },
+                RuntimeEvent::RouteRemoved {
+                    route_id: "gone".to_string(),
+                },
+            ])
+            .await
+            .unwrap();
+        journal
+            .append_batch(&[
+                RuntimeEvent::RouteRegistered {
+                    route_id: "reborn".to_string(),
+                },
+                RuntimeEvent::RouteStarted {
+                    route_id: "reborn".to_string(),
+                },
+                RuntimeEvent::RouteRemoved {
+                    route_id: "reborn".to_string(),
+                },
+                RuntimeEvent::RouteRegistered {
+                    route_id: "reborn".to_string(),
+                },
+                RuntimeEvent::RouteStartRequested {
+                    route_id: "reborn".to_string(),
+                },
+                RuntimeEvent::RouteFailed {
+                    route_id: "reborn".to_string(),
+                    error: "oops".to_string(),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let before_events = journal.load_all().await.unwrap();
+        let store_before = InMemoryRuntimeStore::default().with_journal(Arc::new(journal.clone()));
+        store_before.recover_from_journal().await.unwrap();
+
+        journal.compact().unwrap();
+
+        let after_events = journal.load_all().await.unwrap();
+        let store_after = InMemoryRuntimeStore::default().with_journal(Arc::new(journal.clone()));
+        store_after.recover_from_journal().await.unwrap();
+
+        assert!(
+            after_events.len() < before_events.len(),
+            "compaction must drop superseded events ({} vs {})",
+            after_events.len(),
+            before_events.len()
+        );
+        assert_eq!(replay_log(&after_events), replay_log(&before_events));
+
+        for route_id in ["declarative", "gone", "reborn"] {
+            assert_eq!(
+                store_after.load(route_id).await.unwrap(),
+                store_before.load(route_id).await.unwrap()
+            );
+            assert_eq!(
+                store_after.get_status(route_id).await.unwrap(),
+                store_before.get_status(route_id).await.unwrap()
+            );
+            assert_eq!(
+                store_after.take_recovered(route_id).await.unwrap(),
+                store_before.take_recovered(route_id).await.unwrap()
+            );
+        }
     }
 }

@@ -45,7 +45,7 @@ use camel_api::{
 };
 use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 
-use crate::JournalDurability;
+use crate::lifecycle::adapters::redb_journal::JournalDurability;
 
 // ── Table definitions ─────────────────────────────────────────────────────────
 
@@ -706,8 +706,8 @@ mod tests {
     use camel_processor::{IdempotentConsumerSegment, MessageIdSource};
     use tempfile::{TempDir, tempdir};
 
-    use crate::JournalDurability;
     use crate::idempotent::RedbIdempotentRepository;
+    use crate::lifecycle::adapters::redb_journal::JournalDurability;
 
     /// Open a repo at `<tmp>/idempotent.redb` with `Immediate` durability.
     async fn new_repo(tmp: &TempDir) -> RedbIdempotentRepository {

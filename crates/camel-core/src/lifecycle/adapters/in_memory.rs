@@ -11,7 +11,8 @@ use crate::lifecycle::application::ports::{
     CommandDedupPort, EventPublisherPort, ProjectionStorePort, RouteRepositoryPort,
     RouteStatusProjection, RuntimeEventJournalPort, RuntimeUnitOfWorkPort,
 };
-use crate::lifecycle::domain::{RouteRuntimeAggregate, RouteRuntimeState, RuntimeEvent};
+use crate::lifecycle::domain::replay::replay_log;
+use crate::lifecycle::domain::{RouteRuntimeAggregate, RuntimeEvent};
 
 #[derive(Default, Clone)]
 pub struct InMemoryRouteRepository {
@@ -182,95 +183,6 @@ impl InMemoryRuntimeStore {
 
     pub async fn snapshot_events(&self) -> Vec<RuntimeEvent> {
         self.inner.lock().await.events.clone()
-    }
-}
-
-fn upsert_replayed_route(
-    state: &mut RuntimeStoreState,
-    route_id: &str,
-    next_state: RouteRuntimeState,
-    status: &str,
-    increment_version: bool,
-) {
-    let current_version = state
-        .routes
-        .get(route_id)
-        .map(|agg| agg.version())
-        .unwrap_or(0);
-    let next_version = if increment_version {
-        current_version.saturating_add(1)
-    } else {
-        current_version
-    };
-    state.routes.insert(
-        route_id.to_string(),
-        RouteRuntimeAggregate::from_snapshot(route_id, next_state, next_version),
-    );
-    state.statuses.insert(
-        route_id.to_string(),
-        RouteStatusProjection {
-            route_id: route_id.to_string(),
-            status: status.to_string(),
-        },
-    );
-}
-
-fn state_label(state: &RouteRuntimeState) -> &'static str {
-    match state {
-        RouteRuntimeState::Registered => "Registered",
-        RouteRuntimeState::Starting => "Starting",
-        RouteRuntimeState::Started => "Started",
-        RouteRuntimeState::Suspended => "Suspended",
-        RouteRuntimeState::Stopping => "Stopping",
-        RouteRuntimeState::Stopped => "Stopped",
-        RouteRuntimeState::Failed(_) => "Failed",
-    }
-}
-
-fn apply_replayed_event(state: &mut RuntimeStoreState, event: &RuntimeEvent) {
-    match event {
-        RuntimeEvent::RouteRegistered { route_id } => {
-            state.routes.insert(
-                route_id.clone(),
-                RouteRuntimeAggregate::new(route_id.clone()),
-            );
-            state.statuses.insert(
-                route_id.clone(),
-                RouteStatusProjection {
-                    route_id: route_id.clone(),
-                    status: "Registered".to_string(),
-                },
-            );
-        }
-        RuntimeEvent::RouteRemoved { route_id } => {
-            state.routes.remove(route_id);
-            state.statuses.remove(route_id);
-        }
-        _ => {
-            // Use the domain's state machine to derive the next state from the event.
-            let Some(next_state) = RouteRuntimeAggregate::state_from_event(event) else {
-                return;
-            };
-            let route_id = match event {
-                RuntimeEvent::RouteStartRequested { route_id }
-                | RuntimeEvent::RouteStarted { route_id }
-                | RuntimeEvent::RouteFailed { route_id, .. }
-                | RuntimeEvent::RouteStopped { route_id }
-                | RuntimeEvent::RouteSuspended { route_id }
-                | RuntimeEvent::RouteResumed { route_id }
-                | RuntimeEvent::RouteReloaded { route_id } => route_id,
-                _ => return,
-            };
-            let status = state_label(&next_state);
-            let increment_version = !matches!(
-                (event, state.routes.get(route_id).map(|agg| agg.state())),
-                (
-                    RuntimeEvent::RouteStarted { .. },
-                    Some(RouteRuntimeState::Starting)
-                )
-            );
-            upsert_replayed_route(state, route_id, next_state, status, increment_version);
-        }
     }
 }
 
@@ -515,21 +427,21 @@ impl RuntimeUnitOfWorkPort for InMemoryRuntimeStore {
 
         let replayed_events = journal.load_all().await?;
         let replayed_command_ids = journal.load_command_ids().await?;
+        let replayed = replay_log(&replayed_events);
 
         let mut guard = self.inner.lock().await;
-        guard.routes.clear();
-        guard.statuses.clear();
-        guard.events.clear();
-        guard.seen.clear();
-        guard.recovered.clear();
-
-        for event in &replayed_events {
-            apply_replayed_event(&mut guard, event);
-        }
+        guard.routes = replayed.routes.into_iter().collect();
+        guard.statuses = replayed
+            .statuses
+            .into_iter()
+            .map(|(route_id, status)| {
+                (route_id.clone(), RouteStatusProjection { route_id, status })
+            })
+            .collect();
         // Every aggregate that survived replay is adoptable exactly once by the
         // first re-registration of its id (declarative boot), so a durable
         // journal no longer turns a clean restart into an AlreadyExists storm.
-        guard.recovered = guard.routes.keys().cloned().collect();
+        guard.recovered = replayed.recovered.into_iter().collect();
         // Seed the route-state gauges from the recovered projections:
         // replay writes statuses directly, bypassing the emit sites.
         if let Some(metrics) = &self.metrics {
@@ -538,9 +450,7 @@ impl RuntimeUnitOfWorkPort for InMemoryRuntimeStore {
             }
         }
         guard.events = replayed_events;
-        for command_id in replayed_command_ids {
-            guard.seen.insert(command_id);
-        }
+        guard.seen = replayed_command_ids.into_iter().collect();
         Ok(())
     }
 
@@ -554,7 +464,10 @@ impl RuntimeUnitOfWorkPort for InMemoryRuntimeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    use crate::lifecycle::domain::RouteRuntimeState;
 
     #[derive(Clone)]
     struct ReplayJournal {
@@ -570,6 +483,21 @@ mod tests {
         async fn load_all(&self) -> Result<Vec<RuntimeEvent>, DomainError> {
             Ok(self.events.clone())
         }
+    }
+
+    struct StateRecorder(std::sync::Mutex<Vec<(String, String)>>);
+    impl MetricsCollector for StateRecorder {
+        fn increment_errors(&self, _r: &str, _e: &str) {}
+        fn record_exchange_duration(&self, _r: &str, _s: std::time::Duration) {}
+        fn set_route_state(&self, route: &str, state: &str) {
+            self.0
+                .lock()
+                .expect("states lock")
+                .push((route.to_string(), state.to_string()));
+        }
+        fn increment_exchanges(&self, _r: &str) {}
+        fn set_queue_depth(&self, _q: &str, _d: usize) {}
+        fn record_circuit_breaker_change(&self, _r: &str, _f: &str, _t: &str) {}
     }
 
     #[tokio::test]
@@ -849,20 +777,6 @@ mod tests {
     /// after the loop is the only path a recovered route's series has.
     #[tokio::test]
     async fn recovery_seeds_route_state_gauges() {
-        struct StateRecorder(std::sync::Mutex<Vec<(String, String)>>);
-        impl MetricsCollector for StateRecorder {
-            fn increment_errors(&self, _r: &str, _e: &str) {}
-            fn record_exchange_duration(&self, _r: &str, _s: std::time::Duration) {}
-            fn set_route_state(&self, route: &str, state: &str) {
-                self.0
-                    .lock()
-                    .expect("states lock") // allow-unwrap
-                    .push((route.to_string(), state.to_string()));
-            }
-            fn increment_exchanges(&self, _r: &str) {}
-            fn set_queue_depth(&self, _q: &str, _d: usize) {}
-            fn record_circuit_breaker_change(&self, _r: &str, _f: &str, _t: &str) {}
-        }
         let recorder = Arc::new(StateRecorder(std::sync::Mutex::new(Vec::new())));
         let store = InMemoryRuntimeStore::default()
             .with_metrics(recorder.clone() as Arc<dyn MetricsCollector>)
@@ -885,5 +799,108 @@ mod tests {
             vec![("seed-r1".to_string(), "Started".to_string())],
             "recovery must seed the route-state gauge for each recovered projection"
         );
+    }
+
+    #[tokio::test]
+    async fn in_memory_recovery_matches_replay_log_and_preserves_side_state() {
+        #[derive(Clone)]
+        struct ReplayJournalWithCommandIds {
+            events: Vec<RuntimeEvent>,
+            command_ids: Vec<String>,
+        }
+
+        #[async_trait]
+        impl RuntimeEventJournalPort for ReplayJournalWithCommandIds {
+            async fn append_batch(&self, _events: &[RuntimeEvent]) -> Result<(), DomainError> {
+                Ok(())
+            }
+
+            async fn load_all(&self) -> Result<Vec<RuntimeEvent>, DomainError> {
+                Ok(self.events.clone())
+            }
+
+            async fn load_command_ids(&self) -> Result<Vec<String>, DomainError> {
+                Ok(self.command_ids.clone())
+            }
+        }
+
+        let events = vec![
+            RuntimeEvent::RouteRegistered {
+                route_id: "r-live".to_string(),
+            },
+            RuntimeEvent::RouteStartRequested {
+                route_id: "r-live".to_string(),
+            },
+            RuntimeEvent::RouteStarted {
+                route_id: "r-live".to_string(),
+            },
+            RuntimeEvent::RouteRegistered {
+                route_id: "r-removed".to_string(),
+            },
+            RuntimeEvent::RouteStarted {
+                route_id: "r-removed".to_string(),
+            },
+            RuntimeEvent::RouteRemoved {
+                route_id: "r-removed".to_string(),
+            },
+            RuntimeEvent::RouteRegistered {
+                route_id: "r-rereg".to_string(),
+            },
+            RuntimeEvent::RouteStarted {
+                route_id: "r-rereg".to_string(),
+            },
+            RuntimeEvent::RouteRemoved {
+                route_id: "r-rereg".to_string(),
+            },
+            RuntimeEvent::RouteRegistered {
+                route_id: "r-rereg".to_string(),
+            },
+            RuntimeEvent::RouteFailed {
+                route_id: "r-rereg".to_string(),
+                error: "crash".to_string(),
+            },
+        ];
+        let expected = replay_log(&events);
+
+        let recorder = Arc::new(StateRecorder(std::sync::Mutex::new(Vec::new())));
+        let store = InMemoryRuntimeStore::default()
+            .with_metrics(recorder.clone() as Arc<dyn MetricsCollector>)
+            .with_journal(Arc::new(ReplayJournalWithCommandIds {
+                events: events.clone(),
+                command_ids: vec!["cmd-1".to_string(), "cmd-2".to_string()],
+            }));
+
+        store.recover_from_journal().await.unwrap();
+
+        for (route_id, expected_agg) in &expected.routes {
+            let loaded = store.load(route_id).await.unwrap();
+            assert_eq!(loaded.as_ref(), Some(expected_agg));
+            let status = store.get_status(route_id).await.unwrap();
+            assert_eq!(
+                status.map(|s| s.status),
+                expected.statuses.get(route_id).cloned()
+            );
+        }
+        assert!(store.load("r-removed").await.unwrap().is_none());
+        assert!(store.get_status("r-removed").await.unwrap().is_none());
+
+        assert!(store.take_recovered("r-live").await.unwrap());
+        assert!(!store.take_recovered("r-live").await.unwrap());
+        assert!(store.take_recovered("r-rereg").await.unwrap());
+        assert!(!store.take_recovered("r-rereg").await.unwrap());
+        assert!(!store.take_recovered("r-removed").await.unwrap());
+
+        let recorded_gauges: BTreeMap<String, String> = recorder
+            .0
+            .lock()
+            .expect("states lock")
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(recorded_gauges, expected.statuses);
+
+        assert_eq!(store.snapshot_events().await, events);
+        assert!(!store.first_seen("cmd-1").await.unwrap());
+        assert!(!store.first_seen("cmd-2").await.unwrap());
     }
 }

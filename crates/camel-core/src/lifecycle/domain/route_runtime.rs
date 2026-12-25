@@ -1,5 +1,6 @@
 use crate::lifecycle::domain::DomainError;
 use crate::lifecycle::domain::RuntimeEvent;
+use crate::lifecycle::domain::replay::apply_route_event;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteRuntimeState {
@@ -10,6 +11,22 @@ pub enum RouteRuntimeState {
     Stopping,
     Stopped,
     Failed(String),
+}
+
+impl RouteRuntimeState {
+    /// Returns the canonical human-readable label for this lifecycle state.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Registered => "Registered",
+            Self::Starting => "Starting",
+            Self::Started => "Started",
+            Self::Suspended => "Suspended",
+            Self::Stopping => "Stopping",
+            Self::Stopped => "Stopped",
+            Self::Failed(_) => "Failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +40,7 @@ pub enum RouteLifecycleCommand {
     Remove,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRuntimeAggregate {
     route_id: String,
     state: RouteRuntimeState,
@@ -101,49 +118,37 @@ impl RouteRuntimeAggregate {
 
         let events = match cmd {
             RouteLifecycleCommand::Start => match self.state {
-                RouteRuntimeState::Registered | RouteRuntimeState::Stopped => {
-                    self.state = RouteRuntimeState::Started;
-                    vec![
-                        RuntimeEvent::RouteStartRequested {
-                            route_id: self.route_id.clone(),
-                        },
-                        RuntimeEvent::RouteStarted {
-                            route_id: self.route_id.clone(),
-                        },
-                    ]
-                }
+                RouteRuntimeState::Registered | RouteRuntimeState::Stopped => vec![
+                    RuntimeEvent::RouteStartRequested {
+                        route_id: self.route_id.clone(),
+                    },
+                    RuntimeEvent::RouteStarted {
+                        route_id: self.route_id.clone(),
+                    },
+                ],
                 RouteRuntimeState::Started => vec![],
                 _ => return Err(invalid(&self.state, "Started")),
             },
             RouteLifecycleCommand::Stop => match self.state {
                 RouteRuntimeState::Started
                 | RouteRuntimeState::Suspended
-                | RouteRuntimeState::Failed(_) => {
-                    self.state = RouteRuntimeState::Stopped;
-                    vec![RuntimeEvent::RouteStopped {
-                        route_id: self.route_id.clone(),
-                    }]
-                }
+                | RouteRuntimeState::Failed(_) => vec![RuntimeEvent::RouteStopped {
+                    route_id: self.route_id.clone(),
+                }],
                 RouteRuntimeState::Stopped => vec![],
                 _ => return Err(invalid(&self.state, "Stopped")),
             },
             RouteLifecycleCommand::Suspend => match self.state {
-                RouteRuntimeState::Started => {
-                    self.state = RouteRuntimeState::Suspended;
-                    vec![RuntimeEvent::RouteSuspended {
-                        route_id: self.route_id.clone(),
-                    }]
-                }
+                RouteRuntimeState::Started => vec![RuntimeEvent::RouteSuspended {
+                    route_id: self.route_id.clone(),
+                }],
                 RouteRuntimeState::Suspended => vec![],
                 _ => return Err(invalid(&self.state, "Suspended")),
             },
             RouteLifecycleCommand::Resume => match self.state {
-                RouteRuntimeState::Suspended => {
-                    self.state = RouteRuntimeState::Started;
-                    vec![RuntimeEvent::RouteResumed {
-                        route_id: self.route_id.clone(),
-                    }]
-                }
+                RouteRuntimeState::Suspended => vec![RuntimeEvent::RouteResumed {
+                    route_id: self.route_id.clone(),
+                }],
                 RouteRuntimeState::Started => vec![],
                 _ => return Err(invalid(&self.state, "Started")),
             },
@@ -151,21 +156,15 @@ impl RouteRuntimeAggregate {
                 RouteRuntimeState::Started
                 | RouteRuntimeState::Suspended
                 | RouteRuntimeState::Stopped
-                | RouteRuntimeState::Failed(_) => {
-                    self.state = RouteRuntimeState::Started;
-                    vec![RuntimeEvent::RouteReloaded {
-                        route_id: self.route_id.clone(),
-                    }]
-                }
+                | RouteRuntimeState::Failed(_) => vec![RuntimeEvent::RouteReloaded {
+                    route_id: self.route_id.clone(),
+                }],
                 _ => return Err(invalid(&self.state, "Started")),
             },
-            RouteLifecycleCommand::Fail(error) => {
-                self.state = RouteRuntimeState::Failed(error.clone());
-                vec![RuntimeEvent::RouteFailed {
-                    route_id: self.route_id.clone(),
-                    error,
-                }]
-            }
+            RouteLifecycleCommand::Fail(error) => vec![RuntimeEvent::RouteFailed {
+                route_id: self.route_id.clone(),
+                error,
+            }],
             RouteLifecycleCommand::Remove => match self.state {
                 RouteRuntimeState::Registered | RouteRuntimeState::Stopped => {
                     vec![RuntimeEvent::RouteRemoved {
@@ -178,7 +177,21 @@ impl RouteRuntimeAggregate {
             },
         };
 
-        self.version += 1;
+        if events.is_empty() {
+            return Ok(vec![]);
+        }
+
+        for event in &events {
+            match apply_route_event(Some((&self.state, self.version)), event) {
+                Some((next_state, next_version)) => {
+                    self.state = next_state;
+                    self.version = next_version;
+                }
+                None => {
+                    self.version = self.version.saturating_add(1);
+                }
+            }
+        }
         Ok(events)
     }
 
@@ -187,63 +200,79 @@ impl RouteRuntimeAggregate {
     /// Phase 1 of two-phase start: transition to Starting.
     /// Idempotent if already Starting or Started.
     pub fn begin_start(&mut self) -> Result<Vec<RuntimeEvent>, DomainError> {
-        match self.state {
+        let events = match self.state {
             RouteRuntimeState::Registered | RouteRuntimeState::Stopped => {
-                self.version += 1;
-                self.state = RouteRuntimeState::Starting;
-                Ok(vec![RuntimeEvent::RouteStartRequested {
+                vec![RuntimeEvent::RouteStartRequested {
                     route_id: self.route_id.clone(),
-                }])
+                }]
             }
-            RouteRuntimeState::Starting | RouteRuntimeState::Started => Ok(vec![]),
-            _ => Err(DomainError::InvalidTransition {
-                from: format!("{:?}", self.state),
-                to: "Starting".to_string(),
-            }),
+            RouteRuntimeState::Starting | RouteRuntimeState::Started => return Ok(vec![]),
+            _ => {
+                return Err(DomainError::InvalidTransition {
+                    from: format!("{:?}", self.state),
+                    to: "Starting".to_string(),
+                });
+            }
+        };
+
+        for event in &events {
+            if let Some((next_state, next_version)) =
+                apply_route_event(Some((&self.state, self.version)), event)
+            {
+                self.state = next_state;
+                self.version = next_version;
+            }
         }
+        Ok(events)
     }
 
     /// Phase 2 of two-phase start: transition from Starting to Started.
     /// Idempotent if already Started.
     pub fn confirm_start(&mut self) -> Result<Vec<RuntimeEvent>, DomainError> {
-        match self.state {
-            RouteRuntimeState::Starting => {
-                self.state = RouteRuntimeState::Started;
-                Ok(vec![RuntimeEvent::RouteStarted {
-                    route_id: self.route_id.clone(),
-                }])
+        let events = match self.state {
+            RouteRuntimeState::Starting => vec![RuntimeEvent::RouteStarted {
+                route_id: self.route_id.clone(),
+            }],
+            RouteRuntimeState::Started => return Ok(vec![]),
+            _ => {
+                return Err(DomainError::InvalidTransition {
+                    from: format!("{:?}", self.state),
+                    to: "Started".to_string(),
+                });
             }
-            RouteRuntimeState::Started => Ok(vec![]),
-            _ => Err(DomainError::InvalidTransition {
-                from: format!("{:?}", self.state),
-                to: "Started".to_string(),
-            }),
+        };
+
+        for event in &events {
+            if let Some((next_state, next_version)) =
+                apply_route_event(Some((&self.state, self.version)), event)
+            {
+                self.state = next_state;
+                self.version = next_version;
+            }
         }
+        Ok(events)
     }
 
     /// Transition to Failed state from any state.
     /// Increments version to stay consistent with event replay
     /// (the replay path increments version for RouteFailed events).
     pub fn fail(&mut self, error: String) -> Vec<RuntimeEvent> {
-        self.state = RouteRuntimeState::Failed(error.clone());
-        self.version += 1;
-        vec![RuntimeEvent::RouteFailed {
+        let event = RuntimeEvent::RouteFailed {
             route_id: self.route_id.clone(),
             error,
-        }]
+        };
+        if let Some((next_state, next_version)) =
+            apply_route_event(Some((&self.state, self.version)), &event)
+        {
+            self.state = next_state;
+            self.version = next_version;
+        }
+        vec![event]
     }
 
     /// Human-readable label for the current lifecycle state.
     pub fn state_label(&self) -> &'static str {
-        match self.state {
-            RouteRuntimeState::Registered => "Registered",
-            RouteRuntimeState::Starting => "Starting",
-            RouteRuntimeState::Started => "Started",
-            RouteRuntimeState::Suspended => "Suspended",
-            RouteRuntimeState::Stopping => "Stopping",
-            RouteRuntimeState::Stopped => "Stopped",
-            RouteRuntimeState::Failed(_) => "Failed",
-        }
+        self.state.label()
     }
 }
 
@@ -322,9 +351,11 @@ mod tests {
     fn start_from_started_is_idempotent() {
         let mut agg = RouteRuntimeAggregate::new("r1");
         agg.apply_command(RouteLifecycleCommand::Start).unwrap();
+        let version_before = agg.version();
         let events = agg.apply_command(RouteLifecycleCommand::Start).unwrap();
         assert!(events.is_empty());
         assert_eq!(agg.state(), &RouteRuntimeState::Started);
+        assert_eq!(agg.version(), version_before);
     }
 
     #[test]
@@ -332,9 +363,11 @@ mod tests {
         let mut agg = RouteRuntimeAggregate::new("r1");
         agg.apply_command(RouteLifecycleCommand::Start).unwrap();
         agg.apply_command(RouteLifecycleCommand::Stop).unwrap();
+        let version_before = agg.version();
         let events = agg.apply_command(RouteLifecycleCommand::Stop).unwrap();
         assert!(events.is_empty());
         assert_eq!(agg.state(), &RouteRuntimeState::Stopped);
+        assert_eq!(agg.version(), version_before);
     }
 
     #[test]
@@ -342,18 +375,112 @@ mod tests {
         let mut agg = RouteRuntimeAggregate::new("r1");
         agg.apply_command(RouteLifecycleCommand::Start).unwrap();
         agg.apply_command(RouteLifecycleCommand::Suspend).unwrap();
+        let version_before = agg.version();
         let events = agg.apply_command(RouteLifecycleCommand::Suspend).unwrap();
         assert!(events.is_empty());
         assert_eq!(agg.state(), &RouteRuntimeState::Suspended);
+        assert_eq!(agg.version(), version_before);
     }
 
     #[test]
     fn resume_from_started_is_idempotent() {
         let mut agg = RouteRuntimeAggregate::new("r1");
         agg.apply_command(RouteLifecycleCommand::Start).unwrap();
+        let version_before = agg.version();
         let events = agg.apply_command(RouteLifecycleCommand::Resume).unwrap();
         assert!(events.is_empty());
         assert_eq!(agg.state(), &RouteRuntimeState::Started);
+        assert_eq!(agg.version(), version_before);
+    }
+
+    #[test]
+    fn two_phase_start_and_confirm_version_rules_stay_consistent() {
+        let mut agg = RouteRuntimeAggregate::new("r1");
+        assert_eq!(agg.state(), &RouteRuntimeState::Registered);
+        assert_eq!(agg.version(), 0);
+
+        let e1 = agg.begin_start().unwrap();
+        assert_eq!(agg.state(), &RouteRuntimeState::Starting);
+        assert_eq!(agg.version(), 1);
+        assert_eq!(
+            e1,
+            vec![RuntimeEvent::RouteStartRequested {
+                route_id: "r1".into()
+            }]
+        );
+
+        let e2 = agg.begin_start().unwrap();
+        assert_eq!(agg.state(), &RouteRuntimeState::Starting);
+        assert_eq!(agg.version(), 1);
+        assert!(e2.is_empty());
+
+        let e3 = agg.confirm_start().unwrap();
+        assert_eq!(agg.state(), &RouteRuntimeState::Started);
+        assert_eq!(agg.version(), 1);
+        assert_eq!(
+            e3,
+            vec![RuntimeEvent::RouteStarted {
+                route_id: "r1".into()
+            }]
+        );
+
+        let e4 = agg.confirm_start().unwrap();
+        assert_eq!(agg.state(), &RouteRuntimeState::Started);
+        assert_eq!(agg.version(), 1);
+        assert!(e4.is_empty());
+    }
+
+    #[test]
+    fn live_version_increments_saturate_at_u64_max() {
+        let mut stop_agg =
+            RouteRuntimeAggregate::from_snapshot("r1", RouteRuntimeState::Started, u64::MAX);
+        let stop_events = stop_agg.apply_command(RouteLifecycleCommand::Stop).unwrap();
+        assert_eq!(stop_agg.state(), &RouteRuntimeState::Stopped);
+        assert_eq!(stop_agg.version(), u64::MAX);
+        assert_eq!(
+            stop_events,
+            vec![RuntimeEvent::RouteStopped {
+                route_id: "r1".into()
+            }]
+        );
+
+        let mut start_agg =
+            RouteRuntimeAggregate::from_snapshot("r2", RouteRuntimeState::Registered, u64::MAX);
+        let start_events = start_agg.begin_start().unwrap();
+        assert_eq!(start_agg.state(), &RouteRuntimeState::Starting);
+        assert_eq!(start_agg.version(), u64::MAX);
+        assert_eq!(
+            start_events,
+            vec![RuntimeEvent::RouteStartRequested {
+                route_id: "r2".into()
+            }]
+        );
+
+        let mut fail_agg =
+            RouteRuntimeAggregate::from_snapshot("r3", RouteRuntimeState::Stopped, u64::MAX);
+        let fail_events = fail_agg.fail("boom".into());
+        assert_eq!(fail_agg.state(), &RouteRuntimeState::Failed("boom".into()));
+        assert_eq!(fail_agg.version(), u64::MAX);
+        assert_eq!(
+            fail_events,
+            vec![RuntimeEvent::RouteFailed {
+                route_id: "r3".into(),
+                error: "boom".into()
+            }]
+        );
+
+        let mut remove_agg =
+            RouteRuntimeAggregate::from_snapshot("r4", RouteRuntimeState::Stopped, u64::MAX);
+        let remove_events = remove_agg
+            .apply_command(RouteLifecycleCommand::Remove)
+            .unwrap();
+        assert_eq!(remove_agg.version(), u64::MAX);
+        assert_eq!(
+            remove_events,
+            vec![RuntimeEvent::RouteRemoved {
+                route_id: "r4".into()
+            }]
+        );
     }
 
     // --- begin_start tests ---

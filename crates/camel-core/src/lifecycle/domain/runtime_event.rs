@@ -15,3 +15,21 @@ pub enum RuntimeEvent {
     RouteReloaded { route_id: String },
     RouteRemoved { route_id: String },
 }
+
+impl RuntimeEvent {
+    /// Returns the identifier of the route affected by this lifecycle event.
+    #[must_use]
+    pub fn route_id(&self) -> &str {
+        match self {
+            Self::RouteRegistered { route_id }
+            | Self::RouteStartRequested { route_id }
+            | Self::RouteStarted { route_id }
+            | Self::RouteFailed { route_id, .. }
+            | Self::RouteStopped { route_id }
+            | Self::RouteSuspended { route_id }
+            | Self::RouteResumed { route_id }
+            | Self::RouteReloaded { route_id }
+            | Self::RouteRemoved { route_id } => route_id,
+        }
+    }
+}
