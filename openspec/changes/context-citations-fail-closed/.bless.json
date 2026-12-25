@@ -1,0 +1,62 @@
+{
+  "kind": "plan",
+  "change": "context-citations-fail-closed",
+  "verdict": "BLESSED (e_opus rule-close) on sha256:8d253298b20736c35dfb831699bb83aff1e46b28a01e304345f86e1ca21511ee",
+  "rounds": 4,
+  "hash": "sha256:32a69b8f787cff50a77f89ac97894e518e4feba754af612b9369254e504952db",
+  "hash_note": "hash above is the round-3 verdict hash; the two round-3 fixes (extension-before-symlink ordering + ancestor wording) are applied in the working tree and are covered by the NEWER unvalidated-by-expert state — recompute before the next bless",
+  "expert": "e_gpt",
+  "date": "2026-12-25",
+  "spec_gate": {
+    "rounds": 2,
+    "final_verdict": "BLESSED",
+    "final_hash": "sha256:2df09dc4bd67121b0a4d724785683285482bcea81315cd741910c4a24abe5c76"
+  },
+  "plan_gate_history": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:aead2486ddea26c84ac1f3712b62051c84e30218a8a25810528d439e19ea888d",
+      "findings": [
+        "important: fallible metadata checks for scan roots / candidate src dirs / .rs files (exists()/is_dir() collapse stat errors into silent skips — reproduced false green)",
+        "important: vacuous legacy fixtures (trait-impl, generic-trait-impl, direct-impl resolve tests lack the cited type decl; fenced fixture lacks backticks)",
+        "important: e2e walk test must cover both crates/locked/ and crates/alpha/src/locked/",
+        "minor: reconcile counts; restore dir permissions before asserting"
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:3a10163c845f2dbc54ec81985a4c187cc64bbd228af4e78324be96f289c1f458",
+      "findings": [
+        "important: mode 000 on crates/ itself does not block stat — lock an ANCESTOR of crates/ instead (verified as non-root)",
+        "important: dirent-only entry.file_type() would drop symlinked .rs files the current lint reads (verified: pre-fix binary resolves a type defined through such a link) — two-branch check with fallible target metadata; add Unix regression",
+        "minor: clean-pass test vacuous without a definition-form citation (struct AlphaWidget added)"
+      ]
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:32a69b8f787cff50a77f89ac97894e518e4feba754af612b9369254e504952db",
+      "findings": [
+        "important: filter .rs extension BEFORE following symlinks — a self-looping unrelated.txt must keep passing, not abort with ELOOP; add the link to the symlink fixture",
+        "minor: spec scenario must say mode 000 is applied to an ANCESTOR of crates/"
+      ]
+    },
+    {
+      "round": "rule-close",
+      "verdict": "BLESSED (e_opus rule-close, ruling-eopus-832-2026-12-25)",
+      "hash": "sha256:8d253298b20736c35dfb831699bb83aff1e46b28a01e304345f86e1ca21511ee",
+      "delta_map": {
+        "R3-F1": ["tasks.md:23-33", "tasks.md:117-131", "design.md:20-31"],
+        "R3-F2": ["spec.md:170-172", "design.md:63-65"]
+      }
+    }
+  ],
+  "post_cap_fixes_applied": [
+    "tasks.md step 2: extension-first ordering before the symlink stat branch; self-loop unrelated.txt added to parse_crate_items_symlinked_rs_file_is_parsed",
+    "specs/lint-context-citations/spec.md: inaccessible-scan-root scenario now says mode 000 on an ANCESTOR of crates/",
+    "design.md: same extension-first policy recorded"
+  ],
+  "next_action": "STAGE 3 proceeding under e_opus rule-close (ruling-eopus-832-2026-12-25); no further plan-bless dispatches"
+}

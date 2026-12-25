@@ -108,38 +108,48 @@ fn type_in_string(s: &str, type_name: &str) -> bool {
 }
 
 /// Parse every `.rs` file under `src_dir` (recursively) and concatenate
-/// their top-level `syn::Item` lists into a single flat `Vec`. Unreadable
-/// or unparseable files are silently skipped — the citation lint is a
-/// best-effort cross-reference, not a hard parser, and a `syn` parse
-/// failure on a single file must not block validation of the rest.
-fn parse_crate_items(src_dir: &Path) -> Vec<syn::Item> {
+/// their top-level `syn::Item` lists into a single flat `Vec`.
+///
+/// Fail-closed contract: walk errors propagate via the shared walker;
+/// stat, read, and parse failures are hard errors naming the affected
+/// path; absent optional directories remain legitimate skips. The
+/// workspace compiles, so a `syn` parse failure means the toolchain is
+/// behind the source and must be upgraded, not bypassed.
+fn parse_crate_items(src_dir: &Path) -> Result<Vec<syn::Item>, String> {
     let mut items = Vec::new();
-    if !src_dir.is_dir() {
-        return items;
+    match src_dir.metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Cannot stat {}: {e}", src_dir.display())),
+        Ok(md) if !md.is_dir() => return Ok(Vec::new()),
+        Ok(_) => {}
     }
-    for entry in WalkDir::new(src_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in crate::walk::propagate_walk_errors(
+        src_dir,
+        WalkDir::new(src_dir).follow_links(false).into_iter(),
+    ) {
+        let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let file = match syn::parse_file(&content) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            match path.metadata() {
+                Ok(md) if md.is_file() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Cannot stat {}: {e}", path.display())),
+            }
+        } else if !ft.is_file() {
+            continue;
+        }
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let file = syn::parse_file(&content)
+            .map_err(|e| format!("Cannot parse {}: {e}", path.display()))?;
         items.extend(file.items);
     }
-    items
+    Ok(items)
 }
 
 /// True when `type_name` is defined as a struct, enum, or trait in
@@ -959,8 +969,8 @@ pub fn lint_context_citations(workspace_root: &Path) -> Result<Vec<Violation>, S
     let mut crate_items: std::collections::HashMap<PathBuf, Vec<syn::Item>> =
         std::collections::HashMap::new();
     let mut all_workspace_items: Vec<syn::Item> = Vec::new();
-    for src_dir in collect_crate_src_dirs(workspace_root) {
-        let items = parse_crate_items(&src_dir);
+    for src_dir in collect_crate_src_dirs(workspace_root)? {
+        let items = parse_crate_items(&src_dir)?;
         all_workspace_items.extend(items.iter().cloned());
         crate_items.insert(src_dir, items);
     }
@@ -1031,29 +1041,40 @@ pub fn lint_context_citations(workspace_root: &Path) -> Result<Vec<Violation>, S
 /// Walk `SCAN_DIRS` under `workspace_root` and collect every directory
 /// that contains a `src/` subdirectory (i.e. every crate). Used to build
 /// the workspace symbol table once instead of re-walking per file.
-fn collect_crate_src_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+///
+/// Fail-closed contract: returns `Result`, propagates walk errors via the
+/// shared walker, and never lets a stat error masquerade as absence.
+fn collect_crate_src_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut src_dirs = Vec::new();
     for dir_name in SCAN_DIRS {
         let scan_root = workspace_root.join(dir_name);
-        if !scan_root.exists() {
-            continue;
+        match scan_root.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Cannot stat {}: {e}", scan_root.display())),
+            Ok(md) if !md.is_dir() => continue,
+            Ok(_) => {}
         }
-        for entry in WalkDir::new(&scan_root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| !is_excluded_dir(e, workspace_root))
-            .filter_map(|e| e.ok())
-        {
+        for entry in crate::walk::propagate_walk_errors(
+            &scan_root,
+            WalkDir::new(&scan_root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| !is_excluded_dir(e, workspace_root)),
+        ) {
+            let entry = entry?;
             if !entry.file_type().is_dir() {
                 continue;
             }
             let src = entry.path().join("src");
-            if src.is_dir() {
-                src_dirs.push(src);
+            match src.metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Cannot stat {}: {e}", src.display())),
+                Ok(md) if md.is_dir() => src_dirs.push(src),
+                Ok(_) => {}
             }
         }
     }
-    src_dirs
+    Ok(src_dirs)
 }
 
 #[cfg(test)]
@@ -1262,6 +1283,19 @@ mod tests {
         );
     }
 
+    /// Unwrap `parse_crate_items`' error without requiring `syn::Item:
+    /// Debug` (its `Debug` impl is feature-dependent — syn's
+    /// `extra-traits` — so `Result::expect_err` only compiles under some
+    /// feature unifications, while `.err().expect()` trips
+    /// `clippy::err_expect` under those same unifications). A plain match
+    /// compiles and lints clean under every feature set.
+    fn parse_err(result: Result<Vec<syn::Item>, String>) -> String {
+        match result {
+            Ok(items) => panic!("expected Err, got Ok with {} items", items.len()),
+            Err(e) => e,
+        }
+    }
+
     /// Parse a single-item source snippet into a one-element `Vec<syn::Item>`.
     /// Test helper — panics on parse failure, which is acceptable because the
     /// inputs are literal Rust constructs authored in the test bodies.
@@ -1299,9 +1333,10 @@ mod tests {
 
     #[test]
     fn check_symbols_trait_impl_resolves() {
-        let own_items = vec![parse_item(
-            "impl Service for Producer { fn poll_ready(&self) {} }",
-        )];
+        let own_items = vec![
+            parse_item("struct Producer;"),
+            parse_item("impl Service for Producer { fn poll_ready(&self) {} }"),
+        ];
         let v = check_symbols_src("`Producer::poll_ready`", "CONTEXT.md", &own_items, &[]);
         let sym = symbol_violations(&v);
         assert!(sym.is_empty(), "expected no [symbol] violation, got: {v:?}");
@@ -1314,9 +1349,10 @@ mod tests {
         // -> identifier-boundary path is exercised by a test. Producer
         // appears only as the (non-generic) self-type; the type-name match
         // therefore goes through self_ty, not trait_ty.
-        let own_items = vec![parse_item(
-            "impl Service<Exchange> for Producer { fn poll_ready(&self) {} }",
-        )];
+        let own_items = vec![
+            parse_item("struct Producer;"),
+            parse_item("impl Service<Exchange> for Producer { fn poll_ready(&self) {} }"),
+        ];
         let v = check_symbols_src("`Producer::poll_ready`", "CONTEXT.md", &own_items, &[]);
         let sym = symbol_violations(&v);
         assert!(
@@ -1327,7 +1363,10 @@ mod tests {
 
     #[test]
     fn check_symbols_direct_impl_resolves() {
-        let own_items = vec![parse_item("impl RouteErrorHandler { fn handle(&self) {} }")];
+        let own_items = vec![
+            parse_item("struct RouteErrorHandler;"),
+            parse_item("impl RouteErrorHandler { fn handle(&self) {} }"),
+        ];
         let v = check_symbols_src("`RouteErrorHandler::handle`", "CONTEXT.md", &own_items, &[]);
         let sym = symbol_violations(&v);
         assert!(sym.is_empty(), "expected no [symbol] violation, got: {v:?}");
@@ -1704,7 +1743,7 @@ mod tests {
         // ALL of them so the three rules (symbols, line-refs, glossary)
         // emit zero violations.
         let content = "## Glossary\n\n```rust\n\
-                       let s: struct Fake = todo!();\n\
+                       let s = todo!(); // cites `struct Fake` here\n\
                        // also see config.rs:99 for context\n\
                        // and a fake term **FakeTerm:** here\n\
                        ```\n";
@@ -1723,6 +1762,400 @@ mod tests {
         assert!(
             terms.is_empty(),
             "fenced glossary term must be masked out, got: {terms:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_crate_items_walk_error_is_err() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n")]);
+        let src = dir.path().join("crates/alpha/src");
+        let locked = src.join("locked");
+        std::fs::create_dir_all(&locked).expect("create locked dir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("make locked unreadable");
+
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore locked permissions");
+            eprintln!("skipped: locked directory still readable (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = parse_crate_items(&src);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore locked permissions");
+
+        let err = parse_err(result);
+        assert!(
+            err.contains("cannot walk"),
+            "error must name the walk failure: {err}"
+        );
+        assert!(
+            err.contains("locked"),
+            "error must name the unreadable directory: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_crate_items_read_error_is_err() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[("crates/alpha/src/lib.rs", "pub struct A;\n")]);
+        let src = dir.path().join("crates/alpha/src");
+        let lib_rs = src.join("lib.rs");
+        std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o000))
+            .expect("make lib.rs unreadable");
+
+        if std::fs::read_to_string(&lib_rs).is_ok() {
+            std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o644))
+                .expect("restore lib.rs permissions");
+            eprintln!("skipped: file still readable (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = parse_crate_items(&src);
+        std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o644))
+            .expect("restore lib.rs permissions");
+
+        let err = parse_err(result);
+        assert!(
+            err.contains("Cannot read"),
+            "error must name the read failure: {err}"
+        );
+        assert!(err.contains("lib.rs"), "error must name the file: {err}");
+    }
+
+    #[test]
+    fn parse_crate_items_parse_error_is_err() {
+        let dir = tmp_workspace(&[(
+            "crates/alpha/src/lib.rs",
+            "pub struct AlphaWidget;\nthis is not rust ::: <<<\n",
+        )]);
+        let src = dir.path().join("crates/alpha/src");
+
+        let err = parse_err(parse_crate_items(&src));
+        assert!(
+            err.contains("Cannot parse"),
+            "error must name the parse failure: {err}"
+        );
+        assert!(err.contains("lib.rs"), "error must name the file: {err}");
+    }
+
+    #[test]
+    fn parse_crate_items_clean_tree_is_ok() {
+        let dir = tmp_workspace(&[(
+            "crates/alpha/src/lib.rs",
+            "pub struct AlphaWidget;\nimpl AlphaWidget { pub fn render(&self) {} }\n",
+        )]);
+        let src = dir.path().join("crates/alpha/src");
+
+        let items = parse_crate_items(&src).expect("clean source tree must parse");
+        assert!(!items.is_empty(), "clean tree must yield at least one item");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_crate_src_dirs_walk_error_is_err() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n")]);
+        let locked = dir.path().join("crates/locked");
+        std::fs::create_dir_all(&locked).expect("create locked dir");
+        // 0o111 (execute-only): the per-entry stat of locked/src resolves to NotFound, so the walk's read_dir failure ("cannot walk") is what this test sees.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o111))
+            .expect("make locked unreadable");
+
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore locked permissions");
+            eprintln!("skipped: locked directory still readable (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = collect_crate_src_dirs(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore locked permissions");
+
+        let err = result.expect_err("unreadable crate directory must be an error");
+        assert!(
+            err.contains("cannot walk"),
+            "error must name the walk failure: {err}"
+        );
+        assert!(
+            err.contains("locked"),
+            "error must name the unreadable directory: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_crate_src_dirs_inaccessible_scan_root_is_err() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[("CONTEXT-MAP.md", "Map.\n")]);
+        let crates_dir = dir.path().join("crates");
+        std::fs::create_dir_all(&crates_dir).expect("create crates dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000))
+            .expect("make workspace root inaccessible");
+
+        let probe = crates_dir.metadata();
+        if probe.is_ok() {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("restore workspace root permissions");
+            eprintln!("skipped: crates metadata still reachable (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = collect_crate_src_dirs(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("restore workspace root permissions");
+
+        let probe_err = probe.expect_err("probe metadata must have failed");
+        assert_eq!(
+            probe_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "probe metadata must fail with PermissionDenied: {probe_err}"
+        );
+        let err = result.expect_err("inaccessible scan root must be an error");
+        assert!(
+            err.contains("Cannot stat"),
+            "error must name the stat failure: {err}"
+        );
+        assert!(
+            err.contains(&crates_dir.display().to_string()),
+            "error must name the crates path: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_crate_items_symlinked_rs_file_is_parsed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tmp_workspace(&[("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n")]);
+        let src = dir.path().join("crates/alpha/src");
+        let real = dir.path().join("crates/alpha/real");
+        std::fs::create_dir_all(&real).expect("create real dir");
+        std::fs::write(real.join("linked.rs"), "pub struct Linked;\n").expect("write linked.rs");
+        symlink("../real/linked.rs", src.join("linked.rs")).expect("symlink linked.rs");
+        // A self-looping non-.rs symlink must be skipped by the extension
+        // filter before any stat (no ELOOP abort).
+        symlink("unrelated.txt", src.join("unrelated.txt")).expect("symlink unrelated.txt");
+
+        let items = parse_crate_items(&src).expect("symlinked rs file and non-rs loop must parse");
+        assert!(
+            type_exists(&items, "Linked"),
+            "symlinked .rs file must be parsed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_crate_src_dirs_unreachable_src_symlink_is_err() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tmp_workspace(&[(
+            "crates/alpha/vault/real_src/lib.rs",
+            "pub struct AlphaWidget;\n",
+        )]);
+        let alpha = dir.path().join("crates/alpha");
+        let vault = alpha.join("vault");
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o000))
+            .expect("make vault inaccessible");
+        let src_link = alpha.join("src");
+        symlink("vault/real_src", &src_link).expect("symlink src to vault/real_src");
+
+        if src_link.metadata().is_ok() {
+            std::fs::remove_file(&src_link).expect("remove src symlink");
+            std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755))
+                .expect("restore vault permissions");
+            eprintln!("skipped: src symlink still resolves (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = collect_crate_src_dirs(dir.path());
+        std::fs::remove_file(&src_link).expect("remove src symlink");
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755))
+            .expect("restore vault permissions");
+
+        let err = result.expect_err("unreachable src symlink must be an error");
+        assert!(
+            err.contains("Cannot stat"),
+            "error must name the stat failure: {err}"
+        );
+        assert!(err.contains("src"), "error must name src: {err}");
+    }
+
+    #[test]
+    fn unparseable_src_file_fails_lint_naming_file() {
+        let dir = tmp_workspace(&[
+            ("CONTEXT-MAP.md", "Map cites `AlphaWidget::render`.\n"),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub struct AlphaWidget;\nimpl AlphaWidget { pub fn render(&self) {} }\nthis is not rust ::: <<<\n",
+            ),
+        ]);
+        let result = lint_context_citations(dir.path());
+        let err = result.expect_err("unparseable source file must fail the lint");
+        assert!(
+            err.contains("lib.rs"),
+            "error must name the unparseable file: {err}"
+        );
+        assert!(
+            err.contains("Cannot parse"),
+            "error must name the parse failure: {err}"
+        );
+    }
+
+    #[test]
+    fn stale_method_citation_aborts_when_defining_crate_unparseable() {
+        let dir = tmp_workspace(&[
+            ("CONTEXT-MAP.md", "Map cites `AlphaWidget::render`.\n"),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub struct AlphaWidget;\nthis is not rust ::: <<<\n",
+            ),
+        ]);
+        let result = lint_context_citations(dir.path());
+        let err = result.expect_err("unparseable defining crate must abort the lint");
+        assert!(
+            err.contains("lib.rs"),
+            "error must name the unparseable file: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_src_file_fails_lint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[
+            ("CONTEXT-MAP.md", "Map cites `AlphaWidget::render`.\n"),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub struct AlphaWidget;\nimpl AlphaWidget { pub fn render(&self) {} }\n",
+            ),
+            ("crates/alpha/src/secret.rs", "pub struct Secret;\n"),
+        ]);
+        let secret = dir.path().join("crates/alpha/src/secret.rs");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000))
+            .expect("make secret.rs unreadable");
+
+        if std::fs::read_to_string(&secret).is_ok() {
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644))
+                .expect("restore secret.rs permissions");
+            eprintln!(
+                "skipped: unreadable-fixture file still readable (root or mode-insensitive fs)"
+            );
+            return;
+        }
+
+        let result = lint_context_citations(dir.path());
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644))
+            .expect("restore secret.rs permissions");
+
+        let err = result.expect_err("unreadable source file must fail the lint");
+        assert!(
+            err.contains("secret.rs"),
+            "error must name the unreadable file: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_error_scan_root_fails_lint_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[("CONTEXT-MAP.md", "Workspace map.\n")]);
+        let locked = dir.path().join("crates/locked");
+        std::fs::create_dir_all(&locked).expect("create locked dir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("make locked unreadable");
+
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore locked permissions");
+            eprintln!("skipped: locked directory still readable (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = lint_context_citations(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore locked permissions");
+
+        let err = result.expect_err("unreadable scan-root directory must fail the lint");
+        assert!(
+            err.contains("cannot walk"),
+            "error must name the walk failure: {err}"
+        );
+        assert!(
+            err.contains("locked"),
+            "error must name the unreadable directory: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_error_src_tree_fails_lint_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_workspace(&[
+            ("CONTEXT-MAP.md", "Workspace map.\n"),
+            ("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n"),
+        ]);
+        let locked = dir.path().join("crates/alpha/src/locked");
+        std::fs::create_dir_all(&locked).expect("create locked dir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("make locked unreadable");
+
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore locked permissions");
+            eprintln!("skipped: locked directory still readable (root or mode-insensitive fs)");
+            return;
+        }
+
+        let result = lint_context_citations(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore locked permissions");
+
+        let err = result.expect_err("unreadable src-tree directory must fail the lint");
+        assert!(
+            err.contains("cannot walk"),
+            "error must name the walk failure: {err}"
+        );
+        assert!(
+            err.contains("locked"),
+            "error must name the unreadable directory: {err}"
+        );
+        assert!(
+            err.contains(&locked.display().to_string()),
+            "error must name the affected path inside the src tree: {err}"
+        );
+    }
+
+    #[test]
+    fn clean_workspace_still_passes() {
+        let dir = tmp_workspace(&[
+            (
+                "CONTEXT-MAP.md",
+                "Map cites `struct AlphaWidget` and `AlphaWidget::render`.\n",
+            ),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub struct AlphaWidget;\nimpl AlphaWidget { pub fn render(&self) {} }\n",
+            ),
+            ("crates/alpha/src/secret.rs", "pub struct Secret;\n"),
+        ]);
+        let violations = lint_context_citations(dir.path()).expect("clean workspace must pass");
+        assert!(
+            violations.is_empty(),
+            "clean workspace must yield no violations, got: {violations:?}"
         );
     }
 }

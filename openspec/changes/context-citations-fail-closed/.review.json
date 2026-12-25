@@ -1,0 +1,19 @@
+{
+  "kind": "holistic-review",
+  "change": "context-citations-fail-closed",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "impl_hash": "sha256:49352af34954c671e26b351577fec2623d28001afa55789ac058ef6e608e46cd",
+  "impl_head": "67048ba5c",
+  "diff_base": "807d0e5a6",
+  "date": "2026-12-25",
+  "findings": [
+    {
+      "severity": "minor",
+      "status": "routed to bd follow-up rc-ad6xk (discovered-from:rc-7a0wj)",
+      "summary": "Residual fail-open stat probes in the discovery phase (ctx_map.is_file() ~:937, !dir.exists() ~:940) — pre-existing on main, outside the blessed delta (which covers the symbol-table build phases); backstopped for SCAN_DIRS roots by the new fail-closed collector; silent-green window limited to a root CONTEXT-MAP.md unstatable while all scan roots stat cleanly. Remedy: own spec delta with the same three-way metadata() match."
+    }
+  ],
+  "reviewer_verification": "Full 609-line diff read; sole-caller claim grep-confirmed; all 16 delta scenarios mapped to owning tests; walker signature match at both call sites; happy path preserved (symlinked .rs parsed, dangling-symlink skip identical, non-.rs self-loop stat-free, ELOOP on self-looping .rs = correct hard error); sanctioned deviations traced to recorded rulings; tooling-only confirmed (no docs/examples/GLOSSARY/CONTEXT-MAP drift); bless chain coherent.",
+  "recorded_evidence_trusted": ["lane 938/0", "canonical probe", "mutation checks (i)(ii)(iii)", "gates-local exit 0", "fmt/clippy exit 0"]
+}
