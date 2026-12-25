@@ -80,7 +80,7 @@ the same broken input).
 - **WHEN** the lint checks the impl association
 - **THEN** a violation tagged `[symbol]` is emitted
 
-#### Scenario: external type citation is skipped when all sources parsed cleanly
+#### Scenario: external type citation is skipped
 
 - **GIVEN** a CONTEXT.md cites `` `DynamicMessage::decode` `` and
   `DynamicMessage` is absent from the citation's lookup scope and not defined
