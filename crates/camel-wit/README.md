@@ -19,12 +19,28 @@ let source: &str = camel_wit::SOURCE_WIT;
 
 ## WIT files
 
-- `wit/camel-all.wit` — canonical merged package (all worlds, single file)
-- `wit/camel-plugin.wit` — `plugin` world standalone (also defines `authorization-policy`)
-- `wit/camel-bean.wit` — `bean` world standalone
-- `wit/camel-source.wit` — `source` world standalone
+- `wit/camel-plugin.wit` — canonical source for the `plugin` world standalone (also defines `authorization-policy`)
+- `wit/camel-bean.wit` — canonical source for the `bean` world standalone
+- `wit/camel-source.wit` — canonical source for the `source` world standalone
+- `wit/camel-all.wit` — merged reference document (all worlds, single file), kept in sync with the canonical split files by the `WitPrinter` parity test
 
 All four files belong to `package camel:plugin@1.1.0;`.
+
+## Compatibility notice
+
+`camel-wit` releases from 0.23.0 up to the release that ships this fix shipped a
+`FULL_WIT` (`wit/camel-all.wit`) whose `source` world declared `http-request.body`
+as `list<u8>`, while the canonical split files and the host contract use
+`stream-body-handle`. Components built against that stale contract fail
+instantiation against any rust-camel host with:
+
+> component imports instance `camel:plugin/source-host@…`, but a matching
+> implementation was not found in the linker
+
+If you build `source` guests, build them from the canonical split files
+(`camel-source.wit` together with `camel-plugin.wit` for the shared `types`
+interface), or from the corrected merged document. Guests exporting the
+`plugin`, `bean`, or `authorization-policy` worlds are unaffected.
 
 ## Worlds
 

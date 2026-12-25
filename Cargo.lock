@@ -3149,6 +3149,10 @@ dependencies = [
 [[package]]
 name = "camel-wit"
 version = "0.75.0"
+dependencies = [
+ "wit-component",
+ "wit-parser",
+]
 
 [[package]]
 name = "camel-xj"

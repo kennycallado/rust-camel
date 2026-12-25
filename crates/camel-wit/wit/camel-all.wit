@@ -68,12 +68,13 @@ interface types {
 
 /// Host functions imported by the guest plugin.
 ///
-/// These are implemented by the host runtime and allow
+/// These are implemented by the host runtime (Phase 2) and allow
 /// the guest to call back into Camel infrastructure.
 interface host {
     use types.{wasm-error};
 
     /// Invoke any Camel endpoint asynchronously.
+    /// Returns the response body as a string (JSON-encoded for structured data).
     /// TODO(WIT-009): Only string payloads are supported; binary/bytes support is deferred.
     camel-call: async func(uri: string, payload: string) -> result<string, wasm-error>;
 
@@ -88,6 +89,8 @@ interface host {
     set-property: func(key: string, value: string);
 
     /// Store a value that persists across process() calls for this route endpoint.
+    /// State is scoped per endpoint — different routes using the same plugin
+    /// get independent state stores.
     host-store: func(key: string, value: string) -> result<_, wasm-error>;
 
     /// Load a previously stored value. Returns none if the key has not been stored.
@@ -113,14 +116,19 @@ world plugin {
 
     use types.{wasm-exchange, wasm-error};
 
+    /// Process an exchange. Called for each message passing through the route.
     export process: async func(exchange: wasm-exchange) -> result<wasm-exchange, wasm-error>;
+
+    /// Initialization hook. Called once when the WASM module is instantiated.
     export init: func() -> result<_, string>;
 }
 
-/// Guest bean plugin with multi-method dispatch.
+/// Guest bean plugin with multi-method dispatch and init-time configuration.
 ///
 /// Beans declare their methods via `methods()` and handle invocations
-/// via `invoke(method, exchange)`.
+/// via `invoke(method, exchange)`. The host calls `init(config)` once at
+/// registration with key-value pairs from Camel.toml `[beans.<name>.config]`,
+/// and `invoke()` for each route step that targets this bean.
 world bean {
     import host;
 
@@ -154,7 +162,7 @@ world authorization-policy {
 
 /// Host-provided capabilities for guest-driven sources.
 interface source-host {
-    use types.{wasm-exchange, wasm-error};
+    use types.{wasm-exchange, wasm-error, stream-body-handle};
 
     /// Host-owned HTTP listener handle. Created by the host when
     /// the guest requests an http-listener capability in configure().
@@ -165,7 +173,7 @@ interface source-host {
         method: string,
         path: string,
         headers: list<tuple<string, string>>,
-        body: list<u8>,
+        body: stream-body-handle,
     }
 
     /// Specification for an HTTP listener capability request.
@@ -200,7 +208,8 @@ interface source-host {
 
     /// Accept the next HTTP request, or none if cancelled. Async: the guest
     /// `await`s, yielding back to the host until a request arrives (or the run
-    /// is cancelled). Bodies stay materialized (`list<u8>`) for this task.
+    /// is cancelled). The body is a `stream-body-handle` — the guest reads
+    /// incrementally via `stream<u8>.read`, removing the materialization cap.
     accept-http: async func(listener: borrow<http-listener>)
         -> result<option<http-request>, wasm-error>;
 

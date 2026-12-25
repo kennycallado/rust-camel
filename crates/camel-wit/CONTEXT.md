@@ -16,7 +16,9 @@ defines its versioning policy.
 | `PLUGIN_WIT` | `types` and `host` interfaces; `plugin` and `authorization-policy` worlds | Consumed by `camel-cli` templates. The WASM host keeps a drift-enforced copy (bindgen-forced; see model below). |
 | `BEAN_WIT` | `bean` world over the plugin package interfaces | Consumed by `camel-cli` templates. The WASM host keeps a drift-enforced copy (bindgen-forced; see model below). |
 | `SOURCE_WIT` | `source-host` interface and `source` world from ADR-0031 | No Rust consumer outside this crate. The WASM host keeps a drift-enforced copy (bindgen-forced; see model below). |
-| `FULL_WIT` | Manually merged reference document for all worlds | No consumer outside this crate. `WIT-001` tracks its duplication. |
+| `FULL_WIT` | Merged reference document for all worlds, kept in sync with the canonical split files (`PLUGIN_WIT`, `BEAN_WIT`, `SOURCE_WIT`) by the `WitPrinter` parity test | No consumer outside this crate. `WIT-001` tracks its duplication. |
+
+See the README compatibility notice for the `camel-wit` releases from 0.23.0 up to the release that ships this fix, whose stale `FULL_WIT` declared `http-request.body` as `list<u8>`.
 
 `camel-wit` is the contract source of truth and the canonical delivery vehicle
 for the WIT contract. The contract has two consumer populations with different
