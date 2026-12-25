@@ -912,7 +912,7 @@ mod tests {
 
         // Obtain the call future without polling it: the deadline is anchored at
         // `call` entry, so a first poll after it has passed must be a Ready error.
-        let mut fut = Box::pin(producer.call(exchange_for("late/t", Some("1"))));
+        let mut fut = std::pin::pin!(producer.call(exchange_for("late/t", Some("1"))));
         tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(150)).await;
 
         let mut cx = Context::from_waker(Waker::noop());
@@ -1248,7 +1248,7 @@ mod tests {
 
         // Create the witness without spawning and explicitly poll it to Pending:
         // all 16 permits are held, so it blocks on permit acquisition.
-        let mut witness = Box::pin(producer.call(exchange_for("witness/unique", Some("1"))));
+        let mut witness = std::pin::pin!(producer.call(exchange_for("witness/unique", Some("1"))));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(
             matches!(witness.as_mut().poll(&mut cx), Poll::Pending),
