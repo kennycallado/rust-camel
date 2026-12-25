@@ -1746,6 +1746,24 @@ mod tests {
         }
     }
 
+    /// Yield-spin until `cond` holds or `bound` elapses; the panic names `phase` so CI output locates the failing gate.
+    async fn wait_for_condition_named<F>(phase: &'static str, mut cond: F, bound: Duration)
+    where
+        F: FnMut() -> bool,
+    {
+        let start = std::time::Instant::now();
+        loop {
+            if cond() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < start + bound,
+                "[{phase}] condition not met within {bound:?}"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(1), tokio::task::yield_now()).await;
+        }
+    }
+
     async fn await_ready(mut ready_rx: watch::Receiver<bool>) {
         let ready = tokio::time::timeout(Duration::from_secs(2), ready_rx.wait_for(|v| *v))
             .await
@@ -5044,7 +5062,14 @@ mod tests {
 
         // Drained gate: the acknowledgment is sent only once the queue is
         // observed empty and the pending-rescan flag is clear.
-        wait_for_condition(|| idle_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
+        // The first-ack wait is phase-labeled for CI diagnosis.
+        // macOS CI load: FSEvents startup-wave settle / event round trip can exceed 5s; headroom is diagnostic, not measured; conditions unchanged
+        wait_for_condition_named(
+            "first-idle-ack after watcher start (quiet start)",
+            || idle_rx.borrow().0 >= 1,
+            Duration::from_secs(15),
+        )
+        .await;
 
         let (idle_seq_at_window_start, watermark_at_window_start) = *idle_rx.borrow();
         let pass_at_window_start = pass_count.load(Ordering::SeqCst);
@@ -5098,6 +5123,7 @@ mod tests {
     /// prior queued/debouncing/recovery work, not future OS delivery; a later
     /// warm-up delivery moving only the idle sequence and watermark is the
     /// documented after-fence residual.
+    /// Every wait names its phase, so a macOS CI timeout reports the exact gate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_edit_runs_exactly_one_pass_over_65_folders() {
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -5110,6 +5136,8 @@ mod tests {
         let warmup_seq_cell = Arc::new(AtomicU64::new(0));
 
         let tracked_path = root.join("tracked.jinja");
+        // Pre-create the warm-up target so the dev-map key canonicalizes identically at registration and event time (normalize_path canonicalizes only existing paths; macOS /var vs /private/var, see design.md F3); delivery-class benefit is an unverified hypothesis.
+        fs::write(&tracked_path, b"seed\n").expect("seed tracked.jinja");
         let warmup_body = "hello {{ 1 + 1 }}\n".repeat(4);
         let route_id = e2e_route_id();
         let target = FakeReloadTarget::new(&route_id, vec![tracked_path.clone()]);
@@ -5169,12 +5197,20 @@ mod tests {
         // Payload-consistency warm-up fence: a startup wave may run passes, so
         // baselines are taken only after a post-snapshot commit observed the
         // complete warm-up body and a strictly newer idle ack drains that epoch.
-        wait_for_condition(|| witness_rx.borrow().0 >= 1, Duration::from_secs(5)).await;
+        // macOS CI load: FSEvents startup-wave settle / event round trip can exceed 5s; headroom is diagnostic, not measured; conditions unchanged
+        wait_for_condition_named(
+            "first-idle-ack after watcher start (startup-wave drain)",
+            || witness_rx.borrow().0 >= 1,
+            Duration::from_secs(15),
+        )
+        .await;
         let _idle_seq_after_first_ack = witness_rx.borrow().0;
         let commits_pre_warmup = target.commits.load(Ordering::SeqCst);
 
         fs::write(&tracked_path, &warmup_body).expect("warm-up write");
-        wait_for_condition(
+        // macOS CI load: FSEvents startup-wave settle / event round trip can exceed 5s; headroom is diagnostic, not measured; conditions unchanged
+        wait_for_condition_named(
+            "warm-up commit payload witness (tracked.jinja dev-target commit)",
             || {
                 target
                     .commit_payloads
@@ -5184,7 +5220,7 @@ mod tests {
                     .skip(commits_pre_warmup)
                     .any(|payload| payload == warmup_body.as_bytes())
             },
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .await;
         match tokio::time::timeout(
@@ -5225,12 +5261,14 @@ mod tests {
         );
 
         fs::write(&route_files[7], "routes: []\nedited: true").expect("edit one route yaml");
-        wait_for_condition(
+        // macOS CI load: FSEvents startup-wave settle / event round trip can exceed 5s; headroom is diagnostic, not measured; conditions unchanged
+        wait_for_condition_named(
+            "post-edit reload pass witness (pass_count > pass_baseline && edited_seen for route_files[7])",
             || {
                 pass_count.load(Ordering::SeqCst) > pass_baseline
                     && edited_seen.load(Ordering::SeqCst)
             },
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .await;
         match tokio::time::timeout(

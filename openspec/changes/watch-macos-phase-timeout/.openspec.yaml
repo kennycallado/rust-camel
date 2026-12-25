@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-24
+# skip_specs: test-only change (reload_watcher.rs #[cfg(test)] module only);
+# no requirement, scenario, or capability surface changes — the frozen
+# cli-dev-watch canon is untouched (see proposal.md "Spec impact").
+skip_specs: true

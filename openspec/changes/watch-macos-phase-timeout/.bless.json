@@ -1,0 +1,40 @@
+{
+  "verdict": "BLESS",
+  "kind": "plan",
+  "expert": "@experts/e_gpt",
+  "date": "2026-12-25",
+  "change": "watch-macos-phase-timeout",
+  "bd": "rc-4t6p3",
+  "hash": "sha256:996ec299d08355a829ce781ce421838f47eee9581de30307527e29ec2277c026",
+  "head": "ce638d22f",
+  "spec_bless": "skipped — skip_specs: true (test-only; rc-abx6t/828 precedent)",
+  "rounds": [
+    {
+      "round": 0,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:0c998086262e28e2ca88d9f60d040c984afa6fe0f317f40a4d9a22eb946959e0",
+      "session": "ses_d5623b8cdffefVTYAmKMJ7xMlY",
+      "resolution": "4 findings fixed (5x exit-capture + function-scoped greps; F3 key-alignment rationale; registry service exit 0 = park; forced-timeout probe)"
+    },
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:6b66d8673ed2bdbae3e856f9d3ec137ba14031a62426036adac7c2f1bfe06045",
+      "session": "ses_d53d27dd2ffe1DThKgVydsvmBP",
+      "resolution": "4 findings fixed (nix develop inside unit; || false probe at 1ms; F3 comment/typo/hypothesis wording; CI-load evidence corrected)"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS",
+      "hash": "sha256:996ec299d08355a829ce781ce421838f47eee9581de30307527e29ec2277c026",
+      "session": "ses_d53cf1b78ffe1mpSg696lwcV5f",
+      "resolution": "2 minors NON-BLOCKING (scope panic-text rg to reload_watcher.rs; Create-vs-Modify wording) — left unapplied to preserve the blessed hash; recorded for the park report"
+    }
+  ],
+  "plan_review": {
+    "reviewer": "@reviewers/r_glm",
+    "verdict": "APPROVE-WITH-FINDINGS (pre-bless)",
+    "session": "ses_d562ad28fffeRa0vbEPibpU6D5",
+    "resolution": "minors 1-2 fixed; finding 3 = park-note line item; finding 4 discarded absurd-minor"
+  }
+}
