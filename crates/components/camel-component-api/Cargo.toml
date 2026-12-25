@@ -19,7 +19,7 @@ camel-language-api.workspace = true
 camel-endpoint.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
 futures.workspace = true
 toml.workspace = true
@@ -34,6 +34,9 @@ chrono-tz = { workspace = true }
 rcgen    = { version = "0.14", optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pemfile = { version = "2", optional = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tokio = { workspace = true, features = ["net"] }
 
 [features]
 default = ["tls"]

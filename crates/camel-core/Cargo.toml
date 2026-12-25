@@ -31,7 +31,7 @@ camel-bean.workspace = true
 camel-auth.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tower.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
@@ -49,6 +49,9 @@ redb = { workspace = true }
 moka = { workspace = true }
 parking_lot = "0.12"
 humantime.workspace = true
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tokio = { workspace = true, features = ["fs"] }
 
 [features]
 default = ["export-internal-adapters"]

@@ -14,6 +14,37 @@ cargo test  --workspace
 - **Examples** live under `examples/`; most are workspace members. Run one
   with `cargo run -p <name>`.
 
+## Experimental wasm32 kernel compilation check
+
+This is compile-only, experimental portability evidence and makes
+no supported-platform claim.
+
+Install both targets:
+
+```sh
+rustup target add wasm32-unknown-unknown wasm32-wasip2
+```
+
+Run each kernel crate check individually (never `--workspace`):
+
+```sh
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-api --target wasm32-unknown-unknown
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-processor --target wasm32-unknown-unknown
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-core --target wasm32-unknown-unknown
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-dsl --target wasm32-unknown-unknown
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-builder --target wasm32-unknown-unknown
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-auth --no-default-features --target wasm32-unknown-unknown
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p camel-component-api --no-default-features --target wasm32-unknown-unknown
+cargo check -p camel-api --target wasm32-wasip2
+```
+
+`camel-auth` and `camel-component-api` use `--no-default-features` because their
+defaults pull reqwest/tokio-net and rustls/aws-lc-sys respectively. The
+`wasm32-wasip2` command intentionally runs without the `wasm_js` RUSTFLAGS.
+Each crate is checked by itself: do not use `--workspace`, because workspace
+feature unification enables both jsonwebtoken crypto backends on one node.
+This check is compile-only evidence; no runtime test or support claim is made.
+
 ## Quality gates
 
 PRs must pass the CI quality gates. The exact, up-to-date command set lives in

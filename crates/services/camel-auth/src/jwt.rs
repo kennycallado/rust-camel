@@ -329,6 +329,101 @@ mod tests {
         ));
     }
 
+    /// Build a header-only (dummy-signature) token for algorithms that are
+    /// not signed with the RSA fixture (ES*/EdDSA/none).
+    fn header_only_token(alg: &str, claims: &serde_json::Value) -> String {
+        use base64::Engine;
+        let header = json!({"alg": alg, "kid": "test-key", "typ": "JWT"});
+        let encode_part = |v: &serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        format!("{}.{}.AAAA", encode_part(&header), encode_part(claims))
+    }
+
+    #[tokio::test]
+    async fn rejects_non_rs256_at_algorithm_gate() {
+        // Why the exact-message assertion is load-bearing: `Validation::new(RS256)`
+        // rejects any other header algorithm before verifier/key processing with
+        // `InvalidAlgorithm`. If the allowlist were broadened, HS*/ES*/EdDSA would
+        // still return `TokenInvalid` but fail later with `InvalidKeyFormat` (and
+        // PS*/RS* with a signature/family error), so matching only the
+        // `TokenInvalid` variant would let a weakened pin pass silently.
+        let v = validator(vec!["my-api"], multi_role_mapper(vec![]));
+        let claims = claims_with_defaults();
+
+        let rsa_key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM).unwrap();
+        let hmac_key = EncodingKey::from_secret(b"a-32-byte-secret-key-for-hs256!!");
+
+        let mut tokens: Vec<(String, String)> = Vec::new();
+
+        for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+            let mut header = Header::new(alg);
+            header.kid = Some("test-key".into());
+            tokens.push((
+                format!("{alg:?}"),
+                encode(&header, &claims, &hmac_key).unwrap(),
+            ));
+        }
+
+        for alg in [
+            Algorithm::PS256,
+            Algorithm::PS384,
+            Algorithm::PS512,
+            Algorithm::RS384,
+            Algorithm::RS512,
+        ] {
+            let mut header = Header::new(alg);
+            header.kid = Some("test-key".into());
+            tokens.push((
+                format!("{alg:?}"),
+                encode(&header, &claims, &rsa_key).unwrap(),
+            ));
+        }
+
+        for alg in ["ES256", "ES384", "EdDSA"] {
+            tokens.push((alg.to_string(), header_only_token(alg, &claims)));
+        }
+
+        for (alg, token) in tokens {
+            match v.validate(&token).await {
+                Err(AuthError::TokenInvalid(msg)) => {
+                    assert_eq!(msg, "InvalidAlgorithm", "{alg}: wrong rejection reason");
+                }
+                other => {
+                    panic!("{alg}: expected TokenInvalid(\"InvalidAlgorithm\"), got {other:?}")
+                }
+            }
+        }
+
+        let baseline = make_token("test-key", &claims_with_defaults());
+        let principal = v
+            .validate(&baseline)
+            .await
+            .expect("valid RS256 baseline must pass");
+        assert_eq!(principal.subject, "user-123");
+    }
+
+    #[tokio::test]
+    async fn rejects_none_at_header_parser() {
+        // Why the exact-prefix assertion is load-bearing: `alg: none` is rejected
+        // by the JWT header parser (jsonwebtoken has no `none` variant), not by the
+        // algorithm allowlist. Broadening `Validation::algorithms` leaves this
+        // header-parse rejection unchanged, so it must be pinned separately from
+        // the `InvalidAlgorithm` matrix.
+        let v = validator(vec!["my-api"], multi_role_mapper(vec![]));
+        let token = header_only_token("none", &claims_with_defaults());
+
+        match v.validate(&token).await {
+            Err(AuthError::TokenInvalid(msg)) => {
+                assert!(
+                    msg.starts_with("invalid JWT header:"),
+                    "unexpected rejection message: {msg}"
+                );
+            }
+            other => panic!("expected TokenInvalid header error, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn extracts_resource_access_roles() {
         let mapper = multi_role_mapper(vec![
