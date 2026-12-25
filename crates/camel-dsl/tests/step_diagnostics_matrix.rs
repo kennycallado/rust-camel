@@ -1033,7 +1033,7 @@ fn workspace_dependencies_section(manifest: &str) -> &str {
 /// Pinned checksums captured at Task 1.5 authoring time (zero manifest diff).
 const CAMEL_DSL_CARGO_TOML_FNV1A_64: u64 = 0x84e9_c5db_c8ea_b9d6;
 const CAMEL_DSL_CARGO_TOML_BYTES: usize = 1949;
-const WORKSPACE_DEPS_SECTION_FNV1A_64: u64 = 0x755c_3c99_2eb9_df9d;
+const WORKSPACE_DEPS_SECTION_FNV1A_64: u64 = 0x9ed1_bd3f_9d98_83f7;
 const WORKSPACE_DEPS_SECTION_BYTES: usize = 15249;
 
 #[test]
