@@ -50,6 +50,8 @@ pub enum ExtensionKind {
     Bean,
     /// A language registered under a name.
     Language,
+    /// An idempotent repository registered under a name.
+    IdempotentRepository,
 }
 
 impl ExtensionKind {
@@ -59,6 +61,7 @@ impl ExtensionKind {
         match self {
             Self::Bean => "bean",
             Self::Language => "language",
+            Self::IdempotentRepository => "idempotent repository",
         }
     }
 }
@@ -134,6 +137,12 @@ pub(crate) type SharedBeanRegistry = Arc<std::sync::Mutex<BeanRegistry>>;
 pub struct RegistryExtensions {
     languages: SharedLanguageRegistry,
     beans: SharedBeanRegistry,
+    /// Live idempotent repository registry handle cell.
+    ///
+    /// `Arc<RwLock<..>>` so clones share the cell: a handle swapped by
+    /// [`Self::set_idempotent_repositories`] after construction is observed by
+    /// every clone (live handles, never a snapshot).
+    idempotent: Arc<std::sync::RwLock<crate::SharedIdempotentRegistry>>,
 }
 
 impl std::fmt::Debug for RegistryExtensions {
@@ -148,20 +157,53 @@ impl RegistryExtensions {
     /// Build a lookup over the given language and bean registry handles.
     #[must_use]
     pub fn new(languages: SharedLanguageRegistry, beans: SharedBeanRegistry) -> Self {
-        Self { languages, beans }
+        Self {
+            languages,
+            beans,
+            idempotent: Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::IdempotentRegistry::new(),
+            ))),
+        }
+    }
+
+    /// Install the shared idempotent repository registry handle.
+    ///
+    /// Swaps the cell contents under the write lock; a poisoned lock is
+    /// ignored (fail closed on read, never panic).
+    pub(crate) fn set_idempotent_repositories(
+        &self,
+        repositories: crate::SharedIdempotentRegistry,
+    ) {
+        if let Ok(mut cell) = self.idempotent.write() {
+            *cell = repositories;
+        }
     }
 }
 
 impl NamedExtensions for RegistryExtensions {
     fn resolve(&self, kind: ExtensionKind, name: &str) -> ResolvedExtension {
-        resolve_named_extension(&self.languages, &self.beans, kind, name)
+        match kind {
+            ExtensionKind::IdempotentRepository => {
+                let Ok(cell) = self.idempotent.read() else {
+                    // An unreadable handle is not a resolvable name: fail closed.
+                    return ResolvedExtension::Unresolved;
+                };
+                resolve_idempotent_entry(&cell, name)
+            }
+            ExtensionKind::Bean | ExtensionKind::Language => {
+                resolve_named_extension(&self.languages, &self.beans, kind, name)
+            }
+        }
     }
 }
 
 /// Resolve a named extension point through the live registries.
 ///
-/// The single implementation both [`NamedExtensions`] lookups delegate to, so
-/// the bean and language rules exist once.
+/// The single implementation both [`NamedExtensions`] lookups delegate to for
+/// bean and language kinds, so those rules exist once. Idempotent repositories
+/// resolve through [`resolve_idempotent_entry`]; this function returns
+/// [`ResolvedExtension::Unresolved`] for them defensively because it holds no
+/// repository registry.
 pub(crate) fn resolve_named_extension(
     languages: &SharedLanguageRegistry,
     beans: &SharedBeanRegistry,
@@ -171,7 +213,22 @@ pub(crate) fn resolve_named_extension(
     match kind {
         ExtensionKind::Bean => resolve_bean_extension(beans, name),
         ExtensionKind::Language => resolve_language_extension(languages, name),
+        ExtensionKind::IdempotentRepository => ResolvedExtension::Unresolved,
     }
+}
+
+/// Resolve an idempotent repository name through the live registry entry.
+///
+/// A registered entry carries the declaration recorded with it; an absent
+/// name is unresolved. The name alone never carries a claim.
+pub(crate) fn resolve_idempotent_entry(
+    repositories: &crate::SharedIdempotentRegistry,
+    name: &str,
+) -> ResolvedExtension {
+    if repositories.get(name).is_none() {
+        return ResolvedExtension::Unresolved;
+    }
+    ResolvedExtension::Registered(repositories.declared_requirements(name))
 }
 
 /// Resolve a bean name through the live registry entry.
@@ -1149,15 +1206,28 @@ impl Collect {
                 );
             }
             BuilderStep::IdempotentConsumer {
-                expression, steps, ..
+                repository,
+                expression,
+                steps,
+                eager,
+                ..
             } => {
-                self.expression(at, "idempotent_consumer", expression);
-                self.cap(
+                if *eager {
+                    self.cap(
+                        at,
+                        "idempotent_consumer",
+                        HostCapability::MonotonicClock,
+                        "abandoned-token takeover deadlines",
+                    );
+                }
+                self.named(
                     at,
                     "idempotent_consumer",
-                    HostCapability::SharedState,
-                    "seen-key repository",
+                    ExtensionKind::IdempotentRepository,
+                    repository,
+                    None,
                 );
+                self.expression(at, "idempotent_consumer", expression);
                 self.steps(steps, &format!("{at}.idempotent_consumer.steps"));
             }
             BuilderStep::ClaimCheck { key, .. } => {
@@ -1761,16 +1831,25 @@ mod tests {
     use super::validate_route_capabilities;
     use crate::BuilderStep;
     use crate::RouteDefinition;
+    use crate::registry::IdempotentRepositoryEntry;
 
     #[test]
     fn extension_kind_label_pins_the_diagnostic_strings() {
         assert_eq!(ExtensionKind::Bean.label(), "bean");
         assert_eq!(ExtensionKind::Language.label(), "language");
+        assert_eq!(
+            ExtensionKind::IdempotentRepository.label(),
+            "idempotent repository"
+        );
     }
 
     #[test]
     fn no_extensions_resolves_every_kind_to_unresolved() {
-        for kind in [ExtensionKind::Bean, ExtensionKind::Language] {
+        for kind in [
+            ExtensionKind::Bean,
+            ExtensionKind::Language,
+            ExtensionKind::IdempotentRepository,
+        ] {
             assert_eq!(
                 NoExtensions.resolve(kind, "anything"),
                 ResolvedExtension::Unresolved,
@@ -2051,6 +2130,98 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn eager_idempotent_consumer_needs_monotonic_clock_and_the_named_repository() {
+        let needs = needs_for(vec![BuilderStep::IdempotentConsumer {
+            repository: "memory".into(),
+            expression: LanguageExpressionDef {
+                language: "simple".into(),
+                source: "${header.id}".into(),
+            },
+            steps: vec![],
+            eager: true,
+            remove_on_failure: false,
+            on_missing_key: camel_processor::OnMissingKey::Fail,
+            namespace: None,
+            reservation_ttl: None,
+        }]);
+
+        let step_needs = at(&needs, "steps[0].idempotent_consumer");
+        assert!(
+            step_needs.iter().any(|need| need.kind
+                == NeedKind::Named {
+                    kind: ExtensionKind::Language,
+                    name: "simple".to_string(),
+                    source: Some("${header.id}".to_string()),
+                }),
+            "{step_needs:?}"
+        );
+        assert!(
+            step_needs.iter().any(|need| need.kind
+                == NeedKind::Named {
+                    kind: ExtensionKind::IdempotentRepository,
+                    name: "memory".to_string(),
+                    source: None,
+                }),
+            "{step_needs:?}"
+        );
+        let clock = step_needs
+            .iter()
+            .find(|need| need.kind == NeedKind::Capability(HostCapability::MonotonicClock))
+            .unwrap_or_else(|| panic!("no monotonic clock need: {step_needs:?}"));
+        assert_eq!(clock.needed_for, "abandoned-token takeover deadlines");
+        assert!(
+            !step_needs
+                .iter()
+                .any(|need| need.kind == NeedKind::Capability(HostCapability::SharedState)),
+            "the idempotent location must not claim SharedState: {step_needs:?}"
+        );
+    }
+
+    #[test]
+    fn lazy_idempotent_consumer_claims_only_the_named_repository() {
+        let needs = needs_for(vec![BuilderStep::IdempotentConsumer {
+            repository: "memory".into(),
+            expression: LanguageExpressionDef {
+                language: "simple".into(),
+                source: "${header.id}".into(),
+            },
+            steps: vec![],
+            eager: false,
+            remove_on_failure: false,
+            on_missing_key: camel_processor::OnMissingKey::Fail,
+            namespace: None,
+            reservation_ttl: None,
+        }]);
+
+        let step_needs = at(&needs, "steps[0].idempotent_consumer");
+        assert_eq!(step_needs.len(), 2, "{step_needs:?}");
+        assert!(
+            step_needs.iter().any(|need| need.kind
+                == NeedKind::Named {
+                    kind: ExtensionKind::Language,
+                    name: "simple".to_string(),
+                    source: Some("${header.id}".to_string()),
+                }),
+            "{step_needs:?}"
+        );
+        assert!(
+            step_needs.iter().any(|need| need.kind
+                == NeedKind::Named {
+                    kind: ExtensionKind::IdempotentRepository,
+                    name: "memory".to_string(),
+                    source: None,
+                }),
+            "{step_needs:?}"
+        );
+        assert!(
+            !step_needs
+                .iter()
+                .any(|need| matches!(need.kind, NeedKind::Capability(_))),
+            "the lazy path must claim no capability: {step_needs:?}"
+        );
     }
 
     #[test]
@@ -2770,6 +2941,108 @@ mod tests {
             extensions.resolve(ExtensionKind::Language, "simple"),
             ResolvedExtension::Registered(HostRequirements::Unknown),
             "a re-registered `simple` is no longer engine-origin"
+        );
+    }
+
+    fn empty_extensions() -> super::RegistryExtensions {
+        super::RegistryExtensions::new(
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            Arc::new(std::sync::Mutex::new(camel_bean::BeanRegistry::new())),
+        )
+    }
+
+    fn memory_repo(name: &str) -> Arc<dyn camel_api::IdempotentRepository> {
+        Arc::new(crate::idempotent::MemoryIdempotentRepository::new(name))
+    }
+
+    #[test]
+    fn idempotent_repository_kind_resolves_the_entry_declaration() {
+        let extensions = empty_extensions();
+        let repositories = Arc::new(crate::IdempotentRegistry::new());
+        let declared =
+            HostRequirements::of([HostCapability::MonotonicClock, HostCapability::SharedState]);
+        repositories
+            .register_classified("store", memory_repo("store"), declared.clone())
+            .expect("classified registration must succeed");
+        extensions.set_idempotent_repositories(repositories);
+
+        assert_eq!(
+            extensions.resolve(ExtensionKind::IdempotentRepository, "store"),
+            ResolvedExtension::Registered(declared)
+        );
+        assert_eq!(
+            extensions.resolve(ExtensionKind::IdempotentRepository, "absent"),
+            ResolvedExtension::Unresolved
+        );
+    }
+
+    #[test]
+    fn plain_idempotent_registration_resolves_unknown() {
+        let extensions = empty_extensions();
+        let repositories = Arc::new(crate::IdempotentRegistry::new());
+        repositories
+            .register(
+                "store",
+                Arc::new(IdempotentRepositoryEntry::unknown(memory_repo("store"))),
+            )
+            .expect("plain registration must succeed");
+        extensions.set_idempotent_repositories(repositories);
+
+        assert_eq!(
+            extensions.resolve(ExtensionKind::IdempotentRepository, "store"),
+            ResolvedExtension::Registered(HostRequirements::Unknown)
+        );
+    }
+
+    #[test]
+    fn idempotent_handle_swap_after_construction_is_visible() {
+        let extensions = empty_extensions();
+        assert_eq!(
+            extensions.resolve(ExtensionKind::IdempotentRepository, "store"),
+            ResolvedExtension::Unresolved
+        );
+
+        let repositories = Arc::new(crate::IdempotentRegistry::new());
+        let declared = HostRequirements::of([HostCapability::MonotonicClock]);
+        repositories
+            .register_classified("store", memory_repo("store"), declared.clone())
+            .expect("classified registration must succeed");
+        extensions.set_idempotent_repositories(repositories);
+
+        assert_eq!(
+            extensions.resolve(ExtensionKind::IdempotentRepository, "store"),
+            ResolvedExtension::Registered(declared)
+        );
+    }
+
+    #[test]
+    fn duplicate_idempotent_registration_resolves_first_declaration() {
+        let extensions = empty_extensions();
+        let repositories = Arc::new(crate::IdempotentRegistry::new());
+        let first =
+            HostRequirements::of([HostCapability::MonotonicClock, HostCapability::SharedState]);
+        repositories
+            .register_classified("store", memory_repo("first"), first.clone())
+            .expect("first classified registration must succeed");
+        let err = repositories
+            .register_classified(
+                "store",
+                memory_repo("second"),
+                HostRequirements::of([HostCapability::WallClock]),
+            )
+            .expect_err("duplicate registration must fail");
+        assert!(
+            matches!(
+                &err,
+                crate::registry::RegistryError::AlreadyRegistered(name) if name == "store"
+            ),
+            "expected AlreadyRegistered('store'), got {err:?}"
+        );
+        extensions.set_idempotent_repositories(repositories);
+
+        assert_eq!(
+            extensions.resolve(ExtensionKind::IdempotentRepository, "store"),
+            ResolvedExtension::Registered(first)
         );
     }
 }

@@ -20,7 +20,7 @@ use camel_processor::aggregator::{LanguageEntry, LanguageOrigin};
 use crate::health_registry::HealthCheckRegistry;
 use crate::host_profile::{
     ExtensionKind, HostProfile, NamedExtensions, ResolvedExtension, SharedBeanRegistry,
-    resolve_named_extension,
+    resolve_idempotent_entry, resolve_named_extension,
 };
 use crate::intercept::InterceptRules;
 use crate::language_registry::LanguageRegistryError;
@@ -28,6 +28,7 @@ use crate::lifecycle::adapters::controller_actor::RouteControllerHandle;
 use crate::lifecycle::adapters::route_controller::SharedLanguageRegistry;
 use crate::lifecycle::application::route_definition::RouteDefinition;
 use crate::lifecycle::application::runtime_bus::RuntimeBus;
+use crate::registry::IdempotentRepositoryEntry;
 use crate::registry::RegistryError;
 use crate::shared::components::domain::Registry;
 use crate::shared::observability::domain::{MetricsLeversConfig, TracerConfig};
@@ -1055,14 +1056,39 @@ impl CamelContext {
 
     /// Register an idempotent repository.
     ///
-    /// Returns `Err(RegistryError::AlreadyRegistered)` if a repository with
-    /// the same name is already registered.
+    /// Records the repository with [`HostRequirements::Unknown`]; a
+    /// restricted host profile rejects routes bound to an undeclared entry as
+    /// unclassified. Returns `Err(RegistryError::AlreadyRegistered)` if a
+    /// repository with the same name is already registered.
     pub fn register_idempotent_repository(
         &mut self,
         name: impl Into<String>,
         repo: Arc<dyn camel_api::IdempotentRepository>,
     ) -> Result<(), RegistryError> {
-        self.idempotent_repositories.register(name, repo)
+        self.idempotent_repositories
+            .register(name, Arc::new(IdempotentRepositoryEntry::unknown(repo)))
+    }
+
+    /// Register an idempotent repository together with its declared host
+    /// requirements.
+    ///
+    /// Plain [`register_idempotent_repository`](Self::register_idempotent_repository)
+    /// registration records [`HostRequirements::Unknown`]; a restricted host
+    /// profile rejects a route bound to an undeclared entry as unclassified.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(RegistryError::AlreadyRegistered)` if a repository with
+    /// the same name is already registered. The original object and its
+    /// declaration are preserved.
+    pub fn register_idempotent_repository_classified(
+        &mut self,
+        name: impl Into<String>,
+        repo: Arc<dyn camel_api::IdempotentRepository>,
+        requirements: HostRequirements,
+    ) -> Result<(), RegistryError> {
+        self.idempotent_repositories
+            .register_classified(name, repo, requirements)
     }
 
     /// Retrieve an idempotent repository by name.
@@ -1070,7 +1096,7 @@ impl CamelContext {
         &self,
         name: &str,
     ) -> Option<Arc<dyn camel_api::IdempotentRepository>> {
-        self.idempotent_repositories.get(name)
+        self.idempotent_repositories.repository(name)
     }
 
     // --- Claim Check Repository Registry ---
@@ -1173,10 +1199,17 @@ impl Drop for CamelContext {
 
 impl NamedExtensions for CamelContext {
     fn resolve(&self, kind: ExtensionKind, name: &str) -> ResolvedExtension {
-        // One implementation of the rules lives in `host_profile`; both
-        // lookups delegate to it so a bean or language name resolves the same
-        // way wherever admission reads it.
-        resolve_named_extension(&self.languages, &self.beans, kind, name)
+        // The shared rule implementations live in `host_profile`; both
+        // lookups delegate there so a bean, language or idempotent-repository
+        // name resolves the same way wherever admission reads it.
+        match kind {
+            ExtensionKind::IdempotentRepository => {
+                resolve_idempotent_entry(&self.idempotent_repositories, name)
+            }
+            ExtensionKind::Bean | ExtensionKind::Language => {
+                resolve_named_extension(&self.languages, &self.beans, kind, name)
+            }
+        }
     }
 }
 

@@ -70,6 +70,8 @@ mod registry;
 // Re-export idempotent registry types for use in lifecycle layers (which
 // are forbidden by the hexagonal boundary test from importing
 // `crate::registry::` directly). Use `crate::IdempotentRegistry` etc.
+#[cfg(test)]
+pub(crate) use registry::IdempotentRepositoryEntry;
 pub(crate) use registry::{
     CacheRegistry, ClaimCheckRegistry, IdempotentRegistry, SharedCacheRegistry,
     SharedClaimCheckRegistry, SharedIdempotentRegistry,

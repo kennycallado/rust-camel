@@ -8,8 +8,8 @@ use crate::discovery::discover_routes_with_threshold;
 use async_trait::async_trait;
 use camel_api::cache::CacheRepository;
 use camel_api::{
-    CamelError, ComponentMetrics, HealthReport, HealthSource, HealthStatus,
-    PlatformService as PlatformServiceTrait, ServiceHealth, ServiceStatus,
+    CamelError, ComponentMetrics, HealthReport, HealthSource, HealthStatus, HostCapability,
+    HostRequirements, PlatformService as PlatformServiceTrait, ServiceHealth, ServiceStatus,
 };
 use camel_core::CamelContext;
 use camel_core::OutputFormat;
@@ -498,6 +498,14 @@ fn wrap_payload_offload(
     }
 }
 
+/// Host requirements declared by the Redis idempotent repository.
+///
+/// Claim expiry is server-side (`PX`), so the repository reads no host clock
+/// (ADR-0105 decision 2); it needs shared state only.
+fn redis_idempotent_requirements() -> HostRequirements {
+    HostRequirements::of([HostCapability::SharedState])
+}
+
 /// Build the redis-backed idempotent repository from a validated
 /// `IdempotentRepoConfig`. The key prefix defaults to `"camel:idem"`
 /// (distinct from the cache repository's `"camel:cache"` default).
@@ -655,10 +663,17 @@ impl CamelConfig {
                     let repo =
                         camel_core::RedbIdempotentRepository::new(name.clone(), path, durability)
                             .await?;
-                    ctx.register_idempotent_repository(&name, Arc::new(repo))
-                        .map_err(|e| {
-                            CamelError::Config(format!("register idempotent '{name}': {e:?}"))
-                        })?;
+                    ctx.register_idempotent_repository_classified(
+                        &name,
+                        Arc::new(repo),
+                        HostRequirements::of([
+                            HostCapability::WallClock,
+                            HostCapability::SharedState,
+                        ]),
+                    )
+                    .map_err(|e| {
+                        CamelError::Config(format!("register idempotent '{name}': {e:?}"))
+                    })?;
                 }
                 "redis" => {
                     let name = idempotent_repo_name(icfg);
@@ -667,12 +682,16 @@ impl CamelConfig {
                         redis_repo_component_metrics(ctx.metrics(), config),
                     )
                     .await?;
-                    ctx.register_idempotent_repository(&name, Arc::new(repo))
-                        .map_err(|e| {
-                            CamelError::Config(format!(
-                                "idempotent_repo: register '{name}' idempotent repository: {e:?}"
-                            ))
-                        })?;
+                    ctx.register_idempotent_repository_classified(
+                        &name,
+                        Arc::new(repo),
+                        redis_idempotent_requirements(),
+                    )
+                    .map_err(|e| {
+                        CamelError::Config(format!(
+                            "idempotent_repo: register '{name}' idempotent repository: {e:?}"
+                        ))
+                    })?;
                 }
                 _ => {} // unreachable: validated in CamelConfig::validate()
             }
@@ -2348,6 +2367,8 @@ mod context_health_source_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camel_api::{HostCapability, HostRequirements};
+    use camel_core::{ExtensionKind, NamedExtensions, ResolvedExtension};
 
     fn repo_config(
         path: String,
@@ -2416,6 +2437,59 @@ mod tests {
         assert_eq!(idempotent_repo_name(&icfg), "redis", "redis idem default");
         icfg.name = Some("orders-idem".into());
         assert_eq!(idempotent_repo_name(&icfg), "orders-idem", "override wins");
+    }
+
+    #[tokio::test]
+    async fn idempotent_repo_redb_config_build_registers_by_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("idempotent.redb");
+        let config_path = dir.path().join("Camel.toml");
+        let toml = format!(
+            r#"
+[default.idempotent_repo]
+backend = "redb"
+path = "{}"
+"#,
+            redb_path.display()
+        );
+        std::fs::write(&config_path, toml).expect("write Camel.toml");
+        let config = CamelConfig::from_file_sealed(
+            config_path.to_str().expect("utf-8 config path"),
+            "default",
+            &|_| None,
+        )
+        .expect("redb idempotent config must load");
+        let name = idempotent_repo_name(
+            config
+                .idempotent_repo
+                .as_ref()
+                .expect("idempotent_repo must parse"),
+        );
+
+        let ctx = CamelConfig::configure_context(&config)
+            .await
+            .expect("configure_context with redb idempotent must succeed");
+
+        assert!(
+            ctx.idempotent_repository(&name).is_some(),
+            "configured redb repository '{name}' must be registered"
+        );
+        assert_eq!(
+            NamedExtensions::resolve(&ctx, ExtensionKind::IdempotentRepository, &name),
+            ResolvedExtension::Registered(HostRequirements::of([
+                HostCapability::WallClock,
+                HostCapability::SharedState,
+            ]))
+        );
+    }
+
+    #[test]
+    fn redis_idempotent_requirements_declares_shared_state_only() {
+        assert_eq!(
+            redis_idempotent_requirements(),
+            HostRequirements::of([HostCapability::SharedState]),
+            "redis claim expiry is server-side (PX) and reads no host clock"
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use camel_api::HostRequirements;
+use camel_api::IdempotentRepository;
+
 /// Error returned by `NamedRegistry::register`.
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -109,8 +112,39 @@ impl<T: ?Sized + Send + Sync + 'static> Default for NamedRegistry<T> {
     }
 }
 
+/// An idempotent repository object together with its host requirements.
+///
+/// The entry is the declaration carrier: the requirements describe the
+/// repository object they are registered with, so replacing or duplicating a
+/// name can never split a claim from its object.
+pub(crate) struct IdempotentRepositoryEntry {
+    pub(crate) repository: Arc<dyn IdempotentRepository>,
+    pub(crate) requirements: HostRequirements,
+}
+
+impl IdempotentRepositoryEntry {
+    /// Wrap a repository without a declaration (`Unknown`).
+    pub(crate) fn unknown(repository: Arc<dyn IdempotentRepository>) -> Self {
+        Self {
+            repository,
+            requirements: HostRequirements::unknown(),
+        }
+    }
+
+    /// Wrap a repository with its declared host requirements.
+    pub(crate) fn classified(
+        repository: Arc<dyn IdempotentRepository>,
+        requirements: HostRequirements,
+    ) -> Self {
+        Self {
+            repository,
+            requirements,
+        }
+    }
+}
+
 /// Convenience alias for the idempotent repository registry.
-pub(crate) type IdempotentRegistry = NamedRegistry<dyn camel_api::IdempotentRepository>;
+pub(crate) type IdempotentRegistry = NamedRegistry<IdempotentRepositoryEntry>;
 
 /// Shareable handle to the idempotent repository registry.
 ///
@@ -120,6 +154,42 @@ pub(crate) type IdempotentRegistry = NamedRegistry<dyn camel_api::IdempotentRepo
 /// `idempotent_consumer` repository names). The registry has internal Mutex
 /// protection so concurrent reads/writes from both sides are safe.
 pub(crate) type SharedIdempotentRegistry = Arc<IdempotentRegistry>;
+
+impl NamedRegistry<IdempotentRepositoryEntry> {
+    /// Retrieve the registered repository object by name.
+    pub(crate) fn repository(&self, name: &str) -> Option<Arc<dyn IdempotentRepository>> {
+        self.get(name).map(|entry| Arc::clone(&entry.repository))
+    }
+
+    /// Retrieve the declared host requirements for `name`.
+    ///
+    /// Returns [`HostRequirements::Unknown`] when the name is absent.
+    pub(crate) fn declared_requirements(&self, name: &str) -> HostRequirements {
+        match self.get(name) {
+            Some(entry) => entry.requirements.clone(),
+            None => HostRequirements::unknown(),
+        }
+    }
+
+    /// Register `repository` with its `requirements` under `name`.
+    ///
+    /// Same check-then-insert contract as [`NamedRegistry::register`]: a
+    /// [`RegistryError::AlreadyRegistered`] error leaves the map untouched.
+    pub(crate) fn register_classified(
+        &self,
+        name: impl Into<String>,
+        repository: Arc<dyn IdempotentRepository>,
+        requirements: HostRequirements,
+    ) -> Result<(), RegistryError> {
+        self.register(
+            name,
+            Arc::new(IdempotentRepositoryEntry::classified(
+                repository,
+                requirements,
+            )),
+        )
+    }
+}
 
 /// Convenience alias for the claim check repository registry.
 pub(crate) type ClaimCheckRegistry = NamedRegistry<dyn camel_api::ClaimCheckRepository>;
@@ -294,6 +364,155 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camel_api::{
+        CamelError, ClaimOutcome, CommitOutcome, HostCapability, HostRequirements,
+        IdempotentRepository, ReleaseOutcome, ReservationToken, TakeOverOutcome,
+    };
+
+    #[derive(Debug)]
+    struct RecordingRepo {
+        name: String,
+    }
+
+    impl RecordingRepo {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IdempotentRepository for RecordingRepo {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn contains(&self, _key: &str) -> Result<bool, CamelError> {
+            Ok(false)
+        }
+
+        async fn add(&self, _key: &str) -> Result<bool, CamelError> {
+            Ok(true)
+        }
+
+        async fn remove(&self, _key: &str) -> Result<(), CamelError> {
+            Ok(())
+        }
+
+        async fn clear(&self) -> Result<(), CamelError> {
+            Ok(())
+        }
+
+        async fn claim(
+            &self,
+            _key: &str,
+            _token: &ReservationToken,
+            _ttl: std::time::Duration,
+        ) -> Result<ClaimOutcome, CamelError> {
+            Ok(ClaimOutcome::Claimed)
+        }
+
+        async fn take_over(
+            &self,
+            _key: &str,
+            _old_token: &ReservationToken,
+            _new_token: &ReservationToken,
+            _ttl: std::time::Duration,
+        ) -> Result<TakeOverOutcome, CamelError> {
+            Ok(TakeOverOutcome::Absent)
+        }
+
+        async fn commit(
+            &self,
+            _key: &str,
+            _token: &ReservationToken,
+        ) -> Result<CommitOutcome, CamelError> {
+            Ok(CommitOutcome::LostLease)
+        }
+
+        async fn release(
+            &self,
+            _key: &str,
+            _token: &ReservationToken,
+        ) -> Result<ReleaseOutcome, CamelError> {
+            Ok(ReleaseOutcome::NotHeld)
+        }
+    }
+
+    #[test]
+    fn plain_registration_records_unknown_requirements() {
+        let registry = IdempotentRegistry::new();
+        let repo: Arc<dyn IdempotentRepository> = Arc::new(RecordingRepo::new("store"));
+        registry
+            .register(
+                "store",
+                Arc::new(IdempotentRepositoryEntry::unknown(Arc::clone(&repo))),
+            )
+            .expect("first plain registration must succeed");
+
+        assert_eq!(
+            registry.declared_requirements("store"),
+            HostRequirements::Unknown,
+            "plain registration must record unknown requirements"
+        );
+        let resolved = registry
+            .repository("store")
+            .expect("plain registration must be retrievable");
+        assert!(
+            Arc::ptr_eq(&resolved, &repo),
+            "repository lookup must return the registered object"
+        );
+    }
+
+    #[test]
+    fn classified_registration_records_declared_requirements() {
+        let registry = IdempotentRegistry::new();
+        let repo: Arc<dyn IdempotentRepository> = Arc::new(RecordingRepo::new("store"));
+        let declared =
+            HostRequirements::of([HostCapability::MonotonicClock, HostCapability::SharedState]);
+        registry
+            .register_classified("store", repo, declared.clone())
+            .expect("classified registration must succeed");
+
+        assert_eq!(registry.declared_requirements("store"), declared);
+    }
+
+    #[test]
+    fn duplicate_registration_preserves_original_object_and_declaration() {
+        let registry = IdempotentRegistry::new();
+        let first: Arc<dyn IdempotentRepository> = Arc::new(RecordingRepo::new("first"));
+        let second: Arc<dyn IdempotentRepository> = Arc::new(RecordingRepo::new("second"));
+        let declared =
+            HostRequirements::of([HostCapability::MonotonicClock, HostCapability::SharedState]);
+        registry
+            .register_classified("store", Arc::clone(&first), declared.clone())
+            .expect("first classified registration must succeed");
+
+        let err = registry
+            .register_classified(
+                "store",
+                second,
+                HostRequirements::of([HostCapability::WallClock]),
+            )
+            .expect_err("duplicate registration must fail");
+        assert!(
+            matches!(&err, RegistryError::AlreadyRegistered(name) if name == "store"),
+            "expected AlreadyRegistered('store'), got {err:?}"
+        );
+        assert_eq!(
+            registry.declared_requirements("store"),
+            declared,
+            "duplicate registration must keep the first declaration"
+        );
+        let resolved = registry
+            .repository("store")
+            .expect("original registration must stay retrievable");
+        assert!(
+            Arc::ptr_eq(&resolved, &first),
+            "duplicate registration must keep the first object"
+        );
+    }
 
     #[test]
     fn register_then_get() {

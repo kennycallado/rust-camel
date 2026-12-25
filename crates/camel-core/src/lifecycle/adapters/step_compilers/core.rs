@@ -128,7 +128,7 @@ impl StepCompiler for CoreCompiler {
             } => {
                 use crate::lifecycle::adapters::route_compiler::compose_outcome_segment;
 
-                let repo = ctx
+                let entry = ctx
                     .idempotent_repositories
                     .get(&repository)
                     .ok_or_else(|| {
@@ -136,6 +136,7 @@ impl StepCompiler for CoreCompiler {
                             "idempotent_consumer: repository '{repository}' is not registered"
                         ))
                     })?;
+                let repo = Arc::clone(&entry.repository);
                 let message_id = compile_message_id_expression(
                     ctx.languages,
                     &expression,
@@ -998,6 +999,7 @@ mod tests {
     use camel_language_api::Language;
     use camel_processor::aggregator::{LanguageEntry, SharedLanguageRegistry};
 
+    use crate::IdempotentRepositoryEntry;
     use crate::idempotent::MemoryIdempotentRepository;
     use crate::lifecycle::adapters::step_compilers::{
         CompilationContext, CompiledStep, StepCompilerRegistry,
@@ -1024,7 +1026,7 @@ mod tests {
         let repo: Arc<dyn camel_api::IdempotentRepository> =
             Arc::new(MemoryIdempotentRepository::new("memory"));
         idempotent_repositories
-            .register("memory", repo)
+            .register("memory", Arc::new(IdempotentRepositoryEntry::unknown(repo)))
             .expect("register repo");
         let claim_check_repositories = crate::ClaimCheckRegistry::new();
         let cache_repositories = crate::CacheRegistry::new();
@@ -1111,13 +1113,17 @@ mod tests {
         idempotent_repositories
             .register(
                 "namespaced",
-                Arc::clone(&namespaced) as Arc<dyn camel_api::IdempotentRepository>,
+                Arc::new(IdempotentRepositoryEntry::unknown(
+                    Arc::clone(&namespaced) as Arc<dyn IdempotentRepository>
+                )),
             )
             .expect("register namespaced repo");
         idempotent_repositories
             .register(
                 "plain",
-                Arc::clone(&plain) as Arc<dyn camel_api::IdempotentRepository>,
+                Arc::new(IdempotentRepositoryEntry::unknown(
+                    Arc::clone(&plain) as Arc<dyn IdempotentRepository>
+                )),
             )
             .expect("register plain repo");
         let claim_check_repositories = crate::ClaimCheckRegistry::new();

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use camel_api::{
-    BranchConcurrency, CamelError, FunctionInvoker, InFlightGauge, Lifecycle, MetricsCollector,
-    MetricsHandle, NoopPlatformService, PlatformService, SupervisionConfig,
+    BranchConcurrency, CamelError, FunctionInvoker, HostCapability, HostRequirements,
+    InFlightGauge, Lifecycle, MetricsCollector, MetricsHandle, NoopPlatformService,
+    PlatformService, SupervisionConfig,
 };
 use camel_language_api::Language;
 use camel_processor::aggregator::{EngineLanguageKind, LanguageEntry};
@@ -25,7 +26,9 @@ use crate::lifecycle::adapters::route_controller::{
 };
 use crate::lifecycle::application::ports::RuntimeExecutionPort;
 use crate::lifecycle::application::runtime_bus::RuntimeBus;
-use crate::registry::{CacheRegistry, ClaimCheckRegistry, IdempotentRegistry};
+use crate::registry::{
+    CacheRegistry, ClaimCheckRegistry, IdempotentRegistry, IdempotentRepositoryEntry,
+};
 use crate::shared::components::domain::Registry;
 use crate::startup_validation::ConfigCheck;
 use crate::template::TemplateRegistry;
@@ -336,8 +339,17 @@ impl CamelContextBuilder {
             let memory = Arc::new(MemoryIdempotentRepository::new("memory"));
             // If registration fails (e.g. someone already registered "memory"),
             // it's a programming error — unwrap is safe.
-            reg.register("memory", memory)
-                .expect("built-in memory idempotent repository registration must succeed"); // allow-unwrap
+            reg.register(
+                "memory",
+                Arc::new(IdempotentRepositoryEntry::classified(
+                    memory,
+                    HostRequirements::of([
+                        HostCapability::MonotonicClock,
+                        HostCapability::SharedState,
+                    ]),
+                )),
+            )
+            .expect("built-in memory idempotent repository registration must succeed"); // allow-unwrap
             reg
         };
 

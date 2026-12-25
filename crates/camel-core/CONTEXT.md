@@ -143,10 +143,17 @@ capability available, unclassified code accepted, endpoint schemes left to the r
 restricting mutator) or a `restricted(name)` allowlist built through `struct RestrictedProfile`
 (capabilities, consumer schemes, component schemes, unclassified acceptance). The check is one
 exhaustive walk over `BuilderStep` returning located needs, compared with the profile; named
-extension points (beans, language entries) are not profile entries but resolve through
-`trait NamedExtensions` at admission time — `struct RegistryExtensions` holds the live registry
-handles, never a snapshot, so an entry registered after a context is built is visible to the next
-admission and a rebuilt registry never inherits an old declaration. `fn validate_route_admission`
+extension points (beans, language entries and named idempotent repositories) are not profile
+entries but resolve through `trait NamedExtensions` at admission time — `struct RegistryExtensions`
+holds the live registry handles, never a snapshot, so an entry registered after a context is built
+is visible to the next admission and a rebuilt registry never inherits an old declaration. An
+idempotent repository entry is the repository object plus its `HostRequirements`: the plain
+`register_idempotent_repository` records `Unknown`, while
+`register_idempotent_repository_classified` records the declaration with the object. The context
+builder's default `memory` registration declares `MonotonicClock` + `SharedState`;
+config-registered `redb` declares `WallClock` + `SharedState`; `redis` declares `SharedState`
+only. A duplicate registration preserves the original object and declaration.
+`fn validate_route_admission`
 combines the route's own verdict with the inherited global error handler; the managed build
 (`build_managed_route`) and the compile-only path both call it before compiling, so native hosts
 admit everything they did before.

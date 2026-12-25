@@ -334,6 +334,8 @@ impl DefaultRouteController {
         repositories: crate::SharedIdempotentRegistry,
     ) {
         self.idempotent_repositories = repositories;
+        self.extensions
+            .set_idempotent_repositories(Arc::clone(&self.idempotent_repositories));
     }
 
     pub(crate) fn set_claim_check_repositories(

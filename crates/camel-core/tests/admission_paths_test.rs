@@ -23,8 +23,9 @@ use camel_api::runtime::CanonicalStepSpec;
 use camel_api::{
     BoxProcessor, CamelError, CanonicalRouteSpec, Exchange, ExchangePatch, FunctionDefinition,
     FunctionInvocationError, FunctionInvoker, FunctionInvokerSync, HostCapability,
-    HostCapabilityError, HostRequirement, IdentityProcessor, OpaqueProcessor, RuntimeCommand,
-    RuntimeCommandBus, ThrottleStrategy, ThrottlerConfig, Unavailability,
+    HostCapabilityError, HostRequirement, IdentityProcessor, LanguageExpressionDef,
+    OpaqueProcessor, RuntimeCommand, RuntimeCommandBus, ThrottleStrategy, ThrottlerConfig,
+    Unavailability,
 };
 use camel_bean::BeanProcessor;
 use camel_core::{
@@ -42,6 +43,15 @@ fn restricted_t() -> HostProfile {
         .into()
 }
 
+/// The profile every idempotent rejection test admits against: `direct`
+/// ingress and shared state only, with neither host clock.
+fn restricted_shared_state() -> HostProfile {
+    HostProfile::restricted("shared-state")
+        .with_consumer_schemes(["direct"])
+        .provides(HostCapability::SharedState)
+        .into()
+}
+
 /// The route all four rejection paths compile: a throttle needs a clock and
 /// per-instance token-bucket state, neither of which a bare restricted
 /// profile provides.
@@ -55,6 +65,29 @@ fn throttle_route() -> RouteDefinition {
         }],
     )
     .with_route_id("throttle-route")
+}
+
+/// The route all four rejection paths compile for the eager idempotent
+/// consumer: bound to the builder's default `memory` entry, the only unmet
+/// needs are the step-level and entry-declared monotonic clock.
+fn eager_idem_route() -> RouteDefinition {
+    RouteDefinition::new(
+        "direct:in",
+        vec![BuilderStep::IdempotentConsumer {
+            repository: "memory".to_string(),
+            expression: LanguageExpressionDef {
+                language: "simple".to_string(),
+                source: "${header.id}".to_string(),
+            },
+            steps: vec![],
+            eager: true,
+            remove_on_failure: false,
+            on_missing_key: camel_processor::OnMissingKey::Fail,
+            namespace: None,
+            reservation_ttl: Some("30s".to_string()),
+        }],
+    )
+    .with_route_id("idem-route")
 }
 
 /// Build a context whose execution factory captures the controller handle, so
@@ -187,6 +220,111 @@ async fn dry_run_rejects() {
     assert_eq!(errors[0].action, "Swap (compile)");
     match &errors[0].error {
         CamelError::HostCapability(error) => assert_instance_local_violation(error),
+        other => panic!("dry run must surface the typed variant, got {other:?}"),
+    }
+}
+
+/// The eager consumer's own clock need (the step-level violation carries
+/// this `needed_for`, distinct from the repository entry's matching
+/// capability need).
+fn assert_eager_monotonic_clock_violation(error: &HostCapabilityError) {
+    assert_eq!(error.profile, "shared-state", "{error}");
+    let violation = error
+        .violations
+        .iter()
+        .find(|violation| {
+            violation.requirement == HostRequirement::Capability(HostCapability::MonotonicClock)
+                && violation.location == "steps[0].idempotent_consumer"
+                && violation.needed_for == "abandoned-token takeover deadlines"
+        })
+        .unwrap_or_else(|| panic!("no eager monotonic-clock violation: {error}"));
+    assert_eq!(violation.route_id, "idem-route");
+}
+
+#[tokio::test]
+async fn registration_rejects_eager_idempotent_route_without_monotonic_clock() {
+    let (ctx, _handle) = build_profiled(restricted_shared_state()).await;
+
+    let error = ctx
+        .add_route_definition(eager_idem_route())
+        .await
+        .expect_err("a restricted profile without the monotonic clock cannot admit it");
+
+    match error {
+        CamelError::HostCapability(error) => assert_eager_monotonic_clock_violation(&error),
+        other => panic!("registration must surface the typed variant, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn hot_reload_prepare_rejects_eager_idempotent_route_without_monotonic_clock() {
+    let (ctx, _handle) = build_profiled(restricted_shared_state()).await;
+    let execution = ctx.runtime_execution_handle();
+    let reload_ctx = FunctionReloadContext {
+        invoker: Arc::new(NoopInvoker),
+        generation: 1,
+    };
+
+    let errors = execute_reload_actions(
+        vec![ReloadAction::Add {
+            route_id: "idem-route".to_string(),
+        }],
+        vec![eager_idem_route()],
+        &execution,
+        Duration::from_secs(1),
+        Some(&reload_ctx),
+    )
+    .await;
+
+    assert_eq!(errors.len(), 1, "prepare must report exactly one error");
+    assert_eq!(errors[0].route_id, "idem-route");
+    assert!(
+        errors[0].action.starts_with("Add"),
+        "the rejection comes from the Add path: {}",
+        errors[0].action
+    );
+    match &errors[0].error {
+        CamelError::HostCapability(error) => assert_eager_monotonic_clock_violation(error),
+        other => panic!("prepare must surface the typed variant, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn compilation_rejects_eager_idempotent_route_without_monotonic_clock() {
+    let (_ctx, handle) = build_profiled(restricted_shared_state()).await;
+
+    let error = handle
+        .compile_route_definition(eager_idem_route())
+        .await
+        .expect_err("the compile-only path must apply the same admission check");
+
+    match error {
+        CamelError::HostCapability(error) => assert_eager_monotonic_clock_violation(&error),
+        other => panic!("compilation must surface the typed variant, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn dry_run_rejects_eager_idempotent_route_without_monotonic_clock() {
+    let (ctx, _handle) = build_profiled(restricted_shared_state()).await;
+    let execution = ctx.runtime_execution_handle();
+
+    let errors = execute_reload_actions(
+        vec![ReloadAction::Swap {
+            route_id: "idem-route".to_string(),
+        }],
+        vec![eager_idem_route()],
+        &execution,
+        Duration::from_secs(1),
+        None,
+    )
+    .await;
+
+    assert_eq!(errors.len(), 1, "dry compilation must report one error");
+    assert_eq!(errors[0].route_id, "idem-route");
+    assert_eq!(errors[0].action, "Swap (compile)");
+    match &errors[0].error {
+        CamelError::HostCapability(error) => assert_eager_monotonic_clock_violation(error),
         other => panic!("dry run must surface the typed variant, got {other:?}"),
     }
 }
