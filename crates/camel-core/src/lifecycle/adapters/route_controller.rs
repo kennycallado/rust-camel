@@ -923,8 +923,20 @@ impl DefaultRouteController {
         Ok(())
     }
 
-    /// Compile a route definition into a processor pipeline, without adding it
-    /// to the controller. Used for validation and testing.
+    /// Compile a route definition into a processor pipeline, without adding
+    /// it to the controller. Used for validation and testing.
+    ///
+    /// The returned pipeline **enforces** the route's dispatch plan
+    /// (fail-closed): a non-`Public` plan requires the kernel-minted carrier
+    /// bound to the route's provider (`camel_auth::enforce_dispatch`
+    /// semantics). A missing or wrong-provider carrier is denied as
+    /// [`CamelError::Unauthenticated`] before any route step runs, ahead of
+    /// the route error handler and unit-of-work hooks.
+    ///
+    /// A route whose effective consumer is not a server transport compiles
+    /// no plan and gains no carrier requirement. A classification failure
+    /// fails the compile with the same route-naming error the managed
+    /// staging path produces.
     pub fn compile_route_definition(
         &self,
         def: RouteDefinition,
@@ -933,6 +945,21 @@ impl DefaultRouteController {
     }
 
     /// Compile a route definition with a specific generation (for hot-reload).
+    ///
+    /// `generation` is passed through to function staging (hot-reload); the
+    /// dispatch-enforcement contract is identical to
+    /// [`compile_route_definition`](Self::compile_route_definition): the
+    /// returned pipeline **enforces** the route's dispatch plan
+    /// (fail-closed) — a non-`Public` plan requires the kernel-minted carrier
+    /// bound to the route's provider (`camel_auth::enforce_dispatch`
+    /// semantics), and a missing or wrong-provider carrier is denied as
+    /// [`CamelError::Unauthenticated`] before any route step runs, ahead of
+    /// the route error handler and unit-of-work hooks.
+    ///
+    /// A route whose effective consumer is not a server transport compiles
+    /// no plan and gains no carrier requirement. A classification failure
+    /// fails the compile with the same route-naming error the managed
+    /// staging path produces.
     pub fn compile_route_definition_with_generation(
         &self,
         def: RouteDefinition,

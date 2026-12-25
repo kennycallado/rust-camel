@@ -30,6 +30,7 @@ use camel_processor::resequencer::{
 // Security-plan compilation lives in `route_security`; re-exported here
 // so existing imports and the compile_route_security test filter keep
 // working without churn (split per the 1k-line rule, bd rc-ivro).
+pub(crate) use super::route_security::apply_dispatch_gate;
 pub use super::route_security::compile_route_security_plan;
 pub(crate) use super::route_security::route_is_http_consumer;
 pub(crate) use super::route_security::transport_from_uri;
@@ -374,6 +375,16 @@ pub(crate) struct RouteCompilerExt<'a> {
     /// this extension builds (step resolution, error handler, UoW hooks)
     /// exposes it to `create_producer`.
     pub(crate) in_flight_total: Arc<InFlightGauge>,
+}
+
+/// Which dispatch contract a compile invocation follows (bd rc-4y3th).
+enum DispatchEnforcement {
+    /// Public embedding constructors: classify the route's security plan and
+    /// enforce it at the outermost dispatch boundary.
+    Embedded,
+    /// Managed staging/hot-reload pipelines: existing managed semantics (the
+    /// controller's own dispatch check enforces the managed plan).
+    Managed,
 }
 
 impl RouteCompilerExt<'_> {
@@ -748,10 +759,16 @@ impl RouteCompilerExt<'_> {
     /// Returns a [`CompiledPipeline`] so callers (especially the hot-reload
     /// Restart path) can thread lifecycle handles into
     /// [`swap_pipeline_raw`](super::pipeline_runtime::swap_pipeline_raw).
+    ///
+    /// `enforcement` selects the dispatch contract: [`DispatchEnforcement::Embedded`]
+    /// (the public embedding constructors) classifies and wraps the route's
+    /// dispatch plan; [`DispatchEnforcement::Managed`] (hot-reload/staging
+    /// pipelines) keeps managed semantics untouched.
     fn compile_route_impl(
         &self,
         def: RouteDefinition,
         staging_mode: &super::step_resolution::FunctionStagingMode,
+        enforcement: DispatchEnforcement,
     ) -> Result<crate::lifecycle::domain::CompiledPipeline, CamelError> {
         // Host admission: the ONE compile-only hook. Direct compilation and
         // dry run reach the checker here; hot-reload prepare arrives through
@@ -777,6 +794,27 @@ impl RouteCompilerExt<'_> {
         // rest-lowered alike), so the handler must leave the propagate record
         // to the finalizer. Computed before `def` is partially moved.
         let reply_seam = route_is_http_consumer(def.from_uri());
+
+        // Embedded dispatch enforcement (bd rc-4y3th): classify the route's
+        // security plan before any partial move of `def`. A classification
+        // failure aborts the compile with the same route-naming error the
+        // managed staging path produces (never a Public downgrade). Managed
+        // (hot-reload/staging) does nothing new here — its semantics stay
+        // byte-for-byte unchanged.
+        let dispatch_plan = match enforcement {
+            DispatchEnforcement::Embedded => {
+                let empty_providers;
+                let providers = match &def.provider_registry {
+                    Some(registry) => registry.as_ref(),
+                    None => {
+                        empty_providers = camel_auth::ProviderRegistry::new();
+                        &empty_providers
+                    }
+                };
+                compile_route_security_plan(&def, providers)?
+            }
+            DispatchEnforcement::Managed => None,
+        };
 
         let producer_ctx = self.build_producer_context(&route_id)?;
 
@@ -877,8 +915,20 @@ impl RouteCompilerExt<'_> {
             pipeline = BoxProcessor::new(uow_layer.layer(pipeline));
         }
 
+        // Outermost dispatch gate (bd rc-4y3th): for Embedded routes with a
+        // non-Public plan, the gate literally wraps the `scope_branch_mode`
+        // output, keeping the denial ahead of the handler, UoW hooks, and
+        // steps. `apply_dispatch_gate` itself returns Public/None plans
+        // unwrapped; `BranchModeScope` is pass-through so the order is
+        // behaviorally equivalent to the design pseudocode.
+        let processor = self.scope_branch_mode(pipeline);
+        let processor = match dispatch_plan.as_ref() {
+            Some(plan) => apply_dispatch_gate(processor, plan),
+            None => processor,
+        };
+
         Ok(crate::lifecycle::domain::CompiledPipeline {
-            processor: self.scope_branch_mode(pipeline),
+            processor,
             lifecycle,
         })
     }
@@ -892,6 +942,7 @@ impl RouteCompilerExt<'_> {
         self.compile_route_impl(
             def,
             &super::step_resolution::FunctionStagingMode::DryCompile,
+            DispatchEnforcement::Embedded,
         )
         .map(|c| c.processor)
     }
@@ -905,6 +956,7 @@ impl RouteCompilerExt<'_> {
         self.compile_route_impl(
             def,
             &super::step_resolution::FunctionStagingMode::HotReload { generation },
+            DispatchEnforcement::Embedded,
         )
         .map(|c| c.processor)
     }
@@ -922,6 +974,7 @@ impl RouteCompilerExt<'_> {
         self.compile_route_impl(
             def,
             &super::step_resolution::FunctionStagingMode::HotReload { generation },
+            DispatchEnforcement::Managed,
         )
     }
 
@@ -938,6 +991,7 @@ impl RouteCompilerExt<'_> {
         self.compile_route_impl(
             def,
             &super::step_resolution::FunctionStagingMode::DryCompile,
+            DispatchEnforcement::Managed,
         )
     }
 }

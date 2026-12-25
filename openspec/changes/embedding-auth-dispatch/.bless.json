@@ -1,0 +1,169 @@
+{
+  "status": "BLESSED-BY-RULING",
+  "ruling": "eopus-831b",
+  "window": "rule-close-831b",
+  "kind": "spec",
+  "change": "embedding-auth-dispatch",
+  "expert": "experts/e_gpt",
+  "expert_session": "ses_d53c6458fffeRGU7wY1LXMxEf0",
+  "verdict": "BLESSED-BY-RULING",
+  "bless_hash": "sha256:330f5d4573b6cd780826afbdc310674d725da983e923b9ca6a2b08676fdce49f",
+  "rounds": [
+    {
+      "round": 1,
+      "hash": "sha256:ef55a2abea0d2587bde60ff05a3024fc3d8c7563f34f0bc1ba7c55c43e7d2d62",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "raw dispatch denial must precede error handler, UoW hooks, and steps",
+        "reconcile internal swap-constructor coverage with unchanged managed behavior + native regression",
+        "executable scenarios: no-plan case, denial sentinels, named two-provider fixture, Authorized foreign-carrier before policy",
+        "record rejected API alternatives, source-compat vs behavior split, rustdoc on both public methods"
+      ],
+      "disposition": "ALL APPLIED (gate moved outermost; DispatchEnforcement scoping public-only; sentinel scenarios; alternatives/compat/rustdoc sections)"
+    },
+    {
+      "round": 2,
+      "hash": "sha256:866de65237887f462e0285d11520d78e90d9a4ddc465ae3aae063413ef40f0c7",
+      "verdict": "REJECTED",
+      "findings": [
+        "BEHAVIORAL BLOCKER: poll_ready-forwarding gate lets downstream readiness (Pending stall / unrelated Err) preempt the raw Unauthenticated denial",
+        "secondary: swap regression must discriminate (stage idp-a, swap replacement idp-b, idp-a carrier still executes); delete stale managed double-check line in proposal.md"
+      ],
+      "disposition": "Gate stopped per semantic-finding rule; sent back to design for probes. Probe built: crates/camel-core/tests/dispatch_gate_readiness_probe.rs — 4/4 green (forwarding gate stalls denial on never-ready inner; unrelated ProcessorError preempts on err-ready inner; isolating poll_ready returns raw denial both ways, inner never polled/called). Source confirmed route_compiler.rs:412-435,477-500. Artifacts updated: readiness-isolation contract, discriminating A-to-B swap scenario, stale line removed."
+    },
+    {
+      "round": 3,
+      "hash": "sha256:db45759837eb1a31751e80ab55287ddb8be7ffc3e305f33408a8fbe7dc77c7d8",
+      "verdict": "REJECTED",
+      "findings": [
+        "BEHAVIORAL BLOCKER (admitted path): delegating from gate call to a CLONE of the inner service skips poll_ready on the exact instance that gets called — bypasses CircuitBreakerGate half-open single-probe reservation (circuit_breaker.rs:263-315,345-350); concurrent authenticated calls could enter where only one probe is allowed",
+        "round-2 blocker resolved and verified by expert (probe source confirms unconditional gate readiness)"
+      ],
+      "disposition": "NOT FIXED — expert directed park blocked:blessing-loop (round 3 exhausted). KNOWN FIX (for the human/master, not implemented): gate call must authenticate, then take ownership of the inner instance (mem::replace with a clone placeholder) and return a future that awaits inner.ready() on THAT instance before inner.call(exchange), so Tower's call-after-ready-on-same-instance contract and the CB probe reservation hold on the admitted path; probe/test the ordering with a valid carrier against a CB-gated inner."
+    }
+  ],
+  "final_hash": "sha256:db45759837eb1a31751e80ab55287ddb8be7ffc3e305f33408a8fbe7dc77c7d8",
+  "validation": "openspec validate embedding-auth-dispatch --type change: valid, no issues",
+  "note": "Spec gate CLOSED BY RULING (eopus-831b, verdict c) after probe remediation proven to discriminate locally. No reviewer dispatch at STAGE 1 beyond the consumed windows. bd rc-4y3th stays open.",
+
+  "plan_window": {
+    "kind": "plan",
+    "verdict": "BLESS",
+    "expert": "experts/e_gpt",
+    "expert_session": "ses_d53892789ffe8LIT2Z86nmIF7F (new session, budget 4/4 used)",
+    "plan_bless_hash": "sha256:76dcb332faf87e20a91e7b0f3358afaa5d6299c90c7c49bfa1a1999697b39367",
+    "rounds": [
+      {"round": 1, "hash": "sha256:c29691992ad7353e8d91a45aabeab7a1ad2f36b9bb7bc78af0e863ee21243875", "verdict": "BLESS-WITH-FIXES (5)", "disposition": "all applied: task checkboxes (apply parses 3), started-route swap regression via retained-ConsumerContext probe, definition factories + ExtractedToken path + working mock-DLC handler zero-call assertion, instance-local readiness, inherited test names, Stage 3/4 hooks"},
+      {"round": 2, "hash": "sha256:310b24d8a9fa6d0b81c94a7d47147a569cb205bbcd0288578a097ba9ff57d99f", "verdict": "BLESS-WITH-FIXES (4)", "disposition": "all applied: token import path, readied-id == called-id assertion, activate_cohort + checked swap + bounded waits, exact inherited-test owners + Task 1.2 green expectation + Docker two-branch hook"},
+      {"round": 3, "hash": "sha256:f099e299ffc4f379a1637f1b87c756b7b6e2a4eefb3749a1c2c966d45b9418b8", "verdict": "BLESS-WITH-FIXES (2)", "disposition": "all applied: concrete checked swap_pipeline on the controller, GATES_LANES=all GATES_REQUIRE_INFRA=1 gates-local + named suite separately"},
+      {"round": 4, "hash": "sha256:76dcb332faf87e20a91e7b0f3358afaa5d6299c90c7c49bfa1a1999697b39367", "verdict": "BLESS", "disposition": "both fixes verified; plan maps frozen scenarios to tests; 4 ruling-mandated checks present; gate wired in its introducing task; apply ready with 3 tasks"}
+    ],
+    "r_glm_plan_review": "APPROVE-WITH-FINDINGS (3 must-fix, all applied before round 1)"
+  },
+
+  "probe_discrimination": {
+    "r1_hold_in_flight": "both CB tests set step.hold=true before any admitted call; spawn T1; bounded (5s timeout) wait until step.calls>=1; then spawn T2",
+    "clone_call_gate_asserts_while_t1_held": "bounded wait until step.calls==2; assert 2 concurrent calls inside the half-open breaker; then notify_waiters release; both joins timeout-bounded; both Ok. A1 premise CONFIRMED (no probe-premise park).",
+    "ready_then_call_gate_asserts_while_t1_held": "T2 returns Err(CamelError::CircuitOpen(_)); step.calls==1; then release; T1 join timeout-bounded to Ok",
+    "r2_bounded_waits": "every wait loop and join wrapped in tokio::time::timeout(5s); no wall-clock sleeps; release uses notify_waiters where two tasks are parked",
+    "stock_transcript": {
+      "command": "cargo test -p camel-core --test dispatch_gate_readiness_probe",
+      "result": "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; finished in 0.10s",
+      "tests": [
+        "forwarding_poll_ready_lets_inner_error_preempt_denial ... ok",
+        "isolating_poll_ready_denies_before_inner_error ... ok",
+        "clone_call_gate_bypasses_half_open_probe_reservation ... ok",
+        "isolating_poll_ready_denies_before_inner_readiness ... ok",
+        "ready_then_call_gate_preserves_half_open_probe_reservation ... ok",
+        "forwarding_poll_ready_stalls_the_denial ... ok"
+      ]
+    },
+    "mutated_transcript": {
+      "mutation": "removed tower::ServiceExt::ready(&mut svc).await?; from ReadyThenCallGate::call (temporary uncommitted edit, then REVERTED — stock 6/6 re-run proves revert)",
+      "result": "test result: FAILED. 5 passed; 1 failed",
+      "ready_then_call": "FAILED — panicked at :454 'second call must resolve without a stall: Elapsed(())' (T2 also reaches inner without readiness)",
+      "clone_call": "PASSED (defect unchanged)",
+      "conclusion": "the probe discriminates: the CB assertion fails exactly when readiness is removed and only then"
+    },
+    "hard_stop_checks": {
+      "r1_defect_premise": "HELD — CloneCallGate reached calls==2 while T1 in flight; no probe-premise park",
+      "r3_mutation_failure": "OCCURRED as required — ready_then_call FAILED under mutation"
+    }
+  },
+
+  "delta_map_831b": {
+    "basis": "git diff 1b98e9925 --stat: 7 files, 1196 insertions",
+    "spec_artifacts_vs_blessed_hash_state_fd48c96f5": "0 changed lines under proposal.md/design.md/specs/** (verified: git diff fd48c96f5 on those paths is empty; bless-hash unchanged)",
+    "hunks_vs_main_1b98e9925": [
+      {"file": "openspec/changes/embedding-auth-dispatch/design.md", "amendment": "A1", "note": "1 hunk: gate-call contract + CB rationale line (blessed content)"},
+      {"file": "openspec/changes/embedding-auth-dispatch/specs/security-kernel/spec.md", "amendment": "A2", "note": "1 hunk: Admitted-dispatch-preserves-inner-readiness-reservation scenario (blessed content)"},
+      {"file": "crates/camel-core/tests/dispatch_gate_readiness_probe.rs", "amendment": "A3", "note": "probe extension: LatchStep/CloneCallGate/ReadyThenCallGate/half_open_breaker/trip_to_open + 2 CB tests + mechanical compile-support imports (dead-code field read)"}, 
+      {"file": "crates/camel-core/tests/dispatch_gate_readiness_probe.rs", "amendment": "831b-R", "note": "R1 hold-in-flight rewrite of both CB tests + notify_waiters release; R2 timeout-bounded wait loops and joins; R3 was a TEMPORARY uncommitted mutation, reverted (no committed hunk)"},
+      {"file": "crates/camel-core/tests/embedding_dispatch_auth_test.rs", "amendment": "mechanical", "note": "rustfmt-only reformat (commit 831d2758a); red test semantics unchanged"},
+      {"file": "openspec/changes/embedding-auth-dispatch/.bless.json", "amendment": "bookkeeping", "note": "gate ledger only, not spec content"},
+      {"file": "openspec/changes/embedding-auth-dispatch/.openspec.yaml", "amendment": "scaffold", "note": "openspec CLI change scaffold (skip_specs not set; delta specs active)"}
+    ],
+    "unblessed_spec_hunks": "NONE — hash unchanged (sha256:330f5d45…fdce49f), no park condition"
+  },
+
+  "confirmation_window": {
+    "window": "confirmation-831",
+    "budget": 1,
+    "authority": "ruling e_opus 831 (.opencode/fleet/inbox/reference/ruling-eopus-831-2026-12-25.md), disposition (a)",
+    "amendments_applied": ["A1", "A2", "A3"],
+    "proposal_unchanged": true,
+    "new_hash": "sha256:330f5d4573b6cd780826afbdc310674d725da983e923b9ca6a2b08676fdce49f",
+    "validate": "openspec validate embedding-auth-dispatch --type change: PASS (valid: true, no issues)",
+    "probe_run_output": {
+      "command": "cargo test -p camel-core --test dispatch_gate_readiness_probe",
+      "result": "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured",
+      "tests": [
+        "forwarding_poll_ready_stalls_the_denial ... ok",
+        "forwarding_poll_ready_lets_inner_error_preempt_denial ... ok",
+        "isolating_poll_ready_denies_before_inner_readiness ... ok",
+        "isolating_poll_ready_denies_before_inner_error ... ok",
+        "clone_call_gate_bypasses_half_open_probe_reservation ... ok (DEFECT PROOF: 2 admitted calls reach inner through the half-open breaker)",
+        "ready_then_call_gate_preserves_half_open_probe_reservation ... ok (A1 SHAPE: 1 call reaches inner, second gets CamelError::CircuitOpen; no sleeps, zero open_duration, Notify hold, every await timeout-bounded)"
+      ],
+      "clippy_p_camel_core_all_targets_d_warnings": "exit 0",
+      "red_test_still_red": "embedding_dispatch_auth_test: 2 failed / 0 passed (committed RED, no #[ignore])"
+    },
+    "delta_map": [
+      {
+        "file": "openspec/changes/embedding-auth-dispatch/design.md",
+        "hunks": 1,
+        "amendment": "A1",
+        "content": "replaced 'Ok delegates to a clone of the inner processor (the SecurityPolicyService call shape)' with the ruling's exact call contract (owned instance; svc.ready().await? then svc.call on THAT instance; denial path never clones/polls/calls inner; poll_ready stays unconditionally Ready(Ok)) + rationale line citing circuit_breaker.rs:263-315,345-350"
+      },
+      {
+        "file": "openspec/changes/embedding-auth-dispatch/specs/security-kernel/spec.md",
+        "hunks": 1,
+        "amendment": "A2",
+        "content": "added Scenario 'Admitted dispatch preserves inner readiness reservation' verbatim from the ruling (half-open CircuitBreakerService, first call in flight, two concurrent valid-carrier exchanges -> exactly one reaches inner, other CamelError::CircuitOpen)"
+      },
+      {
+        "file": "crates/camel-core/tests/dispatch_gate_readiness_probe.rs",
+        "hunks": 7,
+        "amendment": "A3",
+        "content": "extended probe: LatchStep (fail/hold/release Notify, call counter, zero-sleep), CloneCallGate (defect shape), ReadyThenCallGate (A1 shape), half_open_breaker (failure_threshold 1, open_duration ZERO), trip_to_open helper, 2 tests. Mechanical compile-support hunks WITHIN this A3 file, declared: (a) import-line adjustments (added std::future/Pin/Duration/tower::Layer/CircuitBreakerService/AtomicUsize/Notify; removed unused bare ServiceExt import), (b) IsolatingGate.call now reads the held field ('let _held_but_never_touched') to satisfy clippy -D dead-code without touching the inner service. No hunks outside A1/A2/A3 scope; proposal.md untouched (verified below)."
+      }
+    ],
+    "proposal_untouched_evidence": "git diff ef44a5100..HEAD -- openspec/changes/embedding-auth-dispatch/proposal.md is empty",
+    "outcome": {
+      "verdict": "REJECTED",
+      "session": "ses_d53a8e85affesBj0TcI0HIEul5 (NEW session, budget 1 consumed)",
+      "confirmed": [
+        "A1 contract text matches the ruling (design.md:39-52)",
+        "A2 testable on the compiled route (no-handler path installs the real breaker, route_compiler_ext.rs:303-322)",
+        "openspec validate PASS; hash matched; probe 6/6 green; delta map covers changed content; proposal.md unchanged"
+      ],
+      "findings": [
+        "NEGATIVE CONTROL NOT DISCRIMINATING: clone_call_gate_bypasses_half_open_probe_reservation (dispatch_gate_readiness_probe.rs:366-390) never holds the first call in flight; on the current-thread runtime the first call can finish and CLOSE the breaker before the second runs (circuit_breaker.rs:378-392), so both calls reach inner even with correct readiness — the test passes regardless of gate shape",
+        "UNBOUNDED WAIT: ready_then_call gate's wait for the first call to enter (dispatch_gate_readiness_probe.rs:410-414, while calls==0 yield_now loop) is not timeout-bounded, contrary to the ruling's 'bound every await' rule",
+        "BOOKKEEPING: delta map records 7 A3 hunks; git diff shows 3"
+      ],
+      "disposition_per_ruling": "REJECTED -> park blocked:blessing-loop for the human; keep worktree and branch; do NOT re-escalate to e_opus; confirmation budget exhausted",
+      "remediation_sketch_for_human": "1) set hold=true BEFORE the two concurrent calls in BOTH CB tests (first call parks mid-probe; release after assertions) so the negative control discriminates: CloneCallGate then shows 2 inner calls while ReadyThenCallGate shows 1 + CircuitOpen on the same breaker state; 2) wrap the wait-for-first-call loop in tokio::time::timeout; 3) restate the delta map against git diff --stat (3 hunks). Budget for a re-run belongs to the human."
+    }
+  }
+}

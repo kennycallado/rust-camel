@@ -1,0 +1,36 @@
+{
+  "kind": "holistic-review",
+  "change": "embedding-auth-dispatch",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "reviewer_session": "ses_d532e56d4ffed30eqSPx9uI4jt",
+  "impl_head": "811f985e0",
+  "impl_artifact_hash": "sha256:76dcb332faf87e20a91e7b0f3358afaa5d6299c90c7c49bfa1a1999697b39367",
+  "spec_hash_frozen": "sha256:330f5d4573b6cd780826afbdc310674d725da983e923b9ca6a2b08676fdce49f",
+  "findings": [
+    {
+      "severity": "ABSURD-MINOR",
+      "location": "route_compiler_ext.rs:33",
+      "finding": "apply_dispatch_gate re-exported pub(crate) though its only consumer is the same file; demote to private use on a future touch, never a dedicated commit",
+      "disposition": "kept — matches the file's existing re-export header convention; non-blocking"
+    },
+    {
+      "severity": "ADVISORY",
+      "location": "spec.md:76 scenario 'compile-only path compiles the same plan'",
+      "finding": "parity proven structurally (single classifier definition + exactly two pinned call sites) + failure-path to_string() parity + provider-resolution behavior, not by a success-path plan-equality assertion",
+      "disposition": "matches the plan-round-4-blessed disposition; recorded so archive review does not re-litigate"
+    }
+  ],
+  "coherence_verified": [
+    "Embedded/Managed scoping exact (:945/:959 vs :977/:994); Managed => None — no classify, no gate; managed lifecycle byte-identical",
+    "gate outermost (:919-926), raw denial ahead of handler/UoW/steps; enforce_dispatch at exactly two enforcement sites (managed dispatch + gate)",
+    "all 20 MODIFIED-requirement scenarios owned (6 named pre-existing + CI kernel_fail_closed_test; 14 named tests in this diff)",
+    "no new public API surface; single crate (camel-core); no Cargo.toml changes",
+    "rustdocs state enforcement + non-consumer + classification-failure; doc-only diff; no pub fn signature changes"
+  ],
+  "mirror_items": [
+    "M1 (recorded): CONTEXT-MAP.md ADR-0061 index line presents plan compilation as managed-staging only — on next ADR-0061 touch/mirror pass, note the embedding compile entry points now classify + enforce",
+    "M2 (filed): rc-ezaqt — managed hot-reload swaps processor without refreshing the managed security plan (discovered-from rc-4y3th), pinned intentionally by swap_started_route_idp_a_to_idp_b_keeps_managed_dispatch",
+    "M3 (no-op): examples/ and docs/ have zero usages of the embedding compile API"
+  ]
+}

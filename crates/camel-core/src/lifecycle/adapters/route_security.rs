@@ -6,13 +6,17 @@
 //! never downgrades to `Public`; a route declaring nothing classifies
 //! `Public`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use camel_api::CamelError;
 use camel_api::security_policy::{
     AccessMode, AudienceBinding, CredentialSource, RouteSecurityPlan, TransportId,
 };
+use camel_api::{BoxProcessor, CamelError, Exchange};
 use camel_auth::{ProviderEntry, ProviderRegistry};
+use tower::{Layer, Service};
 
 use crate::lifecycle::application::route_definition::RouteDefinition;
 
@@ -288,11 +292,115 @@ pub fn compile_route_security_plan(
     }))
 }
 
+/// Dispatch-time plan gate (bd rc-4y3th): enforces the compiled
+/// [`RouteSecurityPlan`] at the outermost dispatch boundary of the embedding
+/// compile path. Mirrors `camel_processor::security_policy_layer::SecurityPolicyLayer`'s
+/// Layer/Service shape, with one deliberate difference: readiness is isolated.
+///
+/// `poll_ready` always returns `Ready(Ok(()))` and never forwards downstream
+/// readiness. A carrier-less (or cross-provider) exchange must surface the raw
+/// `CamelError::Unauthenticated` denial regardless of the inner pipeline's
+/// readiness state — forwarding readiness would let a `Pending` inner stall
+/// the denial or an unrelated readiness `Err` preempt it.
+#[derive(Clone)]
+struct DispatchPlanGate {
+    plan: RouteSecurityPlan,
+}
+
+impl DispatchPlanGate {
+    fn new(plan: RouteSecurityPlan) -> Self {
+        Self { plan }
+    }
+}
+
+impl<S> Layer<S> for DispatchPlanGate {
+    type Service = DispatchPlanGateService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        DispatchPlanGateService {
+            inner,
+            plan: self.plan.clone(),
+        }
+    }
+}
+
+struct DispatchPlanGateService<S> {
+    inner: S,
+    plan: RouteSecurityPlan,
+}
+
+impl<S: Clone> Clone for DispatchPlanGateService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            plan: self.plan.clone(),
+        }
+    }
+}
+
+impl<S> Service<Exchange> for DispatchPlanGateService<S>
+where
+    S: Service<Exchange, Response = Exchange, Error = CamelError> + Clone + Send + 'static,
+    S::Future: Send,
+{
+    type Response = Exchange;
+    type Error = CamelError;
+    type Future = Pin<Box<dyn Future<Output = Result<Exchange, CamelError>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Isolate downstream readiness: the dispatch check runs in `call`,
+        // so a never-ready or readiness-error inner pipeline can never preempt
+        // the raw authentication denial (see the gate tests).
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, exchange: Exchange) -> Self::Future {
+        if let Err(denial) = camel_auth::enforce_dispatch(&self.plan, &exchange) {
+            // Denied: return the raw denial WITHOUT cloning, polling or
+            // calling the inner service. Nothing downstream runs.
+            return Box::pin(std::future::ready(Err(denial)));
+        }
+
+        // Admitted: take ONE owned instance, ready THAT exact instance, then
+        // call it. `CircuitBreakerService` claims its half-open probe slot in
+        // `poll_ready` and its `call` does not gate
+        // (`camel_processor/src/circuit_breaker.rs:263-315,345-350`), so
+        // readying clone A and calling clone B would let two concurrent calls
+        // bypass the single-probe reservation. A readiness `Err` propagates
+        // verbatim and no unreadied instance is ever called.
+        let mut svc = self.inner.clone();
+        Box::pin(async move {
+            tower::ServiceExt::ready(&mut svc).await?;
+            svc.call(exchange).await
+        })
+    }
+}
+
+/// Wrap `processor` in the dispatch plan gate for non-Public plans.
+///
+/// `Public` plans (and `None` plans, handled by the caller) never gain a
+/// carrier requirement, so they are returned unwrapped.
+pub(crate) fn apply_dispatch_gate(
+    processor: BoxProcessor,
+    plan: &RouteSecurityPlan,
+) -> BoxProcessor {
+    if matches!(plan.access_mode, AccessMode::Public) {
+        return processor;
+    }
+    BoxProcessor::new(DispatchPlanGate::new(plan.clone()).layer(processor))
+}
+
 /// Task 1.8 — plan compilation tests. The module name IS the test filter:
 /// `cargo test -p camel-core compile_route_security`.
 #[cfg(test)]
 #[path = "route_compiler_ext_tests.rs"]
 mod compile_route_security;
+
+/// Dispatch gate tests (bd rc-4y3th): production `DispatchPlanGateService`
+/// over toy readiness-probing inners and the real circuit breaker.
+#[cfg(test)]
+#[path = "route_security_tests.rs"]
+mod route_security_tests;
 
 /// Wrapper-unwrapping tests (bd rc-c3vds fix): the effective-consumer
 /// unwrapping and its termination guard.
