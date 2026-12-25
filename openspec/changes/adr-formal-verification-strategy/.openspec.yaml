@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-25
+# skip_specs: ADR-only strategy change (bd rc-cp3ds.1). No capability spec under
+# openspec/specs/ defines formal verification policy or toolchain posture;
+# normative runtime behavior does not change.
+skip_specs: true
