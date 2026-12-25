@@ -3291,13 +3291,13 @@ async fn guard_is_armed_from_acquire() {
     let holder = acquire_conn(&pool).await;
 
     let producer = auto_producer(&h, "sql:SELECT 1?datasource=pg").await;
-    let mut fut = Box::pin(producer.oneshot(exchange()));
-    assert!(
-        poll_once_pending(&mut fut.as_mut()),
-        "the Auto call must park at the pool acquire while the sole slot is held"
-    );
-
-    drop(fut);
+    {
+        let mut fut = std::pin::pin!(producer.oneshot(exchange()));
+        assert!(
+            poll_once_pending(&mut fut.as_mut()),
+            "the Auto call must park at the pool acquire while the sole slot is held"
+        );
+    }
     drop(holder);
 
     drop(acquire_conn(&pool).await);
