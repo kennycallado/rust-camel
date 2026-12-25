@@ -8,12 +8,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use camel_api::CamelError;
 use camel_api::cache::CacheEntry;
 use camel_api::cache::CacheRepository;
 use camel_api::cache::CacheStats;
+use camel_api::clock;
 
 /// In-memory cache repository with size-based eviction.
 ///
@@ -37,6 +39,21 @@ impl std::fmt::Debug for MemoryCacheRepository {
             .field("stats", &self.stats_snapshot())
             .finish()
     }
+}
+
+/// Project a wall-clock reading through [`camel_api::clock`] onto the
+/// `std::time::SystemTime` stored in [`CacheEntry::expires_at`].
+fn project_wall_clock(now: clock::SystemTime) -> SystemTime {
+    match now.duration_since(clock::UNIX_EPOCH) {
+        Ok(after_epoch) => UNIX_EPOCH.checked_add(after_epoch).unwrap_or(UNIX_EPOCH),
+        Err(before_epoch) => UNIX_EPOCH
+            .checked_sub(before_epoch.duration())
+            .unwrap_or(UNIX_EPOCH),
+    }
+}
+
+fn wall_now() -> SystemTime {
+    project_wall_clock(clock::wall_now())
 }
 
 impl MemoryCacheRepository {
@@ -95,10 +112,7 @@ impl CacheRepository for MemoryCacheRepository {
     async fn get(&self, key: &str) -> Result<Option<CacheEntry>, CamelError> {
         match self.inner.get(key).await {
             Some(entry) => {
-                let expired = entry
-                    .expires_at
-                    .map(|e| e <= SystemTime::now())
-                    .unwrap_or(false);
+                let expired = entry.expires_at.map(|e| e <= wall_now()).unwrap_or(false);
                 if expired {
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     Ok(None)
@@ -120,7 +134,7 @@ impl CacheRepository for MemoryCacheRepository {
         mut value: CacheEntry,
         ttl: Option<Duration>,
     ) -> Result<(), CamelError> {
-        value.expires_at = ttl.map(|d| SystemTime::now() + d);
+        value.expires_at = ttl.map(|d| wall_now() + d);
         self.inner.insert(key.to_string(), value).await;
         Ok(())
     }
@@ -312,6 +326,21 @@ mod tests {
         repo.set("b", entry(), None).await.unwrap();
         repo.inner.run_pending_tasks().await;
         assert!(repo.stats().await.evictions >= 1);
+    }
+
+    #[test]
+    fn pre_epoch_wall_clock_preserves_signed_offset() {
+        let pre_epoch = UNIX_EPOCH - Duration::from_secs(120);
+        let projected = project_wall_clock(pre_epoch);
+        assert_eq!(
+            projected, pre_epoch,
+            "pre-epoch wall-clock readings must keep their signed offset, not clamp to UNIX_EPOCH"
+        );
+        let expires_at = projected + Duration::from_secs(30);
+        assert!(
+            expires_at < UNIX_EPOCH,
+            "TTL from a pre-epoch wall reading must stay pre-epoch, got {expires_at:?}"
+        );
     }
 
     #[tokio::test]

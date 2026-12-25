@@ -7,9 +7,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use camel_api::clock;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 
@@ -40,7 +41,7 @@ impl Default for PermissionCacheOptions {
 
 struct CachedPermissionEntry {
     decision: PermissionDecision,
-    inserted_at: Instant,
+    inserted_at: clock::Instant,
 }
 
 /// Generic caching wrapper around any [`PermissionEvaluator`].
@@ -52,6 +53,7 @@ pub struct CachingPermissionEvaluator {
     cache: Arc<RwLock<HashMap<String, CachedPermissionEntry>>>,
     in_flight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     options: PermissionCacheOptions,
+    clock: crate::clock_seam::MonotonicClock,
 }
 
 impl CachingPermissionEvaluator {
@@ -61,6 +63,7 @@ impl CachingPermissionEvaluator {
             cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Mutex::new(HashMap::new()),
             options,
+            clock: crate::clock_seam::monotonic_clock(),
         }
     }
 
@@ -92,6 +95,11 @@ impl CachingPermissionEvaluator {
         hex::encode(hasher.finalize())
     }
 
+    /// Current monotonic time from the cache clock.
+    fn now(&self) -> clock::Instant {
+        (self.clock)()
+    }
+
     /// Return the TTL that applies to a given decision.
     fn ttl_for(&self, decision: &PermissionDecision) -> Duration {
         match decision {
@@ -105,7 +113,7 @@ impl CachingPermissionEvaluator {
         if cache.len() < self.options.max_entries {
             return;
         }
-        let now = Instant::now();
+        let now = self.now();
         // First pass: remove expired entries.
         cache.retain(|_, entry| {
             let ttl = match &entry.decision {
@@ -141,7 +149,7 @@ impl fmt::Debug for CachingPermissionEvaluator {
 impl PermissionEvaluator for CachingPermissionEvaluator {
     async fn evaluate(&self, request: PermissionRequest) -> Result<PermissionDecision, AuthError> {
         let key = Self::cache_key(&request);
-        let now = Instant::now();
+        let now = self.now();
 
         // 1. Fast-path: read cache, check TTL based on decision type.
         {
@@ -195,7 +203,7 @@ impl PermissionEvaluator for CachingPermissionEvaluator {
                     key.clone(),
                     CachedPermissionEntry {
                         decision: decision.clone(),
-                        inserted_at: Instant::now(),
+                        inserted_at: self.now(),
                     },
                 );
             }
@@ -326,7 +334,7 @@ mod tests {
         assert_eq!(inner.count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_negative_ttl_shorter() {
         let inner = Arc::new(CountingEvaluator {
             count: AtomicUsize::new(0),
@@ -339,19 +347,49 @@ mod tests {
             negative_ttl: Duration::from_millis(50),
             max_entries: 10_000,
         };
-        let caching = CachingPermissionEvaluator::new(inner.clone(), opts);
+        let mut caching = CachingPermissionEvaluator::new(inner.clone(), opts);
+        caching.clock = Arc::new(|| tokio::time::Instant::now().into_std());
 
         let req = test_request("/secret", json!({}));
         let d1 = caching.evaluate(req.clone()).await.unwrap();
         assert!(matches!(d1, PermissionDecision::Denied { .. }));
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::advance(Duration::from_millis(60)).await;
 
         let d2 = caching.evaluate(req.clone()).await.unwrap();
         assert!(matches!(d2, PermissionDecision::Denied { .. }));
 
         // Inner evaluator was called twice — once initially, once after negative TTL expired.
         assert_eq!(inner.count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cache_positive_ttl_expires_under_paused_time() {
+        let inner = Arc::new(CountingEvaluator {
+            count: AtomicUsize::new(0),
+            decision: PermissionDecision::Granted,
+        });
+        let mut caching = CachingPermissionEvaluator::new(inner.clone(), default_opts());
+        caching.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+
+        let req = test_request("/orders/123", json!({}));
+        caching.evaluate(req.clone()).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        caching.evaluate(req.clone()).await.unwrap();
+        assert_eq!(
+            inner.count.load(Ordering::SeqCst),
+            1,
+            "granted decision within positive TTL must hit"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        caching.evaluate(req.clone()).await.unwrap();
+        assert_eq!(
+            inner.count.load(Ordering::SeqCst),
+            2,
+            "granted decision past positive TTL must re-evaluate"
+        );
     }
 
     #[test]

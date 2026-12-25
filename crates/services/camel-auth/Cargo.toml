@@ -38,7 +38,7 @@ default = ["remote"]
 remote = ["dep:reqwest", "tokio/net"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 wiremock.workspace = true
 trybuild = "1"
 

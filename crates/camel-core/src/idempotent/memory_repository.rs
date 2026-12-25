@@ -10,7 +10,7 @@
 //! `Claimed { token, expiry }`. A claim is expired once
 //! `expiry <= clock()` and an expired claim is treated as absent by every
 //! operation. The monotonic clock is injectable via `new_with_clock` so
-//! tests advance time instead of sleeping; production uses `Instant::now`.
+//! tests advance time instead of sleeping; production uses `clock::now`.
 //!
 //! # Cap and eviction
 //!
@@ -40,8 +40,9 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use camel_api::clock;
 use camel_api::{
     CamelError, ClaimOutcome, CommitOutcome, IdempotentRepository, ReleaseOutcome,
     ReservationToken, TakeOverOutcome, validate_reservation_ttl,
@@ -58,11 +59,11 @@ pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
 /// Injectable monotonic clock for claim expiry and deterministic tests.
 ///
 /// Mirrors `OffloadClock` in `crate::cache::offload`, but monotonic.
-pub type MemoryClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+pub type MemoryClock = Arc<dyn Fn() -> clock::Instant + Send + Sync>;
 
-/// The default production clock: [`Instant::now`].
+/// The default production clock: [`camel_api::clock::now`].
 pub fn default_memory_clock() -> MemoryClock {
-    Arc::new(Instant::now)
+    Arc::new(clock::now)
 }
 
 #[derive(Debug)]
@@ -75,13 +76,16 @@ struct Entry {
 #[derive(Debug)]
 enum EntryState {
     Committed,
-    Claimed { token: String, expiry: Instant },
+    Claimed {
+        token: String,
+        expiry: clock::Instant,
+    },
 }
 
 impl EntryState {
     /// A claim is expired once its expiry has been reached; committed
     /// records never expire.
-    fn is_expired(&self, now: Instant) -> bool {
+    fn is_expired(&self, now: clock::Instant) -> bool {
         match self {
             Self::Committed => false,
             Self::Claimed { expiry, .. } => *expiry <= now,
@@ -151,7 +155,7 @@ impl MemoryIdempotentRepository {
         self.keys.is_empty()
     }
 
-    fn now(&self) -> Instant {
+    fn now(&self) -> clock::Instant {
         (self.clock)()
     }
 
@@ -162,7 +166,11 @@ impl MemoryIdempotentRepository {
     }
 
     /// `now + ttl`, rejecting clock overflow as a configuration error.
-    fn expiry_after(&self, now: Instant, ttl: Duration) -> Result<Instant, CamelError> {
+    fn expiry_after(
+        &self,
+        now: clock::Instant,
+        ttl: Duration,
+    ) -> Result<clock::Instant, CamelError> {
         now.checked_add(ttl).ok_or_else(|| {
             CamelError::Config(format!(
                 "reservation TTL {ttl:?} overflows the monotonic clock"
@@ -173,7 +181,7 @@ impl MemoryIdempotentRepository {
     /// At cap: evict one entry for a key that is not stored yet. Victim
     /// order is oldest expired claim, then oldest committed record, then
     /// oldest live claim.
-    fn make_room_for_new_key(&self, key: &str, now: Instant) {
+    fn make_room_for_new_key(&self, key: &str, now: clock::Instant) {
         if self.keys.contains_key(key) || self.keys.len() < self.max_entries {
             return;
         }
@@ -182,7 +190,7 @@ impl MemoryIdempotentRepository {
         }
     }
 
-    fn eviction_victim(&self, now: Instant) -> Option<String> {
+    fn eviction_victim(&self, now: clock::Instant) -> Option<String> {
         let mut expired_claim: Option<(u64, String)> = None;
         let mut committed: Option<(u64, String)> = None;
         let mut live_claim: Option<(u64, String)> = None;

@@ -2,7 +2,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use opentelemetry::trace::{SpanKind, SpanRef, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context as OtelContext, InstrumentationScope, KeyValue, global};
@@ -10,6 +9,7 @@ use tower::Service;
 use tracing::Instrument;
 
 use crate::shared::observability::domain::{DetailLevel, MetricsLeversConfig};
+use camel_api::clock;
 use camel_api::metrics::MetricsCollector;
 use camel_api::{BoxProcessor, CIRCUIT_OPEN, CamelError, Exchange, SpanKindHint, body_type_name};
 
@@ -131,7 +131,7 @@ impl TracingProcessor {
     fn call_metrics_only(
         &mut self,
         exchange: Exchange,
-        start: Instant,
+        start: clock::Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Exchange, CamelError>> + Send>> {
         let fresh = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, fresh);
@@ -146,7 +146,7 @@ impl TracingProcessor {
                 &route_id,
                 to_uri.as_deref(),
                 &levers,
-                start.elapsed(),
+                clock::now().duration_since(start),
                 &result,
                 true,
             );
@@ -266,7 +266,7 @@ impl Service<Exchange> for TracingProcessor {
     type Future = Pin<Box<dyn Future<Output = Result<Exchange, CamelError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let start = Instant::now();
+        let start = clock::now();
         match self.inner.poll_ready(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Pending => Poll::Pending,
@@ -285,7 +285,7 @@ impl Service<Exchange> for TracingProcessor {
                     &self.route_id,
                     self.to_uri.as_deref(),
                     &self.metric_levers,
-                    start.elapsed(),
+                    clock::now().duration_since(start),
                     &Err(e.clone()),
                     false,
                 );
@@ -295,7 +295,7 @@ impl Service<Exchange> for TracingProcessor {
     }
 
     fn call(&mut self, mut exchange: Exchange) -> Self::Future {
-        let start = Instant::now();
+        let start = clock::now();
 
         // Metrics-only mode (dashboard-observability D3): spans are gated by
         // `tracer.enabled`, but the pipeline adapter still runs so metric
@@ -414,7 +414,7 @@ impl Service<Exchange> for TracingProcessor {
 
                 let result = inner.call(exchange).await;
 
-                let duration = start.elapsed();
+                let duration = clock::now().duration_since(start);
                 let duration_ms = duration.as_millis() as u64;
                 tracing::Span::current().record("duration_ms", duration_ms);
 

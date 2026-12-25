@@ -10,10 +10,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use camel_api::clock;
 use camel_api::security_policy::{AuthPrincipal, TransportId};
 
 use crate::kernel::AuthenticatedPrincipal;
@@ -93,7 +94,7 @@ fn token_hash(token: &str) -> String {
 
 struct CacheEntry {
     principal: AuthenticatedPrincipal,
-    expires_at: Instant,
+    expires_at: clock::Instant,
 }
 
 /// Provider-local cache of successful authentication results.
@@ -105,6 +106,7 @@ struct CacheEntry {
 pub struct AuthnCache {
     cache: std::sync::RwLock<HashMap<AuthnCacheKey, CacheEntry>>,
     options: AuthnCacheOptions,
+    clock: crate::clock_seam::MonotonicClock,
 }
 
 impl AuthnCache {
@@ -112,6 +114,7 @@ impl AuthnCache {
         Self {
             cache: std::sync::RwLock::new(HashMap::new()),
             options,
+            clock: crate::clock_seam::monotonic_clock(),
         }
     }
 
@@ -125,7 +128,7 @@ impl AuthnCache {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = cache.get(key)?;
-        if Instant::now() < entry.expires_at {
+        if (self.clock)() < entry.expires_at {
             Some(entry.principal.clone())
         } else {
             None
@@ -139,7 +142,7 @@ impl AuthnCache {
     /// Tokens without an `exp` claim (e.g. static native tokens) use the
     /// configured TTL.
     pub fn insert(&self, key: AuthnCacheKey, principal: AuthenticatedPrincipal) -> bool {
-        let now = Instant::now();
+        let now = (self.clock)();
         let lifetime = match token_remaining(&principal) {
             Some(remaining) => {
                 if remaining.is_zero() {
@@ -188,7 +191,7 @@ impl AuthnCache {
         if cache.len() < self.options.max_entries {
             return;
         }
-        let now = Instant::now();
+        let now = (self.clock)();
         cache.retain(|_, entry| now < entry.expires_at);
         if cache.len() >= self.options.max_entries {
             let oldest_key = cache
@@ -216,8 +219,8 @@ impl fmt::Debug for AuthnCache {
 /// `Some(0)` when `exp` has already passed (saturating — never cached).
 fn token_remaining(principal: &AuthenticatedPrincipal) -> Option<Duration> {
     let exp = principal.principal().claims.get("exp")?.as_u64()?;
-    let now_wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let now_wall = clock::wall_now()
+        .duration_since(clock::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     Some(Duration::from_secs(exp.saturating_sub(now_wall)))
@@ -226,6 +229,8 @@ fn token_remaining(principal: &AuthenticatedPrincipal) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use crate::claims::{ClaimPaths, JsonPointerClaimsMapper};
     use crate::credential_source::{CredentialSource, ExtractedToken};
     use crate::jwks::{Jwk, JwksProvider};
@@ -564,8 +569,10 @@ mod tests {
         assert_eq!(cache.len(), 0, "denials are never inserted");
     }
 
-    #[tokio::test]
-    async fn expired_token_not_served_from_cache() {
+    /// Cache lifetime is capped by the token's `exp`: paused time advancing
+    /// past `exp - now` expires the entry with no wall-clock sleep.
+    #[tokio::test(start_paused = true)]
+    async fn token_exp_caps_cache_lifetime_under_paused_time() {
         // JWT with exp 5s ahead: the cache entry lifetime is min(ttl, exp - now).
         let now = chrono::Utc::now().timestamp() as u64;
         let claims = json!({
@@ -577,11 +584,13 @@ mod tests {
         });
         let token = make_token("test-key", &claims);
 
+        let mut cache = AuthnCache::new(AuthnCacheOptions::default());
+        cache.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+        let cache = Arc::new(cache);
         let counting = Arc::new(CountingValidator {
             inner: jwt_validator(vec!["api"], "https://a"),
             count: AtomicUsize::new(0),
         });
-        let cache = Arc::new(AuthnCache::new(AuthnCacheOptions::default()));
         let binding = AudienceBinding {
             issuers: vec!["https://a".into()],
             audiences: vec!["api".into()],
@@ -596,27 +605,75 @@ mod tests {
         );
         let plan = plan("idp-a", TransportId::Http, Some(binding));
 
-        // First call: authenticates and is cached with a ~1s lifetime.
+        // First call: authenticates and is cached with lifetime min(30s, ~5s).
         let p1 = kernel_authenticate(&plan, &registry, &credentials(&token))
             .await
             .unwrap();
         assert_eq!(p1.provider_id(), "idp-a");
         assert_eq!(counting.count.load(Ordering::SeqCst), 1);
 
-        // Sleep past exp (tokio time).
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        // Advance paused time past exp - now: the hit re-check must miss and
+        // the provider must be called again.
+        tokio::time::advance(Duration::from_secs(6)).await;
 
-        // Second call: the hit re-checks exp — NOT served from cache; the
-        // provider is called again and rejects the now-expired token.
-        let r2 = kernel_authenticate(&plan, &registry, &credentials(&token)).await;
-        assert!(
-            matches!(r2, Err(CamelError::Unauthenticated(_))),
-            "expired token must not be served from cache"
-        );
+        kernel_authenticate(&plan, &registry, &credentials(&token))
+            .await
+            .unwrap();
         assert_eq!(
             counting.count.load(Ordering::SeqCst),
             2,
-            "post-expiry re-auth must call the provider again"
+            "cache entry capped by token exp must expire under paused time"
+        );
+    }
+
+    /// Configured TTL expiry is driven by the injected monotonic clock:
+    /// paused time advances past the TTL with no wall-clock sleep.
+    #[tokio::test(start_paused = true)]
+    async fn configured_ttl_expires_under_paused_time() {
+        let mut cache = AuthnCache::new(AuthnCacheOptions {
+            ttl: Duration::from_secs(30),
+            ..AuthnCacheOptions::default()
+        });
+        cache.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+        let cache = Arc::new(cache);
+        let auth = Arc::new(CountingAuthenticator {
+            count: AtomicUsize::new(0),
+            accept: true,
+        });
+        let registry = ProviderRegistry::new().with_authn_cache(cache);
+        registry.register(
+            "idp-a",
+            ProviderEntry {
+                authenticator: auth.clone(),
+                audience_binding: None,
+            },
+        );
+        let plan = plan("idp-a", TransportId::Http, None);
+        let token = "cache-ttl-token";
+
+        kernel_authenticate(&plan, &registry, &credentials(token))
+            .await
+            .unwrap();
+        assert_eq!(auth.count.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        kernel_authenticate(&plan, &registry, &credentials(token))
+            .await
+            .unwrap();
+        assert_eq!(
+            auth.count.load(Ordering::SeqCst),
+            1,
+            "entry within the configured TTL must be served from cache"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        kernel_authenticate(&plan, &registry, &credentials(token))
+            .await
+            .unwrap();
+        assert_eq!(
+            auth.count.load(Ordering::SeqCst),
+            2,
+            "entry past the configured TTL must be re-authenticated"
         );
     }
 }

@@ -7,7 +7,7 @@ use serde::de::Deserializer;
 #[cfg(feature = "remote")]
 use std::fmt;
 #[cfg(feature = "remote")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(feature = "remote")]
 use tokio::sync::{Mutex, RwLock};
 #[cfg(feature = "remote")]
@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 
 #[cfg(feature = "remote")]
 use camel_api::SsrfPolicy;
+#[cfg(feature = "remote")]
+use camel_api::clock;
 
 #[cfg(feature = "remote")]
 use crate::http_client::{SsrfClientOptions, build_ssrf_pinned_client};
@@ -64,14 +66,14 @@ impl fmt::Debug for TokenResponse {
 struct CachedToken {
     access_token: Zeroizing<String>,
     #[allow(dead_code)]
-    expires_at: Instant,
-    refresh_at: Instant,
+    expires_at: clock::Instant,
+    refresh_at: clock::Instant,
 }
 
 #[cfg(feature = "remote")]
 impl CachedToken {
     fn new(access_token: Zeroizing<String>, expires_in: Duration, skew: Duration) -> Self {
-        let expires_at = Instant::now() + expires_in;
+        let expires_at = clock::now() + expires_in;
         Self {
             access_token,
             refresh_at: expires_at.checked_sub(skew).unwrap_or(expires_at),
@@ -80,7 +82,7 @@ impl CachedToken {
     }
 
     fn is_usable(&self) -> bool {
-        Instant::now() < self.refresh_at
+        clock::now() < self.refresh_at
     }
 }
 

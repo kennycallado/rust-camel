@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use camel_api::CamelError;
+use camel_api::clock;
 use camel_api::security_policy::Principal;
 
 use crate::claims::ClaimsMapper;
@@ -44,8 +45,8 @@ impl IntrospectionAuthenticator {
             return Err(AuthError::TokenInvalid("token is not active".into()).into());
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = clock::wall_now()
+            .duration_since(clock::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(u64::MAX);
 

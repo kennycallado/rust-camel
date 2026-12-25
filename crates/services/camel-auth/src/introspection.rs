@@ -9,8 +9,6 @@ use std::collections::HashMap;
 use std::fmt;
 #[cfg(feature = "remote")]
 use std::sync::Arc;
-#[cfg(feature = "remote")]
-use std::time::Instant;
 
 #[cfg(feature = "remote")]
 use sha2::{Digest, Sha256};
@@ -22,6 +20,8 @@ use crate::http_client::{SsrfClientOptions, build_ssrf_pinned_client};
 use crate::types::AuthError;
 #[cfg(feature = "remote")]
 use camel_api::SsrfPolicy;
+#[cfg(feature = "remote")]
+use camel_api::clock;
 #[cfg(feature = "remote")]
 use zeroize::Zeroizing;
 
@@ -75,7 +75,7 @@ pub trait TokenIntrospector: Send + Sync {
 #[cfg(feature = "remote")]
 pub(crate) struct CachedEntry {
     result: IntrospectionResult,
-    expires_at: Instant,
+    expires_at: clock::Instant,
 }
 
 /// ADR-0051 credential boundary: manual-redaction
@@ -90,6 +90,7 @@ pub struct CachingTokenIntrospector {
     max_cache_size: usize,
     default_ttl: Duration,
     negative_ttl: Duration,
+    clock: crate::clock_seam::MonotonicClock,
 }
 
 #[cfg(feature = "remote")]
@@ -162,7 +163,12 @@ impl CachingTokenIntrospector {
             max_cache_size: options.max_entries,
             default_ttl: options.default_ttl,
             negative_ttl: options.negative_ttl,
+            clock: crate::clock_seam::monotonic_clock(),
         }
+    }
+
+    fn now(&self) -> clock::Instant {
+        (self.clock)()
     }
 
     fn token_hash(token: &str) -> String {
@@ -176,8 +182,8 @@ impl CachingTokenIntrospector {
             return self.negative_ttl;
         }
         if let Some(exp) = result.exp {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now = clock::wall_now()
+                .duration_since(clock::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             if exp > now {
@@ -193,7 +199,7 @@ impl CachingTokenIntrospector {
         if cache.len() < self.max_cache_size {
             return;
         }
-        let now = Instant::now();
+        let now = self.now();
         cache.retain(|_, entry| entry.expires_at > now);
         if cache.len() >= self.max_cache_size {
             let oldest_key = cache
@@ -230,7 +236,7 @@ impl TokenIntrospector for CachingTokenIntrospector {
         {
             let cache = self.cache.read().await;
             if let Some(entry) = cache.get(&key)
-                && entry.expires_at > Instant::now()
+                && entry.expires_at > self.now()
             {
                 tracing::debug!(target: "camel_auth::introspection", cache_outcome = "hit");
                 return Ok(entry.result.clone());
@@ -260,7 +266,7 @@ impl TokenIntrospector for CachingTokenIntrospector {
             {
                 let cache = self.cache.read().await;
                 if let Some(entry) = cache.get(&key)
-                    && entry.expires_at > Instant::now()
+                    && entry.expires_at > self.now()
                 {
                     tracing::debug!(target: "camel_auth::introspection", cache_outcome = "hit_after_wait");
                     return Ok(entry.result.clone());
@@ -312,7 +318,7 @@ impl TokenIntrospector for CachingTokenIntrospector {
             let ttl = self.compute_ttl(&result);
             let entry = CachedEntry {
                 result: result.clone(),
-                expires_at: Instant::now() + ttl,
+                expires_at: self.now() + ttl,
             };
 
             self.evict_if_needed().await;
@@ -412,6 +418,8 @@ mod tests {
 #[cfg(all(test, feature = "remote"))]
 mod remote_tests {
     use super::*;
+    use std::time::Instant;
+
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -449,7 +457,7 @@ mod remote_tests {
         assert!(r1.active);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn expired_entry_re_introspects() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -465,17 +473,54 @@ mod remote_tests {
             default_ttl: Duration::from_millis(50),
             negative_ttl: Duration::from_secs(2),
         };
-        let introspector = CachingTokenIntrospector::new_unchecked_for_test(
+        let mut introspector = CachingTokenIntrospector::new_unchecked_for_test(
             server.uri(),
             "cid".into(),
             "cs".into(),
             opts,
         )
         .expect("introspector"); // allow-unwrap(test)
+        // No client timers: real loopback I/O must not race tokio's paused auto-advance.
+        introspector.http = reqwest::Client::builder().build().expect("client");
+        introspector.clock = Arc::new(|| tokio::time::Instant::now().into_std());
 
         introspector.introspect("tok").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::advance(Duration::from_millis(80)).await;
         introspector.introspect("tok").await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactive_entry_re_introspects_after_negative_ttl() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "active": false
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let opts = IntrospectionCacheOptions {
+            max_entries: 100,
+            default_ttl: Duration::from_secs(60),
+            negative_ttl: Duration::from_secs(5),
+        };
+        let mut introspector = CachingTokenIntrospector::new_unchecked_for_test(
+            server.uri(),
+            "cid".into(),
+            "cs".into(),
+            opts,
+        )
+        .expect("introspector"); // allow-unwrap(test)
+        // No client timers: real loopback I/O must not race tokio's paused auto-advance.
+        introspector.http = reqwest::Client::builder().build().expect("client");
+        introspector.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+
+        let first = introspector.introspect("dead-token").await.unwrap();
+        assert!(!first.active);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let second = introspector.introspect("dead-token").await.unwrap();
+        assert!(!second.active);
     }
 
     #[tokio::test]

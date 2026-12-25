@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "remote")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(feature = "remote")]
 use tokio::sync::{Mutex, RwLock};
 
@@ -11,6 +11,8 @@ use crate::http_client::{SsrfClientOptions, build_ssrf_pinned_client};
 use crate::types::AuthError;
 #[cfg(feature = "remote")]
 use camel_api::SsrfPolicy;
+#[cfg(feature = "remote")]
+use camel_api::clock;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Jwk {
@@ -32,7 +34,7 @@ pub trait JwksProvider: Send + Sync {
 #[cfg(feature = "remote")]
 struct CachedKeys {
     keys: Vec<Jwk>,
-    fetched_at: Instant,
+    fetched_at: clock::Instant,
     ttl: Duration,
 }
 
@@ -49,7 +51,7 @@ pub struct RemoteJwksProvider {
     /// START of the last forced-refresh attempt. Guarded by `in_flight`:
     /// read/written only in short critical sections, never held across
     /// network I/O.
-    forced_refresh: std::sync::Mutex<Option<Instant>>,
+    forced_refresh: std::sync::Mutex<Option<clock::Instant>>,
 }
 
 #[cfg(feature = "remote")]
@@ -193,7 +195,7 @@ impl RemoteJwksProvider {
         let keys = body.keys;
         *self.cache.write().await = Some(CachedKeys {
             keys: keys.clone(),
-            fetched_at: Instant::now(),
+            fetched_at: clock::now(),
             ttl,
         });
         Ok(keys)
@@ -207,7 +209,10 @@ impl JwksProvider for RemoteJwksProvider {
         // Fast path: fresh cache
         {
             let cache = self.cache.read().await;
-            if let Some(c) = cache.as_ref().filter(|c| c.fetched_at.elapsed() < c.ttl) {
+            if let Some(c) = cache
+                .as_ref()
+                .filter(|c| clock::now().duration_since(c.fetched_at) < c.ttl)
+            {
                 return Ok(c.keys.clone());
             }
         }
@@ -218,7 +223,10 @@ impl JwksProvider for RemoteJwksProvider {
         // Re-check after acquiring lock (another task may have refreshed)
         {
             let cache = self.cache.read().await;
-            if let Some(c) = cache.as_ref().filter(|c| c.fetched_at.elapsed() < c.ttl) {
+            if let Some(c) = cache
+                .as_ref()
+                .filter(|c| clock::now().duration_since(c.fetched_at) < c.ttl)
+            {
                 return Ok(c.keys.clone());
             }
         }
@@ -238,7 +246,7 @@ impl JwksProvider for RemoteJwksProvider {
             let cache = self.cache.read().await;
             if cache
                 .as_ref()
-                .is_some_and(|c| c.fetched_at.elapsed() < self.cooldown)
+                .is_some_and(|c| clock::now().duration_since(c.fetched_at) < self.cooldown)
             {
                 // Contract: `refresh()` means "ensure a refresh attempt has
                 // started recently", not "fetch succeeded" — callers re-read
@@ -257,13 +265,13 @@ impl JwksProvider for RemoteJwksProvider {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(start) = *forced
-                && start.elapsed() < self.cooldown
+                && clock::now().duration_since(start) < self.cooldown
             {
                 // Cooldown skip: a forced attempt already started within the
                 // interval (success, failure, or cancellation consumed it).
                 return Ok(());
             }
-            *forced = Some(Instant::now());
+            *forced = Some(clock::now());
         }
 
         // Fetch under the `in_flight` guard (pre-existing slow-path
@@ -294,6 +302,7 @@ mod tests {
 #[cfg(all(test, feature = "remote"))]
 mod remote_tests {
     use super::*;
+    use std::time::Instant;
 
     #[tokio::test]
     async fn https_enforcement_rejects_http() {
