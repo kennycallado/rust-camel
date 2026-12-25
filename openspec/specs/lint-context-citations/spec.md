@@ -5,7 +5,6 @@ Citation linting for CONTEXT.md files. Cited file paths and anchors must
 resolve, backtick-quoted Rust symbols must resolve to a definition, line
 numbers alone are flagged, glossary terms have one owner, and the lint runs as
 a CI quality gate.
-
 ## Requirements
 ### Requirement: Cited file paths and anchors in CONTEXT.md resolve
 
@@ -69,10 +68,36 @@ The root `CONTEXT-MAP.md` validates symbols across all workspace crate `src/`.
 For `<Type>::<member>`, the member SHALL appear as an enum variant of `<Type>`,
 a method in a trait definition for `<Type>`, or a method inside an `impl`
 block whose self-type or trait-type is `<Type>` — a member on a different type
-does not satisfy the citation. When `<Type>` is not found in any searchable
-workspace source, it is treated as an external type and the citation is
-SKIPPED (a known false negative: a misspelled workspace type is
-indistinguishable from an external type and is not flagged).
+does not satisfy the citation. When `<Type>` is absent from the citation's
+existing lookup scope (the owning crate's `src/` for a per-crate CONTEXT.md,
+all workspace `src/` for `CONTEXT-MAP.md`) and the workspace scan succeeded —
+every crate `src/` directory collected, every `src/*.rs` file read, and every
+file parsed without error — the type is treated as external and the citation
+is SKIPPED (a known false
+negative: a misspelled workspace type is indistinguishable from an external
+type and is not flagged; this skip is confined to cleanly-parsed workspaces).
+The symbol-table build SHALL be fail-closed in both of its phases: any
+directory-walk error while collecting crate `src/` directories, any
+directory-walk error while traversing a crate's `src/` tree, any failure to
+stat a scan root or a candidate crate `src/` directory (a permission error
+MUST NOT masquerade as absence: `exists()`/`is_dir()`-style checks that
+collapse stat errors to `false` are forbidden on these paths), any failure
+reading a `src/*.rs` file,
+and any `syn` parse failure SHALL abort the lint with a hard error naming the
+affected path or file. Genuinely absent optional scan roots (`crates/`,
+`examples/`, `benchmarks/`, `platforms/` that do not exist) and absent
+candidate `src/` subdirectories (a directory without `src/` is not a crate)
+remain legitimate skips. An unreadable or unparseable defining crate SHALL NOT
+cause a
+workspace citation to be silently skipped as external (the workspace
+compiles, so a `syn` parse failure means the lint toolchain is behind and
+must be fixed by upgrading `syn`, not bypassed). The two collector functions
+SHALL expose this contract directly: `parse_crate_items` and
+`collect_crate_src_dirs` each return `Result` and `Err` values naming the
+affected path, so tests can assert the collector behavior without routing
+through the end-to-end lint (the end-to-end path cannot isolate the
+collector, because the earlier context-file discovery walk fails first on
+the same broken input).
 
 #### Scenario: cited function exists in crate src
 
@@ -115,7 +140,10 @@ indistinguishable from an external type and is not flagged).
 #### Scenario: external type citation is skipped
 
 - **GIVEN** a CONTEXT.md cites `` `DynamicMessage::decode` `` and
-  `DynamicMessage` is not defined in any workspace crate (it is a prost type)
+  `DynamicMessage` is absent from the citation's lookup scope and not defined
+  in any workspace crate (it is a prost type)
+  and every workspace `src/` directory was collected and every `src/` file
+  was read and parsed successfully
 - **WHEN** the lint searches for the type definition
 - **THEN** the type is treated as external and no violation is emitted
 
@@ -141,6 +169,80 @@ indistinguishable from an external type and is not flagged).
   as example text
 - **WHEN** the lint scans
 - **THEN** no symbol validation runs on the code-block content
+
+#### Scenario: unparseable crate source file fails the lint naming the file
+
+- **GIVEN** a workspace crate `src/lib.rs` contains content `syn::parse_file`
+  rejects (e.g. trailing garbage after a valid item)
+- **WHEN** the lint builds the workspace symbol table
+- **THEN** the lint aborts with a hard error whose message names
+  `src/lib.rs`, and no OK result is printed
+
+#### Scenario: unreadable crate source file fails the lint
+
+- **GIVEN** a workspace crate `src/secret.rs` exists but is not readable by
+  the process (mode 000; the scenario is skipped when running as root or on
+  a mode-insensitive filesystem)
+- **WHEN** the lint builds the workspace symbol table
+- **THEN** the lint aborts with a hard error whose message names
+  `src/secret.rs`
+
+#### Scenario: stale Type::method citation does not pass when the defining crate is unparseable
+
+- **GIVEN** `CONTEXT-MAP.md` cites `` `AlphaWidget::render` ``, `render` is
+  absent (the method was removed), and the only definition of `AlphaWidget`
+  lives in a crate whose `src/lib.rs` fails to parse
+- **WHEN** the lint builds the symbol table
+- **THEN** the lint aborts with a hard error naming the unparseable
+  `src/lib.rs` before any citation is evaluated — the citation is never
+  skipped as external and no OK result is printed (fail-closed replaces the
+  former silent false green; with the file parseable, the same citation
+  yields a `[symbol]` violation instead)
+
+#### Scenario: walk error while collecting crate src directories fails the lint
+
+- **GIVEN** a directory under `crates/` is unreadable by the process (mode
+  000; skipped when running as root or on a mode-insensitive filesystem)
+- **WHEN** `collect_crate_src_dirs` collects crate `src/` directories
+  (asserted directly on the collector, because the end-to-end path cannot
+  isolate it: the earlier context-file discovery walk fails first on the
+  same input)
+- **THEN** the collector returns `Err` naming the affected path, and the
+  end-to-end lint aborts with a hard error carrying that message
+
+#### Scenario: walk error while traversing a crate src tree fails the lint
+
+- **GIVEN** a directory inside a crate's `src/` tree is unreadable by the
+  process (mode 000; skipped when running as root or on a mode-insensitive
+  filesystem)
+- **WHEN** `parse_crate_items` parses that `src/` tree (asserted directly on
+  the collector for the same isolation reason)
+- **THEN** the collector returns `Err` naming the affected path (its
+  `cannot walk` message), and the end-to-end lint aborts with a hard error
+  carrying that message
+
+#### Scenario: inaccessible scan root or crate src directory fails the lint
+
+- **GIVEN** a scan root such as `crates/` is made unstatable by locking an
+  ANCESTOR of it (mode 000 on the ancestor; mode 000 on `crates/` itself
+  does not block `stat("…/crates")`), or a candidate crate `src/` path
+  resolves through an unreadable ancestor (both
+  skipped when running as root or on a mode-insensitive filesystem) so an
+  `exists()`/`is_dir()` probe returns `false` on a permission error rather
+  than on genuine absence
+- **WHEN** `collect_crate_src_dirs` collects crate `src/` directories
+  (asserted directly on the collector, with an end-to-end walk-error test
+  owning the discovery-path abort)
+- **THEN** the collector returns `Err` naming the affected path instead of
+  silently shrinking the symbol table; a genuinely absent scan root or a
+  directory without `src/` is still skipped without error
+
+#### Scenario: clean workspace still passes
+
+- **GIVEN** a workspace where every crate `src/` file parses and the cited
+  symbols resolve
+- **WHEN** the lint runs end to end
+- **THEN** it completes without error and reports zero violations
 
 ### Requirement: Line numbers are not used as the sole citation locator
 
