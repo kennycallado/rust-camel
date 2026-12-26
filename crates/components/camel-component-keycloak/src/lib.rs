@@ -16,6 +16,7 @@ pub(crate) mod metadata;
 pub mod uma;
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -220,11 +221,15 @@ pub use uma::KeycloakUmaEvaluator;
 /// - **No redirects** — a 302/303 to an attacker-controlled host could
 ///   bypass SSRF guards. Keycloak's own API is non-redirecting; a redirect
 ///   response is a signal of misconfiguration or attack.
+/// - **No proxy** — environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored
+///   so a configured proxy cannot bypass DNS pinning or receive credentials;
+///   the helper remains DNS-unpinned (no URL context).
 /// - **Connect timeout 10s** — bound TCP handshake.
 /// - **Request timeout 30s** — bound total request lifetime.
 pub fn hardened_http_client() -> Result<reqwest::Client, CamelError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
@@ -275,6 +280,109 @@ pub fn validate_server_url(url: &str, allow_internal: bool) -> Result<(), CamelE
         }
     }
     Ok(())
+}
+
+/// Production DNS lookup used by the public endpoint constructor.
+///
+/// Resolves `(host, port)` through the OS resolver and collects the result.
+/// Tests substitute stub closures instead of this function.
+pub(crate) fn real_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    (host, port).to_socket_addrs().map(|addrs| addrs.collect())
+}
+
+/// Validate a Keycloak server URL and return its normalized host plus resolved
+/// socket addresses.
+///
+/// The returned `String` is the normalized host from [`url::Host`]: domains
+/// and IPv4 literals render as-is, IPv6 literals WITHOUT brackets.
+///
+/// Validation failures (invalid URL, non-http(s) scheme, missing host) are
+/// always `Err`, regardless of `allow_internal`. With `allow_internal = false`
+/// a lookup failure, an empty answer set, or any address matched by
+/// [`camel_api::is_ssrf_blocked_ip`] is an `Err`. With `allow_internal = true`
+/// a lookup failure or empty answer set yields `Ok((host, vec![]))` (the caller
+/// falls back to the unpinned no-proxy client), and a nonempty set is returned
+/// unfiltered.
+pub(crate) fn resolve_validated_addrs(
+    server_url: &str,
+    allow_internal: bool,
+    lookup: &dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<(String, Vec<SocketAddr>), CamelError> {
+    let parsed = url::Url::parse(server_url)
+        .map_err(|e| CamelError::EndpointCreationFailed(format!("invalid keycloak URL: {e}")))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CamelError::EndpointCreationFailed(format!(
+            "keycloak URL must use http/https, got: {}",
+            parsed.scheme()
+        )));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(CamelError::EndpointCreationFailed(format!(
+            "keycloak URL '{server_url}' is missing a host"
+        )));
+    };
+    let normalized_host = match host {
+        url::Host::Domain(domain) => domain.to_string(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    };
+
+    let port = parsed.port_or_known_default().unwrap_or(0);
+    let addrs = match lookup(&normalized_host, port) {
+        Ok(addrs) => addrs,
+        Err(_) if allow_internal => return Ok((normalized_host, Vec::new())),
+        Err(e) => {
+            return Err(CamelError::EndpointCreationFailed(format!(
+                "failed to resolve keycloak host '{normalized_host}': {e}"
+            )));
+        }
+    };
+
+    if addrs.is_empty() {
+        if allow_internal {
+            return Ok((normalized_host, Vec::new()));
+        }
+        return Err(CamelError::EndpointCreationFailed(format!(
+            "keycloak host '{normalized_host}' resolved to zero addresses"
+        )));
+    }
+
+    if !allow_internal {
+        for addr in &addrs {
+            let ip = addr.ip();
+            if is_ssrf_blocked_ip(&ip) {
+                return Err(CamelError::EndpointCreationFailed(format!(
+                    "keycloak URL resolves to blocked SSRF address: {ip}"
+                )));
+            }
+        }
+    }
+
+    Ok((normalized_host, addrs))
+}
+
+/// Build a hardened `reqwest::Client` pinned to a validated address set.
+///
+/// Same hardening as [`hardened_http_client`] (no proxies, no redirects, 10s
+/// connect timeout, 30s request timeout) plus `resolve_to_addrs(host, addrs)`
+/// so the client never re-resolves `host` through DNS, closing the DNS
+/// rebinding window between validation and request time.
+pub(crate) fn pinned_http_client(
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Result<reqwest::Client, CamelError> {
+    reqwest::Client::builder()
+        .resolve_to_addrs(host, addrs)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| {
+            CamelError::EndpointCreationFailed(format!("keycloak HTTP client build failed: {e}"))
+        })
 }
 
 pub struct KeycloakComponent {
@@ -362,7 +470,7 @@ impl Component for KeycloakComponent {
         uri: &str,
         _ctx: &dyn ComponentContext,
     ) -> Result<Box<dyn Endpoint>, CamelError> {
-        let config = KeycloakEndpointConfig::from_uri(
+        let config = KeycloakEndpointConfig::from_uri_with_client(
             uri,
             &self.server_url,
             self.allow_internal,
@@ -379,7 +487,11 @@ mod tests {
     use camel_auth::IntrospectionCacheOptions;
     use camel_auth::claims::{ClaimsMapper, JsonPointerClaimsMapper};
     use camel_component_api::NoOpComponentContext;
+    use camel_component_api::test_support::http::HttpTestServer;
+    use camel_component_api::test_support::http::Responder;
+    use camel_component_api::test_support::http::Response;
     use serde_json::json;
+    use std::cell::RefCell;
 
     #[test]
     fn keycloak_claim_paths_contains_both_role_paths() {
@@ -712,5 +824,84 @@ mod tests {
         let err = validate_server_url("not a url", false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid"), "msg: {msg}");
+    }
+
+    #[test]
+    fn resolve_validated_addrs_rejects_non_http_scheme() {
+        let stub = |_host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![]) };
+        let err = resolve_validated_addrs("ftp://mixed.example:8080", false, &stub)
+            .expect_err("non-http scheme must fail even though the lookup is never called");
+        let msg = err.to_string();
+        assert!(msg.contains("http/https"), "msg: {msg}");
+    }
+
+    #[test]
+    fn resolve_validated_addrs_internal_opt_in_returns_empty_on_lookup_failure() {
+        let stub = |_host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Err(std::io::Error::other("dns down"))
+        };
+        let (_host, addrs) =
+            resolve_validated_addrs("http://down.example:8080", true, &stub).unwrap();
+        assert!(addrs.is_empty(), "addr set: {addrs:?}");
+    }
+
+    #[test]
+    fn resolve_validated_addrs_rejects_blocked_mixed_set() {
+        let stub = |_host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![
+                "1.1.1.1:8080".parse().unwrap(),
+                "127.0.0.1:8080".parse().unwrap(),
+            ])
+        };
+        let err = resolve_validated_addrs("http://mixed.example:8080", false, &stub)
+            .expect_err("mixed set must be rejected as a whole");
+        let msg = err.to_string();
+        assert!(msg.contains("SSRF"), "msg: {msg}");
+    }
+
+    #[test]
+    fn resolve_validated_addrs_rejects_empty_answer_set() {
+        let stub = |_host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![]) };
+        let err = resolve_validated_addrs("http://empty.example:8080", false, &stub)
+            .expect_err("empty answer set must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("zero addresses"), "msg: {msg}");
+    }
+
+    #[test]
+    fn resolve_validated_addrs_rejects_failed_resolution() {
+        let stub = |_host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Err(std::io::Error::other("dns down"))
+        };
+        let err = resolve_validated_addrs("http://down.example:8080", false, &stub)
+            .expect_err("lookup failure must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("failed to resolve"), "msg: {msg}");
+    }
+
+    #[test]
+    fn resolve_validated_addrs_normalizes_ipv6_host() {
+        let captured = RefCell::new(String::new());
+        let stub = |host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            *captured.borrow_mut() = host.to_string();
+            Ok(vec!["[::1]:8080".parse().unwrap()])
+        };
+        let (host, addrs) = resolve_validated_addrs("http://[::1]:8080", true, &stub).unwrap();
+        assert_eq!(captured.borrow().as_str(), "::1");
+        assert_eq!(host, "::1");
+        assert_eq!(addrs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pinned_http_client_reaches_target_without_dns() {
+        let server = HttpTestServer::start(Responder::Fixed(Response::ok(b"{}".to_vec())))
+            .await
+            .expect("fake target");
+        let client = pinned_http_client("pin-target.invalid", &[server.local_addr()])
+            .expect("pinned client builds");
+        let url = format!("http://pin-target.invalid:{}/", server.port());
+        let response = client.get(&url).send().await.expect("request succeeds");
+        assert!(response.status().is_success());
+        assert_eq!(server.recorded().len(), 1);
     }
 }

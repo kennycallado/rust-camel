@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use camel_api::CamelError;
@@ -33,15 +34,17 @@ pub enum KeycloakEndpointConfig {
 }
 
 impl KeycloakEndpointConfig {
-    pub fn from_uri(
+    /// Build an endpoint config from an already-validated `keycloak:` URI and a
+    /// caller-supplied HTTP client.
+    ///
+    /// Holds the shared URI parse, endpoint-kind match, and parameter mapping
+    /// used by every constructor.
+    fn build_config(
         uri: &str,
         server_url: &str,
-        allow_internal: bool,
         token_provider: Arc<dyn TokenProvider>,
         http: reqwest::Client,
     ) -> Result<Self, CamelError> {
-        // Set allow_internal=true on KeycloakRealmConfig for local development.
-        crate::validate_server_url(server_url, allow_internal)?;
         let components = camel_endpoint::parse_uri(uri)?;
 
         let kind = KeycloakEndpointKind::from_uri_prefix(&components.path).ok_or_else(|| {
@@ -82,6 +85,85 @@ impl KeycloakEndpointConfig {
                 Ok(Self::Events(events_config))
             }
         }
+    }
+
+    /// Shared resolver-driven constructor core.
+    ///
+    /// Validates and resolves `server_url` via [`crate::resolve_validated_addrs`].
+    /// A nonempty address set yields a DNS-pinned client
+    /// ([`crate::pinned_http_client`]); an empty set (only produced under
+    /// `allow_internal = true` on lookup failure or an empty answer set) falls
+    /// back to the unpinned no-proxy client ([`crate::hardened_http_client`]).
+    /// Resolver errors always propagate — validation failures never fall back.
+    fn from_uri_resolved(
+        uri: &str,
+        server_url: &str,
+        allow_internal: bool,
+        token_provider: Arc<dyn TokenProvider>,
+        lookup: &dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+    ) -> Result<Self, CamelError> {
+        let (host, addrs) = crate::resolve_validated_addrs(server_url, allow_internal, lookup)?;
+        let client = if addrs.is_empty() {
+            crate::hardened_http_client()?
+        } else {
+            crate::pinned_http_client(&host, &addrs)?
+        };
+        Self::build_config(uri, server_url, token_provider, client)
+    }
+
+    /// Build a Keycloak endpoint config, validating the server URL and building
+    /// its own HTTP client.
+    ///
+    /// Validation matches [`crate::validate_server_url`]: http/https scheme,
+    /// required host, and (unless `allow_internal`) no address matched by
+    /// [`camel_api::is_ssrf_blocked_ip`]. The validated resolution is pinned
+    /// into a no-proxy HTTP client so the host is never re-resolved at request
+    /// time. With `allow_internal = true`, a lookup failure or an empty answer
+    /// set falls back to a no-proxy unpinned client; validation failures never
+    /// fall back.
+    pub fn from_uri(
+        uri: &str,
+        server_url: &str,
+        allow_internal: bool,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Result<Self, CamelError> {
+        Self::from_uri_resolved(
+            uri,
+            server_url,
+            allow_internal,
+            token_provider,
+            &crate::real_lookup,
+        )
+    }
+
+    /// Build a Keycloak endpoint config using a caller-supplied HTTP client.
+    ///
+    /// Framework path used by [`crate::KeycloakComponent`], which already owns
+    /// an SSRF-pinned client built in [`crate::KeycloakComponent::new`]. Runs
+    /// the legacy [`crate::validate_server_url`] check first.
+    pub(crate) fn from_uri_with_client(
+        uri: &str,
+        server_url: &str,
+        allow_internal: bool,
+        token_provider: Arc<dyn TokenProvider>,
+        http: reqwest::Client,
+    ) -> Result<Self, CamelError> {
+        // Set allow_internal=true on KeycloakRealmConfig for local development.
+        crate::validate_server_url(server_url, allow_internal)?;
+        Self::build_config(uri, server_url, token_provider, http)
+    }
+
+    /// Test-only seam: same as [`Self::from_uri`] but with a stub lookup in
+    /// place of [`crate::real_lookup`].
+    #[cfg(test)]
+    pub(crate) fn from_uri_with_resolver(
+        uri: &str,
+        server_url: &str,
+        allow_internal: bool,
+        token_provider: Arc<dyn TokenProvider>,
+        lookup: &dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+    ) -> Result<Self, CamelError> {
+        Self::from_uri_resolved(uri, server_url, allow_internal, token_provider, lookup)
     }
 }
 
@@ -140,6 +222,15 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use camel_auth::types::AuthError;
+    use camel_component_api::Body;
+    use camel_component_api::Exchange;
+    use camel_component_api::Message;
+    use camel_component_api::test_support::PanicRuntimeObservability;
+    use camel_component_api::test_support::http::HttpTestServer;
+    use camel_component_api::test_support::http::Responder;
+    use camel_component_api::test_support::http::Response;
+    use std::cell::Cell;
+    use tower::Service;
 
     #[derive(Debug, Clone)]
     struct MockTokenProvider;
@@ -153,10 +244,6 @@ mod tests {
 
     fn mock_provider() -> Arc<dyn TokenProvider> {
         Arc::new(MockTokenProvider)
-    }
-
-    fn mock_http() -> reqwest::Client {
-        crate::hardened_http_client().expect("hardened client must build")
     }
 
     #[test]
@@ -188,7 +275,6 @@ mod tests {
             "http://localhost:8080",
             true,
             mock_provider(),
-            mock_http(),
         )
         .unwrap();
 
@@ -209,7 +295,6 @@ mod tests {
             "http://localhost:8080",
             true,
             mock_provider(),
-            mock_http(),
         )
         .unwrap();
 
@@ -228,7 +313,6 @@ mod tests {
             "http://localhost:8080",
             true,
             mock_provider(),
-            mock_http(),
         );
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("operation"));
@@ -241,7 +325,6 @@ mod tests {
             "http://localhost:8080",
             true,
             mock_provider(),
-            mock_http(),
         )
         .unwrap();
 
@@ -260,7 +343,6 @@ mod tests {
             "http://localhost:8080",
             true,
             mock_provider(),
-            mock_http(),
         );
         assert!(result.is_err());
     }
@@ -272,8 +354,103 @@ mod tests {
             "http://localhost:8080",
             true,
             mock_provider(),
-            mock_http(),
         );
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn from_uri_pins_controlled_resolution_with_single_lookup() {
+        let server = HttpTestServer::start(Responder::Fixed(Response::ok(b"{}".to_vec())))
+            .await
+            .expect("fake keycloak target");
+        let target_addr = server.local_addr();
+        let calls = Cell::new(0usize);
+        let lookup = |host: &str, _port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            calls.set(calls.get() + 1);
+            if host == "pin-target.invalid" {
+                Ok(vec![target_addr])
+            } else {
+                Ok(vec![])
+            }
+        };
+        let server_url = format!("http://pin-target.invalid:{}", server.port());
+        let config = KeycloakEndpointConfig::from_uri_with_resolver(
+            "keycloak:admin?operation=getUser&realm=test&userId=user-1",
+            &server_url,
+            true,
+            mock_provider(),
+            &lookup,
+        )
+        .expect("endpoint config resolves");
+        let KeycloakEndpointConfig::Admin(admin) = config else {
+            panic!("expected Admin config");
+        };
+        let rt: Arc<dyn RuntimeObservability> = Arc::new(PanicRuntimeObservability);
+        let mut producer = crate::keycloak_producer::KeycloakAdminProducer::new(admin, rt);
+        let exchange = Exchange::new(Message::new(Body::Json(
+            serde_json::json!({"username": "u"}),
+        )));
+        let result = producer.call(exchange).await;
+        assert!(
+            result.is_ok(),
+            "producer must succeed, got: {:?}",
+            result.err()
+        );
+        assert_eq!(calls.get(), 1, "exactly one lookup");
+        assert_eq!(server.recorded().len(), 1, "target saw one request");
+    }
+
+    #[test]
+    fn from_uri_rejects_blocked_server_url() {
+        let err = KeycloakEndpointConfig::from_uri(
+            "keycloak:admin?operation=getUser",
+            "http://localhost:8080",
+            false,
+            mock_provider(),
+        )
+        .expect_err("loopback server URL must be rejected when allow_internal=false");
+        let msg = err.to_string();
+        assert!(msg.contains("SSRF"), "msg: {msg}");
+    }
+
+    #[test]
+    fn from_uri_rejects_bad_scheme_with_internal_allowed() {
+        let err = KeycloakEndpointConfig::from_uri(
+            "keycloak:admin?operation=getUser",
+            "ftp://localhost:8080",
+            true,
+            mock_provider(),
+        )
+        .expect_err("bad scheme must fail even when allow_internal=true");
+        let msg = err.to_string();
+        assert!(msg.contains("http/https"), "msg: {msg}");
+    }
+
+    #[test]
+    fn from_uri_with_client_preserves_caller_client() {
+        let config = KeycloakEndpointConfig::from_uri_with_client(
+            "keycloak:admin?operation=getUser&realm=test",
+            "http://localhost:8080",
+            true,
+            mock_provider(),
+            reqwest::Client::new(),
+        )
+        .expect("framework path config resolves");
+        let KeycloakEndpointConfig::Admin(admin) = config else {
+            panic!("expected Admin config");
+        };
+        assert_eq!(admin.server_url, "http://localhost:8080");
+        assert_eq!(admin.operation, AdminOperation::GetUser);
+
+        let err = KeycloakEndpointConfig::from_uri_with_client(
+            "keycloak:admin?operation=getUser&realm=test",
+            "http://localhost:8080",
+            false,
+            mock_provider(),
+            reqwest::Client::new(),
+        )
+        .expect_err("legacy validator must reject loopback when allow_internal=false");
+        let msg = err.to_string();
+        assert!(msg.contains("SSRF"), "msg: {msg}");
     }
 }

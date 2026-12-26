@@ -1,0 +1,61 @@
+{
+  "change": "keycloak-public-client-pin",
+  "self_blessed": false,
+  "stages": [
+    {
+      "kind": "spec",
+      "expert": "experts/e_gpt",
+      "recorded_in_git_at": "9669856f5 spec(keycloak-public-client-pin): expert-reviewed delta, r3 fixture fix applied",
+      "rounds": [
+        {
+          "round": 1,
+          "hash": "sha256:fcf74439ebd08f902d54f8e483940da3813b79f46efb7a610bb3d0ec867042eb",
+          "verdict": "BLESS-WITH-FIXES",
+          "summary": "3 findings: (1) critical — preserve component framework policy, keep existing client path behind a private constructor; (2) specify exactly when pinning may be skipped; (3) make scenarios executable."
+        },
+        {
+          "round": 2,
+          "hash": "sha256:a48654ceae077e0874b88c7e7e48a1cd4c1dad3e26567b1ff292ad67a02fa88e",
+          "verdict": "BLESS-WITH-FIXES",
+          "summary": "3 findings: (1) scope empty-answer rejection + normalized IPv6 to the public constructor, keep validate_server_url byte-identical legacy; (2) fallback contract consistency; (3) controlled-resolver test fixtures (mixed set, one-lookup proof)."
+        },
+        {
+          "round": 3,
+          "hash": "sha256:a90788f234f6241a327640bce774ea6dba318827436095c65bcea7deed02ab17",
+          "verdict": "BLESS-WITH-FIXES",
+          "summary": "One important finding returned to the conductor (test-fixture false positive: constructor pinning test must use a non-resolving hostname, not a loopback IP literal) + one minor IPv6 example inconsistency. Expert instruction: 'refine the test fixture, not runtime behavior. No artifacts changed. The re-bless cap is exhausted; return the finding to the conductor without another dispatch.'"
+        }
+      ],
+      "final": {
+        "verdict": "BLESS-WITH-FIXES (r3; re-bless cap exhausted — no further spec-stage dispatch)",
+        "blessed_hash": "sha256:a90788f234f6241a327640bce774ea6dba318827436095c65bcea7deed02ab17",
+        "post_verdict_fix_hash": "sha256:d6dccf57aaeebcd57d691fdc092884ae31cf784c09fce92845524458eb914199",
+        "post_verdict_fix_note": "The r3 finding (fixture: from_uri pinning test uses http://pin-target.invalid:<port> with allow_internal=true so only the pinned set can reach the target) and the minor IPv6 example fix were applied to design.md + spec.md AFTER the round-3 verdict, exactly as specified by the expert. No runtime behavior changed. These edits were NOT covered by a spec-stage expert verdict on the new hash; they WERE covered by the STAGE 2 plan-bless (fresh expert dispatch over the full artifact set with the post-fix hash). Flagged for master-conductor review at the merge gate."
+      }
+    },
+    {
+      "kind": "plan",
+      "expert": "experts/e_glm (fallback — @experts/e_gpt hit a provider usage-limit error; mission order documents this fallback; recorded per order)",
+      "rounds": [
+        {
+          "round": 1,
+          "hash": "sha256:80d25be2668d6a59e1580252c9e96ca962aff8ceb15f69459ccf5499cb13681f",
+          "verdict": "BLESS-WITH-FIXES",
+          "summary": "2 importants (pinning test getUser without userId can never reach the wire; Task 1.1 --all-targets clippy gate unsatisfiable via dead_code window) + minors (seam symbol unnamed, acceptance wording, docs)."
+        },
+        {
+          "round": 2,
+          "hash": "sha256:01bbe23899ee34b4fd52c7d6fcee74c36c1d47cb3ea95ddba7030496bacf9a00",
+          "verdict": "BLESS-WITH-FIXES",
+          "summary": "All 7 round-1 fixes verified (expert prototype-ran tasks 1.1-1.3: full lane 122 tests, 8 suites, 0 failures, then reverted sources). 3 new gate mismatches: N1 fmt red at baseline (proxy_no_leak.rs rustfmt hunks), N2 lint-unbounded-wait red at baseline (spawn_blocking join needs allow-test-wait marker), N3 io_other_error clippy literal; plus non-blocking residue W1-W4."
+        }
+      ],
+      "final": {
+        "verdict": "BLESS-WITH-FIXES (r2) with expert-specified fixes applied as written — expert instruction: 'none needs another re-bless round if applied as written'; prototype-validated by the expert",
+        "blessed_hash": "sha256:01bbe23899ee34b4fd52c7d6fcee74c36c1d47cb3ea95ddba7030496bacf9a00",
+        "post_verdict_fix_hash": "sha256:7adb58dd63a45eddc6c512e219f229dba8dd86f7945f3b50453a53c8aabb5949",
+        "post_verdict_fix_note": "N1 (fmt step in Task 1.3; scoped fmt acceptance in 1.1/1.2), N2 (allow-test-wait marker step), N3 (io::Error::other literal), W1-W4 (step-number references, named from_uri_resolved shared core in steps 5/7 + design.md test-design alignment) applied verbatim after the round-2 verdict. No runtime-behavior change. These edits were NOT covered by a plan-stage expert verdict on the new hash; flagged for master-conductor review at the merge gate."
+      }
+    }
+  ]
+}

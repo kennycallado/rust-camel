@@ -1,0 +1,23 @@
+{
+  "change": "keycloak-public-client-pin",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm (holistic, fresh eyes, full diff)",
+  "impl_hash": "sha256:4d61b76242a635b69c9bcf8eae00f493359c9ecd8e416b2b65be9841a5ed2a01",
+  "scope": "git diff merge-base(a5347bcf4)...HEAD \u2014 9 files: keycloak src lib.rs + keycloak_endpoint.rs, tests/proxy_no_leak.rs, openspec change dir",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "design.md duplicated test bullet (pinned_http_client_reaches_target_without_dns twice)",
+      "resolution": "fixed \u2014 duplicate removed, change-dir edit"
+    },
+    {
+      "severity": "minor",
+      "summary": ".bless.json spec-stage record overwritten by plan-stage record + e_gpt/e_glm narrative inconsistency",
+      "resolution": "fixed \u2014 .bless.json now carries BOTH stage records with git provenance and the corrected fallback expert attribution"
+    }
+  ],
+  "spec_alignment": "all 8 delta scenarios map to 8 named passing tests; every SHALL implemented; no drift",
+  "ssrf_audit": "validate_server_url byte-identical; KeycloakComponent::new untouched; from_uri_with_client keeps legacy validator; public path only adds pinning+no-proxy+empty-set rejection",
+  "self_blessed": false,
+  "blocking": false
+}
