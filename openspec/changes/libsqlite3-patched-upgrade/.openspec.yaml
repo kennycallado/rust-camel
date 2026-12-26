@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-26
+skip_specs: true
+# Reason: no change to Camel's specified API, configuration, or route
+# semantics. The bundled SQLite version changes and the security fix is
+# intentional. The three retained audit exceptions (RUSTSEC-2023-0071,
+# RUSTSEC-2026-0387, RUSTSEC-2026-0620) are governed by
+# openspec/specs/wasm-kernel-compilation/spec.md and are left untouched;
+# RUSTSEC-2026-0459 is not covered by a spec, so no delta applies.

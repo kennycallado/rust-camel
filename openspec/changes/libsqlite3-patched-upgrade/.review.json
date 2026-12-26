@@ -1,0 +1,23 @@
+{
+  "kind": "holistic-review",
+  "change": "libsqlite3-patched-upgrade",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "r_glm",
+  "date": "2026-12-26",
+  "impl_hash": "sha256:d6c52047830dabf90cae9253d2bcb564dfca4cee2cd67ce15ad5d505cb5fcf9c",
+  "finding": {
+    "severity": "important (operational)",
+    "text": "Branch/main divergence: 6 commits landed on main after the branch parked, including a Cargo.lock rewrite (74a11d145). Landing without rebase would ship a lock missing main's package additions.",
+    "resolution": "Rebased onto main e084715ba (git rebase, no conflicts — git auto-merged both touched files). Replay then proven semantically: the replayed bump commit ba7b3ac85 vs main's lock is EXACTLY the 3-hunk owner-ruling allowlist (+4/-3 numstat), and the tasks.md lock-diff-allowlist python (baseline = main's lock, checksum still pinned) prints ALLOWED exit 0. cargo audit re-run exit 0 with main's new packages; both SQL lanes re-run green (357/0, 5/0); cargo build --workspace exit 0; cargo test --workspace --lib exit 0 on re-run (run 1 hit a transient flake: camel-bridge eof_with_exit_78_maps_to_permanent — single-test 3x green, full camel-bridge suite 113/0 green, tracked in bd rc-tsbbj); gates-local.sh GATES_REQUIRE_INFRA=1 exit 0 (31 passed, 0 failed, 4 network/docs skips, 'no docker lane for touched crates')."
+  },
+  "second_finding": {
+    "severity": "absurd-minor",
+    "text": "Ruling wording says commit 'subjects ending with Bd: rc-u5tld'; commits carry Bd: rc-u5tld at body end per AGENTS.md convention. Intent (bd traceability) satisfied; no action."
+  },
+  "scope_check": "Complete diff = 8 files: Cargo.lock (3-hunk allowlist), .cargo/audit.toml (0459 block + token removal), openspec change dir (proposal, design, tasks, .bless.json, .openspec.yaml, reference/ruling copy). No source, manifest, docs, or CI changes.",
+  "ci_pending_before_merge": [
+    "x86_64-unknown-linux-musl release-matrix leg (bundled SQLite cc build)",
+    "sql_transacted_test",
+    "camel-cli integration-sql,itest-e2e"
+  ]
+}

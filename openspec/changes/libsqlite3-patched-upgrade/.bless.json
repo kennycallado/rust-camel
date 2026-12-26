@@ -1,0 +1,72 @@
+{
+  "kind": "plan",
+  "change": "libsqlite3-patched-upgrade",
+  "verdict": "BLESSED",
+  "hash": "sha256:0211e2e5b5f50b60e73caa13c9050034b0f416491e315ae3c0e3f7deec03f922",
+  "expert": "e_gpt",
+  "rounds": 4,
+  "date": "2026-12-26",
+  "spec_bless": {
+    "verdict": "BLESSED",
+    "hash": "sha256:ac8dcb3600cb6778e6fd81f28cfd746c99ae7dc57a28e88eeeac1983dd2fecb3",
+    "expert": "e_gpt",
+    "rounds": 3
+  },
+  "review_history": [
+    {
+      "reviewer": "r_glm",
+      "round": 1,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "important: audit-failure restore branch missing in Task 1.2 (added)",
+        "minor: grep -c exit-status ambiguity in lock-diff-minimal (fixed with test -eq form)",
+        "minor: mission gate sweep ownership unnamed (added as header note)"
+      ]
+    },
+    {
+      "reviewer": "r_glm",
+      "round": 2,
+      "verdict": "CLEAN"
+    }
+  ],
+  "bless_history": [
+    {
+      "round": 1,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:40443ecc4f097808b17670ab43e9846d1d76def50264c617e826aa87b62dec9e",
+      "fixes": "byte-exact lock assertion, audit restore-on-lane-failure, single enforced audit run"
+    },
+    {
+      "round": 2,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:c20381c80e20f576712e317a64d1a54e514d77de98915bdd9d040d43b244761a",
+      "fixes": "read_bytes() byte regexes (line-ending hole), bash -e audit capture in if, restore on missing status"
+    },
+    {
+      "round": 3,
+      "verdict": "BLESS-WITH-FIXES",
+      "hash": "sha256:212ab51967c440d410a9b56f1824ad57897ad1ec13ab786585e08263b72c9c1e",
+      "fixes": "stale audit.exit/audit.log cleared before each attempt; restore triggers extended (stale status, empty log)",
+      "note": "park directive on this round was based on the dispatcher's incorrect 'final dispatch' labeling; cap arithmetic allowed one more re-bless"
+    },
+    {
+      "round": 4,
+      "verdict": "BLESSED",
+      "hash": "sha256:0211e2e5b5f50b60e73caa13c9050034b0f416491e315ae3c0e3f7deec03f922",
+      "fixes": []
+    }
+  ],
+  "scope_amendment": {
+    "authority": "owner ruling 2026-12-26, e_opus delegated owner authority (session ses_d4e909065ffeX7kzYejUCkd4C3)",
+    "ruling": "reference/ruling-eopus-rc-u5tld-2026-12-26.md (in this change dir; byte-identical to the fleet reference copy)",
+    "effect": "byte-exact lock rule amended to a 3-hunk allowlist: (a) libsqlite3-sys 0.30.1->0.40.0 + checksum pinned b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215, (b) ahash edge addition getrandom 0.3.4, (c) tempfile edge swap getrandom 0.4.4 -> 0.3.4; fresh spec bless waived by owner authority; plan-bless cap raised by exactly 2 dispatches",
+    "probe_evidence": "--precise 0.30.1 no-op re-lock reproduces both edge flips (pre-existing lock drift); --precise 0.39.0 and 0.40.0 ripple identically; amended allowlist python verified: positive ALLOWED exit 0, checksum-digit tamper rejected, edge revert rejected",
+    "bless": {
+      "verdict": "BLESSED",
+      "hash": "sha256:d6c52047830dabf90cae9253d2bcb564dfca4cee2cd67ce15ad5d505cb5fcf9c",
+      "expert": "e_gpt",
+      "rounds": 2,
+      "cap": "dispatch 1 of +2 = BLESS-WITH-FIXES (checksum pin, risk-budget bullet restored verbatim, ruling moved to non-ignored change-dir path); dispatch 2 of +2 = BLESSED; cap now fully spent"
+    }
+  }
+}
