@@ -100,11 +100,12 @@ only the first):
 | `StreamSplit`, `DeclarativeStreamSplit` | closure form unclassified; zip/tar/tar.gz format → `BlockingExecution` (archive decoding); custom aggregation unclassified; nested steps walked |
 | `Multicast` | `parallel` → `ParallelBranches`; branch timeout → `AsyncSleep`; custom strategy unclassified; nested steps walked |
 | `Aggregate` | `BackgroundTasks` (completion driver) + `MonotonicClock` (bucket age) + `SharedState` (buckets); correlation and completion expressions walked; closure forms unclassified |
-| `Resequence` | `BackgroundTasks` (driver and gap timers) + `SharedState` (ordering buffer) |
+| `Resequence` | `BackgroundTasks` (driver and gap timers) + `MonotonicClock` (InOut warning rate limit) + `SharedState` (ordering buffer) |
 | `IdempotentConsumer` | `eager: true` → `MonotonicClock` (abandoned-token takeover deadlines); the bound named repository's declared requirements, resolved through the repository-carrier rule (`Unknown` when the name resolves to nothing); key expression walked; nested steps walked |
 | `ClaimCheck` | `SharedState` (repository); key expression walked |
 | `Cache` | `SharedState` (repository) + `WallClock` (entry expiry); key expression walked; `on_miss` steps walked |
-| `CachePeekStale`, `CacheInvalidate`, `CacheClear`, `CacheStats` | `SharedState` (repository); expression keys walked |
+| `CachePeekStale` | `SharedState` (repository) + `WallClock` (stale-while-revalidate expiry check); key expression walked |
+| `CacheInvalidate`, `CacheClear`, `CacheStats` | `SharedState` (repository); expression keys walked |
 | `Transacted` | `Transactions` (interactive transaction); nested steps walked |
 | `Filter`, `DeclarativeFilter` | predicate walked (declarative) or unclassified closure (programmatic); nested steps walked |
 | `Choice`, `DeclarativeChoice` | when-predicates walked (declarative) or unclassified closures (programmatic); arm steps walked |
@@ -158,6 +159,50 @@ exception to the classified-lowering rule.
   that provides neither need
 - **THEN** one rejection reports the nested location for the delay's
   capability and a violation for the log's language-derived need
+
+#### Scenario: a cache-peek-stale route without the wall clock is rejected
+
+- **GIVEN** a restricted profile that provides every capability except
+  `WallClock`, with `direct:` in its allowlisted consumer schemes, and a
+  single-step route from `direct:` whose only step is a `cache_peek_stale` step
+  bound to the built-in `memory` cache repository with a built-in Simple
+  literal key
+- **WHEN** the route is admitted through `CamelContext::add_route_definition`
+- **THEN** admission fails with `CamelError::HostCapability` whose violation
+  names the `WallClock` capability at the cache step's location, because the
+  processor reads the wall clock to compute the stale flag
+
+#### Scenario: a cache-peek-stale route with the wall clock is admitted
+
+- **GIVEN** a restricted profile that provides `SharedState` and `WallClock`,
+  with `direct:` in its allowlisted consumer schemes, and a single-step route
+  from `direct:` whose only step is a `cache_peek_stale` step bound to the
+  built-in `memory` cache repository with a built-in Simple literal key
+- **WHEN** the route is admitted through `CamelContext::add_route_definition`
+- **THEN** host admission passes: the step claims exactly `SharedState` +
+  `WallClock`, so a profile without `MonotonicClock` still admits it
+
+#### Scenario: a resequence route without the monotonic clock is rejected
+
+- **GIVEN** a restricted profile that provides every capability except
+  `MonotonicClock`, with `direct:` in its allowlisted consumer schemes, and a
+  single-step route from `direct:` whose only step is a `resequence` step
+- **WHEN** the route is admitted through `CamelContext::add_route_definition`
+- **THEN** admission fails with `CamelError::HostCapability` whose violation
+  names the `MonotonicClock` capability at the resequence step's location,
+  because the resequencer reads the monotonic clock for the InOut warning rate
+  limit
+
+#### Scenario: a resequence route with the monotonic clock is admitted
+
+- **GIVEN** a restricted profile that provides `BackgroundTasks`,
+  `SharedState` and `MonotonicClock`, with `direct:` in its allowlisted
+  consumer schemes, and a single-step route from `direct:` whose only step is a
+  `resequence` step
+- **WHEN** the route is admitted through `CamelContext::add_route_definition`
+- **THEN** host admission passes: the step claims exactly `BackgroundTasks` +
+  `MonotonicClock` + `SharedState`, so a profile without `WallClock` still
+  admits it
 
 ### Requirement: Host profiles
 
