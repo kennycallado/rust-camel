@@ -927,18 +927,29 @@ fn should_skip_path(path: &Path, workspace_root: &Path) -> bool {
 /// for files named `CONTEXT.md` or `CONTEXT-MAP.md`, and also include the
 /// root `CONTEXT-MAP.md`. Exclude `target/`, `.worktrees/`, `node_modules/`,
 /// any `archive/` directory.
+///
+/// Fail-closed contract: returns `Result`, propagates walk errors via the
+/// shared walker, and never lets a stat error masquerade as absence — only
+/// `ErrorKind::NotFound` on the root `CONTEXT-MAP.md` probe or a scan-root
+/// probe means absence; any other stat error fails the lint naming the
+/// offending path.
 pub fn lint_context_citations(workspace_root: &Path) -> Result<Vec<Violation>, String> {
     let mut context_files: Vec<PathBuf> = Vec::new();
 
     let ctx_map = workspace_root.join("CONTEXT-MAP.md");
-    if ctx_map.is_file() {
-        context_files.push(ctx_map);
+    match ctx_map.metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot stat {}: {e}", ctx_map.display())),
+        Ok(md) if md.is_file() => context_files.push(ctx_map),
+        Ok(_) => {}
     }
 
     for dir_name in SCAN_DIRS {
         let dir = workspace_root.join(dir_name);
-        if !dir.exists() {
-            continue;
+        match dir.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Cannot stat {}: {e}", dir.display())),
+            Ok(_) => {}
         }
         for entry in crate::walk::propagate_walk_errors(
             &dir,
@@ -1280,6 +1291,195 @@ mod tests {
         assert!(
             files.iter().all(|f| !f.starts_with('/')),
             "file paths must be workspace-relative, got: {files:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_absent_roots_still_pass() {
+        let dir = tmp_workspace(&[]);
+        let v = lint_context_citations(dir.path()).expect("lint runs");
+        assert!(
+            v.is_empty(),
+            "absent roots must yield no violations, got: {v:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_clean_workspace_still_passes() {
+        let dir = tmp_workspace(&[
+            ("CONTEXT-MAP.md", "Map.\n"),
+            ("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n"),
+        ]);
+        let v = lint_context_citations(dir.path()).expect("lint runs");
+        assert!(
+            v.is_empty(),
+            "clean workspace must yield no violations, got: {v:?}"
+        );
+    }
+
+    /// A root CONTEXT-MAP.md that stats as a non-file is skipped (unchanged Ok-path arm), per the delta spec's success-branch SHALL.
+    #[test]
+    fn discovery_root_context_map_directory_is_skipped() {
+        let dir = tempfile::Builder::new()
+            .prefix("xtask-ctx-test-")
+            .tempdir()
+            .expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("CONTEXT-MAP.md")).expect("create context map dir");
+        let v = lint_context_citations(dir.path()).expect("lint runs");
+        assert!(
+            v.is_empty(),
+            "a directory named CONTEXT-MAP.md is absence, not an error: {v:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_symlinked_root_context_map_to_readable_file_is_discovered() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tmp_workspace(&[
+            ("map-target.md", "[x](./nowhere.md)\n"),
+            ("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n"),
+        ]);
+        let root = dir.path();
+        symlink("map-target.md", root.join("CONTEXT-MAP.md"))
+            .expect("symlink CONTEXT-MAP.md to map-target.md");
+
+        let v = lint_context_citations(root).expect("lint runs");
+        assert_eq!(
+            v.len(),
+            1,
+            "exactly one violation expected for the symlinked root map, got: {v:?}"
+        );
+        assert_eq!(
+            v[0].file, "CONTEXT-MAP.md",
+            "violation must be attributed to the workspace-relative root map, got: {:?}",
+            v[0].file
+        );
+        assert!(
+            v[0].snippet.starts_with("[path]"),
+            "symlinked root map must be discovered and processed, got: {:?}",
+            v[0].snippet
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_unstatable_root_context_map_fails_naming_path() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tmp_workspace(&[
+            ("crates/alpha/src/lib.rs", "pub struct AlphaWidget;\n"),
+            ("vault/map.md", "# Map\n"),
+        ]);
+        let root = dir.path();
+        let vault = root.join("vault");
+        symlink("vault/map.md", root.join("CONTEXT-MAP.md"))
+            .expect("symlink CONTEXT-MAP.md into vault");
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o000))
+            .expect("make vault inaccessible");
+
+        match root.join("CONTEXT-MAP.md").metadata() {
+            Ok(_) => {
+                std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore vault permissions");
+                eprintln!("skipped: root context map still statable (root or mode-insensitive fs)");
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => {
+                std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore vault permissions");
+                panic!("unexpected root context map probe error (must be PermissionDenied): {e}");
+            }
+        }
+
+        let result = lint_context_citations(root);
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755))
+            .expect("restore vault permissions");
+
+        let err = result.expect_err("unstatable root context map must fail the lint");
+        assert!(
+            err.contains("Cannot stat"),
+            "error must name the stat failure: {err}"
+        );
+        assert!(
+            err.contains(&root.join("CONTEXT-MAP.md").display().to_string()),
+            "error must name the root context map path: {err}"
+        );
+        assert!(
+            err.contains("Permission denied"),
+            "error must carry the permission-denied cause: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_unstatable_scan_root_fails_naming_path() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tmp_workspace(&[("CONTEXT-MAP.md", "# Map\n")]);
+        let root = dir.path();
+        let blocked = root.join("examples/blocked");
+        let vault = root.join("vault");
+        let real_crates = vault.join("real_crates");
+        std::fs::create_dir_all(&blocked).expect("create examples/blocked");
+        std::fs::create_dir_all(&real_crates).expect("create vault/real_crates");
+        symlink("vault/real_crates", root.join("crates"))
+            .expect("symlink crates into vault/real_crates");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
+            .expect("make examples/blocked unreadable");
+        if let Err(e) = std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o000)) {
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore examples/blocked permissions");
+            panic!("failed to make vault inaccessible: {e}");
+        }
+
+        let restore = || {
+            std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755))
+                .expect("restore vault permissions");
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore examples/blocked permissions");
+        };
+
+        let crates_probe = root.join("crates").metadata();
+        let blocked_probe = std::fs::read_dir(&blocked);
+        match (&crates_probe, &blocked_probe) {
+            (Err(e), _) if e.kind() != std::io::ErrorKind::PermissionDenied => {
+                restore();
+                panic!("unexpected crates probe error (must be PermissionDenied): {e}");
+            }
+            (_, Err(e)) if e.kind() != std::io::ErrorKind::PermissionDenied => {
+                restore();
+                panic!("unexpected examples/blocked probe error (must be PermissionDenied): {e}");
+            }
+            (Ok(_), _) | (_, Ok(_)) => {
+                restore();
+                eprintln!(
+                    "skipped: scan-root denial fixtures still reachable (root or mode-insensitive fs)"
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let result = lint_context_citations(root);
+        restore();
+
+        let err = result.expect_err("unstatable scan root must fail the lint");
+        assert!(
+            err.contains("Cannot stat"),
+            "error must name the stat failure: {err}"
+        );
+        assert!(
+            err.contains(&root.join("crates").display().to_string()),
+            "error must name the unstatable scan root: {err}"
+        );
+        assert!(
+            !err.contains("cannot walk"),
+            "discovery probe must fail closed before any walk starts: {err}"
         );
     }
 

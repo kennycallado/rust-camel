@@ -1,0 +1,17 @@
+{
+  "change": "citation-discovery-fail-closed",
+  "verdict": "APPROVE",
+  "reviewer": "r_glm",
+  "kind": "holistic",
+  "date": "2026-12-26",
+  "head_at_review": "af0fa8340",
+  "plan_bless_hash": "sha256:4510e9a7603eabbea4f15153ba14019c1b4ee8670f6c7f298c5fd7ff0c0201e5",
+  "spec_bless_hash": "sha256:46500214fe6977a196740a5b01088dbd483242b6605cd151666b77ef1931b937",
+  "history": [
+    "holistic r_glm: APPROVE-WITH-FINDINGS (1 minor: SHALL success-branch Ok arms unpinned)",
+    "resolution: portable pin test discovery_root_context_map_directory_is_skipped (arm 1) + bd rc-unjre follow-up (arm 2); 6/0 discovery tests, serial 825/0, fmt+clippy clean",
+    "scoped re-review r_glm: APPROVE (finding fully resolved)"
+  ],
+  "gate_summary": "31/31 selected registry gates PASS + xtask lane; skips (CI-owned): lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit; conductor additions build --workspace / test --workspace --lib / hexagonal 33-0 all exit 0",
+  "notes": "Hash-integrity independently verified by holistic reviewer from git trees. Post-bless mutations limited to checkbox ticks (hash-preserving) and the design.md evidence appendix + one resolution bullet (documented exception)."
+}

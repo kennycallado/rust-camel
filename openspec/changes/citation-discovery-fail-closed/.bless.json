@@ -1,0 +1,14 @@
+{
+  "kind": "plan",
+  "change": "citation-discovery-fail-closed",
+  "verdict": "BLESSED",
+  "hash": "sha256:4510e9a7603eabbea4f15153ba14019c1b4ee8670f6c7f298c5fd7ff0c0201e5",
+  "expert": "e_gpt",
+  "rounds": 3,
+  "date": "2026-12-26",
+  "spec_bless": {
+    "hash": "sha256:46500214fe6977a196740a5b01088dbd483242b6605cd151666b77ef1931b937",
+    "rounds": 3
+  },
+  "notes": "Plan round 1 BWF (4 findings: filtered/serial test commands isolating pre-existing parallel flake detects_bare_tracing_field; skips are not proof — guard tightening, evidence-blocked reporting; cfg gating on entire fns for tests 1/2/4; unittests src/main.rs summary + validate-before-appendix). Round 2 BWF (1 minor: guard precedence explicit — both probes, restore in every branch, unexpected error wins, proceed only on dual PermissionDenied). Round 3 BLESSED, no findings. Post-bless mutations accepted: checkbox ticks (hash-preserving) and the single one-time evidence appendix in design.md (hash-changing, done in Task 1.2 after validate)."
+}
