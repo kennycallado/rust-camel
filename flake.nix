@@ -204,8 +204,21 @@
             else
               export CARGO_TARGET_DIR="$HOME/.cache/rust-camel-target"
             fi
-            sccache --stop-server 2>/dev/null || true
-            sccache --start-server
+            # Reuse a healthy sccache server so concurrent agents entering
+            # `nix develop` do not kill in-flight compilations. Only restart
+            # when the server is unreachable (stale socket / not running) or
+            # points at a different SCCACHE_DIR.
+            _sccache_ok=0
+            if _sccache_stats="$(sccache --show-stats 2>/dev/null)"; then
+              if [ -z "''${SCCACHE_DIR:-}" ] || printf '%s\n' "$_sccache_stats" | grep -Fq "Local disk: \"$SCCACHE_DIR\""; then
+                _sccache_ok=1
+              fi
+            fi
+            if [ "$_sccache_ok" != "1" ]; then
+              sccache --stop-server 2>/dev/null || true
+              sccache --start-server >/dev/null 2>&1 || sccache --show-stats >/dev/null 2>&1 || true
+            fi
+            unset _sccache_ok _sccache_stats
 
             # JMS bridge: auto-detect native binary
             BRIDGE_BIN="$PWD/bridges/jms/build/native/jms-bridge"
@@ -225,28 +238,30 @@
               export CAMEL_CXF_BRIDGE_BINARY_PATH="$CXF_BRIDGE_BIN"
             fi
 
-            echo ""
-            echo "  rust-camel dev shell"
-            echo ""
-            if [ -x "$BRIDGE_BIN" ]; then
-              echo "  JMS bridge: ready"
-            else
-              echo "  JMS bridge: not built"
-              echo "    run: cargo xtask build-jms-bridge"
+            if [ -t 1 ]; then
+              echo ""
+              echo "  rust-camel dev shell"
+              echo ""
+              if [ -x "$BRIDGE_BIN" ]; then
+                echo "  JMS bridge: ready"
+              else
+                echo "  JMS bridge: not built"
+                echo "    run: cargo xtask build-jms-bridge"
+              fi
+              if [ -x "$XML_BRIDGE_BIN" ]; then
+                echo "  XML bridge: ready"
+              else
+                echo "  XML bridge: not built"
+                echo "    run: cargo xtask build-xml-bridge"
+              fi
+              if [ -x "$CXF_BRIDGE_BIN" ]; then
+                echo "  CXF bridge: ready"
+              else
+                echo "  CXF bridge: not built"
+                echo "    run: cargo xtask build-cxf-bridge"
+              fi
+              echo ""
             fi
-            if [ -x "$XML_BRIDGE_BIN" ]; then
-              echo "  XML bridge: ready"
-            else
-              echo "  XML bridge: not built"
-              echo "    run: cargo xtask build-xml-bridge"
-            fi
-            if [ -x "$CXF_BRIDGE_BIN" ]; then
-              echo "  CXF bridge: ready"
-            else
-              echo "  CXF bridge: not built"
-              echo "    run: cargo xtask build-cxf-bridge"
-            fi
-            echo ""
           '';
         };
       }
