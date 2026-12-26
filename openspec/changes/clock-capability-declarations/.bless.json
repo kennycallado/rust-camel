@@ -1,0 +1,10 @@
+{
+  "change": "clock-capability-declarations",
+  "kind": "plan",
+  "verdict": "BLESS",
+  "hash": "sha256:d4df7a7dd79ac13631c97954b01845563423cf741cd0764e950274fb811d4c6e",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-26",
+  "rounds": 2,
+  "notes": "Round 1 BLESS-WITH-FIXES (Task 2.1 acceptance: add camel-core test-support lib lane + sql_deadline_ordering lane; fix canonical-scenario coverage mapping); round 2 BLESS clean. Supersedes spec blessing sha256:048932fda177df7c097455f5bdc9d61af8d78c42b70f95e7a40a526533c86d5a."
+}

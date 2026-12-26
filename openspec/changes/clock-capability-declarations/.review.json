@@ -1,0 +1,19 @@
+{
+  "change": "clock-capability-declarations",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "reviewers/r_glm",
+  "impl_hash": "sha256:d4df7a7dd79ac13631c97954b01845563423cf741cd0764e950274fb811d4c6e",
+  "impl_hash_matches_plan_bless": true,
+  "date": "2026-12-26",
+  "findings": [
+    {
+      "severity": "absurd-minor",
+      "finding": "profile_providing_all_but names every profile 'all-but-wall' (also on the resequence reject path); inherited verbatim from the idempotent_clock_admission_test.rs harness per the plan mandate; no fix required"
+    },
+    {
+      "severity": "process-note",
+      "finding": "untracked test file must be committed together with the walk fix so the lanes run the owning suite (addressed in the park commit)"
+    }
+  ],
+  "verification": "reviewer independently re-ran admission suite 4/4, camel-core --lib 1342 pass, test-support lib 1344 pass, admission_paths 11, host_profile_validation 8, peek_stale_on_miss 3, hexagonal 33, fmt; mission ran gates-local.sh EXIT 0 (3 lanes) + cargo build --workspace + cargo test --workspace --lib EXIT 0"
+}

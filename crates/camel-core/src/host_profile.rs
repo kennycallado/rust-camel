@@ -1204,6 +1204,12 @@ impl Collect {
                     HostCapability::SharedState,
                     "ordering buffer",
                 );
+                self.cap(
+                    at,
+                    "resequence",
+                    HostCapability::MonotonicClock,
+                    "InOut warning rate limit",
+                );
             }
             BuilderStep::IdempotentConsumer {
                 repository,
@@ -1248,6 +1254,12 @@ impl Collect {
             BuilderStep::CachePeekStale { key, .. } => {
                 self.expression(at, "cache", key);
                 self.cap(at, "cache", HostCapability::SharedState, "cache repository");
+                self.cap(
+                    at,
+                    "cache",
+                    HostCapability::WallClock,
+                    "stale-while-revalidate expiry check",
+                );
             }
             BuilderStep::CacheInvalidate {
                 key, key_prefix, ..
