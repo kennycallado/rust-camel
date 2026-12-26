@@ -820,6 +820,12 @@ impl Collect {
                     HostCapability::DetachedTasks,
                     "detached tap",
                 );
+                self.cap(
+                    at,
+                    "wire_tap",
+                    HostCapability::AsyncSleep,
+                    "shutdown drain grace timeout",
+                );
                 self.uri(at, "wire_tap", uri, "tap target");
             }
             // The main loop discards `timeout_ms`, so enrich claims no timer;
@@ -1122,6 +1128,12 @@ impl Collect {
                     "bucket age",
                 );
                 self.cap(at, "aggregate", HostCapability::SharedState, "buckets");
+                self.cap(
+                    at,
+                    "aggregate",
+                    HostCapability::AsyncSleep,
+                    "timeout task sleep / shutdown handoff timeout",
+                );
 
                 // `CompletionCondition` is `#[non_exhaustive]`: a condition
                 // outside the fixed built-in set may carry a closure, so it
@@ -1278,6 +1290,18 @@ impl Collect {
                     "transacted",
                     HostCapability::Transactions,
                     "interactive transaction",
+                );
+                self.cap(
+                    at,
+                    "transacted",
+                    HostCapability::MonotonicClock,
+                    "block/open deadline clock",
+                );
+                self.cap(
+                    at,
+                    "transacted",
+                    HostCapability::AsyncSleep,
+                    "block/open deadline sleep",
                 );
                 self.steps(steps, &format!("{at}.transacted.steps"));
             }
@@ -2381,6 +2405,13 @@ mod tests {
                 .any(|need| need.kind == NeedKind::Component("mock".into())),
             "{needs:?}"
         );
+        assert!(
+            step_needs.iter().any(|need| {
+                need.kind == NeedKind::Capability(HostCapability::AsyncSleep)
+                    && need.needed_for == "shutdown drain grace timeout"
+            }),
+            "{needs:?}"
+        );
     }
 
     #[test]
@@ -2414,7 +2445,8 @@ mod tests {
             BTreeSet::from([
                 HostCapability::BackgroundTasks,
                 HostCapability::MonotonicClock,
-                HostCapability::SharedState
+                HostCapability::SharedState,
+                HostCapability::AsyncSleep
             ])
         );
     }
@@ -2445,7 +2477,11 @@ mod tests {
 
         assert_eq!(
             capabilities_at(&needs, "steps[0].transacted"),
-            BTreeSet::from([HostCapability::Transactions])
+            BTreeSet::from([
+                HostCapability::Transactions,
+                HostCapability::MonotonicClock,
+                HostCapability::AsyncSleep
+            ])
         );
     }
 

@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:ca716cb58ccd4788189f0535132cf80c3185451f80ac28fa23ba4fa08b162d4f",
+  "expert": "experts/e_gpt",
+  "date": "2026-12-26",
+  "rounds": 1,
+  "history": [
+    "spec gate: BLESSED at sha256:680303a9833f4748deb1405ca26d637925b1fe85fbc35d57c662511a9c56767d after 3 re-bless rounds (see .bless.json history in the spec commit)",
+    "plan round 0: BLESS-WITH-FIXES — red acceptance predicate (expect_err panics on Ok, nonzero exit, 3 passes / 4 named failures before Task 1.2); std::time::Duration import; cite the modified requirement by name; three regression commands as explicit pass criteria",
+    "plan round 1: BLESSED — no findings remain. Plan supersedes the spec blessing."
+  ]
+}
