@@ -4,6 +4,7 @@
 - Read .opencode/instructions/openspec-skills.md for skills policy during OpenSpec commands
 - Read CONTEXT-MAP.md for domain language and architecture decisions before any implementation task
 - If you have access to caveman skill, activate it
+- **Always run project commands inside `nix develop`** when `$IN_NIX_SHELL` is unset (and `nix` is available) — see `## DEV ENVIRONMENT (NIX)`
 - Never add to staging something that is in .gitignore
 - For structured feature workflow, use OpenSpec commands (/opsx:propose, /bless, /opsx:apply, /opsx:archive)
 
@@ -30,6 +31,25 @@
 - Canonical workflow references use **stable aliases only** (`w_low` / `w_balanced` / `w_high`, `r_glm` / `r_gpt`, `e_glm` / `e_gpt` / `e_opus`). Versioned worker files (`w_glm5.1`, `w_qwen3.7-pro`, …) are for experiments, never doc/prompt references.
 - **Never run cargo build/test/clippy/check in the main checkout** — always in your feature worktree. The main `./target` (shared, 75G) must stay cold so it can be purged; an agent build in main re-heats it for hours and risks ENOSPC for all concurrent agents. Humans may run pre-push tests in main.
 - **Profiles are debuginfo-free** (`debug=0`, dev/test). Panic messages still show `file:line` (track_caller) — triage works without DWARF. If a task truly needs line-level backtraces or gdb (segfault, dep-frame stacks), use `RUSTFLAGS="-Cdebuginfo=1"` for that single invocation only; never set it permanently (splits fingerprints and the sccache key).
+
+## DEV ENVIRONMENT (NIX)
+
+This repository uses a Nix flake devShell (`flake.nix`, `.envrc`). On NixOS / Nix hosts, project tooling is **not** installed globally on `PATH` — it only exists inside the devShell:
+
+- **Toolchains & binaries:** `cargo`, `rustc` (`wasm32-wasip2`, `rust-src`, `rust-analyzer`), `sccache`, `python3` (required by `scripts/gates-local.sh`), `openspec` (pinned 1.7.0), `mdbook`, `cargo-audit`, `cargo-llvm-cov`, `cargo-mutants` (pinned 27.1.0), `cargo-fuzz` + pinned nightly shim (`cargo +nightly` in `fuzz/`), `bd`, `patchelf`, `pkg-config`, `libxml2`, `libclang`, `rdkafka`.
+- **Required env & hooks:** `RUSTC_WRAPPER=sccache`, `SCCACHE_DIR=/home/shared/sccache`, `LIBCLANG_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`, `RUST_SRC_PATH`, `LLVM_COV`/`LLVM_PROFDATA`, and `$PWD`-relative bridge auto-detection (`CAMEL_{JMS,XML,CXF}_BRIDGE_BINARY_PATH`).
+
+**Rules for agents:**
+
+1. **Check `$IN_NIX_SHELL` first.** If `IN_NIX_SHELL` is already set, run commands directly — do **not** nest `nix develop` (avoids redundant flake evaluation).
+2. **Wrap every toolchain/script command when `$IN_NIX_SHELL` is unset** (common in external harnesses or non-direnv shells):
+   ```bash
+   nix develop -c <command> [args...]
+   nix develop -c bash -c '<cmd1> && <cmd2>'   # prefer batching related commands
+   ```
+   This applies to all `cargo`, `rustc`, `scripts/gates-local.sh`, `scripts/gates-lanes-test.sh`, `python3`, `openspec`, `mdbook`, `cargo-mutants`, and `cargo-fuzz` invocations. Plain host commands (`git`, `ls`, `rg`, or `bd` if already on `PATH`) do not need wrapping.
+3. **Run from your feature worktree, never build in main.** `nix develop` evaluates the worktree's `flake.nix`, leaves `CARGO_TARGET_DIR` unset on `/home/shared` hosts (preserving per-worktree `$WT/target`), and detects bridges relative to `$PWD`. The no-build-in-main rule in `## IMPORTANT` still applies.
+4. **Do not update `flake.lock` incidentally.** Never run `nix flake update` unless the task explicitly calls for it.
 
 ## QUALITY GATES
 

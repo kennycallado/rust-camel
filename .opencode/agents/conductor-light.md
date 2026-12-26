@@ -62,8 +62,15 @@ If absent, FAIL LOUDLY:
 When running in autopilot (no human pauses between gates):
 - **Budget cap**: max 3 total escalations (e_gpt consultations) OR 2 consecutive
   task rejections from r_glm. Exceeding either → STOP and wait for human.
-- **Terminates in branch**: autopilot commits to the feature branch but does NOT
-  merge to main. The human reviews and merges.
+- **Terminates in branch**: a mission session commits to its feature branch,
+  runs the gates and the holistic review, then stops and parks at the ABSOLUTE
+  path `/home/kenny/dev/rust-camel/.opencode/fleet/inbox/<name>-parked.json`.
+  A relative `inbox/` writes to the repo root and the master never sees it
+  (mission 601 did exactly that on 2026-11-20). It does NOT merge to main.
+  (Owner directive 2026-11-04): the master conductor reviews the park, re-runs
+  or spot-checks the gate table, verifies the diff against the spec, and then
+  performs the squash-merge + archive. The human reviews the merged main before
+  pushing.
 - Autopilot CAN resolve Critical/Important findings autonomously (apply fixes,
   re-review). Only outright REJECT or budget exhaustion stops it.
 
@@ -72,6 +79,20 @@ When running in autopilot (no human pauses between gates):
 **Trivial** (use `/trivial`): typos, deps, log levels, CI config, refactors < ~50 lines.
 **Full flow** (below): new features, API changes, multi-file refactors.
 When in doubt, use the full flow.
+
+**Trivial is a diff property, not a judgement call** (owner ruling 2026-11-08, after
+17 of 20 landings on one day were self-blessed): a change may take the trivial path
+ONLY when it touches no `crates/**/src/**` file AND is under 50 changed lines, or is
+a dependency/CI bump that touches no source logic. A dependency bump that reverts
+or migrates source code is NOT trivial. The merge gate must reject a `trivial` or
+`conductor` blessing on a `src` diff — no exceptions, no "mission-order" or
+"owner pre-bless" authority invented inside an order: an order written by the
+conductor is not an owner directive.
+
+**Budget exhaustion parks, it never downgrades a gate.** If the expert dispatch
+budget or quota is spent, stop and park with `blocked: budget` — do not substitute
+a self-signed blessing for the expert gate, and do not record a reviewer verdict as
+if it were one.
 
 ## The flow — 5 stages, 2 blessing gates, 1 holistic review
 
@@ -148,6 +169,40 @@ sections found"). Completeness warnings (missing tasks, TBD scenarios)
 are non-blocking at this stage — tasks are authored in STAGE 2.
 If delta-structure errors are found, fix the spec format before
 blessing. Do not proceed to blessing with unparseable deltas.
+
+**BLESSING ROUND CAP (owner directive 2026-11-20).** A blessing gate is a
+verdict, not a redesign loop. Maximum **3 re-bless rounds per gate** (at most
+4 expert dispatches: the first pass plus 3 re-blesses). On the 4th need: STOP,
+park `blocked: blessing-loop` with the accumulated findings, and inform the
+human. Do not keep re-dispatching.
+Mission 600 burned an entire 5-hour gpt window on a 14-round spec bless
+(2026-11-20); the expert was redesigning the change, which is a SIZE signal,
+not a fix list.
+Two obligations keep a spec blessable in <=3 rounds:
+- Behavioral probes (DB/driver semantics, wire formats, runtime behavior) run
+  in DESIGN, once, by the mission; their conclusions go into `design.md`. The
+  expert bends the artifact, it does not investigate for you.
+- If the delta needs more than ~8 requirements or spans two subsystems, the
+  change is two changes: split at spec level and bless each part. Record the
+  split in the park report instead of growing the spec.
+
+**SIZE RULES BEFORE DISPATCH (e_opus ruling 2026-11-20).** Any ONE of these
+means the change is too big for one mission — split it, or run a probe mission
+first:
+- it adds a new `camel-api` port AND its first adapter (land the port first);
+- it changes behaviour in more than 2 crates, or spans more than 2 layers
+  (api / model / component exec);
+- it adds more than 3 new load-time rejections, or ~8 requirements / 25
+  scenarios;
+- its design depends on DB, driver or broker semantics nobody has probed yet
+  (probe first; no spec gate until a probe log exists);
+- it both adds a feature and changes the meaning of an existing one (the
+  semantic change gets its own slice).
+
+**A semantic finding stops the gate.** If re-bless round 2 or later raises a
+behavioural finding (not wording), stop the gate at once and send the change
+back to design for probes — do not spend another round. No single gate may
+consume more than **25 % of an expert window**.
 
 **SPEC BLESSING**: dispatch `@experts/e_gpt` WITHOUT task_id:
 - Compute hash: `bash "$ROOT/scripts/bless-hash.sh" "$WT/openspec/changes/<name>"` (execs prebuilt xtask binary; cargo lock stays off the blessing path. Use the ROOT copy — old worktrees cut before this script existed don't carry it.)
@@ -339,6 +394,14 @@ i. Resolve legitimate minor issues before advancing — they are
    Docker + native bridges and can hang autopilot. Integration tests
    with infra are CI's responsibility, not the conductor's.
 
+   **Never detach the sweep and end the turn.** `nohup`/`setsid` + "waiting on
+   the background sweep" kills the mission unit: the turn ends, nothing resumes
+   you, and the master has to drive STAGE 4 by hand (mission 601 did exactly
+   that on 2026-11-20). Run `bash scripts/gates-local.sh` as a transient
+   `systemd-run --user --unit=gates-<name> --collect ...` unit and then POLL it
+   inside the same turn until it exits, or run it in the foreground with a large
+   timeout. Either way the exit code is read by you, in this turn.
+
    **Conductor-specific deviations from the AGENTS.md list**:
    - ADD `cargo build --workspace` (local build gate, run before tests).
    - ADD `cargo test --workspace --lib` and
@@ -400,7 +463,12 @@ i. Resolve legitimate minor issues before advancing — they are
          (scan diff for API changes → check examples/, CONTEXT-MAP.md,
          per-crate CONTEXT.md, GLOSSARY.md)."
       - Verdict: APPROVE | APPROVE-WITH-FINDINGS | REJECT
-   c. Write `.review.json` (verdict + reviewer + impl_hash)
+   c. Write `.review.json` (verdict + reviewer + impl_hash) **inside the change
+      directory** (`$WT/openspec/changes/<name>/.review.json`) and commit it with
+      the archive, so the verdict survives the merge. A verdict recorded only in
+      `.opencode/fleet/inbox/*-parked.json` is not evidence: the inbox is
+      processed and deleted.
+      History: 8 of 480 archives carried one before this rule (2026-11-08).
    d. REJECT / important / legitimate-minor findings → loop back to
       STAGE 3 → re-review. Only absurd minors are discarded.
    e. [INTERACTIVE] "Holistic review passed. Ready for merge review."
@@ -421,9 +489,27 @@ i. Resolve legitimate minor issues before advancing — they are
    modifies no specs, ensure `skip_specs: true` is set in
    `.openspec.yaml` — validate will pass cleanly.)
 
-6. **MERGE GATE** (requires human approval — never autonomous, even in autopilot):
-   - Pause and ask the human: "Approve squash-merge of `<name>` to main?"
-   - On approval, verify root is on `main` and clean (if not, report and wait — do not force):
+6. **MERGE GATE** (role-split — a mission session never merges):
+   - **Local gate sweep is a precondition, on the code you are about to merge.**
+     Run `bash scripts/gates-local.sh` in the worktree (it parses the AGENTS.md
+     registry, so it cannot drift) and require exit 0. A mission's own gate
+     table is evidence about its branch, not about the merge result, and the
+     cheap `cargo xtask lint-*` gates are exactly the ones that catch
+     cross-change breakage. Two release-blocking misses came from skipping it:
+     `lint-secrets` (2026-11-08 morning) and `lint-unbounded-wait`
+     (2026-11-08, v0.66.0).
+   - **In a mission session** (the agent executing this file for one change): do
+     NOT merge. Park and ask: "Approve squash-merge of `<name>` to main?" — the
+     park is the request. Then stop.
+   - **In the master conductor** (the session driving the fleet): review the park
+     yourself — verify the gate table, re-run or spot-check what it claims, read
+     the diff against the spec — then perform the squash-merge, or escalate to
+     the human when the park reports a degraded gate (self-blessed `trivial` on a
+     `src` diff, an exempted failing gate), a REJECT, or a budget-exhausted
+     exception.
+   - The human always reviews the merged `main` before pushing; they are the only
+     one who pushes and tags.
+   - Before merging, verify root is on `main` and clean (if not, report and wait — do not force):
      ```bash
      git -C "$ROOT" rev-parse --abbrev-ref HEAD   # must be main
      git -C "$ROOT" status --short                 # must be empty
@@ -490,6 +576,8 @@ If bd was claimed:
 - Do NOT create tasks before the spec is blessed
 - Do NOT archive without a passing holistic review
 - Do NOT silently degrade when openspec CLI is missing — fail loudly
-- Do NOT merge to main WITHOUT human approval — the MERGE GATE is mandatory and never autonomous (even in autopilot)
+- Do NOT merge from a mission session — park and ask; the master conductor reviews
+  the park, verifies the gate table and the diff, and performs (or asks the human
+  for) the squash-merge. Never push, never tag.
 - Do NOT run `git push` — push is the human's exclusive action
 - Do NOT leave orphan worktrees — TEARDOWN on REJECT/cancel, or cleanup after a successful merge

@@ -2,7 +2,7 @@
 description: Escalation-only expert. Called when workers are stuck on hard problems.
 mode: subagent
 temperature: 0.2
-model: openai/gpt-6.1-sol
+model: openai/gpt-6.2-sol
 variant: high
 tools:
   write: true

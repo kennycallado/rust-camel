@@ -4,30 +4,20 @@
     "./.opencode/instructions/behavior.md",
     "./.opencode/instructions/ultrathink.md"
   ],
-  "permission": {
-    "external_directory": {
-      "*": "ask",
-      "/tmp/**": "allow",
-      "~/.agents/**": "allow",
-      "~/.cargo/registry/**": "allow",
-      "~/.config/rust-camel/**": "allow",
-      "/home/shared/rust-camel-worktrees/**": "allow"
-    },
-    "bash": {
-      "*": "allow",
-      "git push*": "deny",
-      "*curl*": "deny",
-      "*wget*": "deny",
-      "*/dev/tcp*": "deny",
-      "*chmod 777*": "deny"
-    }
-  },
-  "mcp": {
-    "context-mode": {
-      "enabled": true
-    },
-    "gh_grep": {
-      "enabled": true
-    }
-  }
+  "permissions": [
+    { "action": "bash", "resource": "git push*", "effect": "deny" },
+    { "action": "bash", "resource": "*curl*", "effect": "deny" },
+    { "action": "bash", "resource": "*wget*", "effect": "deny" },
+    { "action": "bash", "resource": "*/dev/tcp*", "effect": "deny" },
+    { "action": "bash", "resource": "*chmod 777*", "effect": "deny" },
+    { "action": "external_directory", "resource": "/tmp/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/kenny/.agents/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/kenny/.cargo/registry/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/kenny/.config/rust-camel/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/kenny/.config/opencode/context-mode/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/shared/rust-camel-worktrees/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/shared/tmp/**", "effect": "allow" },
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "bash", "resource": "*", "effect": "allow" }
+  ]
 }
