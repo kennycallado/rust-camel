@@ -89,7 +89,14 @@ fn authority_windows(input: &str) -> Vec<(usize, usize)> {
             // immediately after a maximal run of `/` and `\`), so the
             // introducer slashes and backslashes stay visible.
             let start = i;
-            windows.push((start, end));
+            // Skip nested windows subsumed by an enclosing authority window so
+            // emitted intervals remain strictly disjoint and ascending.
+            if windows
+                .last()
+                .is_none_or(|&(_, prev_end)| start >= prev_end)
+            {
+                windows.push((start, end));
+            }
         }
     }
     windows
@@ -342,8 +349,11 @@ pub fn redact_url_with_query_allowlist_untruncated(
 
 /// Shared implementation for the truncating and untruncated variants.
 /// `cap` is `Some(256)` for the diagnostic surface and `None` for stable
-/// identity material. When capped, the fragment sentinel is reserved before
-/// the cut so the cap never splits it (e_gpt stage-4).
+/// identity material. Fragments are stripped before query splitting so a
+/// sensitive or credential-shaped query pair cannot swallow `#` and expose
+/// `&`-delimited fragment bytes. When capped, the fragment sentinel is
+/// reserved before the cut with saturating subtraction so `cap < 11` never
+/// underflows and `cap >= 11` keeps `#[redacted]` intact (e_gpt stage-4).
 fn redact_url_with_query_allowlist_impl(
     raw: &str,
     sensitive_key_substrings: &[&str],
@@ -351,8 +361,15 @@ fn redact_url_with_query_allowlist_impl(
 ) -> String {
     // 1) Mask userinfo in every authority window (see [`mask_authority_windows`]).
     let after_userinfo = mask_authority_windows(raw);
-    // 2) Redact sensitive query params, keep the rest for diagnosability.
-    let mut out = match after_userinfo.split_once('?') {
+    // 2) Strip fragments before query splitting so a sensitive or
+    // credential-shaped query pair cannot swallow `#` and expose
+    // `&`-delimited fragment bytes.
+    let (before_fragment, has_fragment) = match after_userinfo.split_once('#') {
+        Some((before, _)) => (before, true),
+        None => (after_userinfo.as_str(), false),
+    };
+    // 3) Redact sensitive query params, keep the rest for diagnosability.
+    let mut out = match before_fragment.split_once('?') {
         Some((base, query)) => {
             let redacted: Vec<String> = query
                 .split('&')
@@ -380,15 +397,14 @@ fn redact_url_with_query_allowlist_impl(
                 .collect();
             format!("{base}?{}", redacted.join("&"))
         }
-        None => after_userinfo,
+        None => before_fragment.to_string(),
     };
-    // 3) Fragments are never echoed. Reserve the sentinel bytes before
+    // 4) Fragments are never echoed. Reserve the sentinel bytes before
     // truncating so the cap never splits the appended `#[redacted]`
     // (e_gpt stage-4); the kept query content is part of the base.
-    if let Some(i) = out.find('#') {
-        out.truncate(i);
+    if has_fragment {
         if let Some(cap) = cap {
-            truncate_utf8_safe(&mut out, cap - 11);
+            truncate_utf8_safe(&mut out, cap.saturating_sub(11));
         }
         out.push_str("#[redacted]");
     }
@@ -1450,5 +1466,303 @@ mod tests {
     #[test]
     fn credential_shaped_key_predicate_flags_percent_encoded() {
         assert!(is_credential_shaped_key("user%3Asecret%40host"));
+    }
+
+    // ── Regression pins (proptest-redact-sse) ───────────────────────────
+
+    #[test]
+    fn allowlist_impl_handles_cap_below_eleven_without_underflow() {
+        let input = "tcp://host:61616?keepAlive=true#secret";
+        for cap in 0usize..11 {
+            let out = redact_url_with_query_allowlist_impl(input, JMS_KEYS, Some(cap));
+            assert!(
+                out.len() <= cap,
+                "cap={cap}: len={} > cap ({out:?})",
+                out.len()
+            );
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            assert!(
+                !out.contains("secret"),
+                "cap={cap}: fragment secret leaked: {out:?}"
+            );
+            if cap == 0 {
+                assert!(out.is_empty(), "cap=0 must produce empty string: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn allowlist_strips_ampersand_fragment_before_query_splitting() {
+        let sensitive = "tcp://host?password=p#a=1&b=SECRET";
+        for out in [
+            redact_url_with_query_allowlist(sensitive, JMS_KEYS),
+            redact_url_with_query_allowlist_untruncated(sensitive, JMS_KEYS),
+        ] {
+            assert_eq!(out, "tcp://host?password=<redacted>#[redacted]");
+            assert!(!out.contains("SECRET"), "fragment secret leaked: {out:?}");
+        }
+
+        let credential_shaped = "tcp://host?keep=1#u:p@h&b=SECRET";
+        for out in [
+            redact_url_with_query_allowlist(credential_shaped, &[]),
+            redact_url_with_query_allowlist_untruncated(credential_shaped, &[]),
+        ] {
+            assert_eq!(out, "tcp://host?keep=1#[redacted]");
+            assert!(!out.contains("SECRET"), "fragment secret leaked: {out:?}");
+        }
+    }
+
+    #[test]
+    fn nested_backslash_authority_window_masks_without_panic_or_corruption() {
+        let inputs = [
+            "//ab:\\1234@",
+            "http://ab:\\user:password@host",
+            "http://ab:\\@",
+            "//ab:\\/user:pass@host",
+        ];
+        for input in inputs {
+            let _ = redact_url(input);
+            let _ = redact_url_fail_closed(input);
+            let _ = redact_url_with_query_allowlist(input, JMS_KEYS);
+            let _ = redact_url_with_query_allowlist_untruncated(input, JMS_KEYS);
+        }
+
+        assert_eq!(redact_url("//ab:\\1234@"), "//***@");
+        assert_eq!(
+            redact_url("http://ab:\\user:password@host"),
+            "http://***@host"
+        );
+        assert_eq!(redact_url("http://ab:\\@"), "http://***@");
+        assert_eq!(
+            redact_url_fail_closed("http://ab:\\user:password@host"),
+            "[redacted]"
+        );
+        assert_eq!(redact_url("//ab:\\/user:pass@host"), "//ab:\\/***@host");
+    }
+
+    mod proptests {
+        use proptest::collection::vec;
+        use proptest::prelude::{
+            ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
+        };
+        use proptest::sample::select;
+        use proptest::test_runner::FileFailurePersistence;
+
+        use super::{
+            JMS_KEYS, authority_windows, mask_authority_windows, redact_host, redact_url,
+            redact_url_fail_closed, redact_url_with_query_allowlist,
+            redact_url_with_query_allowlist_impl, redact_url_with_query_allowlist_untruncated,
+            window_has_at_sign,
+        };
+
+        const ADVERSARIAL_TOKENS: &[&str] = &[
+            "http://",
+            "https://",
+            "tcp://",
+            "foo:\\",
+            "a:\\",
+            "//",
+            "////",
+            "\\",
+            "\\\\",
+            "/\\",
+            "\\/",
+            "@",
+            ":",
+            "?",
+            "#",
+            "&",
+            "=",
+            "/",
+            "%40",
+            "%3A",
+            "%3a",
+            "%2F",
+            "%2f",
+            "%77",
+            "password",
+            "user",
+            "secret",
+            "日",
+            "é",
+            "[redacted]",
+            "<redacted>",
+        ];
+
+        fn no_persist_config() -> ProptestConfig {
+            ProptestConfig {
+                failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn adversarial_url_strategy() -> impl Strategy<Value = String> {
+            let token = prop_oneof![
+                4 => select(ADVERSARIAL_TOKENS).prop_map(str::to_string),
+                1 => vec(any::<char>(), 1..=4)
+                    .prop_map(|chars| chars.into_iter().collect::<String>()),
+            ];
+            vec(token, 0..=48).prop_map(|parts| parts.concat())
+        }
+
+        fn secret_token_strategy() -> impl Strategy<Value = String> {
+            "[a-z0-9]{12}".prop_map(|suffix| format!("CAMELSECRET_{suffix}"))
+        }
+
+        fn build_credential_url(marker: &str, placement: usize) -> (String, bool) {
+            let host = "broker.example";
+            match placement {
+                // (a) `//` authority userinfo
+                0 => (format!("https://user:{marker}@{host}/p"), true),
+                1 => (format!("https://ok/a//user:{marker}@evil/"), true),
+                // (b) `>= 2`-char scheme backslash
+                2 => (format!("foo:\\{marker}@evil/"), true),
+                // (c) `>= 2`-run backslash
+                3 => (format!("a:\\\\{marker}@evil/"), true),
+                // (d) 1-char-scheme single-`\` with `:`
+                4 => (format!("x:\\user:{marker}@evil/"), true),
+                // (e) strict-redactor benign query (allowlist intentionally keeps benign params)
+                5 => (format!("https://{host}/p?note={marker}"), false),
+                // (f) sensitive query values with literal or percent-encoded key
+                6 => (["tcp://", host, "?password=", marker].concat(), true),
+                7 => (format!("tcp://{host}?pass%77ord={marker}"), true),
+                // (g) credential-shaped query keys and values (literal and percent-encoded)
+                8 => (format!("tcp://{host}?next=user:{marker}@evil"), true),
+                9 => (
+                    format!("tcp://{host}?next=http%3A%2F%2Fuser%3A{marker}%40evil"),
+                    true,
+                ),
+                10 => (format!("tcp://{host}?user%3A{marker}%40evil=1"), true),
+                11 => (format!("tcp://{host}?user:{marker}@evil=1"), true),
+                // (h) fragments, including `&`-bearing fragments after sensitive/credential pairs
+                12 => (format!("tcp://{host}/p#{marker}"), true),
+                13 => (
+                    ["tcp://", host, "?password=p#a=1&b=", marker].concat(),
+                    true,
+                ),
+                _ => (format!("tcp://{host}?keep=1#u:p@h&b={marker}"), true),
+            }
+        }
+
+        proptest! {
+            #![proptest_config(no_persist_config())]
+
+            #[test]
+            fn prop_redact_panic_free_utf8_and_caps(
+                s in prop_oneof![any::<String>(), adversarial_url_strategy()],
+                cap in 0usize..=300,
+            ) {
+                let strict = redact_url(&s);
+                prop_assert!(strict.len() <= 256, "redact_url exceeded 256: len={}", strict.len());
+
+                let fc = redact_url_fail_closed(&s);
+                prop_assert!(fc.len() <= 256, "redact_url_fail_closed exceeded 256: len={}", fc.len());
+
+                let allow = redact_url_with_query_allowlist(&s, JMS_KEYS);
+                prop_assert!(
+                    allow.len() <= 256,
+                    "redact_url_with_query_allowlist exceeded 256: len={}",
+                    allow.len()
+                );
+
+                let _untruncated = redact_url_with_query_allowlist_untruncated(&s, JMS_KEYS);
+
+                let capped = redact_url_with_query_allowlist_impl(&s, JMS_KEYS, Some(cap));
+                prop_assert!(
+                    capped.len() <= cap,
+                    "capped allowlist exceeded cap={cap}: len={}",
+                    capped.len()
+                );
+                if s.contains('#') && cap >= 11 {
+                    prop_assert!(
+                        capped.ends_with("#[redacted]"),
+                        "fragment sentinel split/missing for cap={cap}: {capped:?} (raw={s:?})"
+                    );
+                }
+
+                let _host = redact_host(&s);
+            }
+
+            #[test]
+            fn prop_proven_redactors_are_idempotent(
+                s in prop_oneof![any::<String>(), adversarial_url_strategy()],
+            ) {
+                let masked = mask_authority_windows(&s);
+                prop_assert_eq!(mask_authority_windows(&masked), masked);
+
+                let strict = redact_url(&s);
+                prop_assert_eq!(redact_url(&strict), strict);
+
+                let fc = redact_url_fail_closed(&s);
+                prop_assert_eq!(redact_url_fail_closed(&fc), fc);
+
+                let host = redact_host(&s);
+                prop_assert_eq!(redact_host(&host), host);
+            }
+
+            #[test]
+            fn prop_authority_window_fail_closed_and_host_invariants(
+                s in prop_oneof![any::<String>(), adversarial_url_strategy()],
+            ) {
+                let masked = mask_authority_windows(&s);
+                let windows = authority_windows(&masked);
+                for (start, end) in windows {
+                    if let Some(at) = masked[start..end].rfind('@') {
+                        prop_assert_eq!(&masked[start..start + at], "***");
+                    }
+                }
+
+                let has_at = window_has_at_sign(&s);
+                let fc = redact_url_fail_closed(&s);
+                let strict = redact_url(&s);
+                if has_at {
+                    prop_assert_eq!(fc, "[redacted]");
+                } else {
+                    prop_assert_eq!(fc, strict);
+                }
+
+                let host = redact_host(&s);
+                if let Some((_, after)) = s.rsplit_once('@') {
+                    prop_assert_eq!(host, format!("***@{after}"));
+                } else {
+                    prop_assert_eq!(host, s);
+                }
+            }
+
+            #[test]
+            fn prop_structured_credentials_never_leak(
+                marker in secret_token_strategy(),
+                placement in 0usize..15,
+            ) {
+                let (url, check_allowlist) = build_credential_url(&marker, placement);
+
+                let strict = redact_url(&url);
+                prop_assert!(
+                    !strict.contains(&marker),
+                    "redact_url leaked secret for placement {placement}: {strict:?}"
+                );
+
+                let fc = redact_url_fail_closed(&url);
+                prop_assert!(
+                    !fc.contains(&marker),
+                    "redact_url_fail_closed leaked secret for placement {placement}: {fc:?}"
+                );
+
+                if check_allowlist {
+                    let allow = redact_url_with_query_allowlist(&url, JMS_KEYS);
+                    prop_assert!(
+                        !allow.contains(&marker),
+                        "redact_url_with_query_allowlist leaked secret for placement {placement}: {allow:?}"
+                    );
+
+                    let allow_untruncated =
+                        redact_url_with_query_allowlist_untruncated(&url, JMS_KEYS);
+                    prop_assert!(
+                        !allow_untruncated.contains(&marker),
+                        "redact_url_with_query_allowlist_untruncated leaked secret for placement {placement}: {allow_untruncated:?}"
+                    );
+                }
+            }
+        }
     }
 }

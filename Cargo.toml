@@ -289,6 +289,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
 ] }
 criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+proptest = "1"
 csv = "1"
 proc-macro2 = "1.0"
 prometheus = "0.14"

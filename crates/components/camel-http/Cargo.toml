@@ -69,6 +69,7 @@ flate2 = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 rcgen = { workspace = true }
 criterion.workspace = true
+proptest = { workspace = true }
 
 [[bench]]
 name = "registry"

@@ -2655,3 +2655,306 @@ async fn sse_reconnect_connection_refused_is_retriable() {
 
     harness.shutdown().await;
 }
+
+mod proptests {
+    use camel_component_api::CamelError;
+    use proptest::collection::vec;
+    use proptest::option::of;
+    use proptest::prelude::{
+        ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
+    };
+    use proptest::strategy::Just;
+    use proptest::test_runner::FileFailurePersistence;
+
+    use super::super::{OVERSIZE_EVENT_MESSAGE, SseFrame, SseFrameParser};
+
+    fn no_persist_config() -> ProptestConfig {
+        ProptestConfig {
+            failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn run_chunked(max_event_bytes: usize, chunks: &[&[u8]]) -> Result<Vec<SseFrame>, String> {
+        let mut parser = SseFrameParser::new(max_event_bytes);
+        let mut frames = Vec::new();
+        for chunk in chunks {
+            match parser.push(chunk) {
+                Ok(mut out) => frames.append(&mut out),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        match parser.finish() {
+            Ok(mut out) => {
+                frames.append(&mut out);
+                Ok(frames)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn partition_bytes<'a>(bytes: &'a [u8], split_sizes: &[usize]) -> Vec<&'a [u8]> {
+        let mut chunks = Vec::with_capacity(split_sizes.len() + 1);
+        let mut offset = 0usize;
+        for &size in split_sizes {
+            if size == 0 {
+                chunks.push(&b""[..]);
+                continue;
+            }
+            if offset >= bytes.len() {
+                break;
+            }
+            let end = offset.saturating_add(size).min(bytes.len());
+            chunks.push(&bytes[offset..end]);
+            offset = end;
+        }
+        if offset < bytes.len() {
+            chunks.push(&bytes[offset..]);
+        }
+        chunks
+    }
+
+    fn cr_lf_free_utf8_strategy() -> impl Strategy<Value = Vec<u8>> {
+        "[^\r\n]{0,32}".prop_map(String::into_bytes)
+    }
+
+    fn sse_line_strategy() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            Just(b":keep-alive".to_vec()),
+            Just(b":".to_vec()),
+            cr_lf_free_utf8_strategy().prop_map(|v| [b":".as_slice(), &v].concat()),
+            cr_lf_free_utf8_strategy().prop_map(|v| [b"event: ".as_slice(), &v].concat()),
+            cr_lf_free_utf8_strategy().prop_map(|v| [b"id: ".as_slice(), &v].concat()),
+            any::<u64>().prop_map(|n| format!("retry: {n}").into_bytes()),
+            "[a-zA-Z_-]{1,12}".prop_map(|s| format!("retry: {s}").into_bytes()),
+            cr_lf_free_utf8_strategy().prop_map(|v| [b"data: ".as_slice(), &v].concat()),
+            cr_lf_free_utf8_strategy().prop_map(|v| [b"data:".as_slice(), &v].concat()),
+            Just(b"data:".to_vec()),
+            Just(b"foo: bar".to_vec()),
+            Just(Vec::new()),
+        ]
+    }
+
+    fn structured_sse_bytes_strategy() -> impl Strategy<Value = Vec<u8>> {
+        let terminator = prop_oneof![
+            Just(b"\n".as_slice()),
+            Just(b"\r\n".as_slice()),
+            Just(b"\r".as_slice()),
+        ];
+        (
+            any::<bool>(),
+            vec((sse_line_strategy(), terminator), 0..=24),
+            of(sse_line_strategy()),
+        )
+            .prop_map(|(with_bom, lines, tail)| {
+                let mut out = Vec::new();
+                if with_bom {
+                    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                }
+                for (line, term) in lines {
+                    out.extend_from_slice(&line);
+                    out.extend_from_slice(term);
+                }
+                if let Some(tail) = tail {
+                    out.extend_from_slice(&tail);
+                }
+                out
+            })
+    }
+
+    fn render_uniform(lines: &[Vec<u8>], tail: Option<&[u8]>, terminator: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for line in lines {
+            out.extend_from_slice(line);
+            out.extend_from_slice(terminator);
+        }
+        if let Some(tail) = tail {
+            out.extend_from_slice(tail);
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(no_persist_config())]
+
+        #[test]
+        fn prop_sse_raw_bytes_chunk_split_invariance(
+            bytes in vec(any::<u8>(), 0..=256),
+            split_sizes in vec(0usize..=16, 0..=64),
+            max_event_bytes in 1usize..=512,
+        ) {
+            let single = run_chunked(max_event_bytes, &[&bytes]);
+            let chunks = partition_bytes(&bytes, &split_sizes);
+            let split = run_chunked(max_event_bytes, &chunks);
+            let one_byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+            let by_one = run_chunked(max_event_bytes, &one_byte_chunks);
+
+            prop_assert_eq!(&split, &single);
+            prop_assert_eq!(&by_one, &single);
+            if let Ok(frames) = single {
+                for frame in frames {
+                    if let SseFrame::Event(ev) = frame {
+                        prop_assert!(
+                            ev.data.len() <= max_event_bytes,
+                            "emitted event data len={} exceeded max_event_bytes={max_event_bytes}",
+                            ev.data.len()
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prop_sse_structured_stream_chunk_split_invariance(
+            bytes in structured_sse_bytes_strategy(),
+            split_sizes in vec(0usize..=12, 0..=64),
+            max_event_bytes in 1usize..=512,
+        ) {
+            let single = run_chunked(max_event_bytes, &[&bytes]);
+            let chunks = partition_bytes(&bytes, &split_sizes);
+            let split = run_chunked(max_event_bytes, &chunks);
+            let one_byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+            let by_one = run_chunked(max_event_bytes, &one_byte_chunks);
+
+            prop_assert_eq!(&split, &single);
+            prop_assert_eq!(&by_one, &single);
+            if let Ok(frames) = single {
+                for frame in frames {
+                    if let SseFrame::Event(ev) = frame {
+                        prop_assert!(
+                            ev.data.len() <= max_event_bytes,
+                            "emitted event data len={} exceeded max_event_bytes={max_event_bytes}",
+                            ev.data.len()
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prop_sse_leading_bom_chunk_split_equivalence(
+            stream in prop_oneof![vec(any::<u8>(), 0..=128), structured_sse_bytes_strategy()]
+                .prop_filter("non-BOM stream", |b| !b.starts_with(&[0xEF, 0xBB, 0xBF])),
+            split_sizes in vec(0usize..=8, 0..=64),
+            max_event_bytes in 1usize..=512,
+        ) {
+            let prefixed = [&[0xEF, 0xBB, 0xBF][..], &stream[..]].concat();
+
+            let unprefixed = run_chunked(max_event_bytes, &[&stream]);
+            let prefixed_single = run_chunked(max_event_bytes, &[&prefixed]);
+            let prefixed_chunks = partition_bytes(&prefixed, &split_sizes);
+            let prefixed_split = run_chunked(max_event_bytes, &prefixed_chunks);
+            let prefixed_bom_split = run_chunked(
+                max_event_bytes,
+                &[&[][..], &[0xEF], &[], &[0xBB], &[], &[0xBF], &stream[..]],
+            );
+            let one_byte_chunks: Vec<&[u8]> = prefixed.chunks(1).collect();
+            let prefixed_by_one = run_chunked(max_event_bytes, &one_byte_chunks);
+
+            prop_assert_eq!(&prefixed_single, &unprefixed);
+            prop_assert_eq!(&prefixed_split, &unprefixed);
+            prop_assert_eq!(&prefixed_bom_split, &unprefixed);
+            prop_assert_eq!(&prefixed_by_one, &unprefixed);
+        }
+
+        #[test]
+        fn prop_sse_uniform_line_ending_equivalence(
+            lines in vec(sse_line_strategy(), 0..=24),
+            tail in of(sse_line_strategy()),
+            max_event_bytes in 1usize..=512,
+        ) {
+            let lf = render_uniform(&lines, tail.as_deref(), b"\n");
+            let crlf = render_uniform(&lines, tail.as_deref(), b"\r\n");
+            let cr = render_uniform(&lines, tail.as_deref(), b"\r");
+
+            let lf_res = run_chunked(max_event_bytes, &[&lf]);
+            let crlf_res = run_chunked(max_event_bytes, &[&crlf]);
+            let cr_res = run_chunked(max_event_bytes, &[&cr]);
+
+            prop_assert_eq!(&lf_res, &crlf_res);
+            prop_assert_eq!(&lf_res, &cr_res);
+        }
+
+        #[test]
+        fn prop_sse_oversize_data_fails_closed(
+            max_event_bytes in 1usize..=512,
+            mut non_empty_lines in vec(vec(b'a'..=b'z', 1..=64), 1..=16),
+            terminated in any::<bool>(),
+            leading_empty in 0usize..=3,
+            split_sizes in vec(0usize..=16, 0..=64),
+        ) {
+            let joined_len: usize = non_empty_lines.iter().map(Vec::len).sum::<usize>()
+                + (non_empty_lines.len() - 1);
+            if joined_len <= max_event_bytes
+                && let Some(last) = non_empty_lines.last_mut()
+            {
+                last.resize(last.len() + (max_event_bytes + 1 - joined_len), b'x');
+            }
+
+            let mut bytes = Vec::new();
+            for _ in 0..leading_empty {
+                bytes.extend_from_slice(b"data:\n");
+            }
+            for (idx, line) in non_empty_lines.iter().enumerate() {
+                bytes.extend_from_slice(b"data: ");
+                bytes.extend_from_slice(line);
+                if idx + 1 < non_empty_lines.len() || terminated {
+                    bytes.push(b'\n');
+                }
+            }
+            if terminated {
+                bytes.push(b'\n');
+            }
+
+            let mut parser = SseFrameParser::new(max_event_bytes);
+            let mut events = Vec::new();
+            let mut captured_err = None;
+            for chunk in partition_bytes(&bytes, &split_sizes) {
+                match parser.push(chunk) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if matches!(frame, SseFrame::Event(_)) {
+                                events.push(frame);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        captured_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if captured_err.is_none() {
+                match parser.finish() {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if matches!(frame, SseFrame::Event(_)) {
+                                events.push(frame);
+                            }
+                        }
+                    }
+                    Err(err) => captured_err = Some(err),
+                }
+            }
+
+            prop_assert!(
+                events.is_empty(),
+                "oversize data block must emit zero events, got {events:?}"
+            );
+            match captured_err {
+                Some(CamelError::Io(message)) => {
+                    prop_assert_eq!(message, OVERSIZE_EVENT_MESSAGE);
+                }
+                other => prop_assert!(
+                    false,
+                    "expected Err(CamelError::Io(OVERSIZE_EVENT_MESSAGE)), got {other:?}"
+                ),
+            }
+            prop_assert!(
+                parser.data.len() <= max_event_bytes,
+                "parser.data.len()={} exceeded max_event_bytes={max_event_bytes}",
+                parser.data.len()
+            );
+        }
+    }
+}
