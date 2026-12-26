@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-12-26
+skip_specs: true
+# Reason: no change to Camel's specified API, configuration, or route
+# semantics. Cargo.lock-only fix that restores compliance with the existing
+# openspec/specs/wasm-kernel-compilation/spec.md requirement
+# "Lockfile edges and closure stability", which sanctions exactly this
+# `cargo update -p ahash` result (ahash drops its getrandom 0.3.4 edge,
+# tempfile moves getrandom 0.3.4 -> 0.4.4). No spec requirement changes, so
+# no delta applies.

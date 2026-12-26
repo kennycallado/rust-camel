@@ -1,0 +1,30 @@
+{
+  "kind": "spec",
+  "change": "wasm32-getrandom-rmeta-fix",
+  "verdict": "BLESSED",
+  "hash": "sha256:5d1b82aa390fc284705a675ff481c2a333394e5251d81e70b18dc4d3a08c5a7f",
+  "expert": "@experts/e_gpt",
+  "rounds": 3,
+  "date": "2026-12-26",
+  "notes": "Rounds 1-2 BLESS-WITH-FIXES (feature-tree closure evidence, tempfile/audit wording, probe provenance); round 3 BLESSED. skip_specs: true retained (compliance restoration of wasm-kernel-compilation spec).",
+  "plan_gate": {
+    "obtained": false,
+    "rounds": 3,
+    "hashes": [
+      {"round": 1, "hash": "sha256:21a3f3b091e2f858dc1679a536cbeeab75d8b7db9cefb39e97242a819f6110fd", "verdict": "BLESS-WITH-FIXES", "summary": "build-context closure lens, baseline provenance, fail-closed task specs, park-gate coverage"},
+      {"round": 2, "hash": "sha256:76f92fd4aefe509b9b38294991500cdede835aea43042acdde764a0580f77ca9", "verdict": "PARK blocked:scope-stop", "summary": "config-preserving lens loses getrandom v0.3.4 [] at workspace root under the committed two-edge fix; owner ruling requested"},
+      {"round": 3, "hash": "sha256:c9fad33a293307028d54c37bd7012a0e5dfa02e30368f3c8ccf16aac8fd973be", "verdict": "PARK blocked:scope-stop", "summary": "narrow one-line ahash-edge variant probed (metadata --locked OK, config-preserving workspace root IDENTICAL, camel-processor wasm32 exit 0) but not authorized by current spec wording; expert recommends option B pending owner approval"}
+    ],
+    "outcome": "Owner ruling 2026-12-26 (e_opus, delegated authority): Option A accepted; B rejected. One authorized re-bless round run:",
+    "round_4": {
+      "hash": "sha256:cfa90ad41df353e90f27cca4f574a8da4d6ad20c35e797bcc8edc8ebc5646cde",
+      "verdict": "BLESS-WITH-FIXES — cap exhausted; no further re-bless per ruling",
+      "findings": [
+        "census not fail-closed (cargo tree exit masked by pipeline) — FIXED: member-census-v2.sh checks both capture exits, aborts naming member+worktree",
+        "protected-root comparisons must be configuration-preserving — FIXED: closure-tree-captures-identical rewritten to -f '{p} [{f}]' from the baseline worktree; measured camel-auth 537 / cli-default 2712 / cli-flavor 2712 all IDENTICAL; workspace-root diff asserted == the owner-ruled authorized delta exactly"
+      ],
+      "post_fix_hash": "sha256:183d5d2652ff202801f91203900dd5caf224368b7493c8a07db377606367eec5",
+      "resolution": "Per owner mission order: verification completed and mission parked at the MERGE GATE with a HUMAN TICKET noting the plan-bless cap outcome (last verdict BLESS-WITH-FIXES; both findings fixed post-verdict; no BLESSED verdict obtained under the cap). Human/master reviews the park."
+    }
+  }
+}
