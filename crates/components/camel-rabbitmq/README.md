@@ -122,9 +122,39 @@ The component is at-least-once. A broker restart, a mid-flight stop, or a droppe
 the broker redeliver, so a consumer must tolerate duplicates.
 
 Each engine stamps the connection generation of the channel it consumes on. A delivery whose
-connection has been replaced is dropped with no ack or nack, so the broker redelivers it after
-reconnect. A local cancellation cancels only this consumer's engines and preserves the shared
-connection and the sibling engines on it.
+connection has been replaced is dropped, so the broker redelivers it after reconnect. A dropped
+pre-reconnect stale tag sends no ack or nack and records no consume operation outcome. A local
+cancellation cancels only this consumer's engines and preserves the shared connection and the
+sibling engines on it.
+
+## Confirm timeout and delivery uncertainty
+
+Publisher confirms are always on. A publish success is observed only when the broker confirm is
+received, and the success semantics differ between InOnly and InOut:
+
+- An InOnly publish succeeds only when the broker confirm verdict is observed (`Ack(None)`, S1).
+- An InOut request's confirm is S1, and success additionally requires the correlated reply within
+  `replyTimeout`. A reply timeout leaves only the reply unknown; the request is confirmed.
+
+`Nack` and a `mandatory` `basic.return` are explicit negative verdicts. A confirm timeout after
+`basic_publish` does not prove nondelivery; it leaves delivery unknown, so the message may be absent,
+present once, or duplicated. The component does not retry a publish. The route owns retry and
+idempotency.
+
+Cleanup differs by lane:
+
+- A cached InOnly channel invalidates its cache entry and attempts a best-effort close bounded by
+  1 s; the next publish uses a fresh channel.
+- A mandatory InOnly publish (`mandatory=true`) runs on its own dedicated channel, so a FIFO
+  `basic.return` cannot pair with another publish's confirm, and gets the same best-effort 1 s
+  close after its verdict or timeout. Only a mandatory InOnly publish gets a dedicated channel; a
+  mandatory InOut request still shares the InOut reply session.
+- The InOut reply lane retires its confirm accounting on timeout without an explicit channel close;
+  the next request uses a fresh reply session. An InOut lane-admission timeout happens before
+  `basic_publish` and means the request was not sent, and the lane is not retired. A post-publish
+  confirm timeout means delivery unknown and the lane is retired.
+
+The 1 s close is best-effort, not a guarantee.
 
 ## Auto-declare divergence
 
@@ -235,7 +265,9 @@ has no `ring`: certificate generators and parsers used by the test harness (`rcg
 Each bound is local to one operation. `confirmTimeout` bounds one confirm, and `replyTimeout` bounds
 one reply wait. Neither implies a whole-call deadline. A disconnected producer fails its publish
 within 2 s. A consumer start waits up to 60 s for the connection and then runs one topology RPC
-bounded by 10 s.
+bounded by 10 s. A confirm timeout after `basic_publish` leaves delivery unknown (see
+[Confirm timeout and delivery uncertainty](#confirm-timeout-and-delivery-uncertainty)); a
+lane-admission timeout before `basic_publish` means not sent.
 
 ## Testing
 

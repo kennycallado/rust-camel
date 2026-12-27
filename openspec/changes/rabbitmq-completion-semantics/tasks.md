@@ -147,7 +147,7 @@ Test-double and harness notes:
 - Runtime execution is deferred to a Docker-capable `RABBITMQ_ITEST=1` run (no
   CI workflow today); compile is not runtime evidence.
 
-- [ ] 1.1
+- [x] 1.1
 
 ### Task 1.2: Producer cache-invalidation regression and local unit coverage
 
@@ -309,7 +309,7 @@ Test-double and harness notes:
   value changes.
 - Docker-gated test runtime deferred to a Docker-capable `RABBITMQ_ITEST=1` run.
 
-- [ ] 1.2
+- [x] 1.2
 
 ### Task 1.3: Extend the consumer stale-tag acceptance test with metrics and checked replies
 
@@ -407,7 +407,7 @@ Test-double and harness notes:
   test.
 - Runtime execution deferred to a Docker-capable `RABBITMQ_ITEST=1` run.
 
-- [ ] 1.3
+- [x] 1.3
 
 ### Task 1.4: Add stale-failure case to the broker-free consumer unit test
 
@@ -455,7 +455,7 @@ Test-double and harness notes:
   tests unchanged).
 - `cargo clippy -p camel-component-rabbitmq --all-targets -- -D warnings` exits 0.
 
-- [ ] 1.4
+- [x] 1.4
 
 ### Task 1.5: Document confirm-timeout uncertainty and stale-tag outcome rule
 
@@ -528,7 +528,7 @@ Test-double and harness notes:
   no-outcome sentence (both files); no other file modified.
 - No default table row changes.
 
-- [ ] 1.5
+- [x] 1.5
 
 ### Task 1.6: Closing gate verification
 
@@ -572,4 +572,4 @@ Test-double and harness notes:
 - No out-of-scope file in the change diff.
 - No file changes are made by this task.
 
-- [ ] 1.6
+- [x] 1.6

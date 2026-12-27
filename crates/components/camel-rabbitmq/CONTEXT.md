@@ -23,10 +23,21 @@ token and a runtime stop cancels a pending attempt.
 - No auto-recover. lapin's recovery stays off. `NetworkRetryPolicy` owns reconnection. Each
   reconnect derives a manager-local child of the current runtime shutdown token, so a runtime stop
   cancels a pending attempt and the manager stays alive for the next start.
-- Confirms always on. Every producer channel is confirm-enabled once. A publish awaits the broker
-  confirm, bounded by `confirmTimeout` (default 5000 ms). A confirm timeout invalidates the cached
-  channel because its confirm accounting is then uncertain. A `mandatory` publish runs on its own
-  dedicated channel, so a FIFO `basic.return` cannot pair with another publish's confirm.
+- Confirms always on. Every producer channel is confirm-enabled once. Every publish awaits the
+  broker confirm, bounded by `confirmTimeout` (default 5000 ms). A confirm timeout after
+  `basic_publish` leaves delivery unknown: the publish was written, so the message may be absent,
+  present once, or duplicated. The component does not retry a publish; the route owns retry and
+  idempotency. Cleanup differs by lane. A cached InOnly channel invalidates its cache entry and
+  attempts a best-effort close bounded by 1 s, and the next publish uses a fresh channel. A mandatory
+  InOnly publish (`mandatory=true`) runs on its own dedicated channel, so a FIFO `basic.return`
+  cannot pair with another publish's confirm, and gets the same best-effort 1 s close after its
+  verdict or timeout. A mandatory InOut request still shares the InOut reply session (only a
+  mandatory InOnly publish gets a dedicated channel), and the shared InOut reply lane retires its
+  confirm accounting on timeout without an explicit channel close, so the next request uses a fresh
+  reply session. An InOut lane-admission timeout happens before `basic_publish` and returns before
+  the retirement guard is armed, so it does not invalidate or retire the lane and means the request
+  was not sent; a post-publish confirm timeout means delivery unknown. Both surface as
+  `ConfirmTimeout`.
 - Direct reply-to. An InOut request and its reply consumer share one confirm-enabled channel, as
   direct reply-to requires. `CorrelationTable` maps each request UUID onto a oneshot sender.
   `ReplyState` owns the table, the mandatory publish lane, the retirement flag, and the reply loop.
@@ -55,7 +66,8 @@ consumer closes only its own channel, so the broker redelivers the still-unacked
 component is at-least-once, and a consumer must tolerate duplicates.
 
 A disposition is applied only while the connection generation still matches. A pre-reconnect tag is
-dropped, so the broker redelivers. When a delivery stream ends, the engine inspects the origin
+dropped, so the broker redelivers; a dropped pre-reconnect tag sends no ack or nack and records no
+consume operation outcome. When a delivery stream ends, the engine inspects the origin
 connection. A still-healthy origin re-opens a subscription on the same connection and generation, so
 sibling engines keep their generation and their acks stay valid. Only a dead origin is reported to
 the manager, which fences on the generation and lets the retry policy own reconnection.
