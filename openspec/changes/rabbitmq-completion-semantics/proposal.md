@@ -17,15 +17,15 @@ nack and must record no consume outcome.
 
 Affected crate: `camel-component-rabbitmq` only, plus this change directory.
 
-- **Producer acceptance tests** (`tests/publisher_confirms.rs`, docker-gated
+- **Producer acceptance test** (`tests/publisher_confirms.rs`, docker-gated
   reusing the existing fixture and `pause`/`unpause` harness):
-  - `confirm_timeout_leaves_delivery_unknown`: a publish whose confirm times
-    out while the broker is paused still lands on the queue after unpause, so
+  - extend `confirm_timeout_fails_exchange`: a publish whose confirm times out
+    while the broker is paused still lands on the queue after unpause, so
     expiry does not prove nondelivery; the error is the `ProcessorError`
-    confirm-timeout text rendering the default exchange and routing key; one
-    routing copy is observed and the recording observer shows one recorded
-    publish failure (plus the warmup success). No-retry stays a source-inspected
-    contract, not an inference from this test.
+    confirm-timeout text rendering the default exchange and routing key; the
+    recording observer shows the warmup success then one recorded publish
+    failure; the bounded queue read observes the stalled payload. No-retry stays
+    a source-inspected contract, not an inference from this test.
 - **Producer cache-invalidation regression** (`src/producer/tests.rs`,
   docker-gated via `docker_fixture`, in-crate so it can read the private
   cache): `confirm_timeout_invalidates_cache_before_unpause_and_next_publish_uses_same_connection`
@@ -33,22 +33,23 @@ Affected crate: `camel-component-rabbitmq` only, plus this change directory.
   the cache entry is empty and the original channel is closing BEFORE unpause,
   then asserts the next confirmed publish succeeds on a fresh channel id with
   the same connection generation (cache repopulated, connection not reset).
-- **Consumer acceptance test** (`tests/reconnect.rs`, docker-gated, reusing the
-  broker-restart harness): `stale_tag_ack_drop_records_no_consume_outcome`
-  attaches `RecordingRuntimeObservability`, asserts all three reply submissions
-  are delivered, observes one consume outcome at a time (the stale tag records
+- **Consumer acceptance test** (`tests/reconnect.rs`, docker-gated): extend the
+  existing `stale_tag_after_broker_restart` test (no duplicated restart
+  sequence) with `RecordingRuntimeObservability::new(true)` and asserted reply
+  submissions, observes one consume outcome at a time (the stale tag records
   none; the redelivery and a fresh marker each record one), the broker
   redelivers with `rabbitmq.redelivered=true`, the fresh redelivery and the
   subsequent fresh message ride the same reconnected connection/generation
   (identity and generation checks), and the final exact metrics after stop are
   two consume successes with no errors. Zero ack/nack calls are NOT inferred
   from this restart test — redelivery, logs, and metrics do not prove them —
-  and are attributed to the broker-free `RecordingAcker` unit test instead.
+  and are attributed to the broker-free `RecordingAcker` coverage instead.
 - **Local unit coverage** (`src/producer/tests.rs`,
   `src/consumer/tests.rs`): completion-contract defaults unchanged;
-  `ConfirmTimeout` error shape names the target; broker-free `RecordingAcker`
-  test proves a stale success and a stale failure both issue zero ack/nack
-  calls and record no consume outcome.
+  `ConfirmTimeout` error shape names the target; extend the existing
+  `consume_outcome_tracks_applied_dispositions_only` with a stale-failure run
+  so the broker-free `RecordingAcker` proves a stale success and a stale
+  failure both issue zero ack/nack calls and record no consume outcome.
 - **Documentation** (`crates/components/camel-rabbitmq/CONTEXT.md`,
   `README.md`): state the confirm-timeout uncertainty rule per lane (cached
   InOnly invalidation + best-effort 1 s close, dedicated mandatory channel

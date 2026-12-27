@@ -1,10 +1,13 @@
 {
-  "kind": "spec",
+  "kind": "plan",
   "change": "rabbitmq-completion-semantics",
   "verdict": "APPROVED",
-  "hash": "sha256:1bf44b232375a1d2c11d664768e6aa762dd98d9c02591c250d8f84cf5c3f92ad",
+  "hash": "sha256:4d147a0ef291b41e86221a233fe4f6f2770a9ad5f670939fde5b496ace3112f2",
+  "spec_hash": "sha256:1bf44b232375a1d2c11d664768e6aa762dd98d9c02591c250d8f84cf5c3f92ad",
   "expert": "@experts/e_gpt",
-  "rounds": 3,
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_verdict": "APPROVE-WITH-FINDINGS (round 4; one minor duplication finding applied: task 1.1 extends existing confirm_timeout_fails_exchange; design/proposal updated)",
+  "rounds": 2,
   "history": [
     {
       "kind": "spec",
@@ -51,6 +54,69 @@
         "producer edge case confirmed: lane-admission timeout returns before publish/guard; fresh-channel scoped",
         "consumer evidence confirmed: all three reply submissions, identity/generation, exact final metrics; RecordingAcker proves zero ack/nack",
         "verification limits confirmed: one routed copy disproves guaranteed nondelivery, not retries; compile-only does not satisfy Docker runtime acceptance"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 1,
+      "verdict": "REJECT",
+      "findings": [
+        "critical: helper return types, Arc::new manager, config expect missing in task 1.2 snippets",
+        "important: ProcessorError Display prefixes; compare inner string",
+        "important: broker waits lack test deadlines; unpause before assert",
+        "important: filtered cargo commands exit 0 with 0 tests; baseline expectation wrong; RABBITMQ_ITEST=1 missing in Docker command",
+        "minor: reuse existing stale_tag_after_broker_restart and consume_outcome_tracks_applied_dispositions_only; add README Delivery semantics sentence"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 2,
+      "verdict": "REJECT",
+      "findings": [
+        "critical: task 1.2 uses Instant::now() but Instant not imported; use tokio::time::Instant",
+        "important: elapsed floors do not prove confirm wait; check combined wait+close with explicit slack",
+        "important: README blurs InOnly/InOut success; qualify Bounds with after basic_publish",
+        "minor: capture outer timeout Result, unpause, then unwrap on paused paths"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 3,
+      "verdict": "REJECT",
+      "findings": [
+        "important: combined timing does not verify 1 s close bound; measure confirm wait and close separately via retained channel Closing transition",
+        "minor: polling snippets trigger clippy collapsible_if; use let-chain (edition 2024)"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 4,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "minor: task 1.1 duplicated existing broker-pause test and had redundant payload assert_eq; fixed by extending confirm_timeout_fails_exchange with recorder, warmup drain, bounded payload read"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 1,
+      "hash": "sha256:efe4d9f537557e0982a11f3fa2cba9a11a75e5478b7c75a85004a50f960bbfa5",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: rewrite CONTEXT Confirms-always-on bullet rather than append; mandatory InOut shares reply session, only mandatory InOnly dedicated",
+        "important: mark Channel preparation bound and InOut lane timeout as partially tested/source-inspected",
+        "minor: correct stale-ack comment claiming fresh delivery proves stale tag not applied; RecordingAcker owns zero-call proof"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 2,
+      "hash": "sha256:4d147a0ef291b41e86221a233fe4f6f2770a9ad5f670939fde5b496ace3112f2",
+      "verdict": "APPROVED",
+      "findings": [
+        "glossary/lane ownership confirmed",
+        "coverage limitations explicit; pre-publish admission vs post-publish unknown distinguished",
+        "stale-tag proof ownership confirmed (task 1.3 broker outcomes, task 1.4 RecordingAcker zero-call proof)",
+        "non-blocking note: design.md probe summary line 48 says existing test proves stale ack dropped; tasks 1.3 aligns the test comment and claims; artifacts left at blessed hash"
       ]
     }
   ],
