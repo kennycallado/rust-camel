@@ -57,6 +57,9 @@ Affected crate: `camel-component-rabbitmq` only, plus this change directory.
   is not sent while post-publish timeout is unknown; delivery unknown after
   `basic_publish`; no component retry; fresh channel next) and that a dropped
   stale tag records no consume outcome.
+- **Spec delta:** `rabbitmq-component` confirm-timeout scenario clarified to
+  confirmTimeout + separate 1 s best-effort close bound (wording only; e_opus
+  ruling 2026-12-27).
 
 Explicitly excluded: production semantics or default changes (confirms always
 on, `confirmTimeout=5000`, `mandatory=false`, `requeueOnFailure=false`,
@@ -79,8 +82,10 @@ on, `confirmTimeout=5000`, `mandatory=false`, `requeueOnFailure=false`,
   `cargo test -p camel-core --test hexagonal_architecture_boundaries_test`,
   `openspec validate rabbitmq-completion-semantics --type change --json`, and
   `bash scripts/gates-local.sh` exit 0 (N/A/docker-deferred enumerated).
-- `skip_specs: true`: the change implements already-canonical requirements and
-  changes no normative behavior.
+- The change implements already-canonical requirements and changes no normative
+  behavior; the single spec delta only clarifies the stale confirm-timeout bound
+  wording to match the delivery-completion semantics contract (e_opus ruling
+  2026-12-27).
 
 ## Risk budget
 

@@ -1,4 +1,2 @@
 schema: expert-gated
 created: 2026-12-27
-skip_specs: true
-skip_specs_reason: Implementation slice of the already-canonical delivery-completion-semantics and rabbitmq-component specs; tests and crate docs only, no behavior, API, or default change.
