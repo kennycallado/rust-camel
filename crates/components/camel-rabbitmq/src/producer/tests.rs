@@ -159,6 +159,36 @@ async fn publish_disconnected_fails_bounded() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn disconnected_publish_records_single_failure_outcome() {
+    let config =
+        RabbitEndpointConfig::from_uri("rabbitmq:default?queue=orders").expect("URI parses");
+    let rt = recorded_rt();
+    let rt_dyn: Arc<dyn RuntimeObservability> = rt.clone();
+    let mut producer = RabbitProducer::new(config, pending_manager(), rt_dyn);
+
+    let result = Service::call(&mut producer, Exchange::default()).await;
+
+    assert!(
+        result.is_err(),
+        "a publish while disconnected must fail, not hang"
+    );
+    assert_eq!(
+        rt.ops(),
+        vec![(
+            "rabbitmq".to_string(),
+            "publish".to_string(),
+            "failure".to_string()
+        )],
+        "a disconnected publish must record exactly one failure outcome"
+    );
+    assert_eq!(
+        rt.errors(),
+        vec![("rabbitmq".to_string(), "e:rabbitmq:publish".to_string())],
+        "the single publish failure must forward to the error family once"
+    );
+}
+
 #[test]
 fn confirm_error_names_target() {
     let error: CamelError = RabbitError::ConfirmNacked {

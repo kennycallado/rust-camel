@@ -5,6 +5,7 @@
 //! Everything is bounded: readings and writes are wrapped in an inner timeout
 //! so no spawned task can outlive the test's outer deadlines.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
@@ -16,13 +17,18 @@ use bytes::BytesMut;
 use rumqttc::QoS;
 use rumqttc::mqttbytes::Error;
 use rumqttc::mqttbytes::v4::{
-    ConnAck, Connect, ConnectReturnCode, Packet, PubAck, PubComp, PubRec, PubRel, Publish, SubAck,
-    Subscribe, SubscribeReasonCode,
+    ConnAck, Connect, ConnectReturnCode, Packet, PingResp, PubAck, PubComp, PubRec, PubRel,
+    Publish, SubAck, Subscribe, SubscribeReasonCode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
+use tokio::time::timeout_at;
 
 const MAX_PACKET_SIZE: usize = 262_144;
 const INNER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -227,6 +233,363 @@ async fn broker_script(
     }
 }
 
+// ─── Scripted multi-session consumer broker ────────────────────────────────
+
+/// Per-connection observation record for [`MultiSessionBroker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionRecord {
+    pub client_id: Option<String>,
+    pub subscribe_pkids: Vec<u16>,
+    pub puback_pkids: Vec<u16>,
+    pub closed: bool,
+}
+
+/// Scripted broker-to-client PUBLISH with explicit packet ID, dup and QoS.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishSpec {
+    pub topic: String,
+    pub pkid: u16,
+    pub dup: bool,
+    pub qos: QoS,
+    pub payload: String,
+}
+
+impl PublishSpec {
+    pub(crate) fn new(topic: &str, pkid: u16, qos: QoS, dup: bool, payload: &str) -> Self {
+        Self {
+            topic: topic.to_string(),
+            pkid,
+            dup,
+            qos,
+            payload: payload.to_string(),
+        }
+    }
+}
+
+/// What a scripted session does after its scripted publishes are written.
+pub(crate) enum SessionTermination {
+    /// Keep reading packets (PUBACKs, keep-alives) until client EOF.
+    UntilEof,
+    /// Wait for the controller to signal that the publish was dispatched,
+    /// half-close the broker's write side, keep reading PUBACKs through EOF,
+    /// and notify `half_closed` after the write side is shut down.
+    HalfCloseAfterDispatch {
+        dispatch_seen: Arc<Notify>,
+        half_closed: Arc<Notify>,
+    },
+    /// Wait for the controller to signal that the publish was dispatched,
+    /// then drop the socket entirely (ceasing to read), record the session
+    /// closed, and notify `closed`.
+    CloseAfterDispatch {
+        dispatch_seen: Arc<Notify>,
+        closed: Arc<Notify>,
+    },
+}
+
+/// One connection's broker behavior.
+pub(crate) enum SessionScript {
+    /// Read CONNECT and close the socket without sending CONNACK.
+    RejectBeforeConnAck { rejected: Arc<Notify> },
+    /// Read CONNECT, optionally await `connack_gate`, send CONNACK, then
+    /// serve the session until `termination` completes or the client closes.
+    Accept {
+        session_present: bool,
+        connack_gate: Option<Arc<Notify>>,
+        publishes: Vec<PublishSpec>,
+        termination: SessionTermination,
+    },
+}
+
+/// Multi-session loopback broker for consumer recovery and replay tests.
+///
+/// Every accepted connection is recorded in [`SessionRecord`] order. Socket
+/// reads, writes, accepts, gates, and shutdowns are bounded by
+/// [`INNER_TIMEOUT`]; the script never sleeps for synchronization.
+pub(crate) struct MultiSessionBroker {
+    addr: SocketAddr,
+    listener: Arc<Mutex<Option<TcpListener>>>,
+    records: Arc<Mutex<Vec<SessionRecord>>>,
+    health: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+impl MultiSessionBroker {
+    pub(crate) async fn bind() -> Self {
+        let listener = match timeout(INNER_TIMEOUT, TcpListener::bind(("127.0.0.1", 0))).await {
+            Ok(Ok(listener)) => listener,
+            Ok(Err(err)) => panic!("multi-session broker bind failed: {err}"),
+            Err(_) => panic!("multi-session broker bind timed out"),
+        };
+        let addr = listener
+            .local_addr()
+            .expect("multi-session broker local addr");
+        Self {
+            addr,
+            listener: Arc::new(Mutex::new(Some(listener))),
+            records: Arc::new(Mutex::new(Vec::new())),
+            health: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn records(&self) -> Vec<SessionRecord> {
+        self.records.lock().expect("records lock").clone()
+    }
+
+    pub(crate) fn health(&self) -> Option<Result<(), String>> {
+        self.health.lock().expect("health lock").clone()
+    }
+
+    pub(crate) fn serve(&self, scripts: Vec<SessionScript>) -> JoinHandle<Result<(), String>> {
+        let listener = self
+            .listener
+            .lock()
+            .expect("listener lock")
+            .take()
+            .expect("multi-session listener already consumed");
+        let records = Arc::clone(&self.records);
+        let health = Arc::clone(&self.health);
+
+        tokio::spawn(async move {
+            let result = run_multi_session_broker(listener, scripts, records).await;
+            *health.lock().expect("health lock") = Some(result.clone());
+            result
+        })
+    }
+}
+
+fn encode_connack_with_session(session_present: bool) -> BytesMut {
+    let mut buf = BytesMut::new();
+    ConnAck::new(ConnectReturnCode::Success, session_present)
+        .write(&mut buf)
+        .expect("connack encode");
+    buf
+}
+
+fn encode_publish_spec_into(spec: &PublishSpec, buf: &mut BytesMut) {
+    let mut publish = Publish::new(spec.topic.clone(), spec.qos, spec.payload.clone());
+    publish.pkid = spec.pkid;
+    publish.dup = spec.dup;
+    publish.write(buf).expect("publish spec encode");
+}
+
+async fn write_publishes_bounded(
+    stream: &mut TcpStream,
+    index: usize,
+    label: &str,
+    publishes: &[PublishSpec],
+) -> Result<(), String> {
+    if publishes.is_empty() {
+        return Ok(());
+    }
+    let mut buf = BytesMut::new();
+    for spec in publishes {
+        encode_publish_spec_into(spec, &mut buf);
+    }
+    write_bounded(stream, &buf, &format!("session {index} {label}")).await
+}
+
+fn active_stream(stream: &mut Option<TcpStream>, index: usize) -> Result<&mut TcpStream, String> {
+    stream
+        .as_mut()
+        .ok_or_else(|| format!("session {index}: stream already closed"))
+}
+
+async fn await_notify_bounded(notify: &Notify, index: usize, label: &str) -> Result<(), String> {
+    match timeout(INNER_TIMEOUT, notify.notified()).await {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!("session {index}: timed out waiting for {label}")),
+    }
+}
+
+async fn read_connect_bounded(
+    stream: &mut TcpStream,
+    read_buf: &mut BytesMut,
+    index: usize,
+) -> Result<String, String> {
+    loop {
+        match Packet::read(read_buf, MAX_PACKET_SIZE) {
+            Ok(Packet::Connect(connect)) => return Ok(connect.client_id),
+            Ok(other) => return Err(format!("session {index}: expected CONNECT, got {other:?}")),
+            Err(Error::InsufficientBytes(_)) => {}
+            Err(err) => return Err(format!("session {index} decode failed: {err}")),
+        }
+        match timeout(INNER_TIMEOUT, stream.read_buf(read_buf)).await {
+            Ok(Ok(0)) => return Err(format!("session {index}: eof before CONNECT")),
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(format!("session {index} socket read failed: {err}")),
+            Err(_) => return Err(format!("session {index} connect read timed out")),
+        }
+    }
+}
+
+async fn apply_termination(
+    index: usize,
+    stream: &mut Option<TcpStream>,
+    termination: SessionTermination,
+    records: &Arc<Mutex<Vec<SessionRecord>>>,
+) -> Result<bool, String> {
+    match termination {
+        SessionTermination::UntilEof => Ok(false),
+        SessionTermination::HalfCloseAfterDispatch {
+            dispatch_seen,
+            half_closed,
+        } => {
+            await_notify_bounded(&dispatch_seen, index, "dispatch before half-close").await?;
+            {
+                let active = active_stream(stream, index)?;
+                match timeout(INNER_TIMEOUT, active.shutdown()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        return Err(format!("session {index} half-close failed: {err}"));
+                    }
+                    Err(_) => return Err(format!("session {index} half-close timed out")),
+                }
+            }
+            half_closed.notify_one();
+            Ok(false)
+        }
+        SessionTermination::CloseAfterDispatch {
+            dispatch_seen,
+            closed,
+        } => {
+            await_notify_bounded(&dispatch_seen, index, "dispatch before close").await?;
+            drop(stream.take());
+            records.lock().expect("records lock")[index].closed = true;
+            closed.notify_one();
+            Ok(true)
+        }
+    }
+}
+
+async fn run_multi_session_broker(
+    listener: TcpListener,
+    scripts: Vec<SessionScript>,
+    records: Arc<Mutex<Vec<SessionRecord>>>,
+) -> Result<(), String> {
+    for (index, script) in scripts.into_iter().enumerate() {
+        let (stream, _peer) = match timeout(INNER_TIMEOUT, listener.accept()).await {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(err)) => return Err(format!("session {index} accept failed: {err}")),
+            Err(_) => return Err(format!("session {index} accept timed out")),
+        };
+        records.lock().expect("records lock").push(SessionRecord {
+            client_id: None,
+            subscribe_pkids: Vec::new(),
+            puback_pkids: Vec::new(),
+            closed: false,
+        });
+        run_session_script(index, stream, script, &records).await?;
+    }
+    Ok(())
+}
+
+async fn run_session_script(
+    index: usize,
+    mut stream: TcpStream,
+    script: SessionScript,
+    records: &Arc<Mutex<Vec<SessionRecord>>>,
+) -> Result<(), String> {
+    let mut read_buf = BytesMut::with_capacity(4096);
+    let client_id = read_connect_bounded(&mut stream, &mut read_buf, index).await?;
+    records.lock().expect("records lock")[index].client_id = Some(client_id);
+
+    let (session_present, connack_gate, publishes, termination) = match script {
+        SessionScript::RejectBeforeConnAck { rejected } => {
+            drop(stream);
+            records.lock().expect("records lock")[index].closed = true;
+            rejected.notify_one();
+            return Ok(());
+        }
+        SessionScript::Accept {
+            session_present,
+            connack_gate,
+            publishes,
+            termination,
+        } => (session_present, connack_gate, publishes, termination),
+    };
+
+    if let Some(gate) = connack_gate {
+        await_notify_bounded(&gate, index, "connack gate").await?;
+    }
+
+    let mut stream = Some(stream);
+    let connack = encode_connack_with_session(session_present);
+    {
+        let active = active_stream(&mut stream, index)?;
+        write_bounded(active, &connack, &format!("session {index} connack")).await?;
+    }
+
+    let mut pending_publishes = Some(publishes);
+    let mut pending_termination = Some(termination);
+
+    if session_present && let Some(list) = pending_publishes.take() {
+        let active = active_stream(&mut stream, index)?;
+        write_publishes_bounded(active, index, "connack publishes", &list).await?;
+    }
+    if session_present
+        && let Some(term) = pending_termination.take()
+        && apply_termination(index, &mut stream, term, records).await?
+    {
+        return Ok(());
+    }
+
+    loop {
+        loop {
+            match Packet::read(&mut read_buf, MAX_PACKET_SIZE) {
+                Ok(Packet::Subscribe(subscribe)) => {
+                    records.lock().expect("records lock")[index]
+                        .subscribe_pkids
+                        .push(subscribe.pkid);
+                    let mut response = encode_suback(subscribe.pkid);
+                    if !session_present && let Some(list) = pending_publishes.take() {
+                        for spec in &list {
+                            encode_publish_spec_into(spec, &mut response);
+                        }
+                    }
+                    {
+                        let active = active_stream(&mut stream, index)?;
+                        write_bounded(active, &response, &format!("session {index} suback"))
+                            .await?;
+                    }
+                    if !session_present
+                        && let Some(term) = pending_termination.take()
+                        && apply_termination(index, &mut stream, term, records).await?
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(Packet::PubAck(ack)) => {
+                    records.lock().expect("records lock")[index]
+                        .puback_pkids
+                        .push(ack.pkid);
+                }
+                // Tests finish well inside the 60 s keep-alive.
+                Ok(Packet::PingReq) | Ok(Packet::Disconnect) => {}
+                Ok(_) => {}
+                Err(Error::InsufficientBytes(_)) => break,
+                Err(err) => return Err(format!("session {index} decode failed: {err}")),
+            }
+        }
+
+        let active = active_stream(&mut stream, index)?;
+        match timeout(INNER_TIMEOUT, active.read_buf(&mut read_buf)).await {
+            Ok(Ok(0)) => {
+                if read_buf.is_empty() {
+                    records.lock().expect("records lock")[index].closed = true;
+                    return Ok(());
+                }
+                return Err(format!("session {index}: eof with partial packet buffered"));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(format!("session {index} socket read failed: {err}")),
+            Err(_) => return Err(format!("session {index} read timed out")),
+        }
+    }
+}
+
 // ─── Raw test client helpers ───────────────────────────────────────────────
 
 #[derive(Default)]
@@ -334,6 +697,35 @@ pub(crate) struct ReceivedPublish {
     pub qos: QoS,
 }
 
+/// Cloneable gate for scripted broker acknowledgements.
+///
+/// The backing semaphore starts with zero permits. [`AckGate::allow`] adds
+/// permits in bounded batches; each gated PUBACK consumes exactly one permit.
+#[derive(Clone)]
+pub(crate) struct AckGate {
+    permits: Arc<Semaphore>,
+}
+
+impl AckGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    pub(crate) fn allow(&self, count: usize) {
+        self.permits.add_permits(count);
+    }
+}
+
+impl std::fmt::Debug for AckGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AckGate")
+            .field("available_permits", &self.permits.available_permits())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ProducerScript {
     /// CONNACK; PUBACK echoing each QoS 1 PUBLISH's pkid; ignore PUBREL/others.
@@ -356,6 +748,10 @@ pub(crate) enum ProducerScript {
     /// PUBACK QoS 1 publishes whose topic is listed in `ack_topics`; withhold
     /// acknowledgement for every other publish.
     WithholdPubAckExcept { ack_topics: Vec<String> },
+    /// CONNACK; record every PUBLISH; forward each QoS 1 packet ID to a
+    /// writer task that awaits one permit from `gate` before writing the
+    /// PUBACK. PINGREQ is answered without consuming a gate permit.
+    AckQos1Gated { gate: AckGate },
 }
 
 pub(crate) struct ProducerBroker {
@@ -436,6 +832,9 @@ async fn run_producer_connection(
         ProducerScript::DropThenAck { .. } if connection_index > 0 => ProducerScript::AckQos1,
         other => other,
     };
+    if let ProducerScript::AckQos1Gated { gate } = &effective {
+        return run_gated_producer_connection(stream, gate.clone(), publishes).await;
+    }
     let mut read_buf = BytesMut::with_capacity(4096);
     let mut publish_count: u16 = 0;
 
@@ -477,7 +876,9 @@ async fn run_producer_connection(
                                 write_bounded(&mut stream, &response, "producer pubrec").await?;
                             }
                         }
-                        ProducerScript::WithholdPubAck | ProducerScript::WithholdConnack => {}
+                        ProducerScript::WithholdPubAck
+                        | ProducerScript::WithholdConnack
+                        | ProducerScript::AckQos1Gated { .. } => {}
                         ProducerScript::PubAckForQos2 => {
                             if qos == QoS::ExactlyOnce {
                                 let response = encode_puback(pkid);
@@ -529,6 +930,216 @@ async fn run_producer_connection(
             Err(_) => return Err("producer broker read timed out".to_string()),
         }
     }
+}
+
+enum GatedWriterCommand {
+    ConnAck,
+    PubAck(u16),
+    PingResp,
+}
+
+enum GatedWriterWait {
+    Permit(Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>),
+    Command(Option<GatedWriterCommand>),
+}
+
+struct AbortWriterOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortWriterOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn write_half_bounded(
+    writer: &mut OwnedWriteHalf,
+    buf: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    match timeout(INNER_TIMEOUT, writer.write_all(buf)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("{label} write failed: {err}")),
+        Err(_) => Err(format!("{label} write timed out")),
+    }
+}
+
+async fn send_gated_command(
+    sender: &mpsc::Sender<GatedWriterCommand>,
+    command: GatedWriterCommand,
+    label: &str,
+) -> Result<(), String> {
+    match timeout(INNER_TIMEOUT, sender.send(command)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(format!("{label}: producer broker writer closed")),
+        Err(_) => Err(format!("{label}: producer broker writer send timed out")),
+    }
+}
+
+async fn run_gated_producer_connection(
+    stream: TcpStream,
+    gate: AckGate,
+    publishes: Arc<Mutex<Vec<ReceivedPublish>>>,
+) -> Result<(), String> {
+    let (reader, writer) = stream.into_split();
+    let (command_tx, command_rx) = mpsc::channel(256);
+    let mut writer_handle = tokio::spawn(run_gated_writer(writer, gate, command_rx));
+    let writer_abort = AbortWriterOnDrop(writer_handle.abort_handle());
+
+    let read_result = run_gated_reader(reader, command_tx, publishes).await;
+
+    let writer_result = match timeout(INNER_TIMEOUT, &mut writer_handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(format!("producer broker writer join failed: {err}")),
+        Err(_) => Err("producer broker writer timed out".to_string()),
+    };
+    drop(writer_abort);
+    match read_result {
+        Err(err) => Err(err),
+        Ok(()) => writer_result,
+    }
+}
+
+async fn run_gated_reader(
+    mut reader: OwnedReadHalf,
+    command_tx: mpsc::Sender<GatedWriterCommand>,
+    publishes: Arc<Mutex<Vec<ReceivedPublish>>>,
+) -> Result<(), String> {
+    let mut read_buf = BytesMut::with_capacity(4096);
+    loop {
+        loop {
+            let packet = match Packet::read(&mut read_buf, MAX_PACKET_SIZE) {
+                Ok(packet) => packet,
+                Err(Error::InsufficientBytes(_)) => break,
+                Err(err) => return Err(format!("producer broker decode failed: {err}")),
+            };
+            match packet {
+                Packet::Connect(_) => {
+                    send_gated_command(
+                        &command_tx,
+                        GatedWriterCommand::ConnAck,
+                        "producer connack",
+                    )
+                    .await?;
+                }
+                Packet::Publish(publish) => {
+                    let pkid = publish.pkid;
+                    let qos = publish.qos;
+                    let topic = String::from_utf8_lossy(&publish.topic).into_owned();
+                    let received = ReceivedPublish {
+                        topic,
+                        pkid: (pkid != 0).then_some(pkid),
+                        qos,
+                    };
+                    publishes.lock().expect("publishes lock").push(received);
+                    if qos == QoS::AtLeastOnce {
+                        send_gated_command(
+                            &command_tx,
+                            GatedWriterCommand::PubAck(pkid),
+                            "producer puback",
+                        )
+                        .await?;
+                    }
+                }
+                Packet::PingReq => {
+                    send_gated_command(
+                        &command_tx,
+                        GatedWriterCommand::PingResp,
+                        "producer pingresp",
+                    )
+                    .await?;
+                }
+                _ => {}
+            }
+        }
+
+        match timeout(INNER_TIMEOUT, reader.read_buf(&mut read_buf)).await {
+            Ok(Ok(0)) => {
+                if read_buf.is_empty() {
+                    return Ok(());
+                }
+                return Err("eof with partial packet buffered".to_string());
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(format!("producer broker socket read failed: {err}")),
+            Err(_) => return Err("producer broker read timed out".to_string()),
+        }
+    }
+}
+
+async fn run_gated_writer(
+    mut writer: OwnedWriteHalf,
+    gate: AckGate,
+    mut commands: mpsc::Receiver<GatedWriterCommand>,
+) -> Result<(), String> {
+    let mut pending: VecDeque<u16> = VecDeque::new();
+    let mut permit_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if pending.is_empty() {
+            permit_deadline = None;
+            match timeout(INNER_TIMEOUT, commands.recv()).await {
+                Ok(Some(GatedWriterCommand::ConnAck)) => {
+                    write_half_bounded(&mut writer, &encode_connack(), "producer connack").await?;
+                }
+                Ok(Some(GatedWriterCommand::PingResp)) => {
+                    write_half_bounded(&mut writer, &encode_pingresp(), "producer pingresp")
+                        .await?;
+                }
+                Ok(Some(GatedWriterCommand::PubAck(pkid))) => {
+                    pending.push_back(pkid);
+                    permit_deadline = Some(tokio::time::Instant::now() + INNER_TIMEOUT);
+                }
+                Ok(None) => return Ok(()),
+                Err(_) => return Err("producer broker writer command timed out".to_string()),
+            }
+            continue;
+        }
+
+        let deadline = permit_deadline.expect("pending ack has a deadline");
+        let permits = Arc::clone(&gate.permits);
+        let wait = async {
+            tokio::select! {
+                permit = permits.acquire_owned() => GatedWriterWait::Permit(permit),
+                command = commands.recv() => GatedWriterWait::Command(command),
+            }
+        };
+        match timeout_at(deadline, wait).await {
+            Ok(GatedWriterWait::Permit(Ok(permit))) => {
+                // Each acknowledged publish consumes one gate permit; dropping
+                // the permit would return it to the semaphore.
+                permit.forget();
+                let pkid = pending.pop_front().expect("pending ack exists");
+                write_half_bounded(&mut writer, &encode_puback(pkid), "producer puback gated")
+                    .await?;
+                permit_deadline = if pending.is_empty() {
+                    None
+                } else {
+                    Some(tokio::time::Instant::now() + INNER_TIMEOUT)
+                };
+            }
+            Ok(GatedWriterWait::Permit(Err(err))) => {
+                return Err(format!("producer broker ack gate closed: {err}"));
+            }
+            Ok(GatedWriterWait::Command(Some(command))) => match command {
+                GatedWriterCommand::ConnAck => {
+                    write_half_bounded(&mut writer, &encode_connack(), "producer connack").await?;
+                }
+                GatedWriterCommand::PingResp => {
+                    write_half_bounded(&mut writer, &encode_pingresp(), "producer pingresp")
+                        .await?;
+                }
+                GatedWriterCommand::PubAck(pkid) => pending.push_back(pkid),
+            },
+            Ok(GatedWriterWait::Command(None)) => return Ok(()),
+            Err(_) => return Err("producer broker ack gate timed out".to_string()),
+        }
+    }
+}
+
+fn encode_pingresp() -> BytesMut {
+    let mut buf = BytesMut::new();
+    PingResp.write(&mut buf).expect("pingresp encode");
+    buf
 }
 
 fn encode_puback(pkid: u16) -> BytesMut {

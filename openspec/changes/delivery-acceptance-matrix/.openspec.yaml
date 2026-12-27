@@ -1,0 +1,4 @@
+schema: expert-gated
+created: 2026-12-27
+skip_specs: true
+skip_specs_reason: Test-only acceptance evidence; canonical behavior and scenario titles remain unchanged.

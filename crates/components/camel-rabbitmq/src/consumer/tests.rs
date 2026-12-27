@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use camel_component_api::test_support::NoopRuntimeObservability;
+use camel_component_api::test_support::RecordingRuntimeObservability;
 use camel_component_api::test_support::timeout_wait;
 use futures::stream;
 use tokio::sync::mpsc;
@@ -74,6 +75,26 @@ impl DeliveryAcker for RecordingAcker {
     async fn nack(&self, _requeue: bool) -> Result<(), CamelError> {
         self.nacks.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// Failing fake: every disposition returns an error while counting the
+/// attempted call, so a test can prove a failed ack/nack claims no outcome.
+#[derive(Clone, Default)]
+struct FailingAcker {
+    attempts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl DeliveryAcker for FailingAcker {
+    async fn ack(&self) -> Result<(), CamelError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(CamelError::ProcessorError("disposition failed".to_string()))
+    }
+
+    async fn nack(&self, _requeue: bool) -> Result<(), CamelError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(CamelError::ProcessorError("disposition failed".to_string()))
     }
 }
 
@@ -285,6 +306,169 @@ async fn route_receiver_closed_abandons_delivery_without_disposition() {
         acker.nacks.load(Ordering::SeqCst),
         0,
         "a closed route receiver must not nack"
+    );
+}
+
+/// Run `run_loop` over a single-delivery finite stream, reply to the
+/// dispatched exchange, and return the bounded loop exit.
+async fn run_single_delivery(
+    acker: Box<dyn DeliveryAcker>,
+    generation: u64,
+    route_reply: Result<Exchange, CamelError>,
+    manager: &Arc<RabbitConnectionManager>,
+    rt: &Arc<dyn RuntimeObservability>,
+) -> EngineExit {
+    let (tx, mut rx) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    let ctx = ConsumerContext::new(tx, cancel.clone(), "consume-outcome-route".to_string());
+    let stream = stream::iter(vec![inbound_with_acker(b"payload", acker)]);
+
+    let handle = tokio::spawn(run_loop(
+        stream,
+        ctx,
+        false,
+        generation,
+        Arc::clone(manager),
+        Arc::clone(rt),
+        cancel,
+    ));
+
+    let envelope = timeout_wait("consume dispatch", Duration::from_secs(2), rx.recv())
+        .await
+        .expect("the engine must dispatch the delivery");
+    let reply_tx = envelope
+        .reply_tx
+        .expect("the route dispatch must carry a reply channel");
+    reply_tx
+        .send(route_reply)
+        .expect("the route reply receiver must be live");
+
+    timeout_wait("consume loop join", Duration::from_secs(2), handle)
+        .await
+        .expect("the engine must not panic")
+}
+
+#[tokio::test]
+async fn consume_outcome_tracks_applied_dispositions_only() {
+    let recorder = RecordingRuntimeObservability::new(true);
+    let rt: Arc<dyn RuntimeObservability> = recorder.clone();
+    let manager = test_manager();
+
+    let success_acker = RecordingAcker::default();
+    let exit = run_single_delivery(
+        Box::new(success_acker.clone()),
+        0,
+        Ok(Exchange::default()),
+        &manager,
+        &rt,
+    )
+    .await;
+    assert_eq!(
+        exit,
+        EngineExit::StreamEnded,
+        "the matching-generation success run must end at stream exhaustion"
+    );
+    assert_eq!(
+        success_acker.acks.load(Ordering::SeqCst),
+        1,
+        "the applied ACK run must ack exactly once"
+    );
+    assert_eq!(
+        success_acker.nacks.load(Ordering::SeqCst),
+        0,
+        "the applied ACK run must not nack"
+    );
+
+    let failure_acker = RecordingAcker::default();
+    let exit = run_single_delivery(
+        Box::new(failure_acker.clone()),
+        0,
+        Err(CamelError::ProcessorError("route failed".to_string())),
+        &manager,
+        &rt,
+    )
+    .await;
+    assert_eq!(
+        exit,
+        EngineExit::StreamEnded,
+        "the matching-generation failure run must end at stream exhaustion"
+    );
+    assert_eq!(
+        failure_acker.acks.load(Ordering::SeqCst),
+        0,
+        "the applied NACK run must not ack"
+    );
+    assert_eq!(
+        failure_acker.nacks.load(Ordering::SeqCst),
+        1,
+        "the applied NACK run must nack exactly once"
+    );
+
+    let stale_acker = RecordingAcker::default();
+    let exit = run_single_delivery(
+        Box::new(stale_acker.clone()),
+        u64::MAX,
+        Ok(Exchange::default()),
+        &manager,
+        &rt,
+    )
+    .await;
+    assert_eq!(
+        exit,
+        EngineExit::StreamEnded,
+        "the stale-generation run must end at stream exhaustion"
+    );
+    assert_eq!(
+        stale_acker.acks.load(Ordering::SeqCst),
+        0,
+        "a stale tag must not ack"
+    );
+    assert_eq!(
+        stale_acker.nacks.load(Ordering::SeqCst),
+        0,
+        "a stale tag must not nack"
+    );
+
+    let failing_acker = FailingAcker::default();
+    let exit = run_single_delivery(
+        Box::new(failing_acker.clone()),
+        0,
+        Ok(Exchange::default()),
+        &manager,
+        &rt,
+    )
+    .await;
+    assert_eq!(
+        exit,
+        EngineExit::StreamEnded,
+        "the failing-acker run must end at stream exhaustion"
+    );
+    assert_eq!(
+        failing_acker.attempts.load(Ordering::SeqCst),
+        1,
+        "a failing disposition must be attempted exactly once"
+    );
+
+    assert_eq!(
+        recorder.ops(),
+        vec![
+            (
+                "rabbitmq".to_string(),
+                "consume".to_string(),
+                "success".to_string()
+            ),
+            (
+                "rabbitmq".to_string(),
+                "consume".to_string(),
+                "failure".to_string()
+            ),
+        ],
+        "only applied dispositions may emit consume outcomes"
+    );
+    assert_eq!(
+        recorder.errors(),
+        vec![("rabbitmq".to_string(), "e:rabbitmq:consume".to_string())],
+        "only the applied failure disposition may emit a consume error"
     );
 }
 

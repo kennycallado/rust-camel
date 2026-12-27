@@ -437,7 +437,7 @@ mod tests {
     use rumqttc::{PubAck, PubComp};
     use tokio::task::JoinHandle;
 
-    use crate::test_broker::{ProducerBroker, ProducerScript, ReceivedPublish};
+    use crate::test_broker::{AckGate, ProducerBroker, ProducerScript, ReceivedPublish};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1287,6 +1287,176 @@ mod tests {
         for holder in holders.iter().skip(1) {
             holder.abort();
         }
+        drop(producer);
+        abort_broker(handle).await;
+    }
+
+    #[tokio::test]
+    async fn last_owner_drop_fails_pending_confirmed_publishes() {
+        let broker = ProducerBroker::bind().await;
+        let handle = broker.serve(ProducerScript::WithholdPubAck);
+        let mut producer = make_producer(broker.addr(), true, 30_000).await;
+
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let topic = format!("shutdown/{i}");
+            let future = producer.call(exchange_for(&topic, Some("1")));
+            tasks.push(tokio::spawn(future));
+        }
+
+        wait_until_bounded(
+            || broker.received_publishes().len() == 4,
+            "four pending publishes observed by broker",
+        )
+        .await;
+        assert_eq!(
+            broker.received_publishes().len(),
+            4,
+            "broker observed all four pending publishes before owner drop"
+        );
+
+        // Drop the only driver owner; the four call futures remain live and
+        // must fail with the event-loop-dropped notice error well before the
+        // 30s confirmation deadlines.
+        drop(producer);
+
+        for task in tasks {
+            let outcome = tokio::time::timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("pending publish must fail within the test timeout")
+                .expect("pending publish task must not panic");
+            match outcome {
+                Err(CamelError::ProcessorError(message)) => assert_eq!(
+                    message,
+                    "mqtt producer: publish not confirmed: event loop dropped notice sender"
+                ),
+                other => panic!("expected event-loop-dropped ProcessorError, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            broker.received_publishes().len(),
+            4,
+            "dropping the last owner does not publish more messages"
+        );
+        abort_broker(handle).await;
+    }
+
+    #[tokio::test]
+    async fn repeated_bursts_restore_admission() {
+        let broker = ProducerBroker::bind().await;
+        let gate = AckGate::new();
+        let handle = broker.serve(ProducerScript::AckQos1Gated { gate: gate.clone() });
+        let mut producer = make_producer(broker.addr(), true, 30_000).await;
+
+        let mut cumulative_topics = HashSet::new();
+        for wave in 0..3usize {
+            let base_publishes = broker.received_publishes().len();
+            let mut tasks = Vec::new();
+            for i in 0..20 {
+                let topic = format!("wave{wave}/t{i}");
+                cumulative_topics.insert(topic.clone());
+                let mut task_producer = producer.clone();
+                tasks.push(tokio::spawn(async move {
+                    task_producer.call(exchange_for(&topic, Some("1"))).await
+                }));
+            }
+
+            wait_until_bounded(
+                || broker.received_publishes().len() == base_publishes + 16,
+                "wave admitted exactly 16 publishes with gate closed",
+            )
+            .await;
+            assert_eq!(
+                broker.received_publishes().len(),
+                base_publishes + 16,
+                "closed gate admits exactly 16 publishes"
+            );
+            assert_eq!(
+                producer.available_permits(),
+                0,
+                "all 16 permits held while acknowledgements are gated"
+            );
+            for (i, task) in tasks.iter().enumerate() {
+                assert!(
+                    !task.is_finished(),
+                    "no wave task finishes while its PUBACK is gated (task {i})"
+                );
+            }
+
+            gate.allow(16);
+            wait_until_bounded(
+                || broker.received_publishes().len() == base_publishes + 20,
+                "wave admitted all 20 publishes after releasing 16 acknowledgements",
+            )
+            .await;
+            assert_eq!(
+                broker.received_publishes().len(),
+                base_publishes + 20,
+                "remaining four publishes reach the broker after 16 permits"
+            );
+
+            gate.allow(4);
+            for task in tasks {
+                let outcome = tokio::time::timeout(TEST_TIMEOUT, task)
+                    .await
+                    .expect("wave task must finish within the test timeout")
+                    .expect("wave task must not panic");
+                assert!(
+                    outcome.is_ok(),
+                    "confirmed publish must succeed: {outcome:?}"
+                );
+            }
+            assert_eq!(
+                producer.available_permits(),
+                16,
+                "wave restored all 16 admission permits"
+            );
+
+            let publishes = broker.received_publishes();
+            assert_eq!(
+                publishes.len(),
+                (wave + 1) * 20,
+                "broker observed every wave publish"
+            );
+            let distinct: HashSet<String> =
+                publishes.into_iter().map(|publish| publish.topic).collect();
+            assert_eq!(
+                distinct, cumulative_topics,
+                "broker observed the exact cumulative distinct topics after wave {wave}"
+            );
+            assert_eq!(
+                distinct.len(),
+                (wave + 1) * 20,
+                "cumulative distinct topic count is 20, 40, then 60"
+            );
+        }
+
+        gate.allow(1);
+        let witness = tokio::time::timeout(
+            TEST_TIMEOUT,
+            producer.call(exchange_for("witness/final", Some("1"))),
+        )
+        .await
+        .expect("witness publish must finish within the test timeout");
+        assert!(
+            witness.is_ok(),
+            "final witness publish must succeed: {witness:?}"
+        );
+
+        wait_until_bounded(
+            || broker.received_publishes().len() == 61,
+            "witness publish observed by broker",
+        )
+        .await;
+        let publishes = broker.received_publishes();
+        assert_eq!(publishes.len(), 61, "60 wave publishes plus one witness");
+        assert_eq!(
+            publishes.last().expect("61 publishes recorded").topic,
+            "witness/final",
+            "witness is publish 61"
+        );
+
         drop(producer);
         abort_broker(handle).await;
     }

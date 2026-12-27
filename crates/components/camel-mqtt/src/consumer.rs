@@ -325,13 +325,23 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
+    use camel_api::Exchange;
+    use camel_api::Value;
     use camel_component_api::{ExchangeEnvelope, NoopRuntimeObservability};
 
     use crate::config::{AckMode, MqttBrokerConfig, MqttEndpointConfig, QosLevel};
-    use crate::test_broker::{AfterSubAck, FakeMqttBroker};
+    use crate::headers::CAMEL_MQTT_DUPLICATE;
+    use crate::headers::CAMEL_MQTT_PACKET_ID;
+    use crate::test_broker::AfterSubAck;
+    use crate::test_broker::FakeMqttBroker;
+    use crate::test_broker::MultiSessionBroker;
+    use crate::test_broker::PublishSpec;
+    use crate::test_broker::SessionScript;
+    use crate::test_broker::SessionTermination;
     use rumqttc::QoS;
 
     #[test]
@@ -437,10 +447,14 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
     enum Pipeline {
         SucceedAll,
         FailAt(u16, &'static str),
+        /// Forward each envelope (including its reply sender) to the test
+        /// instead of auto-replying.
+        Held {
+            tx: mpsc::Sender<ExchangeEnvelope>,
+        },
     }
 
     fn spawn_pipeline(
@@ -456,14 +470,21 @@ mod tests {
                     Ok(None) => break,
                     Err(_) => break,
                 };
+                if let Pipeline::Held { tx } = &mode {
+                    match timeout(TASK_TIMEOUT, tx.send(envelope)).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
                 ordinal = ordinal.saturating_add(1);
                 let ExchangeEnvelope {
                     exchange, reply_tx, ..
                 } = envelope;
-                let fail_marker = match mode {
+                let fail_marker = match &mode {
                     Pipeline::SucceedAll => None,
-                    Pipeline::FailAt(target, marker) if target == ordinal => Some(marker),
+                    Pipeline::FailAt(target, marker) if *target == ordinal => Some(*marker),
                     Pipeline::FailAt(..) => None,
+                    Pipeline::Held { .. } => None,
                 };
                 match reply_tx {
                     Some(reply) => {
@@ -483,11 +504,23 @@ mod tests {
         })
     }
 
+    fn zero_delay_retry() -> NetworkRetryPolicy {
+        NetworkRetryPolicy {
+            enabled: true,
+            max_attempts: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            jitter_factor: 0.0,
+            ..NetworkRetryPolicy::default()
+        }
+    }
+
     async fn drive_loop(
         config: MqttEndpointConfig,
         broker: MqttBrokerConfig,
         cancel: CancellationToken,
         mode: Pipeline,
+        reconnect: NetworkRetryPolicy,
     ) -> (
         JoinHandle<Result<(), CamelError>>,
         JoinHandle<()>,
@@ -497,17 +530,49 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let ctx = ConsumerContext::new(tx, cancel.clone(), "route".to_string());
         let pipeline_handle = spawn_pipeline(rx, Arc::clone(&counter), mode);
+        let client_id = config
+            .client_id_override
+            .clone()
+            .unwrap_or_else(|| "test-client".to_string());
         let loop_handle = tokio::spawn(run_consumer_loop(
             config,
             broker,
-            "test-client".to_string(),
-            NetworkRetryPolicy::default(),
+            client_id,
+            reconnect,
             ctx,
             cancel,
             Arc::new(NoopRuntimeObservability),
             "route".to_string(),
         ));
         (loop_handle, pipeline_handle, counter)
+    }
+
+    async fn wait_notified_bounded(notify: &Notify, label: &str) -> Result<(), String> {
+        match timeout(DELIVERY_TIMEOUT, notify.notified()).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(format!(
+                "{label}: timed out waiting for broker notification"
+            )),
+        }
+    }
+
+    async fn recv_held_bounded(
+        rx: &mut mpsc::Receiver<ExchangeEnvelope>,
+        label: &str,
+    ) -> Result<ExchangeEnvelope, String> {
+        match timeout(DELIVERY_TIMEOUT, rx.recv()).await {
+            Ok(Some(envelope)) => Ok(envelope),
+            Ok(None) => Err(format!("{label}: held pipeline channel closed")),
+            Err(_) => Err(format!("{label}: timed out waiting for held dispatch")),
+        }
+    }
+
+    fn mqtt_header(exchange: &Exchange, name: &str) -> Result<String, String> {
+        match exchange.input.headers.get(name) {
+            Some(Value::String(value)) => Ok(value.clone()),
+            Some(other) => Err(format!("header {name} is not a string: {other:?}")),
+            None => Err(format!("missing header {name}")),
+        }
     }
 
     async fn poll_until_bounded(duration: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -617,6 +682,7 @@ mod tests {
             broker_config(broker.addr()),
             cancel.clone(),
             Pipeline::SucceedAll,
+            NetworkRetryPolicy::default(),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -708,6 +774,7 @@ mod tests {
             broker_config(broker.addr()),
             cancel.clone(),
             Pipeline::FailAt(3, "inject-fail-3"),
+            NetworkRetryPolicy::default(),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -791,6 +858,7 @@ mod tests {
             broker_config(broker.addr()),
             cancel.clone(),
             Pipeline::SucceedAll,
+            NetworkRetryPolicy::default(),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -860,5 +928,530 @@ mod tests {
             "final wire PUBACK trace must be exactly 1..=25 in order"
         );
         assert!(broker.closed(), "broker must observe clean EOF");
+    }
+
+    /// Startup broker outage: session zero rejects CONNECT before CONNACK,
+    /// the consumer retries with zero delay, and session one completes
+    /// CONNACK/SUBACK once the recovery gate opens. Zero deliveries are
+    /// observed before the gate; afterwards one delivery, PUBACK `[1]`, and a
+    /// bounded cancel/join with clean broker EOF. This proves recovery, not a
+    /// startup readiness guarantee.
+    #[tokio::test]
+    async fn consumer_recovers_after_startup_broker_unavailable() {
+        let broker = MultiSessionBroker::bind().await;
+        let rejected = Arc::new(Notify::new());
+        let recovery_gate = Arc::new(Notify::new());
+        let scripts = vec![
+            SessionScript::RejectBeforeConnAck {
+                rejected: Arc::clone(&rejected),
+            },
+            SessionScript::Accept {
+                session_present: false,
+                connack_gate: Some(Arc::clone(&recovery_gate)),
+                publishes: vec![PublishSpec::new(
+                    "drain/test",
+                    1,
+                    QoS::AtLeastOnce,
+                    false,
+                    "m1",
+                )],
+                termination: SessionTermination::UntilEof,
+            },
+        ];
+        let mut broker_handle = Some(broker.serve(scripts));
+        let cancel = CancellationToken::new();
+        let (loop_handle, pipeline_handle, counter) = drive_loop(
+            manual_qos1_config(AckMode::Manual),
+            broker_config(broker.addr()),
+            cancel.clone(),
+            Pipeline::SucceedAll,
+            zero_delay_retry(),
+        )
+        .await;
+        let mut loop_handle = Some(loop_handle);
+        let mut pipeline_handle = Some(pipeline_handle);
+
+        let outcome: DrainOutcome = async {
+            wait_notified_bounded(&rejected, "session-zero rejection")
+                .await
+                .map_err(|reason| format!("stage offline-observation: {reason}"))?;
+            let deliveries_before_gate = counter.load(Ordering::SeqCst);
+            if deliveries_before_gate != 0 {
+                return Err(format!(
+                    "stage zero-deliveries: expected zero pipeline deliveries before recovery gate, got {deliveries_before_gate}"
+                ));
+            }
+            recovery_gate.notify_one();
+            if !poll_until_bounded(DELIVERY_TIMEOUT, || counter.load(Ordering::SeqCst) == 1).await {
+                return Err("stage wait-for-delivery: expected one delivery after gate".to_string());
+            }
+            if !poll_until_bounded(JOIN_TIMEOUT, || {
+                broker
+                    .records()
+                    .get(1)
+                    .is_some_and(|record| record.puback_pkids == vec![1])
+            })
+            .await
+            {
+                return Err(format!(
+                    "stage wait-for-puback: expected PUBACK [1], records={:?}",
+                    broker.records()
+                ));
+            }
+            cancel.cancel();
+            let loop_result = join_loop_bounded(&mut loop_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-loop: {reason}"))?;
+            if !poll_until_bounded(JOIN_TIMEOUT, || {
+                broker
+                    .records()
+                    .get(1)
+                    .is_some_and(|record| record.closed)
+            })
+            .await
+            {
+                return Err("stage wait-for-broker-eof: session one did not close".to_string());
+            }
+            let broker_result = join_broker_bounded(&mut broker_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-broker: {reason}"))?;
+            join_pipeline_bounded(&mut pipeline_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-pipeline: {reason}"))?;
+            Ok((loop_result, broker_result))
+        }
+        .await;
+
+        if let Err(reason) = &outcome {
+            eprintln!(
+                "consumer_recovers_after_startup_broker_unavailable diagnostics: \
+                 stage_reached={reason}, delivered={}, records={:?}, fixture_health={:?}",
+                counter.load(Ordering::SeqCst),
+                broker.records(),
+                broker.health(),
+            );
+            cleanup_all(&mut loop_handle, &mut pipeline_handle, &mut broker_handle).await;
+        }
+        assert!(
+            outcome.is_ok(),
+            "consumer_recovers_after_startup_broker_unavailable failed: {}",
+            outcome
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("unknown failure")
+        );
+        let (loop_result, broker_result) = outcome.expect("asserted Ok above");
+        assert!(
+            matches!(loop_result, Ok(())),
+            "consumer loop must return Ok(()) after cancel, got {loop_result:?}"
+        );
+        assert_eq!(broker_result, Ok(()), "broker script must end cleanly");
+        assert_eq!(
+            broker.health(),
+            Some(Ok(())),
+            "fixture health must be clean"
+        );
+        let records = broker.records();
+        assert_eq!(records.len(), 2, "two sessions must be recorded");
+        assert!(records[0].closed, "rejected session zero must record close");
+        assert!(
+            records[0].subscribe_pkids.is_empty(),
+            "rejected session zero must not record SUBSCRIBE"
+        );
+        assert!(
+            records[0].puback_pkids.is_empty(),
+            "rejected session zero must not record PUBACK"
+        );
+        assert!(records[1].closed, "recovered session one must observe EOF");
+        assert_eq!(
+            records[1].puback_pkids,
+            vec![1],
+            "session-one PUBACK trace must be exactly [1]"
+        );
+    }
+
+    /// Disconnect during processing: packet 1 is dispatched to a held route,
+    /// the broker half-closes its write side after dispatch, and the test
+    /// replies with the route error only after the half-close is observed.
+    /// The client is blocked in route processing and does not detect the
+    /// disconnect; this covers route-error cleanup without an ACK.
+    #[tokio::test]
+    async fn held_pipeline_disconnect_returns_route_error_without_puback() {
+        let broker = MultiSessionBroker::bind().await;
+        let dispatch_seen = Arc::new(Notify::new());
+        let half_closed = Arc::new(Notify::new());
+        let scripts = vec![SessionScript::Accept {
+            session_present: false,
+            connack_gate: None,
+            publishes: vec![PublishSpec::new(
+                "drain/test",
+                1,
+                QoS::AtLeastOnce,
+                false,
+                "m1",
+            )],
+            termination: SessionTermination::HalfCloseAfterDispatch {
+                dispatch_seen: Arc::clone(&dispatch_seen),
+                half_closed: Arc::clone(&half_closed),
+            },
+        }];
+        let mut broker_handle = Some(broker.serve(scripts));
+        let cancel = CancellationToken::new();
+        let (held_tx, mut held_rx) = mpsc::channel(4);
+        let (loop_handle, pipeline_handle, _) = drive_loop(
+            manual_qos1_config(AckMode::Manual),
+            broker_config(broker.addr()),
+            cancel.clone(),
+            Pipeline::Held { tx: held_tx },
+            zero_delay_retry(),
+        )
+        .await;
+        let mut loop_handle = Some(loop_handle);
+        let mut pipeline_handle = Some(pipeline_handle);
+
+        let outcome: DrainOutcome = async {
+            let envelope = recv_held_bounded(&mut held_rx, "held route packet 1").await?;
+            dispatch_seen.notify_one();
+            wait_notified_bounded(&half_closed, "broker half-close")
+                .await
+                .map_err(|reason| format!("stage wait-half-close: {reason}"))?;
+            let ExchangeEnvelope { reply_tx, .. } = envelope;
+            let reply = reply_tx
+                .ok_or_else(|| "stage reply: held dispatch has no reply sender".to_string())?;
+            reply
+                .send(Err(CamelError::ProcessorError(
+                    "held-route-failure".to_string(),
+                )))
+                .map_err(|_| "stage reply: route reply receiver dropped".to_string())?;
+            let loop_result = join_loop_bounded(&mut loop_handle, DELIVERY_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-loop: {reason}"))?;
+            if !matches!(
+                &loop_result,
+                Err(CamelError::ProcessorError(message)) if message == "held-route-failure"
+            ) {
+                return Err(format!(
+                    "stage validate-loop-error: unexpected result {loop_result:?}"
+                ));
+            }
+            if !poll_until_bounded(JOIN_TIMEOUT, || {
+                broker.records().first().is_some_and(|record| record.closed)
+            })
+            .await
+            {
+                return Err("stage wait-for-broker-eof: session zero did not close".to_string());
+            }
+            let broker_result = join_broker_bounded(&mut broker_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-broker: {reason}"))?;
+            join_pipeline_bounded(&mut pipeline_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-pipeline: {reason}"))?;
+            Ok((loop_result, broker_result))
+        }
+        .await;
+
+        if let Err(reason) = &outcome {
+            eprintln!(
+                "held_pipeline_disconnect_returns_route_error_without_puback diagnostics: \
+                 stage_reached={reason}, records={:?}, fixture_health={:?}",
+                broker.records(),
+                broker.health(),
+            );
+            cleanup_all(&mut loop_handle, &mut pipeline_handle, &mut broker_handle).await;
+        }
+        assert!(
+            outcome.is_ok(),
+            "held_pipeline_disconnect_returns_route_error_without_puback failed: {}",
+            outcome
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("unknown failure")
+        );
+        let (loop_result, broker_result) = outcome.expect("asserted Ok above");
+        assert!(
+            matches!(
+                &loop_result,
+                Err(CamelError::ProcessorError(message)) if message == "held-route-failure"
+            ),
+            "loop must return the held route error, got {loop_result:?}"
+        );
+        assert_eq!(broker_result, Ok(()), "broker script must end cleanly");
+        assert_eq!(
+            broker.health(),
+            Some(Ok(())),
+            "fixture health must be clean"
+        );
+        let records = broker.records();
+        assert_eq!(records.len(), 1, "one session must be recorded");
+        assert!(records[0].closed, "broker must observe clean EOF");
+        assert!(
+            records[0].puback_pkids.is_empty(),
+            "no PUBACK may be recorded through broker script completion, got {:?}",
+            records[0].puback_pkids
+        );
+    }
+
+    /// Persistent-session replay: session zero delivers packet 1 (`dup=false`),
+    /// closes after dispatch, and only then is the held route completed `Ok`.
+    /// Session one resumes the same client ID with a session-present CONNACK
+    /// and replays packet 1 (`dup=true`). Scripted replay is not crash
+    /// durability.
+    ///
+    /// The client library drops queued PUBACK requests across reconnect, so
+    /// the late first-route ACK cannot replay on session one.
+    #[tokio::test]
+    async fn persistent_session_redelivers_after_connection_loss() {
+        const CLIENT_ID: &str = "persistent-session-client";
+        let broker = MultiSessionBroker::bind().await;
+        let session_zero_dispatch = Arc::new(Notify::new());
+        let session_zero_closed = Arc::new(Notify::new());
+        let scripts = vec![
+            SessionScript::Accept {
+                session_present: false,
+                connack_gate: None,
+                publishes: vec![PublishSpec::new(
+                    "drain/test",
+                    1,
+                    QoS::AtLeastOnce,
+                    false,
+                    "m1",
+                )],
+                termination: SessionTermination::CloseAfterDispatch {
+                    dispatch_seen: Arc::clone(&session_zero_dispatch),
+                    closed: Arc::clone(&session_zero_closed),
+                },
+            },
+            SessionScript::Accept {
+                session_present: true,
+                connack_gate: None,
+                publishes: vec![PublishSpec::new(
+                    "drain/test",
+                    1,
+                    QoS::AtLeastOnce,
+                    true,
+                    "m1",
+                )],
+                termination: SessionTermination::UntilEof,
+            },
+        ];
+        let mut broker_handle = Some(broker.serve(scripts));
+        let mut config = manual_qos1_config(AckMode::Manual);
+        config.client_id_override = Some(CLIENT_ID.to_string());
+        let cancel = CancellationToken::new();
+        let (held_tx, mut held_rx) = mpsc::channel(4);
+        let (loop_handle, pipeline_handle, _) = drive_loop(
+            config,
+            broker_config(broker.addr()),
+            cancel.clone(),
+            Pipeline::Held { tx: held_tx },
+            zero_delay_retry(),
+        )
+        .await;
+        let mut loop_handle = Some(loop_handle);
+        let mut pipeline_handle = Some(pipeline_handle);
+
+        let outcome: DrainOutcome = async {
+            let first = recv_held_bounded(&mut held_rx, "session-zero held dispatch").await?;
+            let first_pkid = mqtt_header(&first.exchange, CAMEL_MQTT_PACKET_ID)
+                .map_err(|reason| format!("stage first-packet-id: {reason}"))?;
+            let first_dup = mqtt_header(&first.exchange, CAMEL_MQTT_DUPLICATE)
+                .map_err(|reason| format!("stage first-duplicate: {reason}"))?;
+            if first_pkid != "1" || first_dup != "false" {
+                return Err(format!(
+                    "stage first-headers: expected packet id 1 and dup false, got id={first_pkid}, dup={first_dup}"
+                ));
+            }
+
+            session_zero_dispatch.notify_one();
+            wait_notified_bounded(&session_zero_closed, "session-zero close")
+                .await
+                .map_err(|reason| format!("stage close-session-zero: {reason}"))?;
+            if !broker
+                .records()
+                .first()
+                .is_some_and(|record| record.closed)
+            {
+                return Err(
+                    "stage close-session-zero: broker did not mark session zero closed".to_string(),
+                );
+            }
+
+            let ExchangeEnvelope {
+                exchange: first_exchange,
+                reply_tx: first_reply,
+                ..
+            } = first;
+            let first_reply = first_reply
+                .ok_or_else(|| "stage first-reply: held dispatch has no reply sender".to_string())?;
+            first_reply
+                .send(Ok(first_exchange))
+                .map_err(|_| "stage first-reply: route reply receiver dropped".to_string())?;
+
+            let second = recv_held_bounded(&mut held_rx, "session-one held redelivery").await?;
+            let second_pkid = mqtt_header(&second.exchange, CAMEL_MQTT_PACKET_ID)
+                .map_err(|reason| format!("stage second-packet-id: {reason}"))?;
+            let second_dup = mqtt_header(&second.exchange, CAMEL_MQTT_DUPLICATE)
+                .map_err(|reason| format!("stage second-duplicate: {reason}"))?;
+            if second_pkid != "1" || second_dup != "true" {
+                return Err(format!(
+                    "stage second-headers: expected packet id 1 and dup true, got id={second_pkid}, dup={second_dup}"
+                ));
+            }
+
+            let records = broker.records();
+            if records.len() != 2 {
+                return Err(format!(
+                    "stage records: expected two session records, got {}",
+                    records.len()
+                ));
+            }
+            if records[0].client_id.as_deref() != Some(CLIENT_ID)
+                || records[1].client_id.as_deref() != Some(CLIENT_ID)
+            {
+                return Err(format!(
+                    "stage client-id: expected stable client id {CLIENT_ID}, got {:?} then {:?}",
+                    records[0].client_id, records[1].client_id
+                ));
+            }
+            if records[0].subscribe_pkids.len() != 1 {
+                return Err(format!(
+                    "stage session-zero-subscribe: expected one SUBSCRIBE, got {:?}",
+                    records[0].subscribe_pkids
+                ));
+            }
+            if !records[1].subscribe_pkids.is_empty() {
+                return Err(format!(
+                    "stage resubscribe: session one sent SUBSCRIBE packet IDs {:?}",
+                    records[1].subscribe_pkids
+                ));
+            }
+            if !records[0].puback_pkids.is_empty() {
+                return Err(format!(
+                    "stage session-zero-puback: expected no PUBACK on session zero, got {:?}",
+                    records[0].puback_pkids
+                ));
+            }
+            if !records[1].puback_pkids.is_empty() {
+                return Err(format!(
+                    "stage session-one-puback-before-second-success: expected no PUBACK on session one before route two succeeds, got {:?}",
+                    records[1].puback_pkids
+                ));
+            }
+
+            let ExchangeEnvelope {
+                exchange: second_exchange,
+                reply_tx: second_reply,
+                ..
+            } = second;
+            let second_reply = second_reply.ok_or_else(|| {
+                "stage second-reply: held redelivery has no reply sender".to_string()
+            })?;
+            second_reply
+                .send(Ok(second_exchange))
+                .map_err(|_| "stage second-reply: route reply receiver dropped".to_string())?;
+
+            if !poll_until_bounded(DELIVERY_TIMEOUT, || {
+                broker
+                    .records()
+                    .get(1)
+                    .is_some_and(|record| record.puback_pkids == vec![1])
+            })
+            .await
+            {
+                return Err(format!(
+                    "stage session-one-puback: expected session-one PUBACK [1], records={:?}",
+                    broker.records()
+                ));
+            }
+
+            cancel.cancel();
+            let loop_result = join_loop_bounded(&mut loop_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-loop: {reason}"))?;
+            if !poll_until_bounded(JOIN_TIMEOUT, || {
+                broker
+                    .records()
+                    .get(1)
+                    .is_some_and(|record| record.closed)
+            })
+            .await
+            {
+                return Err("stage wait-for-broker-eof: session one did not close".to_string());
+            }
+            let broker_result = join_broker_bounded(&mut broker_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-broker: {reason}"))?;
+            join_pipeline_bounded(&mut pipeline_handle, JOIN_TIMEOUT)
+                .await
+                .map_err(|reason| format!("stage join-pipeline: {reason}"))?;
+            Ok((loop_result, broker_result))
+        }
+        .await;
+
+        if let Err(reason) = &outcome {
+            eprintln!(
+                "persistent_session_redelivers_after_connection_loss diagnostics: \
+                 stage_reached={reason}, records={:?}, fixture_health={:?}",
+                broker.records(),
+                broker.health(),
+            );
+            cleanup_all(&mut loop_handle, &mut pipeline_handle, &mut broker_handle).await;
+        }
+        assert!(
+            outcome.is_ok(),
+            "persistent_session_redelivers_after_connection_loss failed: {}",
+            outcome
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("unknown failure")
+        );
+        let (loop_result, broker_result) = outcome.expect("asserted Ok above");
+        assert!(
+            matches!(loop_result, Ok(())),
+            "consumer loop must return Ok(()) after cancel, got {loop_result:?}"
+        );
+        assert_eq!(broker_result, Ok(()), "broker script must end cleanly");
+        assert_eq!(
+            broker.health(),
+            Some(Ok(())),
+            "fixture health must be clean"
+        );
+        let records = broker.records();
+        assert_eq!(records.len(), 2, "two sessions must be recorded");
+        assert_eq!(
+            records[0].client_id.as_deref(),
+            Some(CLIENT_ID),
+            "session zero client ID"
+        );
+        assert_eq!(
+            records[1].client_id.as_deref(),
+            Some(CLIENT_ID),
+            "session one must reuse the same client ID"
+        );
+        assert_eq!(
+            records[0].subscribe_pkids,
+            vec![1],
+            "session zero subscribes once"
+        );
+        assert!(
+            records[1].subscribe_pkids.is_empty(),
+            "session one must not resubscribe on a session-present CONNACK"
+        );
+        assert!(
+            records[0].puback_pkids.is_empty(),
+            "session zero must record no PUBACK, got {:?}",
+            records[0].puback_pkids
+        );
+        assert_eq!(
+            records[1].puback_pkids,
+            vec![1],
+            "session-one PUBACK trace must be exactly [1] once after the second success"
+        );
+        assert!(records[0].closed, "session zero must close");
+        assert!(records[1].closed, "session one must observe clean EOF");
     }
 }
