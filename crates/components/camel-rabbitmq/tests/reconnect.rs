@@ -305,6 +305,15 @@ async fn stale_tag_after_broker_restart() {
     publish(&channel2, &queue, b"fresh-after-reconnect").await;
     let fresh = recv_envelope(&mut rx).await;
     assert_payload(&fresh.exchange, b"fresh-after-reconnect");
+    assert_eq!(
+        rt.ops(),
+        vec![(
+            "rabbitmq".to_string(),
+            "consume".to_string(),
+            "success".to_string()
+        )],
+        "exactly one consume success must be recorded for the redelivered delivery before the fresh delivery is answered"
+    );
     answer_ok_checked(fresh);
 
     stop_consumer(&mut consumer).await;

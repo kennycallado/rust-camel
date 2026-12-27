@@ -471,24 +471,6 @@ async fn concurrent_mandatory_returns_are_isolated() {
     );
 }
 
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> AbortOnDrop<T> {
-    async fn join_within(&mut self, bound: Duration) -> Result<T, String> {
-        match tokio::time::timeout(bound, &mut self.0).await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(format!("close watcher panicked: {error}")),
-            Err(_) => Err(format!("close watcher must finish within {bound:?}")),
-        }
-    }
-}
-
 /// Task 1.2 regression: a publisher-confirm timeout must invalidate the cached
 /// confirm channel BEFORE the bounded close and unpause, so the next publish
 /// opens a fresh confirm channel on the SAME shared connection (no reconnect).
@@ -551,39 +533,39 @@ async fn confirm_timeout_invalidates_cache_before_unpause_and_next_publish_uses_
     let original_id = original_channel.id();
 
     fx.pause();
+    let channel_cache = Arc::clone(&producer.channel);
     let watched = original_channel.clone();
-    let mut close_watch = AbortOnDrop(tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if watched.status().closing() {
-                    return tokio::time::Instant::now();
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("close transition must occur within 5 s")
-    }));
-
-    let start = tokio::time::Instant::now();
-    let timed_out_call = tokio::time::timeout(
+    let mut call_fut = Box::pin(tokio::time::timeout(
         Duration::from_secs(4),
         Service::call(
             &mut producer,
             Exchange::new(Message::new(Body::Text("timed-out".to_string()))),
         ),
-    )
-    .await;
+    ));
+
+    let start = tokio::time::Instant::now();
+    let mut closing_observed: Option<(tokio::time::Instant, Option<(lapin::Channel, u64)>)> = None;
+    let timed_out_call = loop {
+        if closing_observed.is_none() && watched.status().closing() {
+            closing_observed = Some((
+                tokio::time::Instant::now(),
+                lock_cache(channel_cache.as_ref()).as_ref().cloned(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            result = &mut call_fut => break result,
+            _ = tokio::task::yield_now() => {}
+        }
+    };
     let returned_at = tokio::time::Instant::now();
-    let cache_after_timeout = lock_cache(&producer.channel).as_ref().cloned();
-    let original_closing = original_channel.status().closing();
+    let (close_started, cache_at_closing) =
+        closing_observed.expect("channel must enter Closing while the publish is pending");
+    let cache_after_timeout = lock_cache(channel_cache.as_ref()).as_ref().cloned();
+    let original_closing = watched.status().closing();
     fx.unpause();
     let timed_out =
         timed_out_call.expect("confirm timeout plus bounded close must return within 4 s");
-    let close_started = close_watch
-        .join_within(Duration::from_secs(6))
-        .await
-        .expect("close watcher must finish within the bound");
     let confirm_wait = close_started.duration_since(start);
     let close_wait = returned_at.duration_since(close_started);
 
@@ -614,6 +596,10 @@ async fn confirm_timeout_invalidates_cache_before_unpause_and_next_publish_uses_
     assert!(
         close_wait < Duration::from_millis(1500),
         "the bounded close must stay inside the bounded window, took {close_wait:?}"
+    );
+    assert!(
+        cache_at_closing.is_none(),
+        "the channel cache must be invalidated while the publish is still pending at the Closing transition"
     );
     assert!(
         cache_after_timeout.is_none(),
