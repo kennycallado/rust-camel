@@ -320,7 +320,7 @@ camel-test | docker | cargo test -p camel-test --features integration-tests
 camel-test | docker | cargo test -p camel-test --features integration-tests --test sql_transacted_test
 # --- camel-error-cleanup-context: camel-component-rabbitmq tests/ starts real
 #     rabbitmq:3.13-alpine containers; GATES_LANES=all only, no CI job today
-camel-component-rabbitmq | docker | cargo test -p camel-component-rabbitmq
+camel-component-rabbitmq | docker | RABBITMQ_ITEST=1 cargo test -p camel-component-rabbitmq
 # --- camel-component-seda: inline src/lib.rs #[cfg(test)] modules (no tests/
 #     dir, no features), so the lane runs the lib + doc tests when touched
 camel-component-seda | local | cargo test -p camel-component-seda
