@@ -14,7 +14,7 @@ use tower::Service;
 use tracing::warn;
 
 use camel_api::{Body, CamelError, Exchange, Value};
-use camel_component_api::NetworkRetryPolicy;
+use camel_component_api::{NetworkRetryPolicy, RuntimeObservability};
 use rumqttc::{
     AsyncClient, MqttOptions, NetworkOptions, PublishNoticeError, PublishOptions, PublishResult,
     QoS,
@@ -25,6 +25,13 @@ use crate::config::{MqttBrokerConfig, MqttEndpointConfig, check_payload_len};
 use crate::headers::{CAMEL_MQTT_QOS, CAMEL_MQTT_RETAIN, CAMEL_MQTT_TOPIC};
 
 const MAX_INFLIGHT: usize = 16;
+
+/// Record exactly one producer publish observation on `rt`: the lever-gated
+/// `mqtt:publish` operation (success/failure) and, on failure, the
+/// never-gated error family entry.
+pub(crate) fn record_publish(rt: &dyn RuntimeObservability, failed: bool) {
+    rt.component_metrics("mqtt").observe("publish", failed);
+}
 
 pub fn validate_publish_topic(topic: &str) -> Result<(), CamelError> {
     if topic.contains('+') || topic.contains('#') {
@@ -127,6 +134,7 @@ pub struct MqttProducer {
     config: MqttEndpointConfig,
     semaphore: Arc<Semaphore>,
     _driver: Arc<DriverHandle>,
+    rt: Arc<dyn RuntimeObservability>,
 }
 
 impl MqttProducer {
@@ -138,6 +146,7 @@ impl MqttProducer {
         client_id_prefix: &str,
         route_id: Option<&str>,
         fallback_reconnect: NetworkRetryPolicy,
+        rt: Arc<dyn RuntimeObservability>,
     ) -> Result<Self, CamelError> {
         let (host, port) = broker.host_port()?;
         let route_component = route_id.unwrap_or("producer");
@@ -211,6 +220,7 @@ impl MqttProducer {
             config,
             semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT)),
             _driver: Arc::new(DriverHandle { cancel, handle }),
+            rt,
         })
     }
 
@@ -240,56 +250,62 @@ impl Service<Exchange> for MqttProducer {
         let client = self.client.clone();
         let config = self.config.clone();
         let semaphore = self.semaphore.clone();
+        let rt = self.rt.clone();
 
         if !config.confirm_publish {
             return Box::pin(async move {
-                let _permit = semaphore
-                    .acquire()
-                    .await
-                    .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
+                let outcome = async move {
+                    let _permit = semaphore
+                        .acquire()
+                        .await
+                        .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
 
-                let topic = exchange
-                    .input
-                    .header(CAMEL_MQTT_TOPIC)
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_string())
-                    .or_else(|| config.publish_topic.clone())
-                    .ok_or_else(|| {
-                        CamelError::Config(
-                            "mqtt producer: no topic — set URI path or CamelMqttTopic header"
-                                .into(),
-                        )
-                    })?;
-
-                validate_publish_topic(&topic)?;
-
-                let qos = resolve_outbound_qos(
-                    exchange
+                    let topic = exchange
                         .input
-                        .header(CAMEL_MQTT_QOS)
-                        .and_then(Value::as_str),
-                    config.qos.to_rumqttc(),
-                )?;
+                        .header(CAMEL_MQTT_TOPIC)
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                        .or_else(|| config.publish_topic.clone())
+                        .ok_or_else(|| {
+                            CamelError::Config(
+                                "mqtt producer: no topic — set URI path or CamelMqttTopic header"
+                                    .into(),
+                            )
+                        })?;
 
-                let retain = match exchange
-                    .input
-                    .header(CAMEL_MQTT_RETAIN)
-                    .and_then(Value::as_str)
-                {
-                    Some("true") => true,
-                    Some("false") => false,
-                    _ => config.retain,
-                };
+                    validate_publish_topic(&topic)?;
 
-                let payload = body_to_bytes(&exchange.input.body)?;
-                check_payload_len(payload.len(), config.max_payload_bytes)?;
+                    let qos = resolve_outbound_qos(
+                        exchange
+                            .input
+                            .header(CAMEL_MQTT_QOS)
+                            .and_then(Value::as_str),
+                        config.qos.to_rumqttc(),
+                    )?;
 
-                client
-                    .publish(topic, payload, PublishOptions::new(qos).retain(retain))
-                    .await
-                    .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
+                    let retain = match exchange
+                        .input
+                        .header(CAMEL_MQTT_RETAIN)
+                        .and_then(Value::as_str)
+                    {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => config.retain,
+                    };
 
-                Ok(exchange)
+                    let payload = body_to_bytes(&exchange.input.body)?;
+                    check_payload_len(payload.len(), config.max_payload_bytes)?;
+
+                    client
+                        .publish(topic, payload, PublishOptions::new(qos).retain(retain))
+                        .await
+                        .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
+
+                    Ok(exchange)
+                }
+                .await;
+                record_publish(&*rt, outcome.is_err());
+                outcome
             });
         }
 
@@ -341,87 +357,100 @@ impl Service<Exchange> for MqttProducer {
 
         let (topic, qos, retain, payload) = match resolved {
             Ok(resolved) => resolved,
-            Err(e) => return Box::pin(async move { Err(e) }),
+            Err(e) => {
+                record_publish(&*rt, true);
+                return Box::pin(async move { Err(e) });
+            }
         };
 
         if qos == QoS::AtMostOnce {
             // QoS 0 never waits for a broker acknowledgement.
             return Box::pin(async move {
-                let _permit = semaphore
-                    .acquire()
-                    .await
-                    .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
+                let outcome = async move {
+                    let _permit = semaphore
+                        .acquire()
+                        .await
+                        .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
 
-                client
-                    .publish(topic, payload, PublishOptions::new(qos).retain(retain))
-                    .await
-                    .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
+                    client
+                        .publish(topic, payload, PublishOptions::new(qos).retain(retain))
+                        .await
+                        .map_err(|e| CamelError::ProcessorError(e.to_string()))?;
 
-                Ok(exchange)
+                    Ok(exchange)
+                }
+                .await;
+                record_publish(&*rt, outcome.is_err());
+                outcome
             });
         }
 
         let publish_ack_timeout_ms = config.publish_ack_timeout_ms;
         Box::pin(async move {
-            // Permit acquisition, bounded by the shared deadline. The permit is
-            // held for the whole confirmed wait and released on drop for error paths.
-            let _permit = match timeout_at(deadline, semaphore.acquire()).await {
-                Err(_elapsed) => {
-                    return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
-                }
-                Ok(inner) => {
-                    // Expiry check first: a late result (permit or error) is the
-                    // bounded-wait failure, not a phase outcome.
-                    if Instant::now() >= deadline {
+            let outcome = async move {
+                // Permit acquisition, bounded by the shared deadline. The permit is
+                // held for the whole confirmed wait and released on drop for error paths.
+                let _permit = match timeout_at(deadline, semaphore.acquire()).await {
+                    Err(_elapsed) => {
                         return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
                     }
-                    inner.map_err(|e| CamelError::ProcessorError(e.to_string()))?
-                }
-            };
+                    Ok(inner) => {
+                        // Expiry check first: a late result (permit or error) is the
+                        // bounded-wait failure, not a phase outcome.
+                        if Instant::now() >= deadline {
+                            return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
+                        }
+                        inner.map_err(|e| CamelError::ProcessorError(e.to_string()))?
+                    }
+                };
 
-            // Channel admission, bounded by the shared deadline.
-            let notice = match timeout_at(
-                deadline,
-                client.publish_tracked(
-                    topic.as_str(),
-                    payload,
-                    PublishOptions::new(qos).retain(retain),
-                ),
-            )
-            .await
-            {
-                Err(_elapsed) => {
-                    // The send may still have completed concurrently; delivery is unknown.
-                    return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
-                }
-                Ok(inner) => {
-                    // Expiry check first; dropping the notice is safe because the
-                    // publish may already have been admitted.
-                    if Instant::now() >= deadline {
+                // Channel admission, bounded by the shared deadline.
+                let notice = match timeout_at(
+                    deadline,
+                    client.publish_tracked(
+                        topic.as_str(),
+                        payload,
+                        PublishOptions::new(qos).retain(retain),
+                    ),
+                )
+                .await
+                {
+                    Err(_elapsed) => {
+                        // The send may still have completed concurrently; delivery is unknown.
                         return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
                     }
-                    inner.map_err(|e| CamelError::ProcessorError(e.to_string()))?
-                }
-            };
+                    Ok(inner) => {
+                        // Expiry check first; dropping the notice is safe because the
+                        // publish may already have been admitted.
+                        if Instant::now() >= deadline {
+                            return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
+                        }
+                        inner.map_err(|e| CamelError::ProcessorError(e.to_string()))?
+                    }
+                };
 
-            // Broker confirmation, bounded by the shared deadline.
-            let result = match timeout_at(deadline, notice.wait_async()).await {
-                Err(_elapsed) => {
-                    return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
-                }
-                Ok(inner) => inner,
-            };
+                // Broker confirmation, bounded by the shared deadline.
+                let result = match timeout_at(deadline, notice.wait_async()).await {
+                    Err(_elapsed) => {
+                        return Err(confirmation_timeout_error(&topic, publish_ack_timeout_ms));
+                    }
+                    Ok(inner) => inner,
+                };
 
-            assess_confirmation(
-                Instant::now(),
-                deadline,
-                result,
-                qos,
-                &topic,
-                publish_ack_timeout_ms,
-            )?;
+                assess_confirmation(
+                    Instant::now(),
+                    deadline,
+                    result,
+                    qos,
+                    &topic,
+                    publish_ack_timeout_ms,
+                )?;
 
-            Ok(exchange)
+                Ok(exchange)
+            }
+            .await;
+            record_publish(&*rt, outcome.is_err());
+            outcome
         })
     }
 }
@@ -434,6 +463,9 @@ mod tests {
     use std::task::Waker;
 
     use camel_api::Message;
+    use camel_component_api::test_support::{
+        NoopRuntimeObservability, RecordingRuntimeObservability,
+    };
     use rumqttc::{PubAck, PubComp};
     use tokio::task::JoinHandle;
 
@@ -445,6 +477,21 @@ mod tests {
         broker_addr: SocketAddr,
         confirm_publish: bool,
         publish_ack_timeout_ms: u64,
+    ) -> MqttProducer {
+        make_producer_with_rt(
+            broker_addr,
+            confirm_publish,
+            publish_ack_timeout_ms,
+            Arc::new(NoopRuntimeObservability),
+        )
+        .await
+    }
+
+    async fn make_producer_with_rt(
+        broker_addr: SocketAddr,
+        confirm_publish: bool,
+        publish_ack_timeout_ms: u64,
+        rt: Arc<dyn RuntimeObservability>,
     ) -> MqttProducer {
         let config = MqttEndpointConfig {
             broker_name: "b".into(),
@@ -466,6 +513,7 @@ mod tests {
             "camel",
             None,
             NetworkRetryPolicy::default(),
+            rt,
         )
         .expect("producer construction")
     }
@@ -1459,5 +1507,148 @@ mod tests {
 
         drop(producer);
         abort_broker(handle).await;
+    }
+
+    #[tokio::test]
+    async fn producer_records_publish_success_fire_and_forget() {
+        let broker = ProducerBroker::bind().await;
+        let handle = broker.serve(ProducerScript::WithholdPubAck);
+        let rt = RecordingRuntimeObservability::new(true);
+        let mut producer = make_producer_with_rt(broker.addr(), false, 300, rt.clone()).await;
+
+        let result =
+            tokio::time::timeout(TEST_TIMEOUT, producer.call(exchange_for("p/t", Some("1"))))
+                .await
+                .expect("fire-and-forget publish must finish within the test timeout");
+        assert!(result.is_ok(), "publish must succeed: {result:?}");
+        assert_eq!(
+            rt.ops(),
+            vec![(
+                "mqtt".to_string(),
+                "publish".to_string(),
+                "success".to_string()
+            )]
+        );
+        assert!(
+            rt.errors().is_empty(),
+            "errors must stay empty: {:?}",
+            rt.errors()
+        );
+
+        drop(producer);
+        abort_broker(handle).await;
+    }
+
+    #[tokio::test]
+    async fn producer_records_publish_success_confirmed() {
+        let broker = ProducerBroker::bind().await;
+        let handle = broker.serve(ProducerScript::AckQos1);
+        let rt = RecordingRuntimeObservability::new(true);
+        let mut producer = make_producer_with_rt(broker.addr(), true, 2000, rt.clone()).await;
+
+        let result =
+            tokio::time::timeout(TEST_TIMEOUT, producer.call(exchange_for("p/t", Some("1"))))
+                .await
+                .expect("confirmed publish must finish within the test timeout");
+        assert!(result.is_ok(), "publish must succeed: {result:?}");
+        assert_eq!(
+            rt.ops(),
+            vec![(
+                "mqtt".to_string(),
+                "publish".to_string(),
+                "success".to_string()
+            )]
+        );
+        assert!(
+            rt.errors().is_empty(),
+            "errors must stay empty: {:?}",
+            rt.errors()
+        );
+
+        drop(producer);
+        abort_broker(handle).await;
+    }
+
+    #[tokio::test]
+    async fn producer_records_publish_failure_on_validation_error() {
+        let broker = ProducerBroker::bind().await;
+        let rt = RecordingRuntimeObservability::new(true);
+        let mut producer = make_producer_with_rt(broker.addr(), true, 1000, rt.clone()).await;
+
+        let result = producer.call(exchange_for("p/t", Some("9"))).await;
+        assert!(
+            matches!(result, Err(CamelError::Config(_))),
+            "invalid CamelMqttQos must fail as Config: {result:?}"
+        );
+        assert_eq!(
+            rt.ops(),
+            vec![(
+                "mqtt".to_string(),
+                "publish".to_string(),
+                "failure".to_string()
+            )]
+        );
+        assert_eq!(
+            rt.errors(),
+            vec![("mqtt".to_string(), "e:mqtt:publish".to_string())]
+        );
+
+        drop(producer);
+    }
+
+    #[tokio::test]
+    async fn producer_records_publish_failure_on_confirmation_timeout() {
+        let broker = ProducerBroker::bind().await;
+        let handle = broker.serve(ProducerScript::WithholdPubAck);
+        let rt = RecordingRuntimeObservability::new(true);
+        let mut producer = make_producer_with_rt(broker.addr(), true, 300, rt.clone()).await;
+
+        let outer = Duration::from_millis(800);
+        let result = tokio::time::timeout(outer, producer.call(exchange_for("p/t", Some("1"))))
+            .await
+            .expect("unconfirmed publish must fail within the outer timeout");
+        assert!(
+            matches!(result, Err(CamelError::ProcessorError(_))),
+            "confirmation timeout must fail as ProcessorError: {result:?}"
+        );
+        assert_eq!(
+            rt.ops(),
+            vec![(
+                "mqtt".to_string(),
+                "publish".to_string(),
+                "failure".to_string()
+            )]
+        );
+        assert_eq!(
+            rt.errors(),
+            vec![("mqtt".to_string(), "e:mqtt:publish".to_string())]
+        );
+
+        drop(producer);
+        abort_broker(handle).await;
+    }
+
+    #[tokio::test]
+    async fn producer_switch_off_suppresses_ops_but_keeps_error() {
+        let broker = ProducerBroker::bind().await;
+        let rt = RecordingRuntimeObservability::new(false);
+        let mut producer = make_producer_with_rt(broker.addr(), true, 1000, rt.clone()).await;
+
+        let result = producer.call(exchange_for("p/t", Some("9"))).await;
+        assert!(
+            matches!(result, Err(CamelError::Config(_))),
+            "invalid CamelMqttQos must fail as Config: {result:?}"
+        );
+        assert!(
+            rt.ops().is_empty(),
+            "ops must be suppressed: {:?}",
+            rt.ops()
+        );
+        assert_eq!(
+            rt.errors(),
+            vec![("mqtt".to_string(), "e:mqtt:publish".to_string())]
+        );
+
+        drop(producer);
     }
 }

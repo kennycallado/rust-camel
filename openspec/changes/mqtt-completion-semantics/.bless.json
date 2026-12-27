@@ -1,0 +1,67 @@
+{
+  "kind": "plan",
+  "change": "mqtt-completion-semantics",
+  "verdict": "APPROVED",
+  "hash": "sha256:2d06c3dbf614068e74ab7620839d75b9a9529437b8b51d707b1a148383ead8e7",
+  "spec_hash": "sha256:b8bc7ff7988ee9af1a634e59ea883f0e146298968ff49fce8f7e4cbaaf61228e",
+  "expert": "@experts/e_gpt",
+  "expert_fallback": "@experts/e_opus (e_gpt call returned quota/usage-limit error; recorded fallback per mission model policy)",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_fallback": "@experts/e_opus (r_gpt call returned quota/usage-limit error; recorded fallback per mission model policy)",
+  "reviewer_verdict": "APPROVE-WITH-FINDINGS (round 2; 2 minors, one wording fix applied; non-blocking)",
+  "rounds": 1,
+  "history": [
+    {
+      "kind": "spec",
+      "round": 1,
+      "hash": "sha256:6f11d95a931adc24ff7006b07737b593e8e3c2f8f3e8c91b5a6e745a6ccdff37",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: skip_specs reason missed stale canonical MQTT-absence wording; record reconcile follow-up",
+        "important: compatibility note missed steady-state crash under finite default reconnect policy",
+        "minor: readiness details, observation edge cases, Kafka e:kafka:recv-exhaustion precedent"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 2,
+      "hash": "sha256:b8bc7ff7988ee9af1a634e59ea883f0e146298968ff49fce8f7e4cbaaf61228e",
+      "verdict": "APPROVED",
+      "findings": [
+        "minor (planner note): verify 90s startup budget teardown path — verified route_controller.rs:1559-1568 aborts/cancels consumer on startup failure",
+        "minor (planner note): explicit tasks for exhaustion-after-ready and pre-ready Err startup failure — Task 1.4 and Task 1.3"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 1,
+      "verdict": "REJECT",
+      "findings": [
+        "critical: reconnect_exhaustion_after_ready_returns_err expected 3 sessions under max_attempts=2; fixed to 2 sessions",
+        "important: consumer_records_consume_success_and_failure asserted unreliable wire PUBACK; assertion removed",
+        "minor: String-tuple comparison note, Arc clone note, mark_ready placement, readiness cleanup order, rt param position/API note, split switch-off acceptance, Task 1.6 gates"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 2,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "minor: Task 1.6 step 4 wording vs Acceptance — reworded before plan bless",
+        "minor: assertion shorthand covered by header String-tuple helper note"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 1,
+      "hash": "sha256:2d06c3dbf614068e74ab7620839d75b9a9529437b8b51d707b1a148383ead8e7",
+      "verdict": "APPROVED",
+      "findings": [
+        "minor (recorded, not blocking): do not assert crash notification on pre-ready exhaustion path; crash path guaranteed only after readiness",
+        "minor (recorded for release changelog): MqttProducer::new signature gains rt: Arc<dyn RuntimeObservability> — public API change, no external callers in-repo",
+        "minor (recorded): Task 1.6 N/A gate phrasing is harmless; park report will enumerate only genuinely N/A gates (network/docs gates skipped by gates-local default)"
+      ]
+    }
+  ],
+  "date": "2026-12-27"
+}

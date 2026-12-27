@@ -1,0 +1,47 @@
+{
+  "kind": "holistic-review",
+  "change": "mqtt-completion-semantics",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_fallback": "@experts/e_opus",
+  "reviewer_session": "ses_d47024d1cffeV1OG1MdB00z5B5",
+  "impl_hash": "sha256:f433b9d5b7ba8bead8ca2704219f921e99c9262437d89debfb39cb10048c6fd0",
+  "impl_diff_base": "7d6841cde",
+  "code_commit": "278d7ffdd",
+  "spec_bless_hash": "sha256:b8bc7ff7988ee9af1a634e59ea883f0e146298968ff49fce8f7e4cbaaf61228e",
+  "plan_bless_hash": "sha256:2d06c3dbf614068e74ab7620839d75b9a9529437b8b51d707b1a148383ead8e7",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "REJECT",
+      "findings": [
+        {
+          "severity": "important",
+          "location": "consumer.rs readiness tests",
+          "note": "readiness tests spawned run_consumer_loop directly (would pass on regressed start() mark_ready) and relied on yield_now to drain SUBACK before cancel"
+        },
+        {
+          "severity": "minor",
+          "location": "consumer.rs test module",
+          "note": "file grew to 2723 lines with duplicated fixture setup; move completion tests to dedicated module and remove duplicate drive_loop_with_startup"
+        }
+      ],
+      "fix_commit": "278d7ffdd",
+      "fix_summary": "readiness tests now drive public MqttConsumer::start/stop with CONNACK gate held then released in one test and delivery+PUBACK protocol barriers; reconnect startup tests use public start/stop; 10 completion tests moved to src/consumer_completion_tests.rs; drive_loop_with_startup removed"
+    },
+    {
+      "round": 2,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        {
+          "severity": "minor",
+          "location": "crates/components/camel-mqtt/src/consumer_completion_tests.rs:375",
+          "note": "two readiness tests remain semantically similar (~280 lines duplicated setup); non-blocking style note, both blessed test names retained"
+        }
+      ]
+    }
+  ],
+  "docs_alignment": "No in-repo caller or example uses the changed public MqttProducer::new signature; record in release notes. Out-of-scope follow-ups: MQTT guide + crate CONTEXT to distinguish 10s connection-attempt timeout from startup readiness/reconnect exhaustion; canonical delivery-completion-semantics MQTT-absence scenario/matrix wording stale after this change (also rc-3noc9 must not assert MQTT absence). No CONTEXT-MAP or glossary change needed.",
+  "gate_table_exit": "all mission gates exit 0 on final code: cargo test -p camel-component-mqtt (112 lib + 4 integration), clippy -D warnings, fmt --check --all, cargo build --workspace, cargo test --workspace --lib (74 test-result-ok binaries), cargo test -p camel-core --test hexagonal_architecture_boundaries_test, openspec validate (valid true), scripts/gates-local.sh (88 PASS + camel-component-mqtt lane PASS; 0 FAIL/SKIP; network/docs gates skipped by registry default).",
+  "date": "2026-12-27"
+}

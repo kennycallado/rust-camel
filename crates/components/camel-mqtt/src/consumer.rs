@@ -50,6 +50,13 @@ fn ack_decision(ack_mode: &AckMode, received_qos: QoS) -> AckDecision {
     }
 }
 
+/// Record exactly one consumer consume observation on `runtime`: the
+/// lever-gated `mqtt:consume` operation (success/failure) and, on failure,
+/// the never-gated error family entry.
+pub(crate) fn record_consume(runtime: &dyn RuntimeObservability, failed: bool) {
+    runtime.component_metrics("mqtt").observe("consume", failed);
+}
+
 pub struct MqttConsumer {
     config: MqttEndpointConfig,
     broker: MqttBrokerConfig,
@@ -125,15 +132,12 @@ impl Consumer for MqttConsumer {
         let runtime = self.runtime.clone();
 
         // rumqttc v0.33 has no synchronous connect path: the TCP/ConnAck exchange
-        // is driven entirely by EventLoop::poll() inside the spawned task, so we
-        // cannot await a "broker connected" signal here without duplicating the
-        // entire eventloop state machine. We mark ready before the spawn —
-        // readiness here means "consumer task is being started and will
-        // (re)connect asynchronously", not "broker handshake has completed".
-        // The 10s connect_timeout inside run_consumer_loop bounds how long
-        // the first handshake can take.
-        ctx.mark_ready();
-
+        // is driven entirely by EventLoop::poll() inside the spawned task, so
+        // start() only spawns the task. Readiness is signalled by
+        // run_consumer_loop on the first successful CONNACK + SUBSCRIBE enqueue
+        // (not SUBACK); pre-ready startup errors are propagated with
+        // mark_failed. The 10s connect_timeout inside run_consumer_loop bounds
+        // how long the first handshake can take.
         let handle = tokio::spawn(run_consumer_loop(
             config,
             broker,
@@ -191,7 +195,8 @@ impl Consumer for MqttConsumer {
         // MQTT is a networked, broker-binding consumer: an unreachable broker
         // would otherwise leave the route marked "started" while the spawned
         // task silently retries forever. Declaring Explicit lets the runtime
-        // await mark_ready() (see start() note for the rumqttc limitation).
+        // await the startup signal resolved by run_consumer_loop on CONNACK +
+        // SUBSCRIBE enqueue (or marked failed on pre-ready errors).
         ConsumerStartupMode::Explicit
     }
 
@@ -211,7 +216,9 @@ async fn run_consumer_loop(
     runtime: Arc<dyn RuntimeObservability>,
     route_id: String,
 ) -> Result<(), CamelError> {
-    let (host, port) = broker.host_port()?;
+    let (host, port) = broker
+        .host_port()
+        .inspect_err(|e| ctx.mark_failed(e.to_string()))?;
     let mut mqtt_opts = MqttOptions::new(&client_id, (host, port));
     mqtt_opts.set_keep_alive(config.keep_alive_secs as u16);
     mqtt_opts.set_clean_session(config.clean_session);
@@ -228,14 +235,17 @@ async fn run_consumer_loop(
     // TLS setup (feature-gated)
     #[cfg(feature = "tls")]
     if broker.is_tls() {
-        let tls_config = crate::tls::build_tls_config(broker.tls_ca_cert.as_deref())?;
+        let tls_config = crate::tls::build_tls_config(broker.tls_ca_cert.as_deref())
+            .inspect_err(|e| ctx.mark_failed(e.to_string()))?;
         mqtt_opts.set_transport(rumqttc::Transport::tls_with_config(tls_config));
     }
     #[cfg(not(feature = "tls"))]
     if broker.is_tls() {
-        return Err(CamelError::Config(
+        let err = CamelError::Config(
             "mqtt: mqtts:// requires the 'tls' feature on camel-component-mqtt".into(),
-        ));
+        );
+        ctx.mark_failed(err.to_string());
+        return Err(err);
     }
 
     // Unbounded client queues: in manual-ack mode `client.ack().await` enqueues into
@@ -251,6 +261,7 @@ async fn run_consumer_loop(
 
     let qos = config.qos.to_rumqttc();
     let mut attempt: u32 = 0;
+    let mut ready = false;
 
     loop {
         tokio::select! {
@@ -269,9 +280,15 @@ async fn run_consumer_loop(
                                     runtime.metrics().increment_errors(&route_id, "b-prime:mqtt:subscribe-failed");
                                     // log-policy: outside-contract
                                     error!(route_id = %route_id, filter = %filter, error = %e, "Failed to subscribe");
-                                    return Err(CamelError::ProcessorError(e.to_string()));
+                                    let err = CamelError::ProcessorError(e.to_string());
+                                    ctx.mark_failed(err.to_string());
+                                    return Err(err);
                                 }
                             }
+                        }
+                        if !ready {
+                            ctx.mark_ready();
+                            ready = true;
                         }
                     }
                     Ok(Event::Incoming(Packet::Publish(publish))) => {
@@ -280,10 +297,28 @@ async fn run_consumer_loop(
                         let exchange = build_exchange(&publish, &client_id);
                         match ack_decision(&config.ack_mode, publish.qos) {
                             AckDecision::NoAck => {
-                                ctx.send(exchange).await?;
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = cancel_token.cancelled() => {
+                                        info!(route_id = %route_id, "MQTT consumer shutting down during dispatch");
+                                        break;
+                                    }
+                                    result = ctx.send(exchange) => result,
+                                };
+                                record_consume(&*runtime, result.is_err());
+                                result?;
                             }
                             AckDecision::AckAfterSuccess => {
-                                match ctx.send_and_wait(exchange).await {
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = cancel_token.cancelled() => {
+                                        info!(route_id = %route_id, "MQTT consumer shutting down during dispatch");
+                                        break;
+                                    }
+                                    result = ctx.send_and_wait(exchange) => result,
+                                };
+                                record_consume(&*runtime, result.is_err());
+                                match result {
                                     Ok(_) => {
                                         if let Err(e) = client.ack(&publish).await {
                                             runtime.metrics().increment_errors(&route_id, "b-prime:mqtt:ack-failed");
@@ -303,6 +338,23 @@ async fn run_consumer_loop(
                         }
                     }
                     Err(e) => {
+                        if !reconnect.should_retry(attempt.saturating_add(1)) {
+                            runtime
+                                .metrics()
+                                .increment_errors(&route_id, "e:mqtt:reconnect-exhaustion");
+                            // log-policy: system-broken
+                            error!(
+                                route_id = %route_id,
+                                attempt,
+                                error = %e,
+                                "MQTT consumer reconnect attempts exhausted"
+                            );
+                            let message = format!(
+                                "mqtt consumer: reconnect attempts exhausted after {attempt} retries: {e}"
+                            );
+                            ctx.mark_failed(message.clone());
+                            return Err(CamelError::ProcessorError(message));
+                        }
                         warn!(route_id = %route_id, error = %e, "MQTT connection error; will retry");
                         let delay = reconnect.delay_for(attempt);
                         attempt = attempt.saturating_add(1);
@@ -419,14 +471,14 @@ mod tests {
     // ── Manual ack drain regression harness ──────────────────────────────
 
     const TASK_TIMEOUT: Duration = Duration::from_secs(60);
-    const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
-    const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+    pub(super) const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+    pub(super) const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-    type LoopResult = Result<(), CamelError>;
-    type BrokerResult = Result<(), String>;
-    type DrainOutcome = Result<(LoopResult, BrokerResult), String>;
+    pub(super) type LoopResult = Result<(), CamelError>;
+    pub(super) type BrokerResult = Result<(), String>;
+    pub(super) type DrainOutcome = Result<(LoopResult, BrokerResult), String>;
 
-    fn manual_qos1_config(ack_mode: AckMode) -> MqttEndpointConfig {
+    pub(super) fn manual_qos1_config(ack_mode: AckMode) -> MqttEndpointConfig {
         MqttEndpointConfig {
             subscriptions: vec!["drain/test".to_string()],
             qos: QosLevel::AtLeastOnce,
@@ -438,7 +490,7 @@ mod tests {
         }
     }
 
-    fn broker_config(addr: SocketAddr) -> MqttBrokerConfig {
+    pub(super) fn broker_config(addr: SocketAddr) -> MqttBrokerConfig {
         MqttBrokerConfig {
             url: format!("mqtt://{addr}"),
             username: None,
@@ -447,7 +499,7 @@ mod tests {
         }
     }
 
-    enum Pipeline {
+    pub(super) enum Pipeline {
         SucceedAll,
         FailAt(u16, &'static str),
         /// Forward each envelope (including its reply sender) to the test
@@ -457,7 +509,7 @@ mod tests {
         },
     }
 
-    fn spawn_pipeline(
+    pub(super) fn spawn_pipeline(
         mut rx: mpsc::Receiver<ExchangeEnvelope>,
         counter: Arc<AtomicUsize>,
         mode: Pipeline,
@@ -504,7 +556,7 @@ mod tests {
         })
     }
 
-    fn zero_delay_retry() -> NetworkRetryPolicy {
+    pub(super) fn zero_delay_retry() -> NetworkRetryPolicy {
         NetworkRetryPolicy {
             enabled: true,
             max_attempts: 0,
@@ -515,12 +567,13 @@ mod tests {
         }
     }
 
-    async fn drive_loop(
+    pub(super) async fn drive_loop(
         config: MqttEndpointConfig,
         broker: MqttBrokerConfig,
         cancel: CancellationToken,
         mode: Pipeline,
         reconnect: NetworkRetryPolicy,
+        runtime: Arc<dyn RuntimeObservability>,
     ) -> (
         JoinHandle<Result<(), CamelError>>,
         JoinHandle<()>,
@@ -541,13 +594,13 @@ mod tests {
             reconnect,
             ctx,
             cancel,
-            Arc::new(NoopRuntimeObservability),
+            runtime,
             "route".to_string(),
         ));
         (loop_handle, pipeline_handle, counter)
     }
 
-    async fn wait_notified_bounded(notify: &Notify, label: &str) -> Result<(), String> {
+    pub(super) async fn wait_notified_bounded(notify: &Notify, label: &str) -> Result<(), String> {
         match timeout(DELIVERY_TIMEOUT, notify.notified()).await {
             Ok(()) => Ok(()),
             Err(_) => Err(format!(
@@ -556,7 +609,7 @@ mod tests {
         }
     }
 
-    async fn recv_held_bounded(
+    pub(super) async fn recv_held_bounded(
         rx: &mut mpsc::Receiver<ExchangeEnvelope>,
         label: &str,
     ) -> Result<ExchangeEnvelope, String> {
@@ -575,7 +628,10 @@ mod tests {
         }
     }
 
-    async fn poll_until_bounded(duration: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    pub(super) async fn poll_until_bounded(
+        duration: Duration,
+        mut condition: impl FnMut() -> bool,
+    ) -> bool {
         let wait = async move {
             loop {
                 if condition() {
@@ -587,7 +643,7 @@ mod tests {
         timeout(duration, wait).await.is_ok()
     }
 
-    async fn join_loop_bounded(
+    pub(super) async fn join_loop_bounded(
         slot: &mut Option<JoinHandle<Result<(), CamelError>>>,
         duration: Duration,
     ) -> Result<Result<(), CamelError>, String> {
@@ -607,7 +663,7 @@ mod tests {
         }
     }
 
-    async fn join_pipeline_bounded(
+    pub(super) async fn join_pipeline_bounded(
         slot: &mut Option<JoinHandle<()>>,
         duration: Duration,
     ) -> Result<(), String> {
@@ -627,7 +683,7 @@ mod tests {
         }
     }
 
-    async fn join_broker_bounded(
+    pub(super) async fn join_broker_bounded(
         slot: &mut Option<JoinHandle<Result<(), String>>>,
         duration: Duration,
     ) -> Result<Result<(), String>, String> {
@@ -647,7 +703,7 @@ mod tests {
         }
     }
 
-    async fn cleanup_all(
+    pub(super) async fn cleanup_all(
         loop_handle: &mut Option<JoinHandle<Result<(), CamelError>>>,
         pipeline_handle: &mut Option<JoinHandle<()>>,
         broker_handle: &mut Option<JoinHandle<Result<(), String>>>,
@@ -683,6 +739,7 @@ mod tests {
             cancel.clone(),
             Pipeline::SucceedAll,
             NetworkRetryPolicy::default(),
+            Arc::new(NoopRuntimeObservability),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -775,6 +832,7 @@ mod tests {
             cancel.clone(),
             Pipeline::FailAt(3, "inject-fail-3"),
             NetworkRetryPolicy::default(),
+            Arc::new(NoopRuntimeObservability),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -859,6 +917,7 @@ mod tests {
             cancel.clone(),
             Pipeline::SucceedAll,
             NetworkRetryPolicy::default(),
+            Arc::new(NoopRuntimeObservability),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -966,6 +1025,7 @@ mod tests {
             cancel.clone(),
             Pipeline::SucceedAll,
             zero_delay_retry(),
+            Arc::new(NoopRuntimeObservability),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -1105,6 +1165,7 @@ mod tests {
             cancel.clone(),
             Pipeline::Held { tx: held_tx },
             zero_delay_retry(),
+            Arc::new(NoopRuntimeObservability),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -1248,6 +1309,7 @@ mod tests {
             cancel.clone(),
             Pipeline::Held { tx: held_tx },
             zero_delay_retry(),
+            Arc::new(NoopRuntimeObservability),
         )
         .await;
         let mut loop_handle = Some(loop_handle);
@@ -1455,3 +1517,7 @@ mod tests {
         assert!(records[1].closed, "session one must observe clean EOF");
     }
 }
+
+#[cfg(test)]
+#[path = "consumer_completion_tests.rs"]
+mod completion_tests;

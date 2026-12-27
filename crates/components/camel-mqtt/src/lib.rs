@@ -123,7 +123,7 @@ impl Endpoint for MqttEndpoint {
 
     fn create_producer(
         &self,
-        _rt: Arc<dyn RuntimeObservability>,
+        rt: Arc<dyn RuntimeObservability>,
         ctx: &ProducerContext,
     ) -> Result<BoxProcessor, CamelError> {
         let producer = MqttProducer::new(
@@ -133,6 +133,7 @@ impl Endpoint for MqttEndpoint {
             &self.client_id_prefix,
             ctx.route_id(),
             self.fallback_reconnect.clone(),
+            rt,
         )?;
         Ok(BoxProcessor::new(producer))
     }
