@@ -1,0 +1,11 @@
+{
+  "change": "oidc-allow-internal",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_gpt",
+  "kind": "holistic",
+  "impl_hash": "sha256:513aafaba410b200777772524072def1c49cc2a67f85d8c95937d70bc9aa52f8",
+  "head_commit": "206d91083",
+  "base_commit": "7e4fd6dc1",
+  "reviewed_at": "2026-12-27",
+  "notes": "No findings. Blessed plan hash sha256:63f65ecd1187fd5af1fe36cb7a76970747a53ee74f2293b56d3a7ba7b31bbee9 restored and verified; OpenSpec validation failed: 0."
+}

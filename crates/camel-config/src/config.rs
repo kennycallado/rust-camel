@@ -1648,6 +1648,12 @@ pub struct OidcSecurityConfig {
     pub token_endpoint: Option<String>,
     #[serde(default)]
     pub introspection_endpoint: Option<String>,
+    /// Allow internal/private/loopback addresses and HTTP. Default: false.
+    /// Set to true only for local development.
+    /// Applies to OIDC `jwks_uri` requests (startup prefetch and runtime
+    /// refreshes) and permits HTTP only when all resolved addresses are internal.
+    #[serde(default)]
+    pub allow_internal: bool,
 }
 
 impl fmt::Debug for OidcSecurityConfig {
@@ -1663,6 +1669,7 @@ impl fmt::Debug for OidcSecurityConfig {
             )
             .field("token_endpoint", &self.token_endpoint)
             .field("introspection_endpoint", &self.introspection_endpoint)
+            .field("allow_internal", &self.allow_internal)
             .finish()
     }
 }

@@ -1,0 +1,10 @@
+{
+  "change": "oidc-allow-internal",
+  "kind": "plan",
+  "verdict": "APPROVE",
+  "hash": "sha256:63f65ecd1187fd5af1fe36cb7a76970747a53ee74f2293b56d3a7ba7b31bbee9",
+  "expert": "experts/e_gpt",
+  "rounds": 1,
+  "reviewed_at": "2026-12-27",
+  "spec_bless_hash": "sha256:5f19bad7acb7c569d03fd4f075a1d37dff67bd8cd9eeac23666488919fc6266f"
+}

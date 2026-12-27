@@ -342,6 +342,15 @@ async fn oidc_authenticator(
 }
 
 #[cfg(feature = "security")]
+fn oidc_ssrf_policy(oidc: &camel_config::config::OidcSecurityConfig) -> camel_api::SsrfPolicy {
+    if oidc.allow_internal {
+        camel_api::SsrfPolicy::AllowInternal
+    } else {
+        camel_api::SsrfPolicy::PublicHttpsOnly
+    }
+}
+
+#[cfg(feature = "security")]
 /// OIDC provider audience binding: single issuer, every configured audience.
 fn oidc_binding(
     oidc: &camel_config::config::OidcSecurityConfig,
@@ -443,10 +452,8 @@ async fn resolve_authenticators(
     if let Some(ref oidc) = security.oidc {
         let binding = oidc_binding(oidc);
         ensure_jwt_binding_complete("oidc", &binding)?;
-        providers.push((
-            "oidc".to_string(),
-            oidc_authenticator(oidc, &camel_api::SsrfPolicy::PublicHttpsOnly).await?,
-        ));
+        let policy = oidc_ssrf_policy(oidc);
+        providers.push(("oidc".to_string(), oidc_authenticator(oidc, &policy).await?));
         bindings.insert("oidc".to_string(), binding);
     }
     if let Some(ref native) = security.native {
@@ -689,6 +696,8 @@ allow_public_exposure = true
 #[cfg(feature = "security")]
 mod security_tests {
     use std::sync::Arc;
+
+    use camel_component_api::test_support::http::{HttpTestServer, Responder, Response};
 
     // -----------------------------------------------------------------------
     // Task 2.2 move-acceptance tests (scenario-shared-boot): the native
@@ -1104,6 +1113,7 @@ routes:
             client_secret: client_secret.map(String::from),
             token_endpoint: None,
             introspection_endpoint: None,
+            allow_internal: false,
         }
     }
 
@@ -1182,6 +1192,172 @@ routes:
         assert!(
             err.to_string().contains("marker"),
             "unexpected error: {err}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // OIDC JWKS egress policy tests — boot-level behaviour against a local
+    // JWKS stub (loopback HTTP).
+    // -----------------------------------------------------------------------
+
+    const JWKS_BODY: &str =
+        r#"{"keys":[{"kid":"test-key","kty":"RSA","alg":"RS256","n":"AQAB","e":"AQAB"}]}"#;
+
+    #[tokio::test]
+    async fn oidc_default_rejects_loopback_http_jwks() {
+        let server = HttpTestServer::start(Responder::Fixed(Response::ok(JWKS_BODY)))
+            .await
+            .expect("start jwks stub");
+        let port = server.port();
+        let jwks_uri = format!("http://127.0.0.1:{port}/certs");
+        let cfg: camel_config::config::CamelConfig = toml::from_str(&format!(
+            "[security.oidc]\nissuer = \"https://issuer.example.com\"\njwks_uri = \"{jwks_uri}\"\naudience = [\"api\"]\n"
+        ))
+        .expect("config parses");
+
+        let err = match super::resolve_authenticators(&cfg.security).await {
+            Ok(_) => panic!("loopback HTTP jwks_uri must fail closed by default"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, camel_api::CamelError::Config(_)),
+            "expected CamelError::Config, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("HTTPS"), "names HTTPS requirement: {msg}");
+        assert!(
+            msg.contains(&jwks_uri),
+            "names rejected jwks_uri {jwks_uri}: {msg}"
+        );
+        assert!(
+            server.recorded().is_empty(),
+            "rejected jwks_uri must receive zero HTTP requests"
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oidc_allow_internal_resolves_loopback_http_jwks() {
+        let server = HttpTestServer::start(Responder::Fixed(Response::ok(JWKS_BODY)))
+            .await
+            .expect("start jwks stub");
+        let port = server.port();
+        let cfg: camel_config::config::CamelConfig = toml::from_str(&format!(
+            "[security.oidc]\nissuer = \"https://issuer.example.com\"\njwks_uri = \"http://127.0.0.1:{port}/certs\"\naudience = [\"api\"]\nallow_internal = true\n"
+        ))
+        .expect("config parses");
+
+        let registry = Arc::new(std::sync::Mutex::new(camel_core::Registry::new()));
+        let _registry_anchor = Arc::clone(&registry);
+        let ctx = super::build_security_compile_context_from_config(&cfg, registry)
+            .await
+            .expect("security context builds");
+
+        assert!(
+            ctx.authenticator_for(Some("oidc"))
+                .expect("oidc resolves")
+                .is_some(),
+            "oidc provider must be registered under oidc"
+        );
+        assert_eq!(
+            server.recorded().len(),
+            1,
+            "allow_internal must prefetch JWKS exactly once"
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oidc_allow_internal_prefetch_failure_fails_closed() {
+        let server = HttpTestServer::start(Responder::Fixed(Response::with_status(
+            503,
+            "Service Unavailable",
+            "unavailable",
+        )))
+        .await
+        .expect("start jwks stub");
+        let port = server.port();
+        let jwks_uri = format!("http://127.0.0.1:{port}/certs");
+        let cfg: camel_config::config::CamelConfig = toml::from_str(&format!(
+            "[security.oidc]\nissuer = \"https://issuer.example.com\"\njwks_uri = \"{jwks_uri}\"\naudience = [\"api\"]\nallow_internal = true\n"
+        ))
+        .expect("config parses");
+
+        let err = match super::resolve_authenticators(&cfg.security).await {
+            Ok(_) => panic!("failing JWKS endpoint must fail closed at startup"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, camel_api::CamelError::Config(_)),
+            "expected CamelError::Config, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("OIDC JWKS prefetch failed"),
+            "prefetch failure error expected: {msg}"
+        );
+        assert!(msg.contains(&jwks_uri), "names jwks_uri {jwks_uri}: {msg}");
+        assert_eq!(
+            server.recorded().len(),
+            1,
+            "accepted endpoint must be fetched exactly once"
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oidc_allow_internal_still_rejects_public_http() {
+        let oidc = camel_config::config::OidcSecurityConfig {
+            issuer: "https://issuer.example.com".into(),
+            jwks_uri: Some("http://93.184.216.34/certs".into()),
+            audience: vec!["my-client".into()],
+            client_id: Some("my-client".into()),
+            client_secret: None,
+            token_endpoint: None,
+            introspection_endpoint: None,
+            allow_internal: true,
+        };
+
+        let err = match super::oidc_authenticator(&oidc, &camel_api::SsrfPolicy::AllowInternal)
+            .await
+        {
+            Ok(_) => panic!("plain HTTP to a public IP must be rejected even with allow_internal"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, camel_api::CamelError::Config(_)),
+            "expected CamelError::Config, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("public IP"), "names public IP: {msg}");
+        assert!(
+            msg.contains("HTTP not permitted"),
+            "names plain-HTTP refusal: {msg}"
+        );
+    }
+
+    #[test]
+    fn oidc_policy_selection() {
+        let base = |allow_internal: bool| camel_config::config::OidcSecurityConfig {
+            issuer: "https://issuer.example.com".into(),
+            jwks_uri: Some("https://issuer.example.com/certs".into()),
+            audience: vec!["my-client".into()],
+            client_id: Some("my-client".into()),
+            client_secret: None,
+            token_endpoint: None,
+            introspection_endpoint: None,
+            allow_internal,
+        };
+
+        assert_eq!(
+            super::oidc_ssrf_policy(&base(false)),
+            camel_api::SsrfPolicy::PublicHttpsOnly,
+            "allow_internal = false must select PublicHttpsOnly"
+        );
+        assert_eq!(
+            super::oidc_ssrf_policy(&base(true)),
+            camel_api::SsrfPolicy::AllowInternal,
+            "allow_internal = true must select AllowInternal"
         );
     }
 

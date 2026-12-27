@@ -258,3 +258,57 @@ unknown_key = "rejected"
         "deny_unknown_fields must reject unknown keys"
     );
 }
+
+#[test]
+fn oidc_allow_internal_true_parses() {
+    let toml_str = r#"
+[security.oidc]
+issuer = "https://issuer.example.com"
+jwks_uri = "https://issuer.example.com/certs"
+allow_internal = true
+"#;
+    let config: CamelConfig = toml::from_str(toml_str).expect("config parses with allow_internal");
+    assert!(
+        config
+            .security
+            .oidc
+            .expect("oidc configured")
+            .allow_internal
+    );
+}
+
+#[test]
+fn oidc_allow_internal_defaults_false() {
+    let toml_str = r#"
+[security.oidc]
+issuer = "https://issuer.example.com"
+jwks_uri = "https://issuer.example.com/certs"
+"#;
+    let config: CamelConfig =
+        toml::from_str(toml_str).expect("config parses without allow_internal");
+    assert!(
+        !config
+            .security
+            .oidc
+            .expect("oidc configured")
+            .allow_internal
+    );
+}
+
+#[test]
+fn oidc_debug_includes_allow_internal_and_redacts_secret() {
+    let oidc = OidcSecurityConfig {
+        issuer: "https://issuer.example.com".into(),
+        jwks_uri: Some("https://issuer.example.com/certs".into()),
+        audience: Vec::new(),
+        client_id: None,
+        client_secret: Some("super-secret-oidc".into()),
+        token_endpoint: None,
+        introspection_endpoint: None,
+        allow_internal: true,
+    };
+    let debug = format!("{oidc:?}");
+    assert!(debug.contains("allow_internal: true"));
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains("super-secret-oidc"));
+}

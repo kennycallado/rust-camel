@@ -246,6 +246,7 @@ client_secret = "${env:KC_SECRET}"
 | `client_secret` | string | `null` | OAuth2 client secret. Resolves `${env:VAR}`; unset variable without default fails load. |
 | `token_endpoint` | string | `null` | Token endpoint for client credentials flows. |
 | `introspection_endpoint` | string | `null` | Token introspection endpoint. |
+| `allow_internal` | bool | `false` | Allow internal/private/loopback addresses and HTTP for OIDC `jwks_uri` requests (startup prefetch and runtime refreshes). HTTP is permitted only when all resolved addresses are internal. Public HTTP stays rejected. A cleartext JWKS fetch has no transport integrity. Set `true` only for local development. See [camel-auth CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/services/camel-auth/CONTEXT.md) for JWKS pinning and [ADR-0081](../adr/0081-uniform-public-cleartext-egress-policy.md) for the public-cleartext boundary. |
 
 ### [security.native]
 

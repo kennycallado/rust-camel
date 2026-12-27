@@ -83,6 +83,7 @@ fn sample_job_config() -> CamelConfig {
                 client_secret: None,
                 token_endpoint: None,
                 introspection_endpoint: None,
+                allow_internal: false,
             }),
             ..Default::default()
         },
