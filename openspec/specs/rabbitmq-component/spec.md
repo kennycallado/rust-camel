@@ -309,6 +309,8 @@ in-flight deliveries per channel and `concurrentConsumers` (default 1)
 SHALL run that many channel+consumer loops with explicit readiness
 before route activation.
 
+The completion stages for this requirement are defined by the delivery-completion-semantics capability: route success is S3 and an applied `basic_ack` is S4; a dropped stale tag or an abandoned delivery records no settlement.
+
 #### Scenario: ack follows route completion
 
 - **GIVEN** a docker-backed broker, a queue with one message, and a
@@ -425,6 +427,8 @@ publish SHALL wait for the broker confirm bounded by `confirmTimeout`
 the broker, SHALL fail the exchange. With `mandatory=true` (default
 false), an unroutable message returned via basic.return SHALL fail the
 exchange with an error naming the exchange and routing key.
+
+The completion stages for this requirement are defined by the delivery-completion-semantics capability: confirmed success is S1, a broker basic.return or nack is an explicit negative verdict, and a confirm timeout after basic_publish leaves delivery unknown.
 
 #### Scenario: confirm timeout fails the exchange
 

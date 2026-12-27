@@ -65,6 +65,8 @@ redispatching the message). Enqueueing an acknowledgement after pipeline
 success is a best-effort wire delivery: delivery is complete once the client
 flushes it to the connection.
 
+The completion stages for this requirement are defined by the delivery-completion-semantics capability: route success is S3, the queued acknowledgement is S4, and the acknowledgement is best-effort wire delivery after S3.
+
 #### Scenario: Manual ack drains more than ten in-flight messages
 
 - **GIVEN** the consumer runs with `ackMode=manual`
@@ -95,6 +97,8 @@ confirmation is broker protocol confirmation, not subscriber delivery.
 QoS 0 publishes SHALL NOT wait for any confirmation regardless of the
 option, and with `confirmPublish=false` (default) QoS 1/2 publishes SHALL
 keep the existing fire-and-forget behavior (success once enqueued).
+
+The completion stages for this requirement are defined by the delivery-completion-semantics capability: default fire-and-forget success is S0, confirmed success is S1, and a bounded-wait failure is not sent when it happens during permit acquisition and delivery unknown once channel admission has been attempted.
 
 #### Scenario: QoS 1 publish succeeds after PUBACK
 

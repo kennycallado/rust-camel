@@ -208,6 +208,8 @@ settlement. The bridge SHALL always use `CLIENT_ACKNOWLEDGE` with completion
 settlement. `transactionMode=Session` SHALL keep a startup warning that names
 the bridge-managed settlement as the effective behavior.
 
+The completion stages for this requirement are defined by the delivery-completion-semantics capability: route success is S3, the bridge acknowledgement is S4, and no completion deadline exists.
+
 #### Scenario: Successful route commits exactly once
 
 - **GIVEN** a route that completes or stops successfully
