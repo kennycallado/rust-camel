@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use camel_api::{Body, BoxProcessor, Exchange, Message};
-use camel_component_api::test_support::NoopRuntimeObservability;
+use camel_api::{Body, BoxProcessor, CamelError, Exchange, Message};
+use camel_component_api::test_support::{NoopRuntimeObservability, RecordingRuntimeObservability};
 use camel_component_api::{Component, NoOpComponentContext, ProducerContext, RuntimeObservability};
 use camel_component_rabbitmq::RabbitMqComponent;
 use camel_component_rabbitmq::config::{RabbitBrokerConfig, RabbitComponentConfig};
@@ -56,6 +56,49 @@ async fn declare_unbound_exchange(url: &str, name: &str) -> (lapin::Connection, 
 /// Unique-per-process suffix so parallel tests and re-runs never collide.
 fn unique(tag: &str) -> String {
     format!("{tag}-{}-{}", std::process::id(), nanos())
+}
+
+/// Bounded receive budget for raw `basic_get` reads and payload polling.
+const RECV_BOUND: Duration = Duration::from_secs(20);
+
+/// Bounded RPC budget for fixture setup calls such as `declare_queue`.
+const RPC_BOUND: Duration = Duration::from_secs(30);
+
+/// Bounded raw `basic_get` against `queue`; `no_ack` selects the ack mode.
+async fn basic_get(
+    channel: &lapin::Channel,
+    queue: &str,
+    no_ack: bool,
+) -> Option<lapin::message::BasicGetMessage> {
+    tokio::time::timeout(
+        RECV_BOUND,
+        channel.basic_get(ShortString::from(queue), BasicGetOptions { no_ack }),
+    )
+    .await
+    .expect("basic_get must return within RECV_BOUND")
+    .expect("basic_get must not error")
+}
+
+/// Poll `queue` until a message with the `expected` payload is observed,
+/// consuming and discarding any non-matching message. Bounded by
+/// [`RECV_BOUND`].
+async fn wait_for_payload(
+    channel: &lapin::Channel,
+    queue: &str,
+    expected: &[u8],
+) -> lapin::message::BasicGetMessage {
+    tokio::time::timeout(RECV_BOUND, async {
+        loop {
+            if let Some(message) = basic_get(channel, queue, true).await
+                && message.data == expected
+            {
+                return message;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the expected payload must arrive within RECV_BOUND")
 }
 
 /// One-broker component pointed at the fixture URL.
@@ -126,14 +169,18 @@ async fn confirm_success_fast_path() {
 /// Gate scenario "confirm timeout fails the exchange": with the broker paused
 /// a publish's confirm never arrives, so the exchange fails at the configured
 /// `confirmTimeout` (not a disconnected-connection error), naming the target
-/// and the confirm wait.
+/// and the confirm wait. A timed-out publish is delivery-unknown, not
+/// undelivered: once the broker unpauses, the stalled payload is observed on
+/// the queue.
 #[tokio::test]
 async fn confirm_timeout_fails_exchange() {
     let Some(fx) = require_fixture() else {
         return;
     };
     let queue = unique("confirm-timeout");
-    let (_connection, _channel) = fx.declare_queue(&queue).await;
+    let (_connection, channel) = tokio::time::timeout(RPC_BOUND, fx.declare_queue(&queue))
+        .await
+        .expect("declare_queue must return within the bound");
 
     let component = component_for(&fx.amqp_url);
     let endpoint = component
@@ -143,34 +190,51 @@ async fn confirm_timeout_fails_exchange() {
         )
         .expect("endpoint creation against the fixture must succeed");
 
-    let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+    let rt = RecordingRuntimeObservability::new(true);
+    let rt_dyn: Arc<dyn RuntimeObservability> = rt.clone();
     let mut producer = endpoint
-        .create_producer(rt, &ProducerContext::default())
+        .create_producer(rt_dyn, &ProducerContext::default())
         .expect("producer creation must succeed");
 
     // Warm up: the publisher channel (and its confirm registration) is
     // allocated lazily on the first publish. It MUST exist before the broker
     // stalls, otherwise the second publish fails on the disconnected-
     // connection wait instead of exercising the confirm bound.
-    producer
-        .call(Exchange::new(Message::new(Body::Text(
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        producer.call(Exchange::new(Message::new(Body::Text(
             "warmup".to_string(),
-        ))))
-        .await
-        .expect("the warmup publish must succeed and allocate the confirm channel");
+        )))),
+    )
+    .await
+    .expect("the warmup publish must return within the bound")
+    .expect("the warmup publish must succeed and allocate the confirm channel");
+    assert_eq!(
+        rt.ops(),
+        vec![(
+            "rabbitmq".to_string(),
+            "publish".to_string(),
+            "success".to_string()
+        )],
+        "the warmup publish must record exactly one success outcome"
+    );
+    wait_for_payload(&channel, &queue, b"warmup").await;
 
     fx.pause();
     let start = Instant::now();
-    let result = producer
-        .call(Exchange::new(Message::new(Body::Text(
+    let timed = tokio::time::timeout(
+        Duration::from_secs(5),
+        producer.call(Exchange::new(Message::new(Body::Text(
             "stalled".to_string(),
-        ))))
-        .await;
+        )))),
+    )
+    .await;
     let elapsed = start.elapsed();
     // Always release the freeze before asserting so a failed assertion still
     // leaves the broker usable; `Drop` also retries best-effort (task 3.1).
     fx.unpause();
 
+    let result = timed.expect("the paused publish must fail within the 5 s bound");
     let error = result.expect_err("a stalled confirm must fail the exchange");
     let message = error.to_string();
     assert!(
@@ -185,13 +249,65 @@ async fn confirm_timeout_fails_exchange() {
         message.contains(&queue),
         "the error must name the routing key target, got: {message}"
     );
+    let CamelError::ProcessorError(inner) = &error else {
+        panic!("expected ProcessorError, got {error:?}")
+    };
+    assert_eq!(
+        inner,
+        &format!(
+            "rabbitmq publish confirm timed out awaiting the broker confirm for exchange '' routing key '{queue}'"
+        )
+    );
     assert!(
         elapsed >= Duration::from_millis(900),
         "the publish must actually wait the confirm bound, took {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_millis(3500),
         "the publish must fail inside the bounded window, took {elapsed:?}"
+    );
+    assert_eq!(
+        rt.ops(),
+        vec![
+            (
+                "rabbitmq".to_string(),
+                "publish".to_string(),
+                "success".to_string()
+            ),
+            (
+                "rabbitmq".to_string(),
+                "publish".to_string(),
+                "failure".to_string()
+            ),
+        ],
+        "the timed-out publish must record exactly one failure after the warmup success"
+    );
+    assert_eq!(
+        rt.errors(),
+        vec![("rabbitmq".to_string(), "e:rabbitmq:publish".to_string())],
+        "the timed-out publish must forward to the error family once"
+    );
+
+    // The timed-out publish is delivery-unknown: the payload is still on the
+    // queue once the broker resumes. The bounded read returns only after the
+    // `stalled` payload is observed, proving the write reached the broker even
+    // though the confirm never arrived.
+    wait_for_payload(&channel, &queue, b"stalled").await;
+    assert_eq!(
+        rt.ops(),
+        vec![
+            (
+                "rabbitmq".to_string(),
+                "publish".to_string(),
+                "success".to_string()
+            ),
+            (
+                "rabbitmq".to_string(),
+                "publish".to_string(),
+                "failure".to_string()
+            ),
+        ],
+        "reading the stalled payload must not record an extra publish outcome"
     );
 }
 

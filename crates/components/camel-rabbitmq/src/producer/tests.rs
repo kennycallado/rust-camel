@@ -2,7 +2,9 @@ use super::*;
 use crate::config::{RabbitBrokerConfig, RabbitEndpointConfig, rabbitmq_reconnect_default};
 use crate::connection::ConnectFn;
 use crate::connection::docker_fixture;
-use camel_component_api::test_support::{PanicRuntimeObservability, RecordingRuntimeObservability};
+use camel_component_api::test_support::{
+    NoopRuntimeObservability, PanicRuntimeObservability, RecordingRuntimeObservability,
+};
 use lapin::ExchangeKind;
 use lapin::options::{BasicGetOptions, ExchangeDeclareOptions, QueueBindOptions};
 use lapin::types::FieldTable;
@@ -20,6 +22,48 @@ fn pending_manager() -> Arc<RabbitConnectionManager> {
 
 fn recorded_rt() -> Arc<RecordingRuntimeObservability> {
     RecordingRuntimeObservability::new(true)
+}
+
+/// Bounded receive budget for raw `basic_get` reads.
+const RECV_BOUND: Duration = Duration::from_secs(20);
+
+/// Bounded RPC budget for fixture setup calls such as `declare_queue`.
+const RPC_BOUND: Duration = Duration::from_secs(30);
+
+/// Bounded raw `basic_get` against `queue` (no-ack).
+async fn poll_basic_get(
+    channel: &lapin::Channel,
+    queue: &str,
+) -> Option<lapin::message::BasicGetMessage> {
+    tokio::time::timeout(
+        RECV_BOUND,
+        channel.basic_get(ShortString::from(queue), BasicGetOptions { no_ack: true }),
+    )
+    .await
+    .expect("basic_get must return within RECV_BOUND")
+    .expect("basic_get must not error")
+}
+
+/// Poll `queue` until a message with the `expected` payload is observed,
+/// consuming and discarding any non-matching message. Bounded by
+/// [`RECV_BOUND`].
+async fn wait_for_payload(
+    channel: &lapin::Channel,
+    queue: &str,
+    expected: &[u8],
+) -> lapin::message::BasicGetMessage {
+    tokio::time::timeout(RECV_BOUND, async {
+        loop {
+            if let Some(message) = poll_basic_get(channel, queue).await
+                && message.data == expected
+            {
+                return message;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the expected payload must arrive within RECV_BOUND")
 }
 
 #[test]
@@ -424,5 +468,218 @@ async fn concurrent_mandatory_returns_are_isolated() {
             .expect("second basic_get must not error")
             .is_none(),
         "only A may be routed; B must not land"
+    );
+}
+
+/// Task 1.2 regression: a publisher-confirm timeout must invalidate the cached
+/// confirm channel BEFORE the bounded close and unpause, so the next publish
+/// opens a fresh confirm channel on the SAME shared connection (no reconnect).
+///
+/// Docker-gated: without `RABBITMQ_ITEST=1` the fixture returns `None` and
+/// this returns early.
+#[tokio::test]
+async fn confirm_timeout_invalidates_cache_before_unpause_and_next_publish_uses_same_connection() {
+    let Some(fx) = docker_fixture::require_fixture() else {
+        return;
+    };
+    let suffix = format!("{}-{}", std::process::id(), docker_fixture::nanos());
+    let queue = format!("cache-invalidation-{suffix}");
+    let (_raw_conn, channel) = tokio::time::timeout(RPC_BOUND, fx.declare_queue(&queue))
+        .await
+        .expect("declare_queue must return within the bound");
+
+    let broker = RabbitBrokerConfig {
+        url: fx.amqp_url.clone(),
+        username: None,
+        password: None,
+        vhost: None,
+        tls: None,
+    };
+    let manager = Arc::new(
+        RabbitConnectionManager::try_from_broker_config(
+            "test",
+            &broker,
+            rabbitmq_reconnect_default(),
+        )
+        .expect("test broker config must be valid"),
+    );
+    let config = RabbitEndpointConfig::from_uri(&format!(
+        "rabbitmq:default?queue={queue}&confirmTimeout=1000"
+    ))
+    .expect("URI parses");
+    let rt: Arc<dyn RuntimeObservability> = Arc::new(NoopRuntimeObservability);
+    let mut producer = RabbitProducer::new(config, Arc::clone(&manager), rt);
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        Service::call(
+            &mut producer,
+            Exchange::new(Message::new(Body::Text("warmup".to_string()))),
+        ),
+    )
+    .await
+    .expect("the warmup publish must return within the bound")
+    .expect("the warmup publish must succeed and allocate the confirm channel");
+    wait_for_payload(&channel, &queue, b"warmup").await;
+
+    let (original_channel, generation) = {
+        let guard = lock_cache(&producer.channel);
+        let (channel, generation) = guard
+            .as_ref()
+            .cloned()
+            .expect("warmup must cache the confirm channel");
+        (channel, generation)
+    };
+    let original_id = original_channel.id();
+
+    fx.pause();
+    let channel_cache = Arc::clone(&producer.channel);
+    let watched = original_channel.clone();
+    let mut call_fut = Box::pin(tokio::time::timeout(
+        Duration::from_secs(4),
+        Service::call(
+            &mut producer,
+            Exchange::new(Message::new(Body::Text("timed-out".to_string()))),
+        ),
+    ));
+
+    let start = tokio::time::Instant::now();
+    let mut closing_observed: Option<(tokio::time::Instant, Option<(lapin::Channel, u64)>)> = None;
+    let timed_out_call = loop {
+        if closing_observed.is_none() && watched.status().closing() {
+            closing_observed = Some((
+                tokio::time::Instant::now(),
+                lock_cache(channel_cache.as_ref()).as_ref().cloned(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            result = &mut call_fut => break result,
+            _ = tokio::task::yield_now() => {}
+        }
+    };
+    let returned_at = tokio::time::Instant::now();
+    let (close_started, cache_at_closing) =
+        closing_observed.expect("channel must enter Closing while the publish is pending");
+    let cache_after_timeout = lock_cache(channel_cache.as_ref()).as_ref().cloned();
+    let original_closing = watched.status().closing();
+    fx.unpause();
+    let timed_out =
+        timed_out_call.expect("confirm timeout plus bounded close must return within 4 s");
+    let confirm_wait = close_started.duration_since(start);
+    let close_wait = returned_at.duration_since(close_started);
+
+    let Err(error) = timed_out else {
+        panic!("stalled confirm must fail");
+    };
+    let CamelError::ProcessorError(inner) = &error else {
+        panic!("expected ProcessorError, got {error:?}");
+    };
+    assert_eq!(
+        inner,
+        &format!(
+            "rabbitmq publish confirm timed out awaiting the broker confirm for exchange '' routing key '{queue}'"
+        )
+    );
+    assert!(
+        confirm_wait >= Duration::from_millis(900),
+        "the confirm wait must last the configured bound, took {confirm_wait:?}"
+    );
+    assert!(
+        confirm_wait < Duration::from_millis(1500),
+        "the confirm wait must stay inside the bounded window, took {confirm_wait:?}"
+    );
+    assert!(
+        close_wait >= Duration::from_millis(900),
+        "the bounded close must wait for the paused broker, took {close_wait:?}"
+    );
+    assert!(
+        close_wait < Duration::from_millis(1500),
+        "the bounded close must stay inside the bounded window, took {close_wait:?}"
+    );
+    assert!(
+        cache_at_closing.is_none(),
+        "the channel cache must be invalidated while the publish is still pending at the Closing transition"
+    );
+    assert!(
+        cache_after_timeout.is_none(),
+        "the confirm timeout must invalidate the cached confirm channel"
+    );
+    assert!(
+        original_closing,
+        "the invalidated channel must be closing before unpause"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        Service::call(
+            &mut producer,
+            Exchange::new(Message::new(Body::Text("after-timeout".to_string()))),
+        ),
+    )
+    .await
+    .expect("next publish must return within the channel-preparation bound")
+    .expect("next publish must succeed on a fresh confirm channel");
+
+    let (fresh, fresh_generation) = lock_cache(&producer.channel)
+        .as_ref()
+        .cloned()
+        .expect("the next publish must cache a fresh confirm channel");
+    assert_ne!(
+        fresh.id(),
+        original_id,
+        "the next publish must use a fresh confirm channel"
+    );
+    assert_eq!(
+        fresh_generation, generation,
+        "the fresh channel must ride the same connection generation"
+    );
+    assert_eq!(
+        manager.current_generation(),
+        generation,
+        "the confirm timeout must not reset the shared connection"
+    );
+    wait_for_payload(&channel, &queue, b"after-timeout").await;
+}
+
+#[test]
+fn completion_contract_defaults_unchanged() {
+    let config = RabbitEndpointConfig::from_uri("rabbitmq:default?queue=q").expect("URI parses");
+    assert_eq!(
+        config.confirm_timeout,
+        Duration::from_millis(crate::config::DEFAULT_CONFIRM_TIMEOUT_MS)
+    );
+    assert_eq!(config.confirm_timeout, Duration::from_millis(5000));
+    assert_eq!(config.mandatory, crate::config::DEFAULT_MANDATORY);
+    assert!(!config.mandatory, "mandatory must default to false");
+    assert!(config.persistent, "persistent must default to true");
+    assert!(
+        !config.requeue_on_failure,
+        "requeueOnFailure must default to false"
+    );
+    assert_eq!(config.auto_declare, crate::config::DEFAULT_AUTO_DECLARE);
+    assert!(!config.auto_declare, "autoDeclare must default to false");
+    assert_eq!(config.prefetch, 10);
+    assert_eq!(config.concurrent_consumers, 1);
+    assert_eq!(
+        config.reply_timeout,
+        Duration::from_millis(crate::config::DEFAULT_REPLY_TIMEOUT_MS)
+    );
+    assert_eq!(config.reply_timeout, Duration::from_millis(30_000));
+    assert_eq!(CHANNEL_CLOSE_BOUND, Duration::from_secs(1));
+    assert_eq!(PRODUCER_OPEN_BOUND, Duration::from_secs(10));
+    assert_eq!(PUBLISH_DISCONNECTED_BOUND, Duration::from_secs(2));
+}
+
+#[test]
+fn confirm_timeout_error_names_target() {
+    let target = ("orders.exchange".to_string(), "rk-42".to_string());
+    let error: CamelError = confirm_timeout(&target).into();
+    let CamelError::ProcessorError(inner) = &error else {
+        panic!("expected ProcessorError, got {error:?}");
+    };
+    assert_eq!(
+        inner,
+        "rabbitmq publish confirm timed out awaiting the broker confirm for exchange 'orders.exchange' routing key 'rk-42'"
     );
 }

@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use camel_api::Body;
-use camel_component_api::test_support::NoopRuntimeObservability;
+use camel_component_api::test_support::{NoopRuntimeObservability, RecordingRuntimeObservability};
 use camel_component_api::{
-    Consumer, ConsumerContext, ExchangeEnvelope, NetworkRetryPolicy, StartupSignal,
+    Consumer, ConsumerContext, ExchangeEnvelope, NetworkRetryPolicy, RuntimeObservability,
+    StartupSignal,
 };
 use camel_component_rabbitmq::config::{RabbitBrokerConfig, RabbitEndpointConfig};
 use camel_component_rabbitmq::{RabbitConnectionManager, RabbitConsumer};
@@ -83,11 +84,31 @@ async fn start_consumer(
     mpsc::Receiver<ExchangeEnvelope>,
     CancellationToken,
 ) {
+    start_consumer_with_rt(
+        config,
+        manager,
+        Arc::new(NoopRuntimeObservability),
+        route_id,
+    )
+    .await
+}
+
+/// Start a real consumer with the given runtime observability double.
+async fn start_consumer_with_rt(
+    config: RabbitEndpointConfig,
+    manager: Arc<RabbitConnectionManager>,
+    rt: Arc<dyn RuntimeObservability>,
+    route_id: &str,
+) -> (
+    RabbitConsumer,
+    mpsc::Receiver<ExchangeEnvelope>,
+    CancellationToken,
+) {
     let (tx, rx) = mpsc::channel(8);
     let cancel = CancellationToken::new();
     let (signal, receiver) = StartupSignal::pair();
     let ctx = ConsumerContext::new(tx, cancel.clone(), route_id.to_string()).with_startup(signal);
-    let mut consumer = RabbitConsumer::new(config, manager, Arc::new(NoopRuntimeObservability));
+    let mut consumer = RabbitConsumer::new(config, manager, rt);
 
     timeout(RPC_BOUND, consumer.start(ctx))
         .await
@@ -126,6 +147,18 @@ fn answer_ok(envelope: ExchangeEnvelope) {
     }
 }
 
+/// Answer an envelope `Ok` with its own exchange, asserting the route dispatch
+/// carried a live reply channel and the receiver accepted the reply.
+fn answer_ok_checked(envelope: ExchangeEnvelope) {
+    let ExchangeEnvelope {
+        exchange, reply_tx, ..
+    } = envelope;
+    let reply_tx = reply_tx.expect("route dispatch must carry a reply channel");
+    reply_tx
+        .send(Ok(exchange))
+        .expect("route reply receiver must be live");
+}
+
 /// Assert the exchange payload is exactly `expected` bytes.
 fn assert_payload(exchange: &camel_api::Exchange, expected: &[u8]) {
     match &exchange.input.body {
@@ -137,16 +170,19 @@ fn assert_payload(exchange: &camel_api::Exchange, expected: &[u8]) {
 /// Publish `payload` straight to `queue` via the default exchange, awaiting the
 /// broker confirm.
 async fn publish(channel: &Channel, queue: &str, payload: &[u8]) {
-    let confirm = channel
-        .basic_publish(
+    let confirm = timeout(
+        RPC_BOUND,
+        channel.basic_publish(
             ShortString::default(),
             ShortString::from(queue),
             BasicPublishOptions::default(),
             payload,
             lapin::BasicProperties::default().with_delivery_mode(2),
-        )
-        .await
-        .expect("fixture basic_publish must be accepted");
+        ),
+    )
+    .await
+    .expect("fixture basic_publish must return within the bound")
+    .expect("fixture basic_publish must be accepted");
     timeout(RPC_BOUND, confirm)
         .await
         .expect("publish confirm must arrive within the bound")
@@ -184,8 +220,8 @@ async fn live_connection(manager: &Arc<RabbitConnectionManager>) -> (Arc<lapin::
     .expect("the reconnected connection must be live")
 }
 
-/// A delivery held mid-route across a broker restart is acked with a stale tag
-/// after reconnect: the stale ack must be dropped (no protocol error closes the
+/// A route holding a delivery mid-route across a broker restart completes after
+/// reconnect: the stale disposition is dropped (no protocol error closes the
 /// reconnected channel), the broker redelivers the still-unacked message, and a
 /// fresh message is consumed on the same reconnected connection.
 #[tokio::test]
@@ -200,14 +236,18 @@ async fn stale_tag_after_broker_restart() {
     let snapshot = capture.snapshot_len();
 
     let queue = unique("stale-tag");
-    let (_connection, channel) = fx.declare_queue(&queue).await;
+    let (_connection, channel) = timeout(RPC_BOUND, fx.declare_queue(&queue))
+        .await
+        .expect("fixture declare_queue must return within the bound");
     publish(&channel, &queue, b"stale-tag-payload").await;
 
     let manager = manager_for(&fx.amqp_url);
     let config = RabbitEndpointConfig::from_uri(&format!("rabbitmq:default?queue={queue}"))
         .expect("stale-tag URI must parse");
+    let rt = RecordingRuntimeObservability::new(true);
+    let rt_dyn: Arc<dyn RuntimeObservability> = rt.clone();
     let (mut consumer, mut rx, _cancel) =
-        start_consumer(config, Arc::clone(&manager), "stale-tag-route").await;
+        start_consumer_with_rt(config, Arc::clone(&manager), rt_dyn, "stale-tag-route").await;
 
     // Hold one envelope mid-route; its delivery tag belongs to the pre-restart
     // connection generation.
@@ -225,7 +265,7 @@ async fn stale_tag_after_broker_restart() {
 
     // Answer the pre-restart delivery AFTER reconnect: its tag is stale, so the
     // ack must be dropped rather than sent on the new channel.
-    answer_ok(held);
+    answer_ok_checked(held);
 
     // The broker redelivers the still-unacked message on the reconnected
     // consumer (at-least-once).
@@ -240,6 +280,11 @@ async fn stale_tag_after_broker_restart() {
         Some(&serde_json::json!(true)),
         "the redelivered message must carry rabbitmq.redelivered=true"
     );
+    assert!(
+        rt.ops().is_empty(),
+        "the stale tag must record no consume outcome: {:?}",
+        rt.ops()
+    );
     // The stale tag was actually dropped: the engine logged the debug marker
     // when it declined to ack the pre-restart delivery. Scoped to this test's
     // snapshot window; the serialization lock keeps sibling tests out of it.
@@ -248,17 +293,28 @@ async fn stale_tag_after_broker_restart() {
             >= 1,
         "the engine must drop the stale delivery tag after reconnect"
     );
-    answer_ok(redelivered);
+    answer_ok_checked(redelivered);
 
-    // A valid message consumed on the SAME reconnected connection proves the
-    // stale tag was not applied to it (an applied stale tag would have closed
-    // that channel). The original fixture channel died with the broker, so use
-    // a fresh one.
-    let (_connection2, channel2) = fx.declare_queue(&queue).await;
+    // This broker test proves broker redelivery, continued consumption on the
+    // same reconnected connection, and the recorded consume outcomes. Zero
+    // ack/nack calls for a stale tag are proven by the broker-free
+    // `RecordingAcker` unit test (task 1.4), not by this test.
+    let (_connection2, channel2) = timeout(RPC_BOUND, fx.declare_queue(&queue))
+        .await
+        .expect("fixture declare_queue must return within the bound");
     publish(&channel2, &queue, b"fresh-after-reconnect").await;
     let fresh = recv_envelope(&mut rx).await;
     assert_payload(&fresh.exchange, b"fresh-after-reconnect");
-    answer_ok(fresh);
+    assert_eq!(
+        rt.ops(),
+        vec![(
+            "rabbitmq".to_string(),
+            "consume".to_string(),
+            "success".to_string()
+        )],
+        "exactly one consume success must be recorded for the redelivered delivery before the fresh delivery is answered"
+    );
+    answer_ok_checked(fresh);
 
     stop_consumer(&mut consumer).await;
 
@@ -272,6 +328,27 @@ async fn stale_tag_after_broker_restart() {
     assert_eq!(
         final_generation, reconnected_generation,
         "no extra reconnect may replace the connection while consuming the fresh message"
+    );
+    assert_eq!(
+        rt.ops(),
+        vec![
+            (
+                "rabbitmq".to_string(),
+                "consume".to_string(),
+                "success".to_string()
+            ),
+            (
+                "rabbitmq".to_string(),
+                "consume".to_string(),
+                "success".to_string()
+            ),
+        ],
+        "the stale tag records none; the redelivery and fresh marker record one success each"
+    );
+    assert!(
+        rt.errors().is_empty(),
+        "no consume error may be recorded: {:?}",
+        rt.errors()
     );
 
     assert_eq!(

@@ -1,0 +1,124 @@
+{
+  "kind": "plan",
+  "change": "rabbitmq-completion-semantics",
+  "verdict": "APPROVED",
+  "hash": "sha256:4d147a0ef291b41e86221a233fe4f6f2770a9ad5f670939fde5b496ace3112f2",
+  "spec_hash": "sha256:1bf44b232375a1d2c11d664768e6aa762dd98d9c02591c250d8f84cf5c3f92ad",
+  "expert": "@experts/e_gpt",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_verdict": "APPROVE-WITH-FINDINGS (round 4; one minor duplication finding applied: task 1.1 extends existing confirm_timeout_fails_exchange; design/proposal updated)",
+  "rounds": 2,
+  "history": [
+    {
+      "kind": "spec",
+      "round": 1,
+      "hash": "sha256:39f71f194f49f502b9428fade18188521737694a103e226b9277e8e9018ca089",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: no CI workflow exists for the docker lane; compile is not runtime evidence; name runner and defer honestly",
+        "important: next-publish-success is vacuous without cache assertions (ensure_channel replaces a non-connected cached channel); move regression in-crate and assert cache None + channel closing before unpause",
+        "important: sharpen queue probe (exact ConfirmTimeout text + target; one observed copy; drop zero-retry claim from empty basic_get)",
+        "important: stale-tag test needs reconnected identity/generation + both reply submissions + exact final metrics; RecordingAcker unit test for zero ack/nack",
+        "minor: keep three cleanup lanes distinct; remove wrong claim about concurrent_mandatory_returns_are_isolated covering timeout close"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 2,
+      "hash": "sha256:92c9312cca6d887c08a1fc5942d82be03d9ade978a2abfeb60256fb6e59b7bec",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: timeout test metrics list must include warmup success before the one failure",
+        "important: one terminal outcome does not prove no retry; keep no-retry source-inspected",
+        "minor: assert rendered target for exchange '' routing key '{queue}', not just label"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 3,
+      "hash": "sha256:a629cf2f7d19595ab7975fec904300094011d59b8883baa8ba43d1c2dad8ebbd",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: restart test must not claim zero ack/nack calls; attribute to RecordingAcker unit test; all three reply submissions",
+        "important: qualify fresh-channel scope: lane-admission timeout returns before guard armed and does not invalidate/retire lane; freshness scoped to cached InOnly invalidation and InOut post-publish retirement",
+        "minor: terminology/scope clean; skip_specs justified"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 4,
+      "hash": "sha256:1bf44b232375a1d2c11d664768e6aa762dd98d9c02591c250d8f84cf5c3f92ad",
+      "verdict": "APPROVED",
+      "findings": [
+        "terminology/scope clean; skip_specs justified; hash matches",
+        "producer edge case confirmed: lane-admission timeout returns before publish/guard; fresh-channel scoped",
+        "consumer evidence confirmed: all three reply submissions, identity/generation, exact final metrics; RecordingAcker proves zero ack/nack",
+        "verification limits confirmed: one routed copy disproves guaranteed nondelivery, not retries; compile-only does not satisfy Docker runtime acceptance"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 1,
+      "verdict": "REJECT",
+      "findings": [
+        "critical: helper return types, Arc::new manager, config expect missing in task 1.2 snippets",
+        "important: ProcessorError Display prefixes; compare inner string",
+        "important: broker waits lack test deadlines; unpause before assert",
+        "important: filtered cargo commands exit 0 with 0 tests; baseline expectation wrong; RABBITMQ_ITEST=1 missing in Docker command",
+        "minor: reuse existing stale_tag_after_broker_restart and consume_outcome_tracks_applied_dispositions_only; add README Delivery semantics sentence"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 2,
+      "verdict": "REJECT",
+      "findings": [
+        "critical: task 1.2 uses Instant::now() but Instant not imported; use tokio::time::Instant",
+        "important: elapsed floors do not prove confirm wait; check combined wait+close with explicit slack",
+        "important: README blurs InOnly/InOut success; qualify Bounds with after basic_publish",
+        "minor: capture outer timeout Result, unpause, then unwrap on paused paths"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 3,
+      "verdict": "REJECT",
+      "findings": [
+        "important: combined timing does not verify 1 s close bound; measure confirm wait and close separately via retained channel Closing transition",
+        "minor: polling snippets trigger clippy collapsible_if; use let-chain (edition 2024)"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 4,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "minor: task 1.1 duplicated existing broker-pause test and had redundant payload assert_eq; fixed by extending confirm_timeout_fails_exchange with recorder, warmup drain, bounded payload read"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 1,
+      "hash": "sha256:efe4d9f537557e0982a11f3fa2cba9a11a75e5478b7c75a85004a50f960bbfa5",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: rewrite CONTEXT Confirms-always-on bullet rather than append; mandatory InOut shares reply session, only mandatory InOnly dedicated",
+        "important: mark Channel preparation bound and InOut lane timeout as partially tested/source-inspected",
+        "minor: correct stale-ack comment claiming fresh delivery proves stale tag not applied; RecordingAcker owns zero-call proof"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 2,
+      "hash": "sha256:4d147a0ef291b41e86221a233fe4f6f2770a9ad5f670939fde5b496ace3112f2",
+      "verdict": "APPROVED",
+      "findings": [
+        "glossary/lane ownership confirmed",
+        "coverage limitations explicit; pre-publish admission vs post-publish unknown distinguished",
+        "stale-tag proof ownership confirmed (task 1.3 broker outcomes, task 1.4 RecordingAcker zero-call proof)",
+        "non-blocking note: design.md probe summary line 48 says existing test proves stale ack dropped; tasks 1.3 aligns the test comment and claims; artifacts left at blessed hash"
+      ]
+    }
+  ],
+  "date": "2026-12-27"
+}

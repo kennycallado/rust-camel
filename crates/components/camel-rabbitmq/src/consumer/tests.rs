@@ -429,6 +429,31 @@ async fn consume_outcome_tracks_applied_dispositions_only() {
         "a stale tag must not nack"
     );
 
+    let stale_failure_acker = RecordingAcker::default();
+    let exit = run_single_delivery(
+        Box::new(stale_failure_acker.clone()),
+        u64::MAX,
+        Err(CamelError::ProcessorError("route failed".to_string())),
+        &manager,
+        &rt,
+    )
+    .await;
+    assert_eq!(
+        exit,
+        EngineExit::StreamEnded,
+        "the stale failure run must end at stream exhaustion"
+    );
+    assert_eq!(
+        stale_failure_acker.acks.load(Ordering::SeqCst),
+        0,
+        "a stale failure tag must not ack"
+    );
+    assert_eq!(
+        stale_failure_acker.nacks.load(Ordering::SeqCst),
+        0,
+        "a stale failure tag must not nack"
+    );
+
     let failing_acker = FailingAcker::default();
     let exit = run_single_delivery(
         Box::new(failing_acker.clone()),

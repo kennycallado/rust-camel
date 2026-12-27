@@ -1,0 +1,55 @@
+{
+  "kind": "holistic-review",
+  "change": "rabbitmq-completion-semantics",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_session": "ses_d469ca186ffe6bKe2xFHXaGGdO",
+  "impl_hash": "sha256:d133d7bb6e12f3432d91dd61952cfc12af15cdb5d5747dc1aac1b02873568b7b",
+  "impl_diff_base": "6498d64518048c1e6cd1fca0660e1db5b62c3357",
+  "code_commit": "8de4b3fc76bc5a192089d9b111087be83450cb5a",
+  "spec_bless_hash": "sha256:9d7042b71b808cfc9b08bfe707a172762e61ae54f96d88ed0b01fd8d8333fedc",
+  "plan_bless_hash": "sha256:4d147a0ef291b41e86221a233fe4f6f2770a9ad5f670939fde5b496ace3112f2",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "REJECT",
+      "findings": [
+        {
+          "severity": "important",
+          "location": "openspec/specs/rabbitmq-component/spec.md:433-439",
+          "note": "Canonical scenario 'confirm timeout fails the exchange' requires the exchange to fail within confirmTimeout=1000; production waits confirmTimeout then awaits a separate best-effort close bounded by 1 s before returning (src/producer.rs:375-392). Canonical wording must be clarified through the spec workflow; canonical specs are out of scope for this slice. Blocked: spec-reopen."
+        },
+        {
+          "severity": "important",
+          "location": "crates/components/camel-rabbitmq/src/producer/tests.rs:548-623",
+          "note": "Close watcher measured when it was scheduled, not when close started; cache snapshot was taken after the call returned so moving invalidation after the close would pass.",
+          "fix_commit": "8de4b3fc7",
+          "fix_summary": "Removed spawned watcher/AbortOnDrop; the publish future and Closing/cache observation now run together in one task via tokio::select!, capturing (close_started, cache_at_closing) atomically at the Closing transition, plus cache_after_timeout after return; both asserted None."
+        },
+        {
+          "severity": "important",
+          "location": "AGENTS.md:323",
+          "note": "Declared Docker lane `cargo test -p camel-component-rabbitmq` omits RABBITMQ_ITEST=1, and the fixture returns early when it is unset, so GATES_LANES=all alone does not discharge the runtime deferral.",
+          "handoff": "Park report records the explicit Docker-capable handoff `RABBITMQ_ITEST=1 cargo test -p camel-component-rabbitmq`. Lane fix is outside this slice (AGENTS.md is out of allowed scope)."
+        },
+        {
+          "severity": "minor",
+          "location": "crates/components/camel-rabbitmq/tests/reconnect.rs:306-337",
+          "note": "Final two-success metric total did not prove one success per delivery.",
+          "fix_commit": "8de4b3fc7",
+          "fix_summary": "Assert exactly one consume success after receiving the fresh envelope and before replying to it; final two-success assertion and empty errors retained."
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "APPROVE",
+      "resolved_by": "e_opus ruling 2026-12-27 (.opencode/fleet/inbox/reference/ruling-eopus-rc-dqply-2026-12-27.md)",
+      "note": "finding #1 resolved by spec-delta wording clarification; finding AGENTS.md RABBITMQ_ITEST lane handed off as follow-up bd"
+    }
+  ],
+  "docs_alignment": "Crate CONTEXT.md and README.md updated (rewritten 'Confirms always on' bullet per lane, new 'Confirm timeout and delivery uncertainty' section with InOnly/InOut success distinction, qualified Bounds pointer, stale-tag no-outcome rule in both docs). No API change; no example/CONTEXT-MAP/GLOSSARY change needed. No canonical spec edits made.",
+  "gate_table_exit": "Final code (8de4b3fc7): cargo test -p camel-component-rabbitmq --lib exit 0 (130 passed); cargo test -p camel-component-rabbitmq --no-run exit 0; cargo clippy -p camel-component-rabbitmq --all-targets -- -D warnings exit 0; cargo fmt --check --all exit 0; openspec validate rabbitmq-completion-semantics --type change --json exit 0 (valid true, skip_specs INFO); scripts/gates-local.sh exit 0 (31 passed, 0 failed; camel-component-rabbitmq local lane PASS; docker lane declared/skipped opt-in). Earlier pre-fix run also had workspace build and workspace --lib exit 0; workspace build/workspace --lib/hexagonal boundary re-run status noted in park. Network/docs gates skipped by gates-local registry default (lint-commits, doc-guide-test, cargo-audit) = N/A by registry default. Runtime broker tests deferred to Docker-capable RABBITMQ_ITEST=1 run (no CI workflow today).",
+  "date": "2026-12-27",
+  "spec_amended_by": "e_opus ruling 2026-12-27"
+}
