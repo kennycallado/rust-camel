@@ -54,9 +54,12 @@
 //! `$${env:X}` and `$${arg:X}` escapes preserve `${env:X}` and `${arg:X}`,
 //! respectively. The value gate treats each as a `lang:` slot: the route
 //! compiles, but the step fails at runtime with `Language 'env' not found`
-//! or `Language 'arg' not found`, respectively (preserving a
-//! substituted literal `${...}` is deferred to rc-luew6). See the escape tests
-//! `escape_full_form_yields_literal` and `escape_arg_form_yields_literal`.
+//! or `Language 'arg' not found`, respectively. To keep a substituted
+//! literal `${...}` use Simple's `\${` escape (`\$${env:NAME}` in a route
+//! file, `\${...}` inside an environment value; rc-luew6 won't-fix ruling
+//! 2026-12-27). See the escape tests `escape_full_form_yields_literal` and
+//! `escape_arg_form_yields_literal`, and the contract tests in
+//! `literal_placeholder_probe`.
 
 //! SYNC: the whole-text splice arm ([`interpolate_env_with`]) is mirrored by
 //! camel-lint::env_interpolation (rc-93wct); crate purity forbids the dependency.
@@ -255,7 +258,7 @@ pub(crate) fn interpolate_json_source_with_provenance(
 /// dispatch happens BEFORE lookup: `env:` consults `env_lookup` only,
 /// `arg:` consults `arg_lookup` only — an argument name never falls
 /// through to the environment.
-fn interpolate_string(
+pub(crate) fn interpolate_string(
     s: &str,
     env_lookup: &dyn Fn(&str) -> Option<String>,
     arg_lookup: &dyn Fn(&str) -> Option<String>,

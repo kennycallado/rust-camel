@@ -218,6 +218,8 @@ An unclassified custom language behaves the same way at its registry entry: the 
 on the spelling, and the entry's own declaration carries the claim.
 _Avoid_: capability list, permission declaration
 
+**Template-active substitution** — `${env:}` / job `${arg:}` values are trusted operator configuration (ADR-0032) and are template-active: after substitution the template gate cannot tell substituted text from authored text. A literal `${...}` is kept by the Simple `\${` escape in the gated text (`\$${env:X}` in route files, `\${` inside values). No substitution provenance reaches the gate (rc-luew6 won't-fix, ruling 2026-12-27). Pinned by `literal_placeholder_probe`.
+
 ### Runtime authority: RouteDefinition is the source of truth
 
 `RouteDefinition` is the runtime source of truth. The normal start/hot path compiles declarative DSL

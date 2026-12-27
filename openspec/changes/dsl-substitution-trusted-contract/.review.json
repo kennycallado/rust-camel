@@ -1,0 +1,28 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_gpt",
+  "session": "ses_d48f4182fffe7WcR9JbE9xGKVe",
+  "kind": "holistic",
+  "round": 2,
+  "impl_hash": "git:a167319af1d25005140cad8901befb87b17dafa1",
+  "impl_diff_hash": "sha256:48e49cb3dc12984064c41ecec5274c538a2a268412378a10ac6d2c1d50eb966f",
+  "impl_diff_method": "git diff 4abcce912...a167319af",
+  "artifact_hash": "sha256:2928a60c561321352b513cd521c9b1017202af00151cceaba53fb9c905665ee5",
+  "findings_resolved": true,
+  "resolution": "Limit the module-doc lang-slot claim to escaped env:/arg: tokens in template-gated positions.",
+  "gates": {
+    "registry_passed": 34,
+    "registry_excluded": ["lint-commits"],
+    "component_lanes_passed": 1,
+    "component_lanes_skipped": 0,
+    "workspace_build": 0,
+    "workspace_lib_tests": 0,
+    "architecture_boundaries": 0,
+    "dsl_lane": 0,
+    "simple_lane": 0,
+    "dsl_rustdoc": 0,
+    "guide_test": 0,
+    "openspec_validation": 0,
+    "local_sweep": 0
+  }
+}

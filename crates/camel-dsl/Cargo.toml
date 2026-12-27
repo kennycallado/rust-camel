@@ -41,6 +41,10 @@ schema = ["dep:schemars", "dep:ts-rs", "ts-rs/serde-json-impl", "camel-api/schem
 async-trait.workspace = true
 bytes.workspace = true
 camel-builder.workspace = true
+# rc-luew6 contract tests: runtime pins drive the existing Simple template
+# decoder directly. Test-only; production linking is unchanged.
+camel-language-simple.workspace = true
+camel-language-api.workspace = true
 camel-component-api = { workspace = true, features = ["test-support"] }
 camel-component-direct.workspace = true
 camel-component-http.workspace = true

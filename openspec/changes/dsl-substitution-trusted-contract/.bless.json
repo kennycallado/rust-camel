@@ -1,0 +1,13 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:2928a60c561321352b513cd521c9b1017202af00151cceaba53fb9c905665ee5",
+  "expert": "experts/e_gpt",
+  "kind": "plan",
+  "session": "ses_d49223bb3ffeKVmy5L9M75fDrG",
+  "round": 1,
+  "rebless": 1,
+  "previous_hash": "sha256:6deef36ebf967333cc4ab7550058df5b2fbbecce1cc5571933f30011a13e6312",
+  "scope_ruling": "ruling-eopus-rc-luew6-scope-2026-12-27.md",
+  "plan_review": "WAIVED by ruling-eopus-rc-luew6-scope-2026-12-27",
+  "prior_task_review": "ses_d492898ffffeu0a037ECyN4eqH"
+}

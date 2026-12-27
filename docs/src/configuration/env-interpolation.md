@@ -230,14 +230,35 @@ slot.
 
 ### Literal `${...}` workaround
 
-Preserving an authored or substituted literal `${...}` is deferred to rc-luew6.
-Authored non-env tokens can use the template-mode `\${` escape (e.g.
-`\${header.x}` renders literal `${header.x}`); preserving a substituted literal
-(env/arg values, or tokens the env pass would consume) remains deferred to
-rc-luew6. Until then, emit the literal through an explicit `language:` and
-`source:` value with a quoted rhai or js string. Escape environment and
+Environment and job-argument values are trusted operator configuration
+(ADR-0032) and are template-active wherever substituted text is used as a
+Simple template-gated source: at the gate, substituted text is
+indistinguishable from authored text, and no substitution provenance reaches
+the gate. To keep a literal `${...}` when its substituted text is used in a
+template-gated position, the text the gate sees must carry Simple's
+template-mode `\${` escape. Compose it with the environment pass:
+
+- In a route file, write `\$${env:NAME}`. The env pass yields `\${env:NAME}`,
+  and Simple renders the literal text `${env:NAME}`. In a single-quoted YAML
+  scalar this is `set_body: '\$${env:NAME}'`. In a double-quoted YAML scalar,
+  the backslash is written `\\`: `set_body: "\\$${env:NAME}"` (a bare `\$` is
+  an invalid YAML escape).
+- Inside an environment value, write `\${...}`. For example a value
+  `x\${foo}y` substituted into `set_body: '${env:NAME}'` renders the literal
+  `x${foo}y`. A job argument substituted on the `camel-cli` job path follows
+  the same escape only when its substituted text is used in a template-gated
+  position; a direct `camel-cli` job send body does not run Simple and is copied
+  into the exchange as text, so a backslash is retained and `x\${foo}y` remains
+  `x\${foo}y`.
+
+Positions outside the template gate are verbatim: endpoint URIs, route ids,
+and `simple:` selectors. There `$${env:NAME}` already produces the literal text
+`${env:NAME}`, and an added backslash stays in the value.
+
+Explicit `language:` and `source:` remains an alternative: emit the literal
+through a value with a quoted rhai or js string and escape environment and
 argument tokens as `$$`, because interpolation walks every string in the route.
-A non-env token needs no escape.
+A token outside the `env:` and `arg:` namespaces needs no interpolation escape.
 
 ```yaml
 # '"$${env:X}"' -> literal ${env:X}
@@ -250,6 +271,12 @@ A non-env token needs no escape.
     language: rhai
     source: '"${header.h}"'
 ```
+
+**Known limitation:** default capture in `${env:N:-default}` stops at the
+first `}`. A default containing `\${...}` splits at the authored brace, and
+with a value set the authored trailing `}` stays as a stray literal. Pinned by
+`probe_3_default_with_authored_escape_unset_selects_split_token` and
+`probe_3b_default_with_authored_escape_lookup_selected`.
 
 ## Fail-closed
 
