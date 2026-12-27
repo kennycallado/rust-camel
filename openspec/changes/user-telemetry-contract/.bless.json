@@ -1,0 +1,64 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:69495db958df5099d5fff618e1ce5e23ac05d5c666d8d23649083a45639dfda3",
+  "expert": "experts/e_opus (escalation close-out)",
+  "kind": "plan",
+  "date": "2026-12-27",
+  "blessing_round": 5,
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-hf9ah-plan-2026-12-27.md",
+  "note": "Escalation-tier close-out after the 3-re-bless cap was reached at plan round 4. e_opus verified the round-4 fix in a9e07b0c4 and closed the plan gate with no edits to tasks.md.",
+  "spec_close_out": {
+    "round": 5,
+    "expert": "experts/e_opus (escalation close-out)",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-hf9ah-2026-12-27.md"
+  },
+  "prior_rounds": [
+    {
+      "round": 1,
+      "hash": "sha256:02649be95b324f15b1b459fe9e55f5a65c335bff2eb6b651e63a879bc654e1a1",
+      "expert": "experts/e_gpt",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings_summary": "5 findings: scope checks missed staged-only changes and main-taken ADR fallback; ADR lacked layering/switch/projection-vs-literal content; coverage missed empty-member and remaining grammar/bucket rules; fallback edits needed re-bless; bd filing was not restart-safe.",
+      "resolved": true
+    },
+    {
+      "round": 2,
+      "hash": "sha256:8fd7246300bbeadb05cd94d9adf4fb59de46885f23ed8d9c4437bbc872130f35",
+      "expert": "experts/e_gpt",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings_summary": "4 findings: bd default lookup limit 50 and unvalidated baseline; renumbering must include tasks.md; ADR acceptance checks needed exact decision assertions and approved ADR existence at park; label-name/bucket assertions belong in Follow-up F description.",
+      "resolved": true
+    },
+    {
+      "round": 3,
+      "hash": "sha256:ebf74fa66b595142fc675a52703386bbc5fbc7fc56bbddc74276067148c636dc",
+      "expert": "experts/e_gpt",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings_summary": "3 findings: exact switch sentence contained a semicolon while semicolons are banned; park check accepted any ADR number instead of the approved path; failed baseline snapshot could reach filing.",
+      "resolved": true
+    },
+    {
+      "round": 4,
+      "hash": "sha256:cb0edc17c654d6310588f0d072fe1aa432859670742ad27974ca519090802133",
+      "expert": "experts/e_gpt",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings_summary": "1 finding; resolved per the e_opus plan close-out ruling.",
+      "findings": [
+        {
+          "severity": "important",
+          "finding": "Task 1.3 now enforces the published ADR path, but both Task 1.1 tests still derive it from live main's maximum (tasks.md:48-54, :80-83). In a disposable Git repo, the ADR tests passed for approved 0108 before main added an unrelated 0109. The park scope check still accepted 0108 afterwards because the number remained free, but the Task 1.1 structure check changed its target to 0110 and failed. The publication snippet at tasks.md:11 also uses NEXT without a preceding assignment in that snippet; with NEXT unset it writes a malformed path.",
+          "fix": "Compute and validate NEXT during allocation before publishing the approved path. After publication, both Task 1.1 checks and Task 1.3 must use that saved path. Query main only to check whether the approved number has actually been taken. No spec change is needed.",
+          "resolved": true,
+          "evidence": "tasks.md:11-23 (MAX/NEXT assigned, main free check, publish once to approved-adr-path.txt), tasks.md:59-66 (adr-structure-and-citations reads saved path), tasks.md:90-93 (adr-ste-and-scope reads saved path), tasks.md:275 and :285-307 (Task 1.3 diff-scope uses saved path and checks main free status)."
+        }
+      ]
+    }
+  ],
+  "hash_history": [
+    "sha256:02649be95b324f15b1b459fe9e55f5a65c335bff2eb6b651e63a879bc654e1a1",
+    "sha256:8fd7246300bbeadb05cd94d9adf4fb59de46885f23ed8d9c4437bbc872130f35",
+    "sha256:ebf74fa66b595142fc675a52703386bbc5fbc7fc56bbddc74276067148c636dc",
+    "sha256:cb0edc17c654d6310588f0d072fe1aa432859670742ad27974ca519090802133",
+    "sha256:69495db958df5099d5fff618e1ce5e23ac05d5c666d8d23649083a45639dfda3"
+  ]
+}
