@@ -1,0 +1,30 @@
+{
+  "change": "delivery-completion-contract",
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:3f165c65dfd39b4e1d929ba3e3e798156517bb82c384a7936c1ac960a2d462d8",
+  "expert": "experts/e_gpt",
+  "blessing_round": 3,
+  "date": "2026-12-27",
+  "plan_blessing_rounds": [
+    {"round": 1, "hash": "sha256:ba13f65891a287b7fd329740457f1a05f2054564e56e644c67314c6167afaad2", "verdict": "BLESS-WITH-FIXES"},
+    {"round": 2, "hash": "sha256:7e21e4a99b502aa35bf5d33fa077366b71bd1da3098c3c965d6341ad1e94c851", "verdict": "BLESS-WITH-FIXES"},
+    {"round": 3, "hash": "sha256:3f165c65dfd39b4e1d929ba3e3e798156517bb82c384a7936c1ac960a2d462d8", "verdict": "BLESSED"}
+  ],
+  "spec": {
+    "change": "delivery-completion-contract",
+    "kind": "spec",
+    "verdict": "BLESSED",
+    "hash": "sha256:9ffc20207cf573be6109277210856541a362b31365a4ea3d315d12cf03ee1b58",
+    "expert": "experts/e_opus (escalation close-out)",
+    "blessing_round": 5,
+    "date": "2026-12-27",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-h06p3-2026-12-27.md",
+    "prior_rounds": [
+      {"round": 1, "expert": "experts/e_gpt", "hash": "sha256:2c5085f4fbaffb4373035433f99176ea78f2484692039d297a7c9ea34f4a34d6", "verdict": "BLESS-WITH-FIXES"},
+      {"round": 2, "expert": "experts/e_gpt", "hash": "sha256:08c850929bd75cac4ccfaeecffa4d25b38408de19c32077077e9d08cb75993ad", "verdict": "BLESS-WITH-FIXES"},
+      {"round": 3, "expert": "experts/e_gpt", "hash": "sha256:1714b103d8a246c2017f0d9aebf7a3ff27055edae3d89f16e19a3018d5870886", "verdict": "BLESS-WITH-FIXES"},
+      {"round": 4, "expert": "experts/e_gpt", "hash": "sha256:7668f4fcc9138b47f285673c804d8596a285cf12a7eb640027a189acbaf4b528", "verdict": "BLESS-WITH-FIXES", "note": "findings applied; post-fix bytes blessed in round 5"}
+    ]
+  }
+}

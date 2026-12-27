@@ -1,0 +1,54 @@
+{
+  "change": "delivery-completion-contract",
+  "kind": "holistic",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "experts/e_opus",
+  "date": "2026-12-27",
+  "fallback": "The dispatched @reviewers/r_gpt holistic review returned a usage-limit/quota error; per the mission model policy, @experts/e_opus performed the holistic review as the recorded quota fallback.",
+  "reviewed_commit": "02d848442b1b9f5188fd5b050860304fb130215b",
+  "impl_hash": "sha256:b5bff3494dac7ade568b4930e9fc0f26587ad3bac83e23128a3850a359bb4e26",
+  "impl_hash_scope": "git diff 8fda655b3f8af0de5789b0f6a5d0e1563f1df6a4...02d848442b1b9f5188fd5b050860304fb130215b",
+  "spec_hash": "sha256:9ffc20207cf573be6109277210856541a362b31365a4ea3d315d12cf03ee1b58",
+  "plan_hash": "sha256:3f165c65dfd39b4e1d929ba3e3e798156517bb82c384a7936c1ac960a2d462d8",
+  "findings": [
+    {
+      "severity": "medium",
+      "location": "specs/delivery-completion-semantics/spec.md (JMS consumer requirement) vs openspec/specs/jms/spec.md",
+      "finding": "Canonical jms/spec.md scenarios still say 'the broker SHALL redeliver' for cancel-before-decision and 'SHALL be redelivered' for propagated route error, while the new capability spec says stream drop before decision neither recovers nor guarantees redelivery and availability follows provider or broker policy. After archive the two canons would state different redelivery guarantees.",
+      "disposition": "Do not edit frozen blessed spec bytes. Record as post-merge follow-up for JMS slice 1: reconcile the canonical 'SHALL redeliver' wording to provider or broker policy, or reconcile at archive time. Master decides before archive."
+    },
+    {
+      "severity": "low",
+      "location": "specs/mqtt/spec.md and specs/jms/spec.md pointer paragraphs",
+      "finding": "MQTT pointer says 'the queued acknowledgement is S4' while the capability vocabulary names it S4-requested; JMS pointer says 'the bridge acknowledgement is S4' while the capability spec allows only S4-completed after a successful acknowledge call.",
+      "disposition": "Wording drift only; capability spec governs. Use the qualified terms next time these canon entries are touched (post-merge follow-up)."
+    },
+    {
+      "severity": "low",
+      "location": "tasks.md Task 1.2 step 4",
+      "finding": "The 'N/A — no Rust changed' gate list includes docs/script gates (lint-doc-links, lint-context-citations, lint-metric-labels, lint-gates-lanes) that actually ran and passed.",
+      "disposition": "Labelling only; record for future tasks. No change to frozen plan bytes."
+    },
+    {
+      "severity": "info",
+      "location": "specs/delivery-completion-semantics/spec.md lines 140 and 423",
+      "finding": "Long unwrapped lines (style only).",
+      "disposition": "No action."
+    },
+    {
+      "severity": "info",
+      "location": "hash verification",
+      "finding": "Reviewer did not recompute hashes because bless-hash.sh requires a directory inside the repo and the review was read-only; relies on Task 1.1 evidence.",
+      "disposition": "Task 1.1 evidence recomputed the frozen spec hash and byte immutability against 3a0afb5a1; accepted."
+    }
+  ],
+  "verification": {
+    "scope": "all 9 changed paths under openspec/changes/delivery-completion-contract/; openspec/specs unchanged vs main 8fda655b3",
+    "modified_titles": "5 MODIFIED requirements across mqtt, rabbitmq-component, jms preserve canonical title/body/scenario titles byte for byte; one pointer paragraph each",
+    "artifacts_consistent": "stage table, producer/consumer rules, timeout table, capability matrix match design.md; .bless.json hashes match; spec.md:761 reference correct",
+    "kafka_docs_followup_recorded": true,
+    "signal_names_verified_in_source": true,
+    "placeholders": "none",
+    "blocking_issues": "none"
+  }
+}
