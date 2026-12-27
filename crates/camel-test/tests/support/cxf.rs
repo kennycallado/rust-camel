@@ -685,7 +685,8 @@ fn client_verifier(
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(vec![CertificateDer::from(roots_der)]);
-    let builder = WebPkiClientVerifier::builder(Arc::new(roots));
+    let provider = camel_component_api::tls_provider::crypto_provider();
+    let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
     let builder = if optional {
         builder.allow_unauthenticated()
     } else {
