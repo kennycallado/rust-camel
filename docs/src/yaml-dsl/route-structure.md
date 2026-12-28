@@ -104,6 +104,16 @@ reads the `Authorization` header only. Each entry names one source:
 | `cookie: { name: <name> }` | Token in a cookie |
 | `header: { name: <name> }` | API key in a named custom header |
 
+Sources a transport cannot carry are rejected at route load: `ws:` and
+`mcp:` reject `query_param`; `grpc:` rejects `query_param` and `cookie`
+(`authorization_header` maps to the `authorization` metadata key and
+`header: { name: <name> }` to the same-named metadata key); `http:` and
+`wasm:` source routes with an HTTP listener accept all four. A server-mode
+`from: ws://`/`wss://` route with an `Authorized` plan evaluates
+`security_policy` once at the upgrade handshake against an empty-body
+admission Exchange, and a denied principal gets `403` with no connection
+(`Authenticated` and `Public` plans evaluate no policy at upgrade).
+
 ```yaml
 {{#include ../../../examples/credential-sources/routes.yaml:credential-sources}}
 ```

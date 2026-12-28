@@ -29,7 +29,9 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::{Router, serve};
 use camel_api::InFlightGauge;
-use camel_api::security_policy::{AccessMode, AuthPrincipal, RouteSecurityPlan};
+use camel_api::security_policy::{
+    AccessMode, AuthContext, AuthPrincipal, AuthorizationDecision, RouteSecurityPlan, TransportId,
+};
 use camel_auth::{AuthenticatedPrincipal, ProviderRegistry};
 use camel_component_api::tls_source::ServerTlsSource;
 use camel_component_api::{
@@ -794,6 +796,11 @@ pub struct WsAppState {
 
 pub struct WsConnectionRegistry {
     connections: DashMap<String, mpsc::Sender<WsMessage>>,
+    /// Owning route id of the consumer that published this per-path registry
+    /// (`finish_start`). Replaced on every publish (restart-safe); used to
+    /// attribute upgrade authorization metrics to the matched binding rather
+    /// than the server-creating route.
+    route_id: std::sync::RwLock<Option<String>>,
 }
 
 static GLOBAL_CONNECTION_REGISTRIES: OnceLock<
@@ -814,7 +821,24 @@ impl WsConnectionRegistry {
     pub fn new() -> Self {
         Self {
             connections: DashMap::new(),
+            route_id: std::sync::RwLock::new(None),
         }
+    }
+
+    fn set_route_id(&self, route_id: String) {
+        let mut guard = match self.route_id.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(route_id);
+    }
+
+    fn route_id(&self) -> Option<String> {
+        let guard = match self.route_id.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
     }
 
     pub fn insert(&self, key: String, tx: mpsc::Sender<WsMessage>) {
@@ -852,25 +876,54 @@ impl WsConnectionRegistry {
 /// consumer publishes into the shared server state at `start()` — in the
 /// same step that makes the path dispatchable — so no handshake can reach
 /// an upgrade with half-captured state and nothing patches the entry
-/// afterwards. `None` unless both pieces are present: a plan without
-/// providers can never mint a principal, and a registry without a plan
-/// has nothing to enforce. A context without both is Public pass-through
-/// (no extraction, no evaluation) — DSL routes always carry a compiled
-/// plan (mandatory at `add_route`) and programmatic routes without one
-/// fail closed at the controller's strict dispatch check
-/// (`finish-auth-flip` Task 1.1).
+/// afterwards. Upgrade gate rule: no policy context or `plan: None`
+/// passes through; a `Public` plan (with or without providers) passes
+/// through without extraction; an `Authenticated`/`Authorized` plan with
+/// providers authenticates (and authorizes for `Authorized`); an
+/// `Authenticated`/`Authorized` plan without providers fails closed (401
+/// before the upgrade).
 struct WsKernelAuth {
     plan: RouteSecurityPlan,
     providers: Arc<ProviderRegistry>,
 }
 
+/// Classification of a path's published security context for upgrade
+/// admission. A non-Public plan without providers is not pass-through: no
+/// principal can be minted, so the upgrade must fail closed.
+enum WsPolicyGate {
+    /// No policy entry, a plan-less context, or a Public plan without
+    /// providers: no extraction, no evaluation. A Public plan with
+    /// providers reaches `Kernel` and skips extraction there.
+    PassThrough,
+    /// Compiled plan + provider registry: authenticate (and authorize when
+    /// required) at upgrade.
+    Kernel(WsKernelAuth),
+    /// `Authenticated`/`Authorized` plan published without a provider
+    /// registry: fail closed before the upgrade.
+    MissingProviders,
+}
+
 impl WsKernelAuth {
-    fn from_security_context(ctx: &camel_component_api::SecurityContext) -> Option<Self> {
-        Some(Self {
-            plan: ctx.plan.clone()?,
-            providers: ctx.providers.clone()?,
-        })
+    fn classify(ctx: &camel_component_api::SecurityContext) -> WsPolicyGate {
+        let Some(plan) = ctx.plan.clone() else {
+            return WsPolicyGate::PassThrough;
+        };
+        match (ctx.providers.clone(), &plan.access_mode) {
+            (Some(providers), _) => WsPolicyGate::Kernel(Self { plan, providers }),
+            (None, AccessMode::Public) => WsPolicyGate::PassThrough,
+            (None, AccessMode::Authenticated | AccessMode::Authorized(_)) => {
+                WsPolicyGate::MissingProviders
+            }
+        }
     }
+}
+
+/// One consistent snapshot of the admission binding for an upgraded path:
+/// config, server-scoped connection registry, and dispatch envelope sender.
+struct WsPathBinding {
+    config: WsPathConfig,
+    registry: Option<Arc<WsConnectionRegistry>>,
+    env_tx: mpsc::Sender<ExchangeEnvelope>,
 }
 
 /// Map an authentication failure to the upgrade-rejection response — the
@@ -882,6 +935,7 @@ fn ws_upgrade_auth_error(e: &CamelError) -> axum::response::Response {
     let primary = e.primary();
     let (status, body) = match primary {
         CamelError::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, "Unauthorized"),
+        CamelError::Unauthorized(_) => (StatusCode::FORBIDDEN, "Forbidden"),
         CamelError::AuthProviderUnavailable(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
         }
@@ -944,35 +998,68 @@ pub async fn dispatch_handler(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.to_string())
         .unwrap_or_default();
-    let table = state.dispatch.read().await;
-    if !table.contains_key(&path) {
-        return (
-            StatusCode::NOT_FOUND,
-            "no ws endpoint registered for this path",
-        )
-            .into_response();
-    }
-    drop(table);
+    let (path_config, path_registry, policy_gate, route_id, env_tx) = {
+        let table = state.dispatch.read().await;
+        let Some(env_tx) = table.get(&path).cloned() else {
+            return (
+                StatusCode::NOT_FOUND,
+                "no ws endpoint registered for this path",
+            )
+                .into_response();
+        };
+        let path_config = state
+            .path_configs
+            .get(&path)
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default();
+        let path_registry = state
+            .registries
+            .get(&path)
+            .map(|entry| Arc::clone(entry.value()));
+        let policy_gate = state
+            .path_policies
+            .get(&path)
+            .map(|ctx| WsKernelAuth::classify(ctx.value()))
+            .unwrap_or(WsPolicyGate::PassThrough);
+        let route_id = path_registry
+            .as_ref()
+            .and_then(|registry| registry.route_id())
+            .unwrap_or_else(|| state.route_id.clone());
+        (path_config, path_registry, policy_gate, route_id, env_tx)
+    };
 
-    let path_config = state
-        .path_configs
-        .get(&path)
-        .map(|entry| entry.value().clone())
-        .unwrap_or_default();
     if !is_origin_allowed(&path_config.allow_origin, origin.as_deref()) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
 
     let mut carrier_opt: Option<AuthenticatedPrincipal> = None;
-    if let Some(sec_ctx) = state.path_policies.get(&path)
-        && let Some(kernel) = WsKernelAuth::from_security_context(&sec_ctx)
-    {
+    let kernel = match policy_gate {
+        WsPolicyGate::PassThrough => None,
+        WsPolicyGate::MissingProviders => {
+            state
+                .runtime
+                .metrics()
+                .increment_errors(&route_id, "e:ws:authn");
+            tracing::warn!(
+                path = %path,
+                "WS upgrade rejected: security plan present without providers"
+            );
+            return ws_upgrade_auth_error(&CamelError::Unauthenticated(
+                "security providers missing".into(),
+            ));
+        }
+        WsPolicyGate::Kernel(kernel) => Some(kernel),
+    };
+    if let Some(kernel) = kernel {
         // Kernel path (Task 2.8): `Public` skips credential extraction
-        // entirely (pass-through); any other mode extracts per the
-        // plan's sources and mints the sealed principal through the
-        // kernel. No local policy evaluation — authorization belongs
-        // to the pipeline's policy layer and Task 2.9's dispatch
-        // check, which read the typed carrier.
+        // entirely (pass-through); `Authenticated` extracts per the plan's
+        // sources and mints the sealed principal through the kernel, with
+        // no policy evaluation. `Authorized` authenticates the same way and
+        // then evaluates the plan policy at upgrade against the admission
+        // Exchange, and again per inbound frame through the pipeline
+        // security layer. The strict route-binding check in
+        // `camel_auth::enforce_dispatch` still applies downstream, reading
+        // the typed carrier.
         if matches!(kernel.plan.access_mode, AccessMode::Public) {
             tracing::debug!(path = %path, "WS upgrade: public plan, skipping credential extraction");
         } else {
@@ -999,11 +1086,65 @@ pub async fn dispatch_handler(
                                 path = %path,
                                 subject = %carrier.principal().subject,
                                 provider = %carrier.provider_id(),
-                                "WS upgrade authorized via kernel"
+                                "WS upgrade authenticated via kernel"
                             );
-                            // The sealed carrier rides the connection
-                            // into every message exchange.
-                            carrier_opt = Some(carrier);
+                            match &kernel.plan.access_mode {
+                                AccessMode::Authorized(policy) => {
+                                    let mut message = CamelMessage::new(CamelBody::Empty);
+                                    message.set_header(
+                                        "CamelWsPath",
+                                        serde_json::Value::String(path.clone()),
+                                    );
+                                    message.set_header(
+                                        "CamelWsRemoteAddress",
+                                        serde_json::Value::String(remote_addr.clone()),
+                                    );
+                                    let mut exchange = Exchange::new(message);
+                                    camel_auth::install_carrier(&mut exchange, &carrier);
+                                    let auth = AuthContext {
+                                        principal: &carrier,
+                                        transport: TransportId::Ws,
+                                    };
+                                    match policy.evaluate(&mut exchange, &auth).await {
+                                        Ok(AuthorizationDecision::Granted { .. }) => {
+                                            carrier_opt = Some(carrier);
+                                        }
+                                        Ok(_) => {
+                                            state
+                                                .runtime
+                                                .metrics()
+                                                .increment_errors(&route_id, "e:ws:authz");
+                                            tracing::warn!(
+                                                path = %path,
+                                                subject = %carrier.principal().subject,
+                                                "WS upgrade authorization denied"
+                                            );
+                                            return ws_upgrade_auth_error(
+                                                &CamelError::Unauthorized(
+                                                    "access denied by security policy".to_string(),
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            state
+                                                .runtime
+                                                .metrics()
+                                                .increment_errors(&route_id, "e:ws:authz");
+                                            tracing::warn!(
+                                                path = %path,
+                                                subject = %carrier.principal().subject,
+                                                "WS upgrade authorization evaluation failed"
+                                            );
+                                            return ws_upgrade_auth_error(&e);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    // The sealed carrier rides the connection
+                                    // into every message exchange.
+                                    carrier_opt = Some(carrier);
+                                }
+                            }
                         }
                         Err(e) => {
                             state
@@ -1045,6 +1186,11 @@ pub async fn dispatch_handler(
         }
     };
 
+    let binding = WsPathBinding {
+        config: path_config,
+        registry: path_registry,
+        env_tx,
+    };
     ws.on_upgrade(move |socket| {
         ws_handler(
             socket,
@@ -1053,6 +1199,7 @@ pub async fn dispatch_handler(
             remote_addr,
             upgrade_headers,
             carrier_opt,
+            binding,
         )
     })
     .into_response()
@@ -1066,32 +1213,31 @@ async fn ws_handler(
     remote_addr: String,
     upgrade_headers: HashMap<String, String>,
     carrier: Option<AuthenticatedPrincipal>,
+    binding: WsPathBinding,
 ) {
+    let WsPathBinding {
+        config: path_config,
+        registry: path_registry,
+        env_tx,
+    } = binding;
     let connection_key = uuid::Uuid::new_v4().to_string();
-    let path_config = state
-        .path_configs
-        .get(&path)
-        .map(|entry| entry.value().clone())
-        .unwrap_or_default();
-
-    let env_tx = {
-        let table = state.dispatch.read().await;
-        table.get(&path).cloned()
-    };
-    let Some(env_tx) = env_tx else {
-        return;
-    };
 
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<WsMessage>(32);
 
-    // Server-scoped resolution (rc-9xzlw): a connection registers only
-    // into its own server's registry. No entry → writer-only, matching
-    // the old no-match behavior of the process-global path scan.
-    let registry: Option<Arc<WsConnectionRegistry>> =
-        state.registries.get(&path).map(|e| Arc::clone(e.value()));
-    if let Some(registry) = &registry {
-        registry.insert(connection_key.clone(), out_tx.clone());
+    // Verify the binding admitted against is still the registered binding,
+    // and register under the same dispatch read guard so a replacement can
+    // never observe a stale connection (nor a stale one a replacement).
+    let binding_current = {
+        let table = state.dispatch.read().await;
+        let current = table.get(&path).is_some_and(|tx| tx.same_channel(&env_tx));
+        if current && let Some(registry) = &path_registry {
+            registry.insert(connection_key.clone(), out_tx.clone());
+        }
+        current
+    };
+    if !binding_current {
+        return;
     }
 
     // Clone for writer closure and subsequent tracing (WS-009)
@@ -1120,7 +1266,7 @@ async fn ws_handler(
     );
 
     let mut over_limit = false;
-    if let Some(registry) = &registry
+    if let Some(registry) = &path_registry
         && registry.len() > path_config.max_connections as usize
     {
         over_limit = true;
@@ -1134,7 +1280,7 @@ async fn ws_handler(
             })),
             "max-connections-close",
         );
-        if let Some(registry) = &registry {
+        if let Some(registry) = &path_registry {
             registry.remove(&connection_key);
         }
         drop(out_tx);
@@ -1337,7 +1483,7 @@ async fn ws_handler(
         task.abort();
     }
 
-    if let Some(registry) = &registry {
+    if let Some(registry) = &path_registry {
         registry.remove(&connection_key);
     }
     drop(out_tx);
@@ -1621,36 +1767,36 @@ impl WsConsumer {
         server_exited: CancellationToken,
     ) -> Result<(), CamelError> {
         let (env_tx, mut env_rx) = mpsc::channel::<ExchangeEnvelope>(64);
+        let path = self.cfg.inner.path.clone();
+        let route_id = ctx.route_id().to_string();
+        let path_config = WsPathConfig {
+            max_connections: self.cfg.inner.max_connections,
+            max_message_size: self.cfg.inner.max_message_size,
+            heartbeat_interval: self.cfg.inner.heartbeat_interval,
+            idle_timeout: self.cfg.inner.idle_timeout,
+            allow_origin: self.cfg.inner.allow_origin.clone(),
+        };
 
-        // Insert into the server-scoped map BEFORE the dispatch entry:
-        // an accept landing in the inter-insert window finds no dispatch
-        // entry and is cleanly rejected, instead of being admitted
-        // unregistered (writer-only, never receiving a stop-close). The
-        // server-scoped map also precedes the process-global one: the
-        // accept path resolves its registry from this map (rc-9xzlw).
-        state
-            .registries
-            .insert(self.cfg.inner.path.clone(), Arc::clone(&self.registry));
-
+        // Publish all four binding entries under one dispatch write guard:
+        // the dispatch entry is inserted last, so an accept landing before
+        // the guard sees no dispatch entry (cleanly rejected) and an accept
+        // landing after it sees the complete binding snapshot. The
+        // server-scoped registry precedes the process-global one (rc-9xzlw).
         {
             let mut table = state.dispatch.write().await;
-            table.insert(self.cfg.inner.path.clone(), env_tx);
-        }
-
-        state.path_configs.insert(
-            self.cfg.inner.path.clone(),
-            WsPathConfig {
-                max_connections: self.cfg.inner.max_connections,
-                max_message_size: self.cfg.inner.max_message_size,
-                heartbeat_interval: self.cfg.inner.heartbeat_interval,
-                idle_timeout: self.cfg.inner.idle_timeout,
-                allow_origin: self.cfg.inner.allow_origin.clone(),
-            },
-        );
-
-        if let Some(ref sec_ctx) = self.security_ctx {
-            let path = self.cfg.inner.path.clone();
-            state.path_policies.insert(path, sec_ctx.clone());
+            self.registry.set_route_id(route_id.clone());
+            state
+                .registries
+                .insert(path.clone(), Arc::clone(&self.registry));
+            state.path_configs.insert(path.clone(), path_config);
+            if let Some(ref sec_ctx) = self.security_ctx {
+                state.path_policies.insert(path.clone(), sec_ctx.clone());
+            } else {
+                // A start without a security context must not inherit a
+                // previous binding's compiled plan on this path.
+                state.path_policies.remove(&path);
+            }
+            table.insert(path, env_tx);
         }
 
         global_registries().insert(registry_key.clone(), Arc::clone(&self.registry));
@@ -1670,7 +1816,6 @@ impl WsConsumer {
         self.stop_budget = ctx.stop_budget_slot();
 
         let sender = ctx.sender();
-        let route_id = ctx.route_id().to_string();
         let runtime = Arc::clone(&self.runtime);
         let (registry_host, registry_port, _) = registry_key.clone();
         let forward_task: JoinHandle<Result<(), CamelError>> = tokio::spawn(async move {
@@ -1897,9 +2042,12 @@ impl Consumer for WsConsumer {
 
         if let Some(state) = self.server_state.take() {
             had_server_error = state.server_error.load(Ordering::Relaxed);
-            state.path_policies.remove(&self.cfg.inner.path);
+            // Tear down all four binding entries under one dispatch write
+            // guard: removing the dispatch entry first closes admission
+            // before the rest of the binding disappears.
             let mut table = state.dispatch.write().await;
             table.remove(&self.cfg.inner.path);
+            state.path_policies.remove(&self.cfg.inner.path);
             state.path_configs.remove(&self.cfg.inner.path);
             state.registries.remove(&self.cfg.inner.path);
         }
@@ -5534,6 +5682,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_without_security_context_clears_stale_path_policy() {
+        use camel_auth::RolePolicy;
+        use camel_component_api::SecurityContext;
+        use camel_component_api::test_support::NoopRuntimeObservability;
+
+        let path = "/ws/policy-clear";
+        let state = WsAppState {
+            dispatch: Arc::new(RwLock::new(HashMap::new())),
+            path_configs: Arc::new(DashMap::new()),
+            path_policies: Arc::new(DashMap::new()),
+            registries: Arc::default(),
+            server_error: new_atomic_false(),
+            runtime: Arc::new(NoopRuntimeObservability),
+            route_id: "ws-policy-clear-route".into(),
+            in_flight: Arc::default(),
+        };
+        state.path_policies.insert(
+            path.to_string(),
+            SecurityContext::from_arc(Arc::new(RolePolicy::new(vec!["otro".into()], true))),
+        );
+
+        let mut consumer = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri("ws://127.0.0.1:45999/ws/policy-clear")
+                .unwrap()
+                .server_config(),
+            Arc::new(NoopRuntimeObservability),
+            Arc::new(ServerRegistry::new()),
+        );
+        let (route_tx, _route_rx) = mpsc::channel(16);
+        let ctx = ConsumerContext::new(
+            route_tx,
+            CancellationToken::new(),
+            "ws-policy-clear-route".into(),
+        );
+
+        consumer
+            .finish_start(
+                &ctx,
+                state.clone(),
+                ("127.0.0.1".to_string(), 45999, path.to_string()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            state.path_policies.get(path).is_none(),
+            "stale path policy must be cleared when starting without a security context"
+        );
+        assert!(
+            state.dispatch.read().await.contains_key(path),
+            "new binding must be published on the dispatch table"
+        );
+        assert!(
+            state.registries.contains_key(path),
+            "new binding must publish the path registry"
+        );
+
+        consumer.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn consumer_stop_returns_error_when_server_had_errors() {
         let reg = Arc::new(ServerRegistry::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5708,6 +5918,230 @@ mod tests {
                     && route == "zombie-route-a"),
             "expected e:ws:server-task-exited for the spawning route, got: {recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn authorization_denial_attributes_metric_to_owning_route_on_shared_listener() {
+        use camel_api::security_policy::Principal;
+        use camel_auth::native_auth::{
+            NativeCredential, NativeCredentialSecret, NativeCredentialStore,
+        };
+        use camel_auth::{CredentialSource, ProviderEntry, RolePolicy, StaticTokenAuthenticator};
+        use camel_component_api::SecurityContext;
+        use tokio_tungstenite::tungstenite::ClientRequestBuilder;
+
+        let reg = Arc::new(ServerRegistry::new());
+        reg.reset();
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std_clone_b = std_listener.try_clone().unwrap();
+        let std_clone_b2 = std_listener.try_clone().unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        let listener_a = tokio_listener_from_std(std_listener);
+        let listener_b = tokio_listener_from_std(std_clone_b);
+        let listener_b2 = tokio_listener_from_std(std_clone_b2);
+
+        let errors: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rt: Arc<dyn camel_component_api::RuntimeObservability> =
+            Arc::new(RecordingRuntime::new(Arc::clone(&errors)));
+
+        let uri_a = format!("ws://127.0.0.1:{port}/attr-a");
+        let mut consumer_a = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri(&uri_a).unwrap().server_config(),
+            Arc::clone(&rt),
+            Arc::clone(&reg),
+        );
+        let (tx_a, _rx_a) = mpsc::channel(16);
+        let ctx_a = ConsumerContext::new(tx_a, CancellationToken::new(), "route-a".to_string());
+        consumer_a
+            .start_with_listener(ctx_a, listener_a)
+            .await
+            .expect("consumer-a start must succeed");
+
+        let principal = |roles: Vec<&str>| Principal {
+            subject: "svc-attr".into(),
+            issuer: "ws-attr-test".into(),
+            audience: vec![],
+            scopes: vec![],
+            roles: roles.into_iter().map(str::to_string).collect(),
+            claims: serde_json::Value::Null,
+        };
+        let store = NativeCredentialStore::try_new(vec![
+            NativeCredential {
+                secret: NativeCredentialSecret::Plaintext {
+                    value: "ATTR_NO_ROLE".to_string().into(),
+                },
+                principal: principal(vec![]),
+            },
+            NativeCredential {
+                secret: NativeCredentialSecret::Plaintext {
+                    value: "ATTR_OTRO".to_string().into(),
+                },
+                principal: principal(vec!["otro"]),
+            },
+        ])
+        .unwrap();
+        let providers = ProviderRegistry::new();
+        providers.register(
+            "idp-attr",
+            ProviderEntry {
+                authenticator: Arc::new(StaticTokenAuthenticator::new(store)),
+                audience_binding: None,
+            },
+        );
+        let plan = RouteSecurityPlan {
+            access_mode: AccessMode::Authorized(Arc::new(RolePolicy::new(
+                vec!["otro".into()],
+                true,
+            ))),
+            provider_ref: Some("idp-attr".into()),
+            transport: TransportId::Ws,
+            credential_sources: vec![CredentialSource::Cookie {
+                name: "session".into(),
+            }],
+            audience_binding: None,
+        };
+
+        let uri_b = format!("ws://127.0.0.1:{port}/attr-b");
+        let mut consumer_b = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri(&uri_b).unwrap().server_config(),
+            Arc::clone(&rt),
+            Arc::clone(&reg),
+        );
+        consumer_b.set_security_context(
+            SecurityContext::from_plan(plan).with_providers(Arc::new(providers)),
+        );
+        let (tx_b, _rx_b) = mpsc::channel(16);
+        let ctx_b = ConsumerContext::new(tx_b, CancellationToken::new(), "route-b".to_string());
+        consumer_b
+            .start_with_listener(ctx_b, listener_b)
+            .await
+            .expect("consumer-b start must succeed");
+
+        let builder = ClientRequestBuilder::new(uri_b.parse().unwrap())
+            .with_header("Cookie", "session=ATTR_NO_ROLE");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(builder),
+        )
+        .await
+        .expect("handshake finished in time");
+        match outcome {
+            Err(tungstenite::Error::Http(response)) => assert_eq!(
+                response.status().as_u16(),
+                403,
+                "role-less principal must be denied 403"
+            ),
+            Ok((_stream, response)) => {
+                panic!("expected 403 rejection, got {}", response.status())
+            }
+            Err(e) => panic!("unexpected WS connect error: {e}"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if errors
+                    .lock()
+                    .expect("error recorder lock")
+                    .iter()
+                    .any(|(route, metric)| route == "route-b" && metric == "e:ws:authz")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("e:ws:authz recorded for owning route-b");
+
+        let recorded = errors.lock().expect("error recorder lock").clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(route, metric)| route == "route-b" && metric == "e:ws:authz"),
+            "expected e:ws:authz attributed to route-b, got: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(route, metric)| route == "route-a" && metric == "e:ws:authz"),
+            "e:ws:authz must not be attributed to the server-creating route-a, got: {recorded:?}"
+        );
+
+        // Restart the same path binding on the same shared server with a new
+        // route id: the registry's route attribution must follow the restart.
+        consumer_b
+            .stop()
+            .await
+            .expect("consumer-b stop must succeed");
+        let (tx_b2, _rx_b2) = mpsc::channel(16);
+        let ctx_b2 = ConsumerContext::new(tx_b2, CancellationToken::new(), "route-b2".to_string());
+        consumer_b
+            .start_with_listener(ctx_b2, listener_b2)
+            .await
+            .expect("consumer-b restart with route-b2 must succeed");
+
+        let builder = ClientRequestBuilder::new(uri_b.parse().unwrap())
+            .with_header("Cookie", "session=ATTR_NO_ROLE");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(builder),
+        )
+        .await
+        .expect("restart handshake finished in time");
+        match outcome {
+            Err(tungstenite::Error::Http(response)) => assert_eq!(
+                response.status().as_u16(),
+                403,
+                "role-less principal must be denied 403 after restart"
+            ),
+            Ok((_stream, response)) => {
+                panic!(
+                    "expected 403 rejection after restart, got {}",
+                    response.status()
+                )
+            }
+            Err(e) => panic!("unexpected WS connect error after restart: {e}"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if errors
+                    .lock()
+                    .expect("error recorder lock")
+                    .iter()
+                    .any(|(route, metric)| route == "route-b2" && metric == "e:ws:authz")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("e:ws:authz recorded for restarted owning route-b2");
+
+        let recorded = errors.lock().expect("error recorder lock").clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(route, metric)| route == "route-b2" && metric == "e:ws:authz"),
+            "expected e:ws:authz attributed to restarted route-b2, got: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(route, metric)| route == "route-a" && metric == "e:ws:authz"),
+            "e:ws:authz must not be attributed to the server-creating route-a, got: {recorded:?}"
+        );
+
+        drop(consumer_a);
+        drop(consumer_b);
+        {
+            let guard = reg.inner.lock().expect("ServerRegistry lock");
+            if let Some(handle) = guard.get(&port).and_then(|entry| entry.cell.get()) {
+                handle.server_abort.abort();
+            }
+        }
     }
 
     /// Clean server exit must NOT cancel `server_exited` — route stops own
@@ -6724,6 +7158,13 @@ mod tests {
         let err = CamelError::Unauthenticated("bad".into());
         let resp = ws_upgrade_auth_error(&err).into_response();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn ws_upgrade_error_unauthorized_is_403() {
+        let err = CamelError::Unauthorized("access denied by security policy".into());
+        let resp = ws_upgrade_auth_error(&err).into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     /// A cleanup-context carry maps through the primary's typed arm; the

@@ -1,0 +1,108 @@
+{
+  "kind": "plan",
+  "change": "ws-upgrade-authorization",
+  "verdict": "BLESSED",
+  "blessed": true,
+  "hash": "sha256:fa28cd6fef5d2b79abe7028b17cc525cbe2e23c95daf4b3b9b32a756a4a184d4",
+  "expert": "experts/e_opus",
+  "session": "ses_d43c6da23ffePzqJTfE6Ai9Xr7",
+  "date": "2026-12-28",
+  "mission": 847,
+  "bd": "rc-kbfp1",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-ws-roles-plan-loop-2026-12-28.md",
+  "spec_bless": {
+    "hash": "sha256:7353823d5acceb2bbed3459c5bb08e5f7a7c8df4882efcde9434df37ffbfd627",
+    "verdict": "BLESSED",
+    "expert": "experts/e_opus",
+    "note": "e_opus escalation close-out; 4 e_gpt spec dispatches (cap reached); round-3 fixes verified applied"
+  },
+  "plan_review": {
+    "reviewer": "@reviewers/r_gpt",
+    "session": "ses_d43ced669ffehRY17JnS2s7i73",
+    "verdict": "APPROVE",
+    "rounds": [
+      "REJECT (6 findings: imports/Exchange/port, Serve spawn wrapper, plan-level counting policy + invalid-cookie case, Task 2.1 logging/guard/skip/camel-api owner, WsPathBinding 7-arg, bounded lock + broadcast check, docs qualification)",
+      "REJECT (5 findings: connect_with timeout match + header loop, AuthPrincipal import, shared HashMap + Arc::clone old_registry, broadcast-before-read ordering, collapsible_if)",
+      "APPROVE-WITH-FINDINGS (minor: baseline stale red may be broadcast text or open-socket timeout; remove delivery guarantee)",
+      "APPROVE (minor fixed; no findings)"
+    ]
+  },
+  "history": [
+    {
+      "kind": "spec",
+      "round": "first pass",
+      "hash": "sha256:7cd3ebb6dad909e17b4043947548a278f8058841164bf4f8db3dec2a4c8df578",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 3
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 1",
+      "hash": "sha256:f3734ed54cb9270e033a982bb062b8b497661f2439313640791bc3ad6bf9ec89",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 2
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 2",
+      "hash": "sha256:e19b46db63d23fd400f5c918042d8a054a31eb42744bf2fe0d87704a88f59e62",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 2
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 3 (cap reached; fixes applied after verdict, NOT re-dispatched)",
+      "hash": "sha256:7353823d5acceb2bbed3459c5bb08e5f7a7c8df4882efcde9434df37ffbfd627",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings_applied_after_verdict": 2
+    },
+    {
+      "kind": "spec",
+      "round": "escalation close-out",
+      "hash": "sha256:7353823d5acceb2bbed3459c5bb08e5f7a7c8df4882efcde9434df37ffbfd627",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "round-3 fixes verified; 5th dispatch not authorized"
+    },
+    {
+      "kind": "plan",
+      "round": "plan bless 1",
+      "hash": "sha256:264d83d56acfc07042e837eb2992c91abbde31a3fecdea085031a521a8b02c2b",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 3,
+      "summary": "1) stale-binding test must replace after admission and replace all four entries including the policy, with the guard held across replacement; 2) DenyingShapePolicy must grant for a specific nonempty fixture body and deny otherwise (content-dependent); 3) auth.md must state empty-body upgrade evaluation and that a frame-content-dependent policy can deny the handshake."
+    },
+    {
+      "kind": "plan",
+      "round": "plan bless 2",
+      "hash": "sha256:c15be9365b1e057f9f98bf96c1f12dc06f6b02711e378844c485bc5cff5fd00c",
+      "verdict": "BLESS",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "plan re-bless (drift after Task 1.1 fixture fix)",
+      "hash": "sha256:e5ef45e0fd2125d7aedff6c7581e9716757a7b30665f26c2d132e80b813e3fdc",
+      "verdict": "BLESS",
+      "expert": "experts/e_gpt",
+      "note": "Task 1.1 block only: plan-only SecurityContext for T1-T3 (compiled plan policy is the sole source); G1-G3 share one Arc<CountingPolicy> in plan and context; T4 unchanged."
+    },
+    {
+      "kind": "plan",
+      "round": "plan re-bless 3 (drift after Task 1.3 review; cap reached)",
+      "hash": "sha256:e179a008b4170bd49b02f760b48fe4e7e809a5393fcfdc5bfce4f090d05cd2f2",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": 1,
+      "summary": "Task 1.3 step 6 stale red-baseline expectation must read: replacement registration observed (new_registry.len() == 1), or open-socket timeout \u2014 the revised probe fails on registration before reading broadcast text. Fix applied after verdict; current artifact hash sha256:fa28cd6fef5d2b79abe7028b17cc525cbe2e23c95daf4b3b9b32a756a4a184d4; a 4th re-bless exceeds the cap \u2192 parked blocked: blessing-loop."
+    },
+    {
+      "kind": "plan",
+      "round": "escalation close-out",
+      "hash": "sha256:fa28cd6fef5d2b79abe7028b17cc525cbe2e23c95daf4b3b9b32a756a4a184d4",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "e179a008 wording finding verified applied; 5th dispatch not authorized"
+    }
+  ],
+  "rationale": "e_opus escalation close-out after the plan blessing-loop park (first pass + 3 re-blesses). The sole open finding (e179a008: Task 1.3 step 6 stale red-baseline wording) is applied verbatim and is consistent with step 4, the Tests block, Acceptance, the committed probe, and the recorded red transcript (new=1, old=0). Tasks 2.1/2.2/3.1 inspected against the blessed spec (7353\u2026): no semantic finding."
+}

@@ -111,15 +111,34 @@ Each entry names one source:
 | `cookie: { name: <name> }` | Token in a cookie |
 | `header: { name: <name> }` | API key in a named custom header |
 
+Sources a transport cannot carry are rejected at route load:
+
+| Transport | Rejected sources |
+|---|---|
+| `http:`; `wasm:` source routes with an HTTP listener | none — all four sources accepted |
+| `ws:`, `mcp:` | `query_param` |
+| `grpc:` | `query_param`, `cookie` |
+
+On `grpc:`, `authorization_header` maps to the `authorization` metadata key and
+`header: { name: <name> }` maps to the same-named metadata key.
+
 Extraction runs in the declared order. The first source that supplies a
 credential wins; later sources are fallbacks. When no source supplies a
-credential, the request fails with `401` before policy evaluation. Store
+credential, HTTP-style transports (HTTP, WS, MCP) fail the request with
+`401` before policy evaluation, while gRPC returns `Unauthenticated`. Store
 lookups run in constant time.
 
-`http://` and `ws://` consumers support the key. On a `ws://` route, a
-`roles` or `scopes` policy authenticates the token extracted from the
-declared sources; the removed `trust_upstream_principal` flag no longer
-exists, and exchange-property principal evidence never authorizes.
+A server-mode `ws://`/`wss://` route whose compiled plan is `Authorized`
+evaluates its policy once at the upgrade handshake against an admission
+Exchange with an empty body; a denied principal returns `403` at the
+upgrade (no connection, no pushes), and the per-frame policy layer
+continues to evaluate inbound frames. `Authenticated` and `Public` plans
+perform no policy evaluation at upgrade. Because the admission Exchange
+has no frame content, a policy that requires frame content can deny the
+handshake (fail closed). On a `ws://` route, a `roles` or `scopes` policy
+authenticates the token extracted from the declared sources; the removed
+`trust_upstream_principal` flag no longer exists, and exchange-property
+principal evidence never authorizes.
 
 Load-time validation rejects malformed declarations: an unknown source form,
 an empty cookie name, or a header name that is not a valid RFC 9110 token.

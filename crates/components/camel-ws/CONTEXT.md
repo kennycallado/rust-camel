@@ -23,9 +23,14 @@ consumer start/stop.
 
  **`dispatch_handler`**:
 Inbound upgrade handler. It checks path and origin, then runs the unified transport auth kernel
-handshake (`WsKernelAuth`) when the route carries a compiled security plan and providers; without a
-plan it passes through as Public with no credential extraction. Authorization runs in the pipeline
-security layer against the kernel carrier.
+handshake (`WsKernelAuth`) for an `Authenticated` or `Authorized` compiled plan; `Public` is the
+compiled access mode that skips credential extraction, not the absence of security. For an
+`Authorized` plan the policy runs once at upgrade against an admission Exchange (empty body,
+`CamelWsPath` and `CamelWsRemoteAddress` only, carrier installed; no copied handshake headers) and
+a denial rejects with 403 before the upgrade with no registry insert; `Public` and `Authenticated`
+plans perform no policy evaluation at upgrade. The per-frame policy layer keeps evaluating every
+inbound frame. An in-flight upgrade verifies the same binding (dispatch sender identity) before
+registering.
 
 ## Test seam
 
@@ -129,16 +134,23 @@ deterministic trust.
   string fails the spawn deterministically (`staged listener conflict on
   port …`) instead of risking `EADDRINUSE`. Unclaimed staged listeners
   are dropped at process end (test bug, not runtime hazard).
-- When a security plan exists, the kernel handshake fails closed: missing or invalid credentials
-  reject the upgrade (401) and install no carrier, and the strict dispatch check denies a
-  non-Public route whose exchange lacks the carrier. Query-token values are redacted before
-  logging.
+- For an `Authenticated` or `Authorized` compiled plan, the kernel handshake fails closed: missing
+  or invalid credentials reject the upgrade (401) and install no carrier, and the strict dispatch
+  check denies a non-Public route whose exchange lacks the carrier; a `Public` plan skips credential
+  extraction. For a binding that compiles a plan, the dispatch entry, compiled plan, path config
+  and connection registry are published/removed under one dispatch write guard — the plan is
+  published before the dispatch entry and the dispatch entry is removed before the plan — so such
+  a reachable binding never appears without its compiled plan (a path whose consumer has no
+  security context has no compiled plan; that is distinct from a compiled `Public` plan).
+  Query-token values are redacted before logging.
 - A route may declare `credential_sources` (ADR-0059). The kernel resolves them in declared order
   through the shared camel-auth extraction and authenticates the token; the resulting principal
   rides the kernel carrier and the pipeline policy layer evaluates it. The removed
   `trust_upstream_principal` flag no longer exists and exchange-property principal evidence never
-  authorizes. URI logging redacts every declared query-parameter source name, plus the
-  `access_token` and `token` defaults.
+  authorizes. Route load rejects sources the transport cannot carry: `ws:` and `mcp:` forbid
+  `query_param`, and `grpc:` forbids `query_param` and `cookie`, while `http:` and `wasm:`
+  http-listener sources accept all four. URI logging keeps only the `access_token` and `token`
+  defaults as defensively redacted query names; `ws:` has no usable query-parameter source.
 - `WsEndpointConfig::fmt` redacts TLS certificate and key paths. ADR-0051 does not classify paths
   as credential bytes, so this crate uses a stricter diagnostic policy.
 - ADR-0052 does not apply. `camel-ws` is an inbound data-plane component, not a diagnostic

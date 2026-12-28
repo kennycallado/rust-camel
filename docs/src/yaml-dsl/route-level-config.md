@@ -86,3 +86,11 @@ Choose exactly one form: `roles`, `scopes`, `ref`, `wasm`, or `permission`.
 | `config` | map | no | Policy-specific config |
 | `permission` | object | no | Permission-based policy |
 
+Per-transport `credential_sources` restrictions are rejected at route
+load: `ws:` and `mcp:` reject `query_param`; `grpc:` rejects `query_param`
+and `cookie`; `http:` and `wasm:` source routes with an HTTP listener accept all four. On
+server-mode `ws:`/`wss:` paths an `Authorized` plan evaluates its policy
+once at the upgrade handshake against an empty-body admission Exchange; a
+`roles` or `scopes` denial returns `403` at the upgrade (`Authenticated`
+and `Public` plans do not evaluate policy at upgrade).
+

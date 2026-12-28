@@ -1,0 +1,63 @@
+{
+  "kind": "holistic-review",
+  "change": "ws-upgrade-authorization",
+  "mission": 847,
+  "bd": "rc-kbfp1",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_gpt",
+  "session": "ses_d43767593ffeWy202MZwgRPfPy",
+  "date": "2026-12-28",
+  "implementation_head": "b3012cbb9",
+  "range_reviewed": "8ed0be3e8...b3012cbb9",
+  "spec_bless_hash": "sha256:7353823d5acceb2bbed3459c5bb08e5f7a7c8df4882efcde9434df37ffbfd627",
+  "plan_bless_hash": "sha256:fa28cd6fef5d2b79abe7028b17cc525cbe2e23c95daf4b3b9b32a756a4a184d4",
+  "rounds": [
+    {
+      "round": "holistic 1",
+      "verdict": "REJECT",
+      "findings": [
+        "Important: a non-Public plan without providers (SecurityContext::from_plan without with_providers) fell through as Public pass-through — fixed by WsPolicyGate classification rejecting MissingProviders 401 before on_upgrade; regressions ws_authorized_plan_missing_providers_fails_closed_401 + ws_public_plan_missing_providers_still_upgrades",
+        "Minor: e:ws:authz attributed to the listener's creating route — fixed by per-binding route id stored on WsConnectionRegistry and snapshotted with the binding; in-crate attribution test on a shared listener",
+        "Minor: WASM all-four-source support lacked the 'with an HTTP listener' qualifier — fixed in auth.md, route-structure.md, route-level-config.md"
+      ]
+    },
+    {
+      "round": "holistic 2",
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "Minor: route id stored in OnceLock ignored restart re-publish — fixed with RwLock<Option<String>> overwritten under the dispatch write guard; attribution test extended to a stop/restart cycle with a new route id",
+        "Minor: obsolete kernel-auth comment still described missing plan/providers as Public pass-through — fixed to the actual fail-closed rule"
+      ]
+    },
+    {
+      "round": "holistic 3 (final confirmation)",
+      "verdict": "APPROVE",
+      "findings": []
+    }
+  ],
+  "plan_drift_recorded": [
+    "Task 1.1 fixtures: plan-only SecurityContext for T1-T3; same Arc<CountingPolicy> in plan and context for G1-G3",
+    "Task 1.3 stale test: post-admission four-entry replacement under held dispatch write guard; concurrent bounded closure/registration probe; design.md/tasks.md sequence updated",
+    "Task 2.1: comment corrected; dispatch_handler snapshots owned WsKernelAuth directly (one plan clone)",
+    "Task 2.2: finish_start clears stale path_policies when security_ctx is None (+ in-crate regression start_without_security_context_clears_stale_path_policy)",
+    "Task 3.1: CONTEXT.md Public-vs-missing-plan scoping and single scoped plan-retention invariant; auth.md table/401/gRPC wording",
+    "Holistic 1: WsPolicyGate fail-closed MissingProviders; per-binding route-id attribution; WASM HTTP-listener qualifier",
+    "Holistic 2: overwritable per-binding route id (restart-safe) + comment correction"
+  ],
+  "gate_evidence_final_commit": {
+    "fmt": "exit 0",
+    "clippy_ws": "exit 0",
+    "test_camel_component_ws": "exit 0 (lib 204; integration 12+7+4+1+1; doc 0)",
+    "test_camel_auth": "exit 0",
+    "test_camel_api": "exit 0",
+    "build_workspace": "exit 0",
+    "test_workspace_lib": "exit 0 (15277 passed, 0 failed)",
+    "hexagonal_boundaries": "exit 0 (33 passed)",
+    "openspec_validate": "valid: true",
+    "gates_local": "exit 0 (88 PASS; skipped 4 default: lint-commits lint-bridge-releases doc-guide-test cargo-audit; lane camel-component-ws PASS; lanes failed 0; no docker lane for touched crates)",
+    "mdbook_test": "exit 0 (on docs commit cb5f03046; docs unchanged after)",
+    "notable_lints": "lint-metric-labels, lint-log-levels, lint-log-redaction, lint-unbounded-wait, lint-test-sleep, lint-no-free-port, lint-cancel-tokens, lint-unwrap all exit 0"
+  },
+  "release_note_rc3": "Security: WebSocket routes with a security_policy now enforce the policy at the upgrade handshake. A ws client whose token lacks the route's required roles or scopes receives HTTP 403 Forbidden at the handshake instead of connecting and receiving server pushes. No configuration change is required; routes with Authenticated or Public plans are unaffected. Denials at upgrade increment the e:ws:authz error metric. This restores the v0.32.0 behavior lost in v0.33.0-v0.76.0-rc.2.",
+  "post_merge_note": "holistic review passed; parked for master merge (no merge/push/tag/archive/bd close performed by the mission)"
+}
