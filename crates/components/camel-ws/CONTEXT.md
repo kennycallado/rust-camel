@@ -92,7 +92,16 @@ deterministic trust.
 ## Lifecycle and security invariants
 
 - `ServerRegistry::get_or_spawn` creates at most one server per port. The first registration fixes
-  the host and TLS mode. A later registration with the other TLS mode fails.
+  the host and TLS mode. A later registration with the other host fails with
+  `CamelError::EndpointCreationFailed` whose message is
+  `ws server on port {p} bound to {a}, requested {b}`; a later registration with the other TLS
+  mode fails with the existing TLS-mode mismatch error. A rejected caller holds no reference.
+  Reuse requires a matching host: surrounding IPv6 brackets are stripped, comparison is
+  case-insensitive, and parsed IP addresses are compared when both sides parse (`[::1]` equals
+  `::1`); host aliases fail closed (`localhost` does not match `127.0.0.1`, `0.0.0.0` does not
+  match `127.0.0.1`). The bind host is distinct from the exact staged-listener map key: for
+  `get_or_spawn` it is the requested `host` argument, and for `get_or_spawn_with_listener` it is
+  the injected listener's `local_addr().ip()` string.
 - `ServerRegistry::release` removes the Consumer reference but does not stop the server. Consumer
   shutdown removes its path, policy, and connection registry.
 - `WsConsumer::stop` first settles in-flight work: it waits (bounded by the configured drain
@@ -130,10 +139,14 @@ deterministic trust.
   pre-bound listener under its exact `(host, port)` key, one-shot.
   `get_or_spawn` consumes it only when creating a vacant entry (single
   resolver inside the init winner); an existing entry never touches the
-  staged slot. A staged listener on the same port under a different host
-  string fails the spawn deterministically (`staged listener conflict on
-  port …`) instead of risking `EADDRINUSE`. Unclaimed staged listeners
-  are dropped at process end (test bug, not runtime hazard).
+  staged slot. The exact staged-listener map key is distinct from the
+  bind-host identity recorded on the server handle: first registration
+  fixes the host and TLS mode, and reuse requires a matching host under
+  the normalization above. A staged listener on the same port
+  under a different host string fails the spawn deterministically
+  (`staged listener conflict on port …`) instead of risking `EADDRINUSE`.
+  Unclaimed staged listeners are dropped at process end (test bug, not
+  runtime hazard).
 - For an `Authenticated` or `Authorized` compiled plan, the kernel handshake fails closed: missing
   or invalid credentials reject the upgrade (401) and install no carrier, and the strict dispatch
   check denies a non-Public route whose exchange lacks the carrier; a `Public` plan skips credential

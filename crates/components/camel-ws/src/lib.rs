@@ -129,6 +129,10 @@ struct ServerHandle {
     /// time. Every holder reads this stored value instead of re-reading a
     /// listener.
     bound_addr: std::net::SocketAddr,
+    /// Bind-host identity of the spawned server, fixed from the requesting
+    /// host (normal path) or the injected listener's IP at spawn time.
+    /// Compared on reuse so mismatched hosts fail closed.
+    bound_host: String,
     /// Present for the TLS (wss) path so callers can await
     /// `axum_server::Handle::listening()` to detect serve readiness.
     /// `None` for the plain-ws path, which serves an already-bound
@@ -312,8 +316,14 @@ impl ServerRegistry {
                         })?
                     }
                 };
-                let handle =
-                    spawn_server(listener, tls_config, runtime.clone(), route_id.clone()).await?;
+                let handle = spawn_server(
+                    listener,
+                    tls_config,
+                    runtime.clone(),
+                    route_id.clone(),
+                    host_owned.clone(),
+                )
+                .await?;
                 // Register reload handler (exactly-once: inside OnceCell init closure).
                 if let (Some(tls_cfg), Some(source)) =
                     (handle.tls_config.as_ref(), handle.tls_source.as_ref())
@@ -332,19 +342,17 @@ impl ServerRegistry {
         let handle = match handle {
             Ok(h) => h,
             Err(e) => {
-                // Decrement ref_count on spawn failure so the entry is
-                // cleaned up when it reaches zero.
-                self.decrement_ref_count(port)?;
+                // Release the caller's reference on spawn failure so the
+                // entry is cleaned up when it reaches zero.
+                self.release_entry_ref(port, &cell)?;
                 return Err(e);
             }
         };
 
-        if wants_tls != handle.is_tls {
-            // Decrement ref count since we're rejecting this caller
-            self.decrement_ref_count(port)?;
-            return Err(CamelError::EndpointCreationFailed(format!(
-                "Server on port {port} already running with different TLS mode"
-            )));
+        if let Err(e) = check_reuse_compatibility(port, handle, wants_tls, &host_owned) {
+            // Release the caller's reference since we're rejecting it.
+            self.release_entry_ref(port, &cell)?;
+            return Err(e);
         }
 
         Ok((
@@ -354,13 +362,24 @@ impl ServerRegistry {
         ))
     }
 
-    /// Decrement the ref count for `port`, removing the entry when it
-    /// reaches zero. Shared by the rejection paths of both spawn entry
-    /// points.
-    fn decrement_ref_count(&self, port: u16) -> Result<(), CamelError> {
+    /// Release one reference for `port`, removing the entry when it reaches
+    /// zero — only when the map entry still holds `cell` (identity-checked
+    /// rollback). If the entry was evicted and replaced, this is a no-op so
+    /// the rejected caller never decrements a replacement entry's ref count.
+    fn release_entry_ref(
+        &self,
+        port: u16,
+        cell: &Arc<OnceCell<ServerHandle>>,
+    ) -> Result<(), CamelError> {
         let mut guard = self.inner.lock().map_err(|_| {
             CamelError::EndpointCreationFailed("ServerRegistry lock poisoned".into())
         })?;
+        let same_cell = guard
+            .get(&port)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.cell, cell));
+        if !same_cell {
+            return Ok(());
+        }
         if let Some(entry) = guard.get_mut(&port) {
             entry.ref_count -= 1;
             if entry.ref_count == 0 {
@@ -375,8 +394,14 @@ impl ServerRegistry {
     ///
     /// The listener is authoritative for the registry key: `local_addr()`
     /// is read BEFORE any registry mutation, so a port-0 bind registers
-    /// under its real ephemeral port. When an existing entry already
-    /// serves that port, the redundant listener is dropped and the
+    /// under its real ephemeral port. An existing server on the port is
+    /// reused ONLY when the requested TLS mode matches AND the injected
+    /// listener's IP (`local_addr().ip()`) matches the stored bind host;
+    /// otherwise the call returns `CamelError::EndpointCreationFailed`
+    /// (the existing TLS-mode mismatch text, or
+    /// `ws server on port {p} bound to {a}, requested {b}`). The injected
+    /// listener, not any URI host, supplies the requested bind host.
+    /// When reuse is allowed, the redundant listener is dropped and the
     /// existing server is reused. Returns the actual bound address.
     pub async fn get_or_spawn_with_listener(
         &self,
@@ -394,12 +419,11 @@ impl ServerRegistry {
         CamelError,
     > {
         let wants_tls = tls_config.is_some();
-        let port = listener
-            .local_addr()
-            .map_err(|e| {
-                CamelError::EndpointCreationFailed(format!("Failed to read listener address: {e}"))
-            })?
-            .port();
+        let local_addr = listener.local_addr().map_err(|e| {
+            CamelError::EndpointCreationFailed(format!("Failed to read listener address: {e}"))
+        })?;
+        let port = local_addr.port();
+        let requested_host = local_addr.ip().to_string();
 
         let (cell, _is_new) = {
             let mut guard = self.inner.lock().map_err(|_| {
@@ -424,8 +448,14 @@ impl ServerRegistry {
         let tls_registry = self.tls.clone();
         let handle = cell
             .get_or_try_init(|| async {
-                let handle =
-                    spawn_server(listener, tls_config, runtime.clone(), route_id.clone()).await?;
+                let handle = spawn_server(
+                    listener,
+                    tls_config,
+                    runtime.clone(),
+                    route_id.clone(),
+                    requested_host.clone(),
+                )
+                .await?;
                 // Register reload handler (exactly-once: inside OnceCell init closure).
                 if let (Some(tls_cfg), Some(source)) =
                     (handle.tls_config.as_ref(), handle.tls_source.as_ref())
@@ -444,19 +474,17 @@ impl ServerRegistry {
         let handle = match handle {
             Ok(h) => h,
             Err(e) => {
-                // Decrement ref_count on spawn failure so the entry is
-                // cleaned up when it reaches zero.
-                self.decrement_ref_count(port)?;
+                // Release the caller's reference on spawn failure so the
+                // entry is cleaned up when it reaches zero.
+                self.release_entry_ref(port, &cell)?;
                 return Err(e);
             }
         };
 
-        if wants_tls != handle.is_tls {
-            // Decrement ref count since we're rejecting this caller
-            self.decrement_ref_count(port)?;
-            return Err(CamelError::EndpointCreationFailed(format!(
-                "Server on port {port} already running with different TLS mode"
-            )));
+        if let Err(e) = check_reuse_compatibility(port, handle, wants_tls, &requested_host) {
+            // Release the caller's reference since we're rejecting it.
+            self.release_entry_ref(port, &cell)?;
+            return Err(e);
         }
 
         Ok((
@@ -565,11 +593,57 @@ impl Drop for ServeAliveGuard {
     }
 }
 
+/// Strip surrounding IPv6 brackets from a host identity. Only a matched
+/// `[`/`]` pair is stripped, so a bare address is returned unchanged.
+fn strip_host_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|stripped| stripped.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Compare two bind-host identities: bracket-stripped case-insensitive
+/// equality, or parsed `IpAddr` equality when both sides parse. Host
+/// aliases are NOT resolved (`localhost` != `127.0.0.1`).
+fn hosts_equivalent(a: &str, b: &str) -> bool {
+    let a = strip_host_brackets(a);
+    let b = strip_host_brackets(b);
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (a.parse::<std::net::IpAddr>(), b.parse::<std::net::IpAddr>()) {
+        (Ok(ip_a), Ok(ip_b)) => ip_a == ip_b,
+        _ => false,
+    }
+}
+
+/// Compatibility check for reusing an existing server on `port`: TLS mode
+/// must match, and the bind host must be equivalent to the bound host.
+fn check_reuse_compatibility(
+    port: u16,
+    handle: &ServerHandle,
+    wants_tls: bool,
+    requested_host: &str,
+) -> Result<(), CamelError> {
+    if wants_tls != handle.is_tls {
+        return Err(CamelError::EndpointCreationFailed(format!(
+            "Server on port {port} already running with different TLS mode"
+        )));
+    }
+    if !hosts_equivalent(&handle.bound_host, requested_host) {
+        return Err(CamelError::EndpointCreationFailed(format!(
+            "ws server on port {port} bound to {}, requested {requested_host}",
+            handle.bound_host
+        )));
+    }
+    Ok(())
+}
+
 async fn spawn_server(
     listener: tokio::net::TcpListener,
     tls_config: Option<WsTlsConfig>,
     runtime: Arc<dyn RuntimeObservability>,
     route_id: String,
+    bound_host: String,
 ) -> Result<ServerHandle, CamelError> {
     let bound_addr = listener.local_addr().map_err(|e| {
         CamelError::EndpointCreationFailed(format!("Failed to read listener address: {e}"))
@@ -711,6 +785,7 @@ async fn spawn_server(
         tls_config: retained_tls_cfg,
         tls_source: retained_source,
         bound_addr,
+        bound_host,
         listening_handle,
     })
 }
@@ -1185,6 +1260,10 @@ pub async fn dispatch_handler(
             return (StatusCode::BAD_REQUEST, "not a websocket request").into_response();
         }
     };
+    let message_limit = path_config.max_message_size as usize;
+    let ws = ws
+        .max_message_size(message_limit)
+        .max_frame_size(message_limit);
 
     let binding = WsPathBinding {
         config: path_config,
@@ -1244,7 +1323,7 @@ async fn ws_handler(
     let conn_key_for_writer = connection_key.clone();
     let path_for_writer = path.clone();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if let Err(e) = sink.send(msg).await {
                 tracing::warn!(
@@ -1266,6 +1345,7 @@ async fn ws_handler(
     );
 
     let mut over_limit = false;
+    let mut protocol_close_deadline: Option<tokio::time::Instant> = None;
     if let Some(registry) = &path_registry
         && registry.len() > path_config.max_connections as usize
     {
@@ -1468,6 +1548,10 @@ async fn ws_handler(
                 break;
             }
             Err(e) => {
+                if is_protocol_message_too_long(&e) {
+                    protocol_close_deadline =
+                        Some(tokio::time::Instant::now() + WS_PROTOCOL_CLOSE_DEADLINE);
+                }
                 tracing::warn!(
                     connection_key = connection_key,
                     path = path,
@@ -1486,8 +1570,12 @@ async fn ws_handler(
     if let Some(registry) = &path_registry {
         registry.remove(&connection_key);
     }
-    drop(out_tx);
-    let _ = writer.await;
+    if let Some(deadline) = protocol_close_deadline {
+        let _ = finish_protocol_close(out_tx, &mut writer, deadline).await;
+    } else {
+        drop(out_tx);
+        let _ = writer.await;
+    }
 
     tracing::info!(
         connection_key = connection_key,
@@ -1703,9 +1791,13 @@ impl WsConsumer {
     /// The listener is authoritative for binding: the server registry
     /// keys the server by the listener's actual port (`local_addr()`),
     /// so the endpoint URI's host:port is informational under this
-    /// entry point. Path, auth and per-segment config still come from
-    /// the endpoint; the TLS mode comes from the consumer config and
-    /// must match any server already running on the same port.
+    /// entry point, and the listener supplies the bind host while the
+    /// URI host:port is not used for binding. Path, auth and per-segment
+    /// config still come from the endpoint. Any server already running
+    /// on the same port is reused only when both reuse conditions hold:
+    /// the TLS mode (from the consumer config) matches AND the
+    /// injected listener's host (`local_addr().ip()`) matches the stored
+    /// bind host; otherwise this returns `CamelError::EndpointCreationFailed`.
     pub async fn start_with_listener(
         &mut self,
         ctx: ConsumerContext,
@@ -2453,6 +2545,72 @@ fn try_send_with_backpressure(tx: &mpsc::Sender<WsMessage>, msg: WsMessage, cont
     }
 }
 
+const WS_PROTOCOL_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn is_protocol_message_too_long(err: &axum::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if source.to_string().contains("Message too long") {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+async fn send_close_with_backpressure(
+    tx: &mpsc::Sender<WsMessage>,
+    msg: WsMessage,
+    context: &str,
+    deadline: tokio::time::Instant,
+) -> bool {
+    match tokio::time::timeout_at(deadline, tx.send(msg)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            tracing::warn!(%context, %e, "websocket close send failed: receiver gone");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(%context, "websocket close send timed out at deadline");
+            false
+        }
+    }
+}
+
+async fn shutdown_writer_within(
+    writer: &mut JoinHandle<()>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    match tokio::time::timeout_at(deadline, &mut *writer).await {
+        Ok(_) => true,
+        Err(_) => {
+            writer.abort();
+            let _ = writer.await;
+            false
+        }
+    }
+}
+
+async fn finish_protocol_close(
+    out_tx: mpsc::Sender<WsMessage>,
+    writer: &mut JoinHandle<()>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let queued = send_close_with_backpressure(
+        &out_tx,
+        WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::from(1009u16),
+            reason: "message too large".into(),
+        })),
+        "max-message-size-close-protocol",
+        deadline,
+    )
+    .await;
+    drop(out_tx);
+    let writer_ok = shutdown_writer_within(writer, deadline).await;
+    queued && writer_ok
+}
+
 async fn send_with_timeout(
     send_future: impl std::future::Future<Output = Result<(), tungstenite::Error>>,
     timeout: std::time::Duration,
@@ -2649,7 +2807,9 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
@@ -2670,6 +2830,26 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("server at {url} never accepted a connection within 5s"))
+    }
+
+    async fn read_close_code(
+        client: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Option<CloseCode> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match client.next().await {
+                    Some(Ok(ClientMessage::Close(frame))) => break frame.map(|f| f.code),
+                    Some(Ok(ClientMessage::Ping(_))) | Some(Ok(ClientMessage::Pong(_))) => continue,
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => panic!("ws receive failed: {e}"),
+                    None => panic!("websocket closed without close frame"),
+                }
+            }
+        })
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -4569,6 +4749,300 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_port_wide_then_loopback_rejected() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let std_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        reg.stage_listener(tokio_listener_from_std(std_listener))
+            .await
+            .expect("staging a 0.0.0.0 listener must succeed");
+
+        let (_state, _, _) = reg
+            .get_or_spawn("0.0.0.0", port, None, test_rt(), "wide".to_string())
+            .await
+            .expect("first wide spawn must succeed");
+
+        let result = reg
+            .get_or_spawn("127.0.0.1", port, None, test_rt(), "loop".to_string())
+            .await;
+        match result {
+            Ok(_) => panic!("loopback reuse of a 0.0.0.0 server must be rejected"),
+            Err(CamelError::EndpointCreationFailed(msg)) => {
+                let expected =
+                    format!("ws server on port {port} bound to 0.0.0.0, requested 127.0.0.1");
+                assert!(msg.contains(&expected), "expected '{expected}', got: {msg}");
+            }
+            Err(e) => panic!("expected EndpointCreationFailed, got: {e}"),
+        }
+
+        assert_eq!(
+            reg.ref_count_for_test(port),
+            1,
+            "rejected caller must hold no reference"
+        );
+        assert_tcp_connectable(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
+    }
+
+    #[tokio::test]
+    async fn shared_port_same_host_still_shares() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let std_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = tokio_listener_from_std(std_listener);
+        let port = listener.local_addr().unwrap().port();
+
+        let (state1, _addr, _, _) = reg
+            .get_or_spawn_with_listener(listener, None, test_rt(), "wide".to_string())
+            .await
+            .expect("injected wide spawn must succeed");
+
+        let (state2, _, _) = reg
+            .get_or_spawn("0.0.0.0", port, None, test_rt(), "same".to_string())
+            .await
+            .expect("same-host reuse must succeed");
+
+        assert!(
+            Arc::ptr_eq(&state1.dispatch, &state2.dispatch),
+            "same-host callers must share the existing server state"
+        );
+        assert_eq!(
+            reg.ref_count_for_test(port),
+            2,
+            "both callers must hold references on the same entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_port_injected_host_identity_on_reuse() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let std_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = tokio_listener_from_std(std_listener);
+        let port = listener.local_addr().unwrap().port();
+
+        let (_state, _addr, _, _) = reg
+            .get_or_spawn_with_listener(listener, None, test_rt(), "wide".to_string())
+            .await
+            .expect("injected wide spawn must succeed");
+
+        let result = reg
+            .get_or_spawn("127.0.0.1", port, None, test_rt(), "loop".to_string())
+            .await;
+        match result {
+            Ok(_) => panic!("loopback reuse of an injected 0.0.0.0 server must be rejected"),
+            Err(CamelError::EndpointCreationFailed(msg)) => {
+                assert!(
+                    msg.contains("bound to 0.0.0.0, requested 127.0.0.1"),
+                    "expected host-mismatch message, got: {msg}"
+                );
+            }
+            Err(e) => panic!("expected EndpointCreationFailed, got: {e}"),
+        }
+
+        assert_eq!(
+            reg.ref_count_for_test(port),
+            1,
+            "refcount rollback must leave only the original reference"
+        );
+        assert_tcp_connectable(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
+    }
+
+    #[tokio::test]
+    async fn shared_port_injected_reuse_host_mismatch_rolls_back() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let std_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = tokio_listener_from_std(std_listener);
+        let p1 = listener.local_addr().unwrap().port();
+
+        let (_state, _addr, _, _) = reg
+            .get_or_spawn_with_listener(listener, None, test_rt(), "wide".to_string())
+            .await
+            .expect("injected wide spawn must succeed");
+
+        let std_listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener2 = tokio_listener_from_std(std_listener2);
+        let p2 = listener2.local_addr().unwrap().port();
+        {
+            let mut guard = reg.inner.lock().unwrap();
+            let cell = guard.get(&p1).expect("p1 entry exists").cell.clone();
+            guard.insert(p2, ServerRegistryInner { cell, ref_count: 0 });
+        }
+
+        let result = reg
+            .get_or_spawn_with_listener(listener2, None, test_rt(), "injected-loop".to_string())
+            .await;
+        match result {
+            Ok(_) => panic!("mismatched injected reuse must be rejected"),
+            Err(CamelError::EndpointCreationFailed(msg)) => {
+                let expected =
+                    format!("ws server on port {p2} bound to 0.0.0.0, requested 127.0.0.1");
+                assert!(msg.contains(&expected), "expected '{expected}', got: {msg}");
+            }
+            Err(e) => panic!("expected EndpointCreationFailed, got: {e}"),
+        }
+
+        assert!(
+            reg.inner.lock().unwrap().get(&p2).is_none(),
+            "rollback must remove the p2 entry (refcount returned to 0)"
+        );
+        assert_eq!(
+            reg.ref_count_for_test(p1),
+            1,
+            "original p1 entry must be untouched"
+        );
+        assert!(
+            reg.bound_addr_for_test(p1).is_some(),
+            "original p1 entry must still be live"
+        );
+        assert_tcp_connectable(std::net::SocketAddr::from(([127, 0, 0, 1], p1))).await;
+    }
+
+    #[tokio::test]
+    async fn shared_port_ipv6_bracket_equivalence() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let Ok(std_listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let listener = tokio_listener_from_std(std_listener);
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let ip = addr.ip().to_string();
+        assert_eq!(ip, "::1", "precondition: IPv6 loopback bind");
+        reg.staged
+            .lock()
+            .unwrap()
+            .insert(("[::1]".to_string(), port), listener);
+
+        let (state1, _, _) = reg
+            .get_or_spawn("[::1]", port, None, test_rt(), "v6-bracket".to_string())
+            .await
+            .expect("bracketed IPv6 spawn must succeed");
+
+        let (state2, _, _) = reg
+            .get_or_spawn("::1", port, None, test_rt(), "v6-bare".to_string())
+            .await
+            .expect("bare IPv6 address must match bracketed identity");
+
+        assert!(
+            Arc::ptr_eq(&state1.dispatch, &state2.dispatch),
+            "bracket and bare IPv6 forms must share the existing server"
+        );
+        assert_eq!(
+            reg.ref_count_for_test(port),
+            2,
+            "both IPv6 callers must hold references on the same entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_port_alias_host_rejected_fail_closed() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let (_state, _addr, _, _) = reg
+            .get_or_spawn_with_listener(listener, None, test_rt(), "loop".to_string())
+            .await
+            .expect("injected loopback spawn must succeed");
+
+        let result = reg
+            .get_or_spawn("localhost", port, None, test_rt(), "alias".to_string())
+            .await;
+        match result {
+            Ok(_) => panic!("localhost alias must be rejected fail closed"),
+            Err(CamelError::EndpointCreationFailed(msg)) => {
+                assert!(
+                    msg.contains("bound to 127.0.0.1, requested localhost"),
+                    "expected host-mismatch message, got: {msg}"
+                );
+            }
+            Err(e) => panic!("expected EndpointCreationFailed, got: {e}"),
+        }
+
+        assert_eq!(
+            reg.ref_count_for_test(port),
+            1,
+            "rejected alias caller must hold no reference"
+        );
+    }
+
+    #[test]
+    fn hosts_equivalent_normalization_branches() {
+        assert!(
+            hosts_equivalent("MyHost.Example", "myhost.example"),
+            "hostname comparison must be case-insensitive"
+        );
+        assert!(
+            hosts_equivalent("::1", "0:0:0:0:0:0:0:1"),
+            "compressed and expanded IPv6 must compare equal as parsed IPs"
+        );
+        assert!(
+            hosts_equivalent("[::1]", "0:0:0:0:0:0:0:1"),
+            "bracketed IPv6 must strip brackets and compare equal as parsed IPs"
+        );
+        assert!(
+            !hosts_equivalent("localhost", "127.0.0.1"),
+            "host alias must not be resolved to loopback"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_entry_ref_does_not_touch_replacement_entry() {
+        let reg = ServerRegistry::new();
+        reg.reset();
+
+        let port = 54321u16;
+        let stale: Arc<OnceCell<ServerHandle>> = Arc::new(OnceCell::new());
+        {
+            let mut guard = reg.inner.lock().unwrap();
+            guard.insert(
+                port,
+                ServerRegistryInner {
+                    cell: stale.clone(),
+                    ref_count: 1,
+                },
+            );
+        }
+
+        let replacement: Arc<OnceCell<ServerHandle>> = Arc::new(OnceCell::new());
+        {
+            let mut guard = reg.inner.lock().unwrap();
+            guard.insert(
+                port,
+                ServerRegistryInner {
+                    cell: replacement.clone(),
+                    ref_count: 1,
+                },
+            );
+        }
+
+        reg.release_entry_ref(port, &stale)
+            .expect("stale rollback on a replacement entry must succeed as a no-op");
+
+        assert_eq!(
+            reg.ref_count_for_test(port),
+            1,
+            "replacement entry's ref count must be untouched"
+        );
+        let guard = reg.inner.lock().unwrap();
+        let entry = guard.get(&port).expect("replacement entry still exists");
+        assert!(
+            Arc::ptr_eq(&entry.cell, &replacement),
+            "replacement cell must still be the map entry's cell"
+        );
+    }
+
+    #[tokio::test]
     async fn reset_clears_injected_entry_allowing_rebind() {
         let reg = ServerRegistry::new();
         reg.reset();
@@ -5062,6 +5536,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fragmented_message_over_limit_rejected_before_assembly() {
+        let reg = Arc::new(ServerRegistry::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let uri = format!("ws://127.0.0.1:{port}/frag-limit?maxMessageSize=10");
+        let mut consumer = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri(&uri).unwrap().server_config(),
+            rt(),
+            reg,
+        );
+        let (route_tx, mut route_rx) = mpsc::channel(16);
+        let ctx = ConsumerContext::new(
+            route_tx,
+            CancellationToken::new(),
+            "ws-test-route".to_string(),
+        );
+        consumer.start_with_listener(ctx, listener).await.unwrap();
+
+        let url = format!("ws://127.0.0.1:{port}/frag-limit");
+        let mut client = connect_until_ready(&url).await;
+
+        client
+            .send(ClientMessage::Frame(Frame::message(
+                vec![b'a'; 6],
+                OpCode::Data(Data::Text),
+                false,
+            )))
+            .await
+            .unwrap();
+        client
+            .send(ClientMessage::Frame(Frame::message(
+                vec![b'b'; 6],
+                OpCode::Data(Data::Continue),
+                false,
+            )))
+            .await
+            .unwrap();
+
+        let close_code = read_close_code(&mut client).await;
+        assert_eq!(
+            close_code,
+            Some(CloseCode::from(1009u16)),
+            "expected 1009 for fragmented message over limit"
+        );
+        assert!(
+            matches!(route_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "fragmented over-limit message must not produce an exchange"
+        );
+
+        consumer.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn message_at_limit_is_delivered() {
+        let reg = Arc::new(ServerRegistry::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let uri = format!("ws://127.0.0.1:{port}/at-limit?maxMessageSize=10");
+        let mut consumer = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri(&uri).unwrap().server_config(),
+            rt(),
+            reg,
+        );
+        let (route_tx, mut route_rx) = mpsc::channel(16);
+        let ctx = ConsumerContext::new(
+            route_tx,
+            CancellationToken::new(),
+            "ws-test-route".to_string(),
+        );
+        consumer.start_with_listener(ctx, listener).await.unwrap();
+
+        let url = format!("ws://127.0.0.1:{port}/at-limit");
+        let mut client = connect_until_ready(&url).await;
+
+        let first = "0123456789";
+        client
+            .send(ClientMessage::Text(first.into()))
+            .await
+            .unwrap();
+        let envelope = tokio::time::timeout(Duration::from_secs(2), route_rx.recv())
+            .await
+            .expect("first at-limit message within 2s")
+            .expect("route channel open");
+        assert_eq!(
+            envelope.exchange.input.body.as_text(),
+            Some(first),
+            "first 10-byte message must be delivered intact"
+        );
+
+        let second = "abcdefghij";
+        client
+            .send(ClientMessage::Text(second.into()))
+            .await
+            .unwrap();
+        let envelope = tokio::time::timeout(Duration::from_secs(2), route_rx.recv())
+            .await
+            .expect("second at-limit message within 2s")
+            .expect("route channel open");
+        assert_eq!(
+            envelope.exchange.input.body.as_text(),
+            Some(second),
+            "second 10-byte message must be delivered (connection stays open)"
+        );
+
+        consumer.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_limit_rejects_oversized_ping_with_close_1009() {
+        let reg = Arc::new(ServerRegistry::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let uri = format!("ws://127.0.0.1:{port}/ping-limit?maxMessageSize=10");
+        let mut consumer = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri(&uri).unwrap().server_config(),
+            rt(),
+            reg,
+        );
+        let (route_tx, _route_rx) = mpsc::channel(16);
+        let ctx = ConsumerContext::new(
+            route_tx,
+            CancellationToken::new(),
+            "ws-test-route".to_string(),
+        );
+        consumer.start_with_listener(ctx, listener).await.unwrap();
+
+        let url = format!("ws://127.0.0.1:{port}/ping-limit");
+        let mut client = connect_until_ready(&url).await;
+
+        client
+            .send(ClientMessage::Ping(vec![0u8; 20].into()))
+            .await
+            .unwrap();
+
+        let close_code = read_close_code(&mut client).await;
+        assert_eq!(
+            close_code,
+            Some(CloseCode::from(1009u16)),
+            "expected 1009 for ping frame over the frame limit"
+        );
+
+        consumer.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_ceiling_above_16mib_follows_config() {
+        const SIZE: usize = 17 * 1024 * 1024;
+        let reg = Arc::new(ServerRegistry::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let uri = format!("ws://127.0.0.1:{port}/ceiling?maxMessageSize=20971520");
+        let mut consumer = WsConsumer::with_server_registry(
+            WsEndpointConfig::from_uri(&uri).unwrap().server_config(),
+            rt(),
+            reg,
+        );
+        let (route_tx, mut route_rx) = mpsc::channel(16);
+        let ctx = ConsumerContext::new(
+            route_tx,
+            CancellationToken::new(),
+            "ws-test-route".to_string(),
+        );
+        consumer.start_with_listener(ctx, listener).await.unwrap();
+
+        let url = format!("ws://127.0.0.1:{port}/ceiling");
+        let mut client = connect_until_ready(&url).await;
+
+        let payload = vec![0x5Au8; SIZE];
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.send(ClientMessage::Binary(payload.into())),
+        )
+        .await
+        .expect("17 MiB send within 10s")
+        .unwrap();
+
+        let envelope = tokio::time::timeout(Duration::from_secs(10), route_rx.recv())
+            .await
+            .expect("17 MiB message delivered within 10s")
+            .expect("route channel open");
+        let len = match &envelope.exchange.input.body {
+            CamelBody::Bytes(bytes) => bytes.len(),
+            other => panic!("expected binary body, got {other:?}"),
+        };
+        assert_eq!(
+            len, SIZE,
+            "configured frame ceiling above 16 MiB must admit a 17 MiB frame"
+        );
+
+        consumer.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn origin_rejection_returns_403() {
         let reg = Arc::new(ServerRegistry::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5289,6 +5960,166 @@ mod tests {
             WsMessage::Text("second".into()),
             "test"
         ));
+    }
+
+    #[tokio::test]
+    async fn bounded_close_send_waits_for_full_queue_and_delivers_1009() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (tx, mut rx) = mpsc::channel::<WsMessage>(1);
+            tx.try_send(WsMessage::Text("filler".into()))
+                .expect("filler enqueues");
+            let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
+            let drain = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let first = rx.recv().await.expect("filler frame");
+                let second = rx.recv().await.expect("close frame");
+                let _ = oneshot_tx.send(vec![first, second]);
+            });
+
+            let sent = send_close_with_backpressure(
+                &tx,
+                WsMessage::Close(Some(CloseFrame {
+                    code: 1009u16,
+                    reason: "message too large".into(),
+                })),
+                "test",
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+            assert!(sent, "close send must wait for full queue capacity");
+
+            let frames = tokio::time::timeout(Duration::from_secs(1), oneshot_rx)
+                .await
+                .expect("close delivery must not hang")
+                .expect("drain task sends both frames");
+            assert_eq!(frames.len(), 2, "drain receives filler and close");
+            match &frames[1] {
+                WsMessage::Close(Some(frame)) => {
+                    assert_eq!(
+                        frame.code, 1009u16,
+                        "second drained frame must be close 1009"
+                    );
+                }
+                other => panic!("expected Close frame, got {other:?}"),
+            }
+            drain.await.unwrap();
+        })
+        .await
+        .expect("test must not hang");
+    }
+
+    #[tokio::test]
+    async fn stalled_writer_aborted_at_close_deadline() {
+        let mut handle = tokio::spawn(async { std::future::pending::<()>().await });
+        let ok = tokio::time::timeout(
+            Duration::from_secs(1),
+            shutdown_writer_within(
+                &mut handle,
+                tokio::time::Instant::now() + Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("writer shutdown must not hang");
+        assert!(!ok, "stalled writer must report timeout");
+        assert!(
+            handle.is_finished(),
+            "stalled writer must be aborted and joined at deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_deadline_bounds_queue_wait_and_stalled_writer() {
+        tokio::time::timeout(Duration::from_millis(1100), async {
+            let (tx, mut rx) = mpsc::channel::<WsMessage>(1);
+            tx.try_send(WsMessage::Text("filler".into()))
+                .expect("filler enqueues");
+            let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
+            let drain = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let first = rx.recv().await.expect("filler frame");
+                let second = rx.recv().await.expect("close frame");
+                let _ = oneshot_tx.send(vec![first, second]);
+            });
+            let mut writer = tokio::spawn(async { std::future::pending::<()>().await });
+
+            let start = tokio::time::Instant::now();
+            let deadline = start + Duration::from_secs(1);
+            let ok = finish_protocol_close(tx, &mut writer, deadline).await;
+            let elapsed = start.elapsed();
+            assert!(!ok, "stalled writer must fail the shared deadline");
+
+            let frames = tokio::time::timeout(Duration::from_millis(100), oneshot_rx)
+                .await
+                .expect("close must be delivered before the deadline")
+                .expect("drain task sends both frames");
+            match &frames[1] {
+                WsMessage::Close(Some(frame)) => assert_eq!(
+                    frame.code, 1009u16,
+                    "second drained frame must be close 1009"
+                ),
+                other => panic!("expected Close frame, got {other:?}"),
+            }
+            assert!(
+                elapsed >= Duration::from_millis(900),
+                "queue wait plus writer shutdown must share the 1s deadline, elapsed {elapsed:?}"
+            );
+            assert!(
+                elapsed <= Duration::from_millis(1100),
+                "shared deadline must fire near 1s, elapsed {elapsed:?}"
+            );
+            assert!(
+                writer.is_finished(),
+                "stalled writer must be aborted and joined at the shared deadline"
+            );
+            drain.await.unwrap();
+        })
+        .await
+        .expect("shared deadline must fire within 1100ms");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_queue_through_deadline_bounds_teardown() {
+        tokio::time::timeout(Duration::from_millis(1100), async {
+            let (tx, mut rx) = mpsc::channel::<WsMessage>(1);
+            tx.try_send(WsMessage::Text("filler".into()))
+                .expect("filler enqueues");
+            let mut writer = tokio::spawn(async { std::future::pending::<()>().await });
+
+            let start = tokio::time::Instant::now();
+            let deadline = start + Duration::from_secs(1);
+            let delivered = finish_protocol_close(tx, &mut writer, deadline).await;
+            assert!(
+                !delivered,
+                "close cannot be delivered while the queue stays full"
+            );
+
+            let now = tokio::time::Instant::now();
+            assert!(
+                now >= start + Duration::from_millis(900),
+                "teardown returned too early: {:?}",
+                now - start
+            );
+            assert!(
+                now <= start + Duration::from_millis(1100),
+                "teardown exceeded the shared deadline: {:?}",
+                now - start
+            );
+            assert!(
+                writer.is_finished(),
+                "stalled writer must be aborted and joined at the shared deadline"
+            );
+            match rx.try_recv() {
+                Ok(WsMessage::Text(text)) => assert_eq!(text.to_string(), "filler"),
+                Ok(other) => panic!("expected only the filler Text, got {other:?}"),
+                Err(e) => panic!("filler must remain queued: {e}"),
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "no Close may be queued when the full queue missed the deadline"
+            );
+        })
+        .await
+        .expect("shared deadline must fire within 1100ms");
     }
 
     // WS-017: send_with_timeout fires when the underlying send future exceeds the budget.

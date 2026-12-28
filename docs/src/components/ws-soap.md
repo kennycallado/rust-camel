@@ -69,7 +69,7 @@ wss://host:port/path[?options]
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `maxConnections` | `100` | Maximum concurrent connections for the path |
-| `maxMessageSize` | `65536` | Inbound message size limit in bytes |
+| `maxMessageSize` | `65536` | Inbound message size limit in bytes; server mode also applies it at the protocol layer as the message and frame limit on upgrade (rejects fragmented oversize before assembly; close 1009 when the transport permits delivery) |
 | `heartbeatIntervalMs` | `0` | Ping interval in ms; `0` disables heartbeat |
 | `idleTimeoutMs` | `0` | Idle close timeout in ms; `0` disables it |
 | `connectTimeoutMs` | `10000` | Client connect timeout in ms |
@@ -93,7 +93,7 @@ TLS uses rustls. No OpenSSL dependency.
 | `CamelWsPath` | URL path that received the frame |
 | `CamelWsRemoteAddress` | Peer socket address as a string |
 
-A `ServerRegistry` keys servers by port. The first Consumer to register on a port fixes the host and TLS mode. A later registration with the other TLS mode fails (`Server on port N already running with different TLS mode`). Multiple Consumers on the same port share one server and register independent paths. Consumer shutdown removes the path, the security policy, and the connection registry. The server stays alive until the process exits.
+A `ServerRegistry` keys servers by port. The first Consumer to register on a port fixes the host and TLS mode; sharing a server requires the same bind host and TLS mode, because a matching port alone is not enough. A later registration with a different host fails with `EndpointCreationFailed` (`ws server on port {p} bound to {a}, requested {b}`), and with the other TLS mode fails (`Server on port N already running with different TLS mode`). Host comparison strips surrounding IPv6 brackets, is case-insensitive, and compares parsed IP addresses when both sides parse (`[::1]` equals `::1`); host aliases fail closed (`localhost` does not match `127.0.0.1`, `0.0.0.0` does not match `127.0.0.1`). In server mode `maxMessageSize` is applied at the protocol layer as both the message and frame limit on upgrade: oversized or fragmented-over-limit messages are rejected before assembly; the connection closes with code 1009 when the transport permits delivery (bounded close-send deadline). The frame cap also covers control frames, so a limit below 125 bytes rejects larger control frames, and a limit above 16 MiB raises the frame ceiling. Multiple Consumers on the same port share one server and register independent paths. Consumer shutdown removes the path, the security policy, and the connection registry. The server stays alive until the process exits.
 
 The upgrade handler (`dispatch_handler`) checks `Origin` against `allowOrigin` before any auth step. When a `SecurityContext` is attached, the handler fails closed on missing credentials, denied policy decisions, and future `AuthorizationDecision` variants. Query-token values are redacted before logging (ADR-0051). TLS certificate and key paths in `WsEndpointConfig::fmt` are redacted as well. The crate applies a stricter diagnostic policy than ADR-0051 because the cert and key paths sit on the same boundary.
 

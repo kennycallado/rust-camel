@@ -81,6 +81,13 @@ ctx.add_route(
 ).await?;
 ```
 
+In server mode, `maxMessageSize` is applied at the protocol layer on upgrade as both the
+message limit and the frame limit. An oversized or fragmented-over-limit message is rejected
+before assembly; the connection closes with code 1009 when the transport permits delivery
+(bounded close-send deadline). The frame cap also covers control frames (Ping, Pong, Close),
+so a `maxMessageSize` below 125 bytes rejects larger control frames; a limit above 16 MiB
+raises the frame ceiling above the tungstenite 16 MiB default.
+
 ### WebSocket Client Consumer
 
 ```rust

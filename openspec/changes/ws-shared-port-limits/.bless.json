@@ -1,0 +1,8 @@
+{
+  "kind": "plan",
+  "verdict": "APPROVED",
+  "expert": "@experts/e_gpt",
+  "hash": "sha256:255bbefa0b861eab7bf5759500f394942f3afe6e7a999c0357ea5e8afc41c245",
+  "change": "ws-shared-port-limits",
+  "date": "2026-12-28"
+}

@@ -1,0 +1,19 @@
+{
+  "verdict": "APPROVED",
+  "reviewer": "@reviewers/r_gpt",
+  "impl_hash": "sha256:0222b97b142645e2b09f574f17ffbbc2cbff0a177034bc1011fe0ed27be248a3",
+  "head": "eb35795c31ec36a46fac20a98e8c34e886197075",
+  "base": "f146c500f5696bc519dc0e2b40d3812801ef8ee6",
+  "plan_bless_hash": "sha256:255bbefa0b861eab7bf5759500f394942f3afe6e7a999c0357ea5e8afc41c245",
+  "spec_bless_hash": "sha256:46379610120ac5482771aaa3574071f6abd9e1c971e59842ac128566e1505e87",
+  "task_verdicts": {
+    "1.1": "APPROVE",
+    "1.2": "APPROVE",
+    "1.3": "APPROVE"
+  },
+  "holistic_history": [
+    "REJECT (rustdoc reuse conditions) -> fixed eb35795c3 -> APPROVE"
+  ],
+  "change": "ws-shared-port-limits",
+  "date": "2026-12-28"
+}
