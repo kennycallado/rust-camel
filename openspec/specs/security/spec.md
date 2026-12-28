@@ -60,9 +60,12 @@ malformed source forms SHALL be rejected at route load time, not at request
 time. Every transport consumer (HTTP, WS, MCP, gRPC) SHALL extract tokens
 according to this declaration via the shared extraction helper. Sources the
 transport cannot carry SHALL be rejected at route load time with an error
-naming the source (gRPC: `query_param` and `cookie` are not carryable;
-`authorization_header` maps to the `authorization` metadata key and
-`{header: {name}}` to the same-named metadata key).
+naming the source and the transport. Non-carryable sources by transport:
+`ws:` and `mcp:` cannot carry `query_param`; `grpc:` cannot carry
+`query_param` or `cookie` (`authorization_header` maps to the
+`authorization` metadata key and `{header: {name}}` to the same-named
+metadata key); `http:` and a `wasm:` source route with an http-listener
+carry all four sources.
 
 #### Scenario: default is header-only when key absent
 
@@ -142,6 +145,22 @@ naming the source (gRPC: `query_param` and `cookie` are not carryable;
 - **WHEN** the route is loaded
 - **THEN** loading fails with an error naming the source and the transport,
   because gRPC metadata cannot carry query parameters or cookies
+
+#### Scenario: uncarryable source on WS rejected at load
+
+- **GIVEN** a `from: ws://` route declaring
+  `credential_sources: [{query_param: {param: ticket}}]`
+- **WHEN** the route is loaded
+- **THEN** loading fails with an error naming the source and the transport,
+  because a WebSocket route cannot carry a query-parameter credential source
+
+#### Scenario: uncarryable source on MCP rejected at load
+
+- **GIVEN** a `from: mcp://` route declaring
+  `credential_sources: [{query_param: {param: ticket}}]`
+- **WHEN** the route is loaded
+- **THEN** loading fails with an error naming the source and the transport,
+  because an MCP route cannot carry a query-parameter credential source
 
 ### Requirement: Multi-source extraction precedence
 
