@@ -1,0 +1,11 @@
+schema: expert-gated
+created: 2026-12-28
+# skip_specs: ADR-0032 (docs/adr/0032-exchange-data-trust-boundary.md) already
+# makes exchange data untrusted and forbids unvalidated crossing into an
+# interpretable sink. openspec/specs/keycloak-public-client/spec.md covers
+# only endpoint HTTP-client construction; openspec/specs/security/spec.md
+# covers the kernel, redaction, and startup config. No canonical requirement
+# governs Keycloak admin path identifier validation, and no existing wording
+# is stale: this change restores compliance with ADR-0032, it does not add a
+# new capability contract. Canonical specs stay unchanged.
+skip_specs: true

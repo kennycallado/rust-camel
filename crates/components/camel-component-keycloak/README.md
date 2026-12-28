@@ -53,7 +53,7 @@ Sends CRUD requests to the Keycloak Admin REST API. Created as a producer (outbo
 | `createClient` | POST | Create a client in a realm |
 | `createRealm` | POST | Create a new realm |
 
-The request body is taken from the exchange input (JSON or text). The response body is set on the exchange output. The `userId` can be provided via URI parameter or the `camel.keycloak.userId` exchange property.
+The request body is taken from the exchange input (JSON or text). The response body is set on the exchange output. The `userId` value comes from the URI parameter or the `camel.keycloak.userId` exchange property. The URI parameter takes precedence when both are set. The producer validates `userId` and `realm` as single URL path segments. It rejects empty values, `.`, `..`, and values containing `/`, `\`, `?`, `#`, `%`, whitespace, or control characters. An invalid value returns `ProcessorError` naming the operation before any HTTP request. Validation applies to parsed identifier values; malformed URI syntax can fail earlier with `InvalidUri` at endpoint parsing. Validation applies only to identifiers the operation uses; `createRealm` uses neither `realm` nor `userId`.
 
 ### Event Consumer
 
@@ -99,7 +99,7 @@ keycloak:admin?operation=<operation>&realm=<target-realm>[&userId=<user-id>]
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `operation` | yes | One of: `createUser`, `deleteUser`, `getUser`, `createRole`, `assignRole`, `createClient`, `createRealm` |
-| `realm` | no | Target realm (overrides config realm) |
+| `realm` | yes (except `createRealm`) | Target realm (required for every operation except `createRealm`; no configured-realm fallback) |
 | `userId` | depends | Required for `deleteUser`, `getUser`, `assignRole` |
 
 ### Events Endpoint

@@ -24,7 +24,7 @@ routes:
 
 ## Producer (Admin API)
 
-`keycloak:admin?operation=...&realm=...&userId=...` sends a request to the Keycloak Admin REST API. The request body is the exchange input. The response body replaces the exchange input. A bearer token is fetched from the configured client credentials before each request.
+`keycloak:admin?operation=...&realm=...&userId=...` sends a request to the Keycloak Admin REST API. The request body is the exchange input. The response body replaces the exchange input. The producer validates the path, then obtains a bearer token from the configured client credentials. The token provider can reuse a cached token.
 
 ```yaml
 routes:
@@ -40,10 +40,15 @@ routes:
   - id: get-user
     from: "timer:tick?period=60000"
     steps:
-      - to: "keycloak:admin?operation=getUser&realm=myrealm&userId=${header.userId}"
+      - set_property:
+          name: "camel.keycloak.userId"
+          value: "5f1e0c8a-2b3d-4e5f-8a9b-0c1d2e3f4a5b"
+      - to: "keycloak:admin?operation=getUser&realm=myrealm"
 ```
 
-The exchange property `camel.keycloak.userId` overrides the URI parameter when set. The component obtains a fresh bearer token from the configured client credentials before each request.
+Per [Keycloak component CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-component-keycloak/CONTEXT.md), the URI parameter `userId` takes precedence over the exchange property `camel.keycloak.userId` when both are set.
+
+Exchange properties are untrusted input ([ADR-0032](../adr/0032-exchange-data-trust-boundary.md)). The producer validates `userId` and `realm` as single URL path segments ([Keycloak component CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-component-keycloak/CONTEXT.md)). The producer rejects empty values, `.`, `..`, and values that contain `/`, `\`, `?`, `#`, `%`, whitespace, or control characters. An invalid value returns `ProcessorError` naming the operation before any HTTP request. The rule applies to parsed identifier values. Malformed URI syntax can fail earlier with `InvalidUri` at endpoint parsing. Validation applies only to identifiers the operation uses, so `createRealm` uses neither `realm` nor `userId`.
 
 ## URI
 
@@ -170,6 +175,6 @@ The Keycloak HTTP client is hardened. It follows no redirects. A 302 or 303 resp
 
 ## Error handling
 
-The Admin Producer returns `Err` on HTTP failure. The route's `ErrorHandler` owns the operational signal. ADR-0012 classifies these as category a. The Event Consumer logs transient HTTP errors at `warn!` and increments no metric. Auth retries log at `warn!` and increment the `e:keycloak:auth-material` metric. Channel-closed send failures inside the consumer increment the `b-prime:keycloak:response-body` metric and log at `error!` as `outside-contract` (ADR-0012 category b'). The max-auth-errors arm stops the consumer with `error!` as `system-broken` (ADR-0012 category c). The component redacts request and response bodies that contain secrets.
+The Admin Producer returns `Err` on HTTP failure. Per [Keycloak component CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-component-keycloak/CONTEXT.md), a non-2xx response returns `Err` with the operation and the HTTP status. The error omits the response body. The route's `ErrorHandler` owns the operational signal. ADR-0012 classifies these as category a. The Event Consumer logs transient HTTP errors at `warn!` and increments no metric. Auth retries log at `warn!` and increment the `e:keycloak:auth-material` metric. Channel-closed send failures inside the consumer increment the `b-prime:keycloak:response-body` metric and log at `error!` as `outside-contract` (ADR-0012 category b'). The max-auth-errors arm stops the consumer with `error!` as `system-broken` (ADR-0012 category c).
 
-**Reference**: [Keycloak component CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-component-keycloak/CONTEXT.md). Example: [`examples/security-keycloak`](https://github.com/kennycallado/rust-camel/tree/main/examples/security-keycloak) shows the native auth pipeline with static credentials and role-based policies. ADRs: [0010 Security policy pre-pipeline authz](../adr/0010-security-policy-pre-pipeline-authorization.md), [0012 Log-level convention](../adr/0012-log-level-convention-handler-contract-boundaries.md), [0033 Security defaults fail-closed startup validation](../adr/0033-security-defaults-fail-closed-startup-validation.md).
+**Reference**: [Keycloak component CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-component-keycloak/CONTEXT.md). Example: [`examples/security-keycloak`](https://github.com/kennycallado/rust-camel/tree/main/examples/security-keycloak) shows the native auth pipeline with static credentials and role-based policies. ADRs: [0010 Security policy pre-pipeline authz](../adr/0010-security-policy-pre-pipeline-authorization.md), [0012 Log-level convention](../adr/0012-log-level-convention-handler-contract-boundaries.md), [0032 Exchange-data trust boundary](../adr/0032-exchange-data-trust-boundary.md), [0033 Security defaults fail-closed startup validation](../adr/0033-security-defaults-fail-closed-startup-validation.md).

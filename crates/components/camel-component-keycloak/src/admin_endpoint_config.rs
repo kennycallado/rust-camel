@@ -19,9 +19,12 @@ impl fmt::Debug for AdminEndpointConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AdminEndpointConfig")
             .field("server_url", &self.server_url)
-            .field("target_realm", &self.target_realm)
+            .field(
+                "target_realm",
+                &self.target_realm.as_deref().map(|_| "REDACTED"),
+            )
             .field("operation", &self.operation)
-            .field("user_id", &self.user_id)
+            .field("user_id", &self.user_id.as_deref().map(|_| "REDACTED"))
             .field("token_provider", &"REDACTED")
             .finish_non_exhaustive()
     }
@@ -56,5 +59,32 @@ mod tests {
         let debug_str = format!("{config:?}");
         assert!(debug_str.contains("server_url"));
         assert!(debug_str.contains("REDACTED"));
+    }
+
+    #[test]
+    fn admin_config_debug_redacts_identifiers() {
+        let config = AdminEndpointConfig {
+            server_url: "http://localhost:8080".into(),
+            target_realm: Some("../other".into()),
+            operation: AdminOperation::GetUser,
+            user_id: Some("../../other".into()),
+            token_provider: Arc::new(MockTokenProvider),
+            http: crate::hardened_http_client().unwrap(),
+        };
+        let debug_str = format!("{config:?}");
+        assert!(
+            debug_str.contains("target_realm: Some(\"REDACTED\")"),
+            "debug: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("user_id: Some(\"REDACTED\")"),
+            "debug: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("token_provider: \"REDACTED\""),
+            "debug: {debug_str}"
+        );
+        assert!(!debug_str.contains("../other"), "debug: {debug_str}");
+        assert!(!debug_str.contains("../../other"), "debug: {debug_str}");
     }
 }

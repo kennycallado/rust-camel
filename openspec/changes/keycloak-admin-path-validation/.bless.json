@@ -1,0 +1,120 @@
+{
+  "kind": "plan",
+  "change": "keycloak-admin-path-validation",
+  "verdict": "APPROVED",
+  "hash": "sha256:61c89e61006e55c683860e5a5197bc07bdfd0f290fc1d80624b3d04e7d5760ed",
+  "spec_hash": "sha256:0c3eb9baa4c222571d6f6a99dc81987fc55b60010034a0781886bd28d154c83a",
+  "expert": "@experts/e_gpt",
+  "expert_session": "ses_d428ba32affe9ezE6SNP0UbWdg",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_session": "ses_d428eb1e5ffe2Oo1DvCtUcw6BC",
+  "reviewer_verdict": "APPROVE-WITH-FINDINGS (round 2; 2 minors applied before plan bless)",
+  "rounds": 3,
+  "history": [
+    {
+      "kind": "spec-review",
+      "round": 1,
+      "hash": "sha256:9cea78771a4d0e843e99633efc6903641bc9f90103e746fca489e91405811886",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "critical: accepted identifier must survive URL construction unchanged (trailing ASCII spaces stripped by url); reject whitespace and add regression",
+        "important: diagnostic redaction contract incomplete (config Debug, request errors)",
+        "important: tests need explicit names, setup, action, assertions including config precedence, each field, createRealm ignore, zero token calls"
+      ]
+    },
+    {
+      "kind": "spec-review",
+      "round": 2,
+      "hash": "sha256:43061f2f71b3f0b038ebff5c935ed9987b97fa7ca2b6908fd1942b44e2f28e1b",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: empty-input raw-value absence assertion impossible; assert exact diagnostics",
+        "important: request error diagnostics can echo accepted IDs; define guarantee and add failed-request regression; assert each Debug field redacted",
+        "minor: document whitespace compatibility change in proposal risk section"
+      ]
+    },
+    {
+      "kind": "spec-review",
+      "round": 3,
+      "hash": "sha256:43bd80ec1897fd30c04634c4d223aa9b14d92e15f6ff0245d63365f77378f3ab",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: non-2xx response body echoed into ProcessorError can disclose identifiers; report operation and status only",
+        "minor: transport regression should check realm marker, user marker, URL and path"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 4,
+      "hash": "sha256:0c3eb9baa4c222571d6f6a99dc81987fc55b60010034a0781886bd28d154c83a",
+      "verdict": "APPROVED",
+      "findings": [
+        "confirmed: trust boundary, skip_specs, diagnostics, and test coverage accepted"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 1,
+      "hash": "sha256:a1e138cbbde99c1e0cd21b62fd89baf5094858dde39af6ae32be8e5f94c5972b",
+      "verdict": "REJECT",
+      "findings": [
+        "important: docs must correct stale property-overrides-config precedence and state validation only for used identifiers",
+        "important: Task 1.4 acceptance must require openspec --strict, ADR-0032 citation, mdbook build and test",
+        "minor: red/green baselines inaccurate; strengthen operation-name assertions, UUID literal, task-start scope baseline"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 2,
+      "hash": "sha256:eff94f065673624a64c94bfa261143086fbd79e6db58962e2a025d11af3cc49c",
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "minor: Task 1.4 scope check can miss edits to already-modified files; require clean task-start worktree",
+        "minor: Task 1.1 wording should verify red/green baseline listed below"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 3,
+      "hash": "sha256:61c89e61006e55c683860e5a5197bc07bdfd0f290fc1d80624b3d04e7d5760ed",
+      "verdict": "APPROVED (2 minors resolved before plan bless)"
+    },
+    {
+      "kind": "plan-bless",
+      "round": 1,
+      "hash": "sha256:a1e138cbbde99c1e0cd21b62fd89baf5094858dde39af6ae32be8e5f94c5972b",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: cover response-body read errors separately with bounded fixture",
+        "important: test and document URI configuration boundary; parsed identifiers vs malformed URI syntax InvalidUri",
+        "minor: name conductor Stage 4 gate handoff and recorded exit codes/N/A entries in park report"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 2,
+      "hash": "sha256:eff94f065673624a64c94bfa261143086fbd79e6db58962e2a025d11af3cc49c",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: bound body-read fixture with HttpTestServer + Response::raw and request deadline"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 3,
+      "hash": "sha256:61c89e61006e55c683860e5a5197bc07bdfd0f290fc1d80624b3d04e7d5760ed",
+      "verdict": "APPROVED",
+      "findings": [
+        "minor non-blocking recorded: place server URL assertion before identifier assertions and capture recorded count / await shutdown before asserting in the body-read test"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": "post-bless reconciliation (cap)",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "@experts/e_gpt",
+      "note": "tasks.md restored to blessed hash 61c89e61; CONTEXT.md docs deviation accepted by e_opus ruling 2026-12-28 (ruling-eopus-rc-ff3jq-merge-2026-12-28.md)"
+    }
+  ],
+  "date": "2026-12-28"
+}

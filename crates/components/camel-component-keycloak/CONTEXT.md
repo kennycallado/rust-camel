@@ -20,3 +20,11 @@ Per ADR-0012, this component's `error!` sites are categorized as:
   the `error!` is the operator signal.
 
 Reviewer: r_glm5.1 verifies these classifications against source at Phase C review time.
+
+## Admin producer contract
+
+`AdminOperation::build_path` validates every interpolated identifier (`realm`, `userId`) as one URL path segment. It rejects empty values, `.`, `..`, characters `/`, `\`, `?`, `#`, `%`, whitespace, and control characters. Violations return `CamelError::ProcessorError` naming the operation without the raw value. Validation runs before token acquisition and before any HTTP request. Validation applies only to identifiers the operation uses. `createRealm` uses neither `realm` nor `userId`. Malformed URI syntax can fail earlier with `InvalidUri` at endpoint parsing.
+
+`userId` precedence: the URI parameter `userId` (`AdminEndpointConfig::user_id`) takes precedence over the exchange property `camel.keycloak.userId` when both are set.
+
+Diagnostics redaction: `AdminEndpointConfig` `Debug` redacts `target_realm` and `user_id`. Transport errors strip the request URL with `reqwest::Error::without_url`. Non-2xx responses return `CamelError::ProcessorError` with the operation and the HTTP status only, and omit the response body.

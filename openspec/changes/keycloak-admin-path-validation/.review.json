@@ -1,0 +1,53 @@
+{
+  "kind": "holistic-review",
+  "change": "keycloak-admin-path-validation",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_session": "ses_d423e82aeffeQjqmkEtQQXzYKv",
+  "impl_hash": "sha256:741d2d0da2f271c3e44646346b2103dd5ae25e1f47fc97be30c958075726b0e2",
+  "impl_diff_base": "f146c500f5696bc519dc0e2b40d3812801ef8ee6",
+  "code_commit": "3fcd4163d",
+  "spec_bless_hash": "sha256:0c3eb9baa4c222571d6f6a99dc81987fc55b60010034a0781886bd28d154c83a",
+  "plan_bless_hash": "sha256:61c89e61006e55c683860e5a5197bc07bdfd0f290fc1d80624b3d04e7d5760ed",
+  "rounds": [
+    {
+      "round": 1,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        {
+          "severity": "minor",
+          "location": "docs/src/components/keycloak.md:43",
+          "note": "getUser YAML example sent literal ${header.userId} in a static URI; fixed in commit 3fcd4163d by setting camel.keycloak.userId via set_property(value: explicit UUID) and using a static URI without userId"
+        },
+        {
+          "severity": "minor",
+          "location": "crates/components/camel-component-keycloak/CONTEXT.md:24",
+          "note": "shipped docs add Admin producer contract to CONTEXT.md while blessed Task 1.4 says CONTEXT unchanged; addition is inside mission allowed scope and reviewed; reconciliation re-bless hit the plan-gate dispatch cap and tasks.md was restored to the blessed hash; deviation recorded for master review"
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        {
+          "severity": "minor",
+          "location": "openspec/changes/keycloak-admin-path-validation/tasks.md:392",
+          "note": "blessed plan still differs from shipped docs (CONTEXT admin producer contract); preserve blessed hash and record deviation for master review"
+        }
+      ]
+    }
+  ],
+  "plan_deviation": "Blessed plan (hash 61c89e61006e55c683860e5a5197bc07bdfd0f290fc1d80624b3d04e7d5760ed) Task 1.4 says CONTEXT.md unchanged; shipped docs add a minimal '## Admin producer contract' section in crates/components/camel-component-keycloak/CONTEXT.md (mission-allowed scope) to satisfy docs/AGENTS.md two-source rule and cite it from docs/src/components/keycloak.md. A post-bless reconciliation changed tasks.md, but the plan re-bless gate hit its dispatch cap (first pass + 3 re-blesses, last returned BLESS-WITH-FIXES); tasks.md was restored to the blessed hash instead of self-blessing. No runtime behavior depends on this documentation authority.",
+  "blessing_gate_state": "Spec gate: first pass + 3 re-blesses, BLESSED at sha256:0c3eb9baa4c222571d6f6a99dc81987fc55b60010034a0781886bd28d154c83a. Plan gate: first pass + 2 re-blesses BLESSED at sha256:61c89e61006e55c683860e5a5197bc07bdfd0f290fc1d80624b3d04e7d5760ed; later post-bless reconciliation attempt consumed the 4th dispatch and returned BLESS-WITH-FIXES, leaving the gate at cap (park records blocked: blessing-loop for the reconciliation finding; implementation artifacts match the earlier blessed hash).",
+  "docs_alignment": "README Admin API Producer, crate CONTEXT admin producer contract, and docs/src/components/keycloak.md aligned with code: single-segment validation, parsed-identifier/InvalidUri boundary, URI userId precedence over camel.keycloak.userId property, validation before token/HTTP, Debug/transport/non-2xx redaction, realm required except createRealm, getUser example uses set_property + static URI. No CONTEXT-MAP/GLOSSARY change needed.",
+  "gate_table_exit": "fmt=0; clippy-keycloak=0; test-camel-component-keycloak=0; build-workspace=0; test-workspace-lib second full run=0 (first run flaked on camel-core hot_reload reload_watcher timing test, isolated rerun passed); hex-architecture-test=0; openspec validate --type change --json=0; openspec validate --type change --strict --json=0; mdbook build docs=0; mdbook test docs=0; scripts/gates-local.sh=0 (31 gates passed + lane camel-component-keycloak passed; 4 skipped by registry default: lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit).",
+  "date": "2026-12-28",
+  "owner_ruling": {
+    "expert": "experts/e_opus",
+    "date": "2026-12-28",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-ff3jq-merge-2026-12-28.md",
+    "decision": "ACCEPTED minor plan deviation",
+    "note": "Shipped CONTEXT.md '## Admin producer contract' (8 lines) exceeds blessed Task 1.4 file list; verified accurate against code, required by the docs two-source rule (keycloak.md cites it), within mission scope, no spec/runtime impact. Blessed plan hash 61c89e61 retained; no further plan bless required. Merge authorized."
+  }
+}

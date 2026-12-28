@@ -32,10 +32,6 @@ impl KeycloakAdminProducer {
     }
 
     async fn execute(&self, exchange: &mut Exchange) -> Result<(), CamelError> {
-        let token = self.config.token_provider.get_token().await.map_err(|e| {
-            CamelError::ProcessorError(format!("failed to acquire admin auth material: {e}"))
-        })?;
-
         let user_id = self
             .config
             .user_id
@@ -47,8 +43,15 @@ impl KeycloakAdminProducer {
             .config
             .operation
             .build_path(target_realm, user_id)
-            .map_err(|e| CamelError::ProcessorError(format!("keycloak admin path error: {e}")))?;
+            .map_err(|e| match e {
+                CamelError::ProcessorError(msg) => CamelError::ProcessorError(msg),
+                other => CamelError::ProcessorError(format!("keycloak admin path error: {other}")),
+            })?;
         let url = format!("{}{}", self.config.server_url, path);
+
+        let token = self.config.token_provider.get_token().await.map_err(|e| {
+            CamelError::ProcessorError(format!("failed to acquire admin auth material: {e}"))
+        })?;
 
         let request_body = Self::extract_body(exchange);
 
@@ -68,15 +71,17 @@ impl KeycloakAdminProducer {
         }
 
         let response = builder.send().await.map_err(|e| {
-            CamelError::ProcessorError(format!("keycloak admin request failed: {e}"))
+            CamelError::ProcessorError(format!(
+                "keycloak admin request failed: {}",
+                e.without_url()
+            ))
         })?;
 
         let status = response.status();
         if status.is_success() {
-            let response_body = response
-                .text()
-                .await
-                .map_err(|e| CamelError::ProcessorError(format!("failed to read response: {e}")))?;
+            let response_body = response.text().await.map_err(|e| {
+                CamelError::ProcessorError(format!("failed to read response: {}", e.without_url()))
+            })?;
             if response_body.is_empty() {
                 exchange.input.body = Body::Empty;
             } else {
@@ -95,10 +100,9 @@ impl KeycloakAdminProducer {
             }
             Ok(())
         } else {
-            let body = response.text().await.unwrap_or_default();
             Err(CamelError::ProcessorError(format!(
-                "keycloak admin {} failed: {} {}",
-                self.config.operation, status, body
+                "keycloak admin {} failed: {}",
+                self.config.operation, status
             )))
         }
     }
