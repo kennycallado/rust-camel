@@ -36,7 +36,7 @@ four components and SHALL NOT be promised by this contract.
 - **WHEN** metrics are scraped
 - **THEN** the scrape contains exactly one `("rabbitmq","publish","success")` and one `("kafka","produce","success")` observation
 
-#### Scenario: MQTT emits operation metrics and JMS absence is evidence not exemption
+#### Scenario: MQTT and JMS current absence is evidence not exemption
 
 - **GIVEN** the observable-signals requirement, the named MQTT tests `producer_records_publish_success_fire_and_forget`, `producer_records_publish_success_confirmed`, `producer_records_publish_failure_on_validation_error`, `producer_records_publish_failure_on_confirmation_timeout`, `producer_switch_off_suppresses_ops_but_keeps_error`, `consumer_records_consume_success_and_failure`, `consumer_records_consume_success_on_noack_dispatch`, `consumer_switch_off_suppresses_ops_but_keeps_error`, `reconnect_exhaustion_fails_loop_and_marks_startup_failed`, and `reconnect_exhaustion_after_ready_returns_err`, a source scan of `camel-component-jms` for `component_metrics`, and the JMS consumer error-label site in `crates/components/camel-jms/src/consumer.rs` that records `b-prime:jms:consumer-send`
 - **WHEN** the MQTT test results, the JMS source scan results, and the JMS error-label site are checked
