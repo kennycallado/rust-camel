@@ -30,6 +30,7 @@ use crate::lifecycle::adapters::route_helpers::{
 };
 use crate::lifecycle::adapters::route_registry::DEFAULT_SHUTDOWN_TIMEOUT;
 use crate::lifecycle::adapters::route_runtime_state::CompiledRoute;
+use crate::lifecycle::adapters::route_security::effective_consumer_uri;
 
 /// Operator acknowledgements for public exposure per bind address and the
 /// per-bind exposure gate (ADR-0061).
@@ -51,6 +52,10 @@ pub(super) struct BindKey {
 }
 
 pub(super) fn bind_key_from_uri(uri: &str) -> Option<BindKey> {
+    // Key wrapped delegates (`master:<lock>:http://…`) on the effective
+    // delegate URI so the exposure gate, `plans_for_bind`, `bind_is_running`,
+    // and late-registration agree with unwrapped siblings on the same bind.
+    let uri = effective_consumer_uri(uri);
     let scheme = uri.split(':').next()?;
     if !matches!(scheme, "http" | "https" | "ws" | "wss" | "grpc") {
         return None;
@@ -202,6 +207,21 @@ mod bind_key_tests {
         assert!(b.loopback, "localhost is loopback");
         let b = bind_key_from_uri("http://myhost.example:8080").expect("parses"); // allow-unwrap
         assert!(!b.loopback, "other hostnames stay non-loopback");
+    }
+
+    #[test]
+    fn master_wrapped_https_bind_key_uses_delegate_authority() {
+        let b = bind_key_from_uri("master:lock:https://0.0.0.0:8443/api")
+            .expect("wrapped https delegate parses"); // allow-unwrap
+        assert_eq!(b.key, "0.0.0.0:8443");
+        assert!(!b.loopback);
+    }
+
+    #[test]
+    fn master_wrapped_loopback_delegate_is_loopback() {
+        let b = bind_key_from_uri("master:lock:http://127.0.0.1:8080/x")
+            .expect("wrapped loopback delegate parses"); // allow-unwrap
+        assert!(b.loopback);
     }
 }
 

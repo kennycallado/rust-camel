@@ -42,6 +42,12 @@ The Master has no URI query parameters of its own. Query parameters belong to th
 
 Each ExchangeEnvelope the delegate emits carries an `x-camel-leader-epoch` Exchange property. The Master stamps the property with a monotonic fencing token at bridge start. A stale bridge retains the epoch from its own spawn, not the live epoch. Downstream sinks that need split-brain safety compare the property against the current leader's epoch and reject older envelopes.
 
+### Wrapped server security
+
+A `master:` route whose delegate is a server transport (`http`, `https`, `ws`, `wss`, `grpc`, `mcp`, `wasm`) and that declares security (policy, provider, or authenticator) fails at route load. The error names the route. Security-context forwarding to delegates is not supported yet (`rc-c19md`).
+
+A wrapped delegate bind outside loopback that serves a Public route requires the `[binds."<addr>"] allow_public_exposure = true` acknowledgement for that delegate bind, as for an unwrapped listener. A loopback wrapped route with no security declaration is unchanged.
+
 ## Producer
 
 `to("master:mylock:http://api.example.com")` passes through to the delegate Producer without leader gating. The Master's job is to gate Consumers, not Producers. A write that needs exclusive access should serialize through a queue that the leader Consumer drains.

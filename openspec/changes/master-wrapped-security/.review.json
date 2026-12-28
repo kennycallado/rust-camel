@@ -1,0 +1,23 @@
+{
+  "kind": "holistic",
+  "change": "master-wrapped-security",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "fallback_for": "reviewers/r_gpt (usage limit reached on first dispatch)",
+  "impl_hash": "0a8b3dfb962a9266981716d7effb31eb4df6dfd4",
+  "date": "2026-12-28",
+  "mission": 849,
+  "bd": "rc-1or23",
+  "findings_resolved": [
+    "Minor 1: route_security.rs wrapper-depth/effective_consumer_uri/compile_route_security_plan doc comments aligned with fail-closed rejection semantics (fixed in 0a8b3dfb9)",
+    "Minor 2: master_wrapped_security_test.rs bare unwraps replaced with expect(reason) (fixed in 0a8b3dfb9)",
+    "Minor 3: RED baseline evidence and gate table recorded in park report and tasks.md (process record)",
+    "Minor 4: rc.4 release-note bullets incl. operator allow_public_exposure note recorded in park report"
+  ],
+  "checks_run_by_reviewer": [
+    "cargo test -p camel-core --lib --features test-support (1361 passed)",
+    "cargo test -p camel-test --test master_wrapped_security_test (1 passed)",
+    "bash scripts/gates-lanes-test.sh (56/56)",
+    "cargo fmt --check; lint-unwrap; lint-unbounded-wait; lint-test-sleep; lint-doc-links"
+  ]
+}

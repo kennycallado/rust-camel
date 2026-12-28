@@ -189,6 +189,12 @@ camel-core | local | cargo test -p camel-core --lib --features test-support
 camel-test | local | cargo test -p camel-test --features integration-sql --test sql_deadline_ordering
 camel-core | local | cargo test -p camel-test --features integration-sql --test sql_deadline_ordering
 camel-component-sql | local | cargo test -p camel-test --features integration-sql --test sql_deadline_ordering
+# --- master-wrapped-security: real HTTP-delegate loopback guard
+#     (duplicate-owner precedent: sql_deadline_ordering; the trigger crates
+#     own the classification and delegation code under test)
+camel-test | local | cargo test -p camel-test --test master_wrapped_security_test
+camel-core | local | cargo test -p camel-test --test master_wrapped_security_test
+camel-master | local | cargo test -p camel-test --test master_wrapped_security_test
 # --- own tests/ suites (default features)
 camel-component-redis | local | cargo test -p camel-component-redis
 camel-component-mail | local | cargo test -p camel-component-mail

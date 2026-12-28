@@ -257,6 +257,104 @@ fn compilation_rejects_cookie_on_grpc() {
     assert!(msg.contains("grpc"), "got: {msg}");
 }
 
+// ── wrapped security classification tests ──
+
+const WRAPPED_HTTP_URI: &str = "master:lock:http://127.0.0.1:0/x";
+
+fn assert_wrapped_rejection(err: CamelError, route_id: &str) {
+    let msg = match err {
+        CamelError::RouteError(msg) => msg,
+        other => panic!("expected RouteError, got: {other}"),
+    };
+    assert!(
+        msg.contains(route_id),
+        "error must name route '{route_id}': {msg}"
+    );
+    assert!(
+        msg.contains(WRAPPED_SERVER_SECURITY_REJECTION),
+        "error must contain wrapped rejection wording: {msg}"
+    );
+}
+
+#[test]
+fn wrapped_http_authenticated_only_rejected_naming_route() {
+    let def = RouteDefinition::new(WRAPPED_HTTP_URI, vec![])
+        .with_route_id("wrapped-auth")
+        .with_security_authenticator(Arc::new(StubAuth))
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let err = compile_route_security_plan(&def, &providers(1, None))
+        .expect_err("wrapped http route with authenticator must be rejected");
+    assert_wrapped_rejection(err, "wrapped-auth");
+}
+
+#[test]
+fn wrapped_http_provider_only_rejected_with_resolvable_provider() {
+    let def = RouteDefinition::new(WRAPPED_HTTP_URI, vec![])
+        .with_route_id("wrapped-provider")
+        .with_security_provider("idp-a")
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let err = compile_route_security_plan(&def, &providers(1, None))
+        .expect_err("wrapped http route with resolvable provider must be rejected");
+    assert_wrapped_rejection(err, "wrapped-provider");
+}
+
+#[test]
+fn wrapped_http_policy_rejected_naming_route() {
+    let def = RouteDefinition::new(WRAPPED_HTTP_URI, vec![])
+        .with_route_id("wrapped-policy")
+        .with_security_policy(allow_policy_config())
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let err = compile_route_security_plan(&def, &providers(1, None))
+        .expect_err("wrapped http route with policy must be rejected");
+    assert_wrapped_rejection(err, "wrapped-policy");
+}
+
+#[test]
+fn wrapped_http_no_security_compiles_public_http_plan() {
+    let def = RouteDefinition::new(WRAPPED_HTTP_URI, vec![]).with_route_id("wrapped-public");
+    let plan = compile_route_security_plan(&def, &providers(1, None))
+        .expect("compilation must succeed")
+        .expect("wrapped http route without security must get a plan");
+    assert!(matches!(plan.access_mode, AccessMode::Public));
+    assert_eq!(plan.provider_ref, None);
+    assert_eq!(plan.transport, TransportId::Http);
+}
+
+#[test]
+fn wrapped_non_server_compiles_no_plan() {
+    let def = RouteDefinition::new("master:lock:timer:tick?period=1000", vec![])
+        .with_route_id("wrapped-timer");
+    let plan =
+        compile_route_security_plan(&def, &providers(1, None)).expect("compilation must succeed");
+    assert!(plan.is_none(), "wrapped non-server must compile no plan");
+}
+
+#[test]
+fn over_depth_wrapper_chain_rejected() {
+    let mut uri = String::from("http://127.0.0.1:0/x");
+    for _ in 0..MAX_WRAPPER_DEPTH + 1 {
+        uri = format!("master:lock:{uri}");
+    }
+    let def = RouteDefinition::new(uri, vec![]).with_route_id("wrapped-deep");
+    let err = compile_route_security_plan(&def, &providers(1, None))
+        .expect_err("over-depth wrapper chain must be rejected");
+    let msg = err.to_string();
+    assert!(msg.contains("wrapped-deep"), "got: {msg}");
+}
+
+#[test]
+fn ordinary_http_route_classification_unchanged() {
+    let def = RouteDefinition::new("http://127.0.0.1:0/x", vec![])
+        .with_route_id("plain-http")
+        .with_security_policy(allow_policy_config())
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let plan = compile_route_security_plan(&def, &providers(1, None))
+        .expect("compilation must succeed")
+        .expect("plan expected");
+    assert!(matches!(plan.access_mode, AccessMode::Authorized(_)));
+    assert_eq!(plan.transport, TransportId::Http);
+}
+
 // ── wasm: source-route classification (Task 1.2) ──
 
 fn wasm_def(id: &str) -> RouteDefinition {
@@ -559,4 +657,219 @@ async fn gate_ack_does_not_excuse_failed_sibling() {
         !msg.contains("allow_public_exposure"),
         "gate must not be reached by a classification failure: {msg}"
     );
+}
+
+// ── wrapped security embedding, staging, and start tests ──
+
+fn recording_controller(
+    schemes: &[&'static str],
+) -> (
+    crate::lifecycle::adapters::route_controller::DefaultRouteController,
+    Arc<Mutex<Vec<String>>>,
+) {
+    use crate::lifecycle::adapters::route_controller::DefaultRouteController;
+    use crate::shared::components::domain::Registry;
+
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let component_registry = Arc::new(std::sync::Mutex::new(Registry::new()));
+    {
+        let mut guard = component_registry.lock().expect("registry lock");
+        for scheme in schemes.iter().copied() {
+            guard.register(Arc::new(RecordingComponent {
+                scheme,
+                log: Arc::clone(&log),
+            }));
+        }
+    }
+
+    let controller = DefaultRouteController::new(
+        component_registry,
+        Arc::new(camel_api::NoopPlatformService::default()),
+    );
+    (controller, log)
+}
+
+fn wrapped_embed_def() -> RouteDefinition {
+    RouteDefinition::new(WRAPPED_HTTP_URI, vec![])
+        .with_route_id("wrapped-embed")
+        .with_security_authenticator(Arc::new(StubAuth))
+        .with_security_provider("idp-a")
+        .with_provider_registry(Arc::new(providers(1, None)))
+}
+
+#[test]
+fn embedding_compile_entry_points_reject_wrapped_http_security() {
+    let (controller, _log) = recording_controller(&["master"]);
+
+    let err_a = controller
+        .compile_route_definition(wrapped_embed_def())
+        .expect_err("compile_route_definition must reject wrapped http security");
+    assert_wrapped_rejection(err_a, "wrapped-embed");
+
+    let err_b = controller
+        .compile_route_definition_with_generation(wrapped_embed_def(), 1)
+        .expect_err("compile_route_definition_with_generation must reject wrapped http security");
+    assert_wrapped_rejection(err_b, "wrapped-embed");
+}
+
+#[tokio::test]
+async fn staging_rejects_wrapped_http_authenticated_naming_route() {
+    // Socket-free: the stub `master` component never binds sockets;
+    // `127.0.0.1:18080` is a bind-key string only, never bound.
+    let (mut controller, log) = recording_controller(&["master"]);
+    let def = RouteDefinition::new("master:lock:http://127.0.0.1:18080/x", vec![])
+        .with_route_id("wrapped-auth-stage")
+        .with_security_authenticator(Arc::new(StubAuth))
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let err = controller
+        .add_route(def)
+        .await
+        .expect_err("wrapped http authenticated staging must be rejected");
+    assert_wrapped_rejection(err, "wrapped-auth-stage");
+    let recorded = log.lock().expect("recorder log").clone();
+    assert!(
+        !recorded.iter().any(|e| e == "start:master"),
+        "stub consumer must not start: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn staging_rejects_wrapped_http_provider_only_naming_route() {
+    // Socket-free: the stub `master` component never binds sockets;
+    // `127.0.0.1:18080` is a bind-key string only, never bound.
+    let (mut controller, log) = recording_controller(&["master"]);
+    let def = RouteDefinition::new("master:lock:http://127.0.0.1:18080/x", vec![])
+        .with_route_id("wrapped-provider-stage")
+        .with_security_provider("idp-a")
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let err = controller
+        .add_route(def)
+        .await
+        .expect_err("wrapped http provider-only staging must be rejected");
+    assert_wrapped_rejection(err, "wrapped-provider-stage");
+    let recorded = log.lock().expect("recorder log").clone();
+    assert!(
+        !recorded.iter().any(|e| e == "start:master"),
+        "stub consumer must not start: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn staging_rejects_wrapped_http_policy_naming_route() {
+    // Socket-free: the stub `master` component never binds sockets;
+    // `127.0.0.1:18080` is a bind-key string only, never bound.
+    let (mut controller, log) = recording_controller(&["master"]);
+    let def = RouteDefinition::new("master:lock:http://127.0.0.1:18080/x", vec![])
+        .with_route_id("wrapped-policy-stage")
+        .with_security_policy(allow_policy_config())
+        .with_provider_registry(Arc::new(providers(1, None)));
+    let err = controller
+        .add_route(def)
+        .await
+        .expect_err("wrapped http policy staging must be rejected");
+    assert_wrapped_rejection(err, "wrapped-policy-stage");
+    let recorded = log.lock().expect("recorder log").clone();
+    assert!(
+        !recorded.iter().any(|e| e == "start:master"),
+        "stub consumer must not start: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn start_wrapped_public_nonloopback_rejected_by_exposure_gate() {
+    // Socket-free: the stub `master` component never binds sockets;
+    // `0.0.0.0:18099` is a bind-key string only, never bound.
+    let (mut controller, _log) = recording_controller(&["master"]);
+    controller
+        .add_route(
+            RouteDefinition::new("master:lock:http://0.0.0.0:18099/x", vec![])
+                .with_route_id("wrapped-gate"),
+        )
+        .await
+        .expect("wrapped public route stages");
+    let err = controller
+        .start_route("wrapped-gate")
+        .await
+        .expect_err("non-loopback wrapped public route must be refused by the gate");
+    let msg = err.to_string();
+    assert!(msg.contains("0.0.0.0:18099"), "got: {msg}");
+    assert!(msg.contains("wrapped-gate"), "got: {msg}");
+}
+
+#[tokio::test]
+async fn start_wrapped_and_unwrapped_public_siblings_both_named_by_gate() {
+    // Socket-free: the stub `master` and `http` components never bind sockets;
+    // `0.0.0.0:18099` is a bind-key string only, never bound.
+    let (mut controller, _log) = recording_controller(&["master", "http"]);
+    controller
+        .add_route(
+            RouteDefinition::new("http://0.0.0.0:18099/a", vec![]).with_route_id("sibling-plain"),
+        )
+        .await
+        .expect("unwrapped public sibling stages");
+    controller
+        .add_route(
+            RouteDefinition::new("master:lock:http://0.0.0.0:18099/b", vec![])
+                .with_route_id("sibling-wrapped"),
+        )
+        .await
+        .expect("wrapped public sibling stages");
+    let err = controller
+        .start_route("sibling-wrapped")
+        .await
+        .expect_err("non-loopback public siblings must be refused by the gate");
+    let msg = err.to_string();
+    assert!(msg.contains("0.0.0.0:18099"), "got: {msg}");
+    assert!(msg.contains("sibling-plain"), "got: {msg}");
+    assert!(msg.contains("sibling-wrapped"), "got: {msg}");
+}
+
+#[tokio::test]
+async fn start_wrapped_loopback_public_starts() {
+    // Socket-free: the stub `master` component never binds sockets;
+    // `127.0.0.1:18080` is a bind-key string only, never bound.
+    let (mut controller, _log) = recording_controller(&["master"]);
+    controller
+        .add_route(
+            RouteDefinition::new("master:lock:http://127.0.0.1:18080/x", vec![])
+                .with_route_id("wrapped-loopback"),
+        )
+        .await
+        .expect("wrapped loopback public route stages");
+    controller
+        .start_route("wrapped-loopback")
+        .await
+        .expect("wrapped loopback public route starts");
+    controller
+        .stop_route("wrapped-loopback")
+        .await
+        .expect("stop must succeed");
+}
+
+#[tokio::test]
+async fn start_wrapped_public_nonloopback_acknowledged_starts() {
+    // Socket-free: the stub `master` component never binds sockets;
+    // `0.0.0.0:18099` is a bind-key string only, never bound.
+    use crate::lifecycle::adapters::route_controller_trait::BindExposureAcks;
+
+    let (mut controller, _log) = recording_controller(&["master"]);
+    controller.set_bind_exposure_acks(BindExposureAcks::new(std::collections::HashMap::from([(
+        "0.0.0.0:18099".to_string(),
+        true,
+    )])));
+    controller
+        .add_route(
+            RouteDefinition::new("master:lock:http://0.0.0.0:18099/x", vec![])
+                .with_route_id("wrapped-acked"),
+        )
+        .await
+        .expect("acknowledged wrapped public route stages");
+    controller
+        .start_route("wrapped-acked")
+        .await
+        .expect("acknowledged wrapped public route starts");
+    controller
+        .stop_route("wrapped-acked")
+        .await
+        .expect("stop must succeed");
 }

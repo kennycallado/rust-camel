@@ -64,8 +64,15 @@ pub(crate) fn transport_from_uri(uri: &str) -> TransportId {
 const WRAPPER_SCHEMES: [&str; 1] = ["master"];
 
 /// Maximum wrapper nesting (`master:a:master:b:http://…`). A chain deeper than
-/// this is treated as non-HTTP (fail-closed) so a pathological URI terminates.
+/// this stays wrapped so a pathological URI terminates: plan compilation
+/// rejects it with a route-naming error, while the strict terminal-scheme
+/// helpers (`route_is_http_consumer`, `bind_key_from_uri`) classify the
+/// remaining wrapper as non-HTTP / non-listener (fail-closed).
 const MAX_WRAPPER_DEPTH: usize = 8;
+
+/// Rejection message for a wrapped server route that declares security.
+pub(crate) const WRAPPED_SERVER_SECURITY_REJECTION: &str =
+    "security forwarding to a wrapped server delegate is not supported";
 
 /// Strip ONE wrapper layer, returning the delegate URI.
 ///
@@ -92,11 +99,12 @@ fn unwrap_delegate_uri(uri: &str) -> Option<&str> {
 /// layers (`master:<lock>:http://…` → `http://…`).
 ///
 /// Termination is the [`MAX_WRAPPER_DEPTH`] bound (the cycle guard): each
-/// layer strips its own prefix, and a chain that never reaches a terminal
-/// scheme is classified on the wrapper scheme itself (non-HTTP, fail-closed)
-/// instead of recursing forever. Anything not a recognised wrapper is terminal
-/// and returned verbatim.
-fn effective_consumer_uri(uri: &str) -> &str {
+/// layer strips its own prefix; a chain still wrapped at the bound returns
+/// the remaining wrapper URI (plan compilation rejects it with a route-naming
+/// error, and strict terminal-scheme helpers treat it as non-HTTP /
+/// non-listener, fail-closed) instead of recursing forever. Anything not a
+/// recognised wrapper is terminal and returned verbatim.
+pub(crate) fn effective_consumer_uri(uri: &str) -> &str {
     let mut current = uri;
     for _ in 0..MAX_WRAPPER_DEPTH {
         let Some(delegate) = unwrap_delegate_uri(current) else {
@@ -216,22 +224,47 @@ fn resolve_plan_provider(
 /// authenticator, or provider name) never downgrades to `Public` — a missing
 /// or ambiguous provider is a [`CamelError::RouteError`] naming the route.
 /// A route declaring nothing classifies `Public`.
+///
+/// Wrapper routes (`master:<lock>:<delegate>`) are classified on the
+/// effective delegate URI. A wrapped server route that declares any security
+/// is rejected with a route-naming error
+/// ([`WRAPPED_SERVER_SECURITY_REJECTION`]); a wrapped non-server route keeps
+/// `Ok(None)`; a chain still wrapped after [`MAX_WRAPPER_DEPTH`] is rejected
+/// with a route-naming error.
 pub fn compile_route_security_plan(
     definition: &RouteDefinition,
     providers: &ProviderRegistry,
 ) -> Result<Option<RouteSecurityPlan>, CamelError> {
-    let Some(transport) = consumer_transport_from_uri(definition.from_uri()) else {
+    let raw_uri = definition.from_uri();
+    let effective = effective_consumer_uri(raw_uri);
+    let wrapped = effective != raw_uri;
+    let route_id = definition.route_id();
+
+    // A chain still wrapped after the depth bound is an unresolved delegate,
+    // not a classified non-server consumer: fail closed naming the route.
+    if unwrap_delegate_uri(effective).is_some() {
+        return Err(CamelError::RouteError(format!(
+            "route '{route_id}': wrapper chain exceeds the maximum wrapper depth"
+        )));
+    }
+
+    let Some(transport) = consumer_transport_from_uri(effective) else {
         return Ok(None);
     };
-    let route_id = definition.route_id();
     let policy = definition.security_policy_config();
     let declared_provider = definition.security_provider();
+    let authenticator = definition.security_authenticator();
+
+    // Wrapped server delegates cannot receive forwarded security context yet
+    // (rc-c19md): fail closed when the route declares any security.
+    if wrapped && (policy.is_some() || declared_provider.is_some() || authenticator.is_some()) {
+        return Err(CamelError::RouteError(format!(
+            "route '{route_id}': {WRAPPED_SERVER_SECURITY_REJECTION}"
+        )));
+    }
 
     // No security declaration at all → Public (no provider, no extraction).
-    if policy.is_none()
-        && declared_provider.is_none()
-        && definition.security_authenticator().is_none()
-    {
+    if policy.is_none() && declared_provider.is_none() && authenticator.is_none() {
         return Ok(Some(RouteSecurityPlan {
             access_mode: AccessMode::Public,
             provider_ref: None,
