@@ -118,7 +118,7 @@ subject to the bind-host and TLS-mode compatibility checks.
 - **When** `WsConsumer::start_with_listener` starts the consumer with the live listener
 - **Then** the server serves on the listener's address and a producer round-trips a message, with no free-port guess involved
 
-#### Scenario: fresh get_or_spawn binds are unchanged
+#### Scenario: existing get_or_spawn path is unchanged
 
 - **Given** a vacant registry entry for a port
 - **When** a caller spawns a server through the existing `get_or_spawn(host, port, …)` API
