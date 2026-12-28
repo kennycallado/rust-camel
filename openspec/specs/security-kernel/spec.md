@@ -15,11 +15,28 @@ at staging time, before any listener binds. The plan SHALL carry an
 for `Public`), the route's `credential_sources`, and an
 `audience_binding` slot reserved for future enforcement.
 
-A route that declares a security policy or provider SHALL be
-classified `Authenticated` or `Authorized`; it SHALL NOT be
+A route that declares a security policy, provider, or authenticator
+SHALL be classified `Authenticated` or `Authorized`; it SHALL NOT be
 downgraded to `Public` by omission of wiring. A route that declares
-neither is `Public` by default, subject to the per-bind exposure
+none of these is `Public` by default, subject to the per-bind exposure
 gate.
+
+Classification SHALL unwrap delegating wrapper schemes
+(`master:<lock>:<delegate>`) with the core wrapper helper before
+applying the server-transport classifier. Wrapped server routes are
+explicitly exempt from successful compilation when security is
+declared: a wrapped route whose effective consumer is a server
+transport and that declares any security (security policy, security
+authenticator, or security provider) SHALL fail compilation with a
+route-naming error, in both managed staging and the public embedding
+compile entry points (`compile_route_definition` and
+`compile_route_definition_with_generation`). A wrapped server route
+that declares no security SHALL compile a `Public` plan for the
+delegate transport. A wrapped route whose effective consumer is not a
+server transport SHALL compile no plan, matching an unwrapped non-server
+route. A route whose wrapper chain is still wrapped after the wrapper
+depth bound SHALL fail compilation with a route-naming error; a
+still-wrapped URI SHALL NOT be classified as a non-server delegate.
 
 Authorization-only policy forms (`ref`, `wasm`, `permission`) accept
 no `provider` field and classify as `Authorized`: compilation fails
@@ -46,6 +63,48 @@ the controller dispatch check.
 - **WHEN** the application stages routes
 - **THEN** each server route carries a compiled `RouteSecurityPlan`
   and listener construction begins only after compilation succeeds
+
+#### Scenario: wrapped server route with Authenticated declaration fails staging
+
+- **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring an authenticator and a provider registry, with no security policy
+- **WHEN** managed staging runs
+- **THEN** staging fails with an error naming the route, and no listener is bound
+
+#### Scenario: wrapped server route with provider-only declaration fails staging
+
+- **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring only a security provider that resolves in the attached registry
+- **WHEN** managed staging runs
+- **THEN** staging fails with an error naming the route, and no listener is bound
+
+#### Scenario: wrapped server route with authorization policy fails compilation
+
+- **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring a security policy
+- **WHEN** the route is staged
+- **THEN** staging fails with an error naming the route, and no listener is bound
+
+#### Scenario: embedding compile rejects wrapped server route declaring security
+
+- **GIVEN** a route definition with `from: "master:lock:http://127.0.0.1:0/x"` declaring security
+- **WHEN** the definition is compiled through `compile_route_definition` or `compile_route_definition_with_generation`
+- **THEN** compilation fails with an error naming the route
+
+#### Scenario: wrapped server route without security compiles Public delegate plan
+
+- **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring no security
+- **WHEN** plan compilation runs
+- **THEN** the plan is `Public` with transport `Http`
+
+#### Scenario: wrapped non-server consumer compiles no plan
+
+- **GIVEN** a route with `from: "master:lock:timer:tick?period=1000"`
+- **WHEN** plan compilation runs
+- **THEN** compilation returns no plan, matching an unwrapped `timer:` route
+
+#### Scenario: over-depth wrapper chain is rejected
+
+- **GIVEN** a route whose `from` URI nests more `master:` wrappers than the wrapper depth bound around an `http:` delegate
+- **WHEN** plan compilation runs
+- **THEN** compilation fails with an error naming the route
 
 #### Scenario: sole provider satisfies an authorization-only form
 
@@ -302,6 +361,14 @@ its `Public` route count; acknowledgment changes control flow, not
 the audit signal. Loopback binds SHALL permit `Public` routes without
 acknowledgment.
 
+The URI-keyed gate SHALL key routes whose effective consumer is an
+HTTP(S), WS(S), or gRPC listener on the effective listener authority,
+including delegating wrapper schemes (`master:<lock>:<delegate>`)
+keyed on the delegate URI. `mcp:` and `wasm:` binds SHALL keep their
+component-owned gates. Sibling aggregation on a bind SHALL include
+wrapped and unwrapped routes sharing the same delegate listener
+authority.
+
 #### Scenario: non-loopback public bind refused without acknowledgment
 
 - **GIVEN** a listener binding a non-loopback address whose route set
@@ -309,6 +376,24 @@ acknowledgment.
 - **WHEN** listener construction runs the gate
 - **THEN** startup fails with an error naming the bind and the Public
   routes
+
+#### Scenario: wrapped non-loopback public delegate refused without acknowledgment
+
+- **GIVEN** a `master:lock:http://0.0.0.0:<port>/x` route declaring no security and no `allow_public_exposure` for that delegate bind
+- **WHEN** the route starts
+- **THEN** startup fails with an error naming the delegate bind and the route
+
+#### Scenario: wrapped and unwrapped public siblings on one delegate bind are named
+
+- **GIVEN** an unwrapped `http://0.0.0.0:<port>/a` public route and a `master:lock:http://0.0.0.0:<port>/b` public route with no acknowledgment for that bind
+- **WHEN** the wrapped route starts
+- **THEN** startup fails with an error naming the delegate bind and both public routes
+
+#### Scenario: wrapped loopback public delegate passes without acknowledgment
+
+- **GIVEN** a `master:lock:http://127.0.0.1:<port>/x` route declaring no security
+- **WHEN** the route starts
+- **THEN** the route starts and the delegate HTTP consumer serves requests after leadership acquisition
 
 #### Scenario: acknowledged public bind warns at startup
 
