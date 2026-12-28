@@ -1,0 +1,57 @@
+{
+  "kind": "plan",
+  "change": "mqtt-completion-reconciliation",
+  "bd": "rc-amda1",
+  "mission": 848,
+  "verdict": "BLESSED",
+  "blessed": true,
+  "hash": "sha256:b75693b92ebdfa8b06e026b7efbaf6498df5eb438858de82d3e865d63dbc0bcb",
+  "expert": "@experts/e_gpt",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_verdict": "APPROVE",
+  "plan_rounds": 3,
+  "date": "2026-12-28",
+  "spec": {
+    "kind": "spec",
+    "verdict": "BLESSED",
+    "blessed": true,
+    "hash": "sha256:a0ab8a9dfc077aeaebc4a293d0f3da756c3aa8e483892aa1bb7aaf56ad7d7066",
+    "expert": "experts/e_opus",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-amda1-spec-loop-2026-12-28.md",
+    "history": [
+      {
+        "kind": "spec",
+        "round": "escalation close-out",
+        "hash": "sha256:a0ab8a9dfc077aeaebc4a293d0f3da756c3aa8e483892aa1bb7aaf56ad7d7066",
+        "verdict": "BLESSED",
+        "expert": "experts/e_opus",
+        "note": "round-4 fix verified; 5th dispatch not authorized"
+      }
+    ]
+  },
+  "plan_history": [
+    {
+      "round": 1,
+      "hash": "sha256:f20054cad507e54e4ad8015bff225ecd5f5c1a70cc7cbec4dad71d822935eacc",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: capture named MQTT test results from the lane run, not only existence; compare MQTT defaults with 25f215210",
+        "important: cite RabbitMQ one-publish and Kafka success-presence evidence; record neither proves joint scrape (out of scope, escalate to e_opus if needed)"
+      ]
+    },
+    {
+      "round": 2,
+      "hash": "sha256:d009a2525b45619fab5c8d4182dabab3d9ae7b6b67af1290120ed046451f30ef",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: expected MQTT test output must match Rust harness line format"
+      ]
+    },
+    {
+      "round": 3,
+      "hash": "sha256:b75693b92ebdfa8b06e026b7efbaf6498df5eb438858de82d3e865d63dbc0bcb",
+      "verdict": "BLESSED",
+      "expert": "@experts/e_gpt"
+    }
+  ]
+}

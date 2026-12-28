@@ -1,0 +1,52 @@
+{
+  "kind": "holistic-review",
+  "change": "mqtt-completion-reconciliation",
+  "mission": 848,
+  "bd": "rc-amda1",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_session": "ses_d42cb5a3bffenrd5e53Z3XWkif",
+  "date": "2026-12-28",
+  "implementation_head": "f88f7fba3",
+  "range_reviewed": "25f215210...f88f7fba3",
+  "spec_bless_hash": "sha256:a0ab8a9dfc077aeaebc4a293d0f3da756c3aa8e483892aa1bb7aaf56ad7d7066",
+  "plan_bless_hash": "sha256:b75693b92ebdfa8b06e026b7efbaf6498df5eb438858de82d3e865d63dbc0bcb",
+  "rounds": [
+    {
+      "round": "holistic 1",
+      "verdict": "REJECT",
+      "findings": [
+        "Important: park report omitted T1 required blessed-scenario evidence outputs and joint-scrape limitation — added t1_blessed_scenario_evidence (defaults diff DEFAULTS_UNCHANGED_25f215210, JMS component_metrics NO_MATCH, b-prime:jms:consumer-send at consumer.rs:787, pending/confirmed gauge NO_MATCH, b-prime:mqtt:pipeline-failed at consumer.rs:331 + assertions, RabbitMQ one-publish + Kafka presence excerpts, joint-scrape limitation, Kafka observe sites) and t2_context_verification",
+        "Minor: docs/src/components/mqtt.md confirmPublish row left default completion point implicit — now states false returns after enqueue regardless of QoS and qualifies PUBACK/PUBCOMP waits with confirmPublish=true"
+      ],
+      "fix_commit": "f88f7fba3"
+    },
+    {
+      "round": "holistic 2",
+      "verdict": "APPROVE",
+      "findings": []
+    }
+  ],
+  "plan_drift_recorded": [
+    "T1 review 1: fail-fast unreachable-broker claim removed; timeout bounds include network flush separately; QoS 0 confirmation wording narrowed; publishAckTimeoutMs scoped to confirmed QoS 1/2",
+    "T1 review 2: consumer exhausts wording made conditional on reconnect-budget exhaustion",
+    "T2 review 1: timeout wording separates per-attempt handshake timeout from same-10s network flush limit; mqtt:// is the route endpoint scheme and mqtts:// the TLS broker URL scheme (guide URI block corrected); TLS default-features advice corrected",
+    "T2 review 2: blanket route-supervision crash claim removed from guide (matching CONTEXT)",
+    "T3 review 1: park gate table adds conductor additions as explicit N/A (cargo build --workspace, cargo test --workspace --lib, cargo test -p camel-core --test hexagonal_architecture_boundaries_test); doc-guide-test verified standalone PASS; lint-commits explicit STAGE 4 exclusion; lint-gates-lanes shell gate PASS; removed blanket N/A rows for gates that ran in sweep",
+    "T3 review 2: duplicate gate/lane rows removed (one row per gate/lane)",
+    "Holistic 1: park T1 evidence added; confirmPublish default completion point stated"
+  ],
+  "gate_evidence_final_commit": {
+    "openspec_validate_strict": "exit 0 (valid: true, issues: [])",
+    "lint_doc_links": "exit 0 (OK, 861 relative links in 154 pages)",
+    "lint_context_citations": "exit 0 (OK, 0 violations)",
+    "lint_metric_labels": "exit 0 (OK, 0 violations)",
+    "mdbook_test": "exit 0 (cd docs && mdbook test)",
+    "gates_local": "exit 0 (registry 31 passed, 0 failed, 4 default skips lint-commits/lint-bridge-releases/doc-guide-test/cargo-audit; lanes 1 passed, 0 failed: camel-component-mqtt PASS)",
+    "measured_lane": "cargo test -p camel-component-mqtt: 112 lib + 4 integration passed, 0 failed; 12 named tests captured verbatim",
+    "na_rust_gates": "cargo build --workspace; cargo test --workspace --lib; cargo test -p camel-core --test hexagonal_architecture_boundaries_test — N/A, no Rust changed (git diff --name-only 25f215210..HEAD matches none of *.rs, Cargo.*, scripts/**)",
+    "exclusions": "lint-commits explicit STAGE 4 exclusion (runs git fetch); doc-guide-test standalone PASS"
+  },
+  "docs_alignment": "No Rust/API change. Guide and crate CONTEXT align with code, tests, and the blessed delivery-completion-semantics delta. Canonical specs, archive, ADRs, docs/src/components/kafka.md, and .github/.opencode/flake files untouched. Changed paths limited to the change dir plus crates/components/camel-mqtt/CONTEXT.md and docs/src/components/mqtt.md.",
+  "post_merge_note": "holistic review APPROVED; parked at merge gate (no merge/push/tag/archive/bd close performed by the mission)"
+}
