@@ -14,7 +14,7 @@ categories.workspace = true
 camel-api = { workspace = true }
 camel-component-api = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["process", "rt", "macros", "time", "io-util", "sync"] }
+tokio = { workspace = true, features = ["process", "rt", "macros", "time", "io-util", "sync", "net"] }
 tower = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

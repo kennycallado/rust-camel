@@ -1,0 +1,91 @@
+{
+  "kind": "plan",
+  "change": "exec-bounded-pipe-drain",
+  "mission": 854,
+  "bd": "rc-bqq9f",
+  "verdict": "BLESSED",
+  "blessed": true,
+  "hash": "sha256:b15b3d2b91b5f8799599a8fd44ea22702e5fac0429185ab57428ef7f77c06ef1",
+  "expert": "experts/e_opus",
+  "fallback_for": "experts/e_gpt",
+  "date": "2026-12-29",
+  "verdict_doc": ".opencode/fleet/inbox/reference/verdict-eopus-rc-bqq9f-plan-2026-12-29.md",
+  "rationale": "Plan bless ran on @experts/e_opus as recorded fallback after @experts/e_gpt returned a usage limit (mission 854 model policy). First plan verdict was BLESS-WITH-FIXES with F1 (six test names aligned to proposal.md acceptance names) and F2 (cancellation readiness threshold baseline+3); both applied to tasks.md, re-hashed, and the expert's verdict authorized recording BLESSED without another round. Plan passed 9 rounds of r_gpt review (final APPROVE-WITH-FINDINGS, minor non-Linux mode handling fixed) and covers ruling-eopus-rc-bqq9f-spec-loop-2026-12-29 \u00a74 items 1-7 and the STAGE 3/4 gate list.",
+  "spec_bless": {
+    "hash": "sha256:6e04b799355871f6e75ac5c7d6ee1f25d2d3870f08c864690d81134fae451cdd",
+    "expert": "experts/e_opus",
+    "verdict": "BLESSED",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-bqq9f-spec-loop-2026-12-29.md"
+  },
+  "plan_reviews": {
+    "reviewer": "reviewers/r_gpt",
+    "rounds": 9,
+    "final_verdict": "APPROVE-WITH-FINDINGS",
+    "final_minor_applied": "non-Linux mode handling explicit (let _ = mode) and reap_only computed inside Linux branch"
+  },
+  "history": [
+    {
+      "kind": "spec",
+      "round": "first pass",
+      "hash": "sha256:f437b97a2a2b50c4e9291b11ed58976e4f744de7fe2c5af561f278363a13922c",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 1",
+      "hash": "sha256:65b0fc10776bc1556e70a68129c051a5e47a3cb916876937260fdae346ba9ddc",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 2",
+      "hash": "sha256:ebb238404ce644c43acf291c91af526425b86eb1b9dc914366b3209a2f7bc3f0",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 3 (cap)",
+      "hash": "sha256:3138cba53ed8b412e2be66aafd45c0e6fc23e4e34138b83562e75122c79e5c6e",
+      "verdict": "REJECTED",
+      "expert": "experts/e_gpt",
+      "note": "4 Important precision findings; parked blocked: blessing-loop"
+    },
+    {
+      "kind": "spec",
+      "round": "escalation close-out",
+      "hash": "sha256:6e04b799355871f6e75ac5c7d6ee1f25d2d3870f08c864690d81134fae451cdd",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "ruling edits applied verbatim; 5th e_gpt dispatch not authorized"
+    },
+    {
+      "kind": "plan",
+      "round": "first pass",
+      "hash": "sha256:15b773dd0b601a27eb4a1d0cb1afa27116ae6a44a072854c2e7451d41076adbd",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_opus",
+      "fallback_for": "experts/e_gpt",
+      "note": "F1 test renames, F2 readiness threshold baseline+3"
+    },
+    {
+      "kind": "plan",
+      "round": "close-out",
+      "hash": "sha256:597496c6c0008aec32eff1718016d8d1aa451b83a01688a3cb975b001fc6ce5a",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "fallback_for": "experts/e_gpt",
+      "note": "F1+F2 applied; expert authorized BLESSED without another round"
+    },
+    {
+      "kind": "spec",
+      "round": "spec revision r1 \u2014 e_opus escalation ruling",
+      "hash": "sha256:b15b3d2b91b5f8799599a8fd44ea22702e5fac0429185ab57428ef7f77c06ef1",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "exclusive-reaping prerequisite made normative (holistic review r4 Important); text applied verbatim; no new spec-bless loop"
+    }
+  ]
+}

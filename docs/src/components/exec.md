@@ -185,8 +185,8 @@ Input and output headers travel on the Exchange.
 | `CamelExecExitAccepted` | output | bool | `true` if `exit_code` is in `accepted_exit_codes` |
 | `CamelExecTimedOut` | output | bool | `true` if the timeout fired |
 | `CamelExecStderr` | output | string | Lossy-UTF8 stderr, for route predicates |
-| `CamelExecStdoutTruncated` | output | bool | `true` if stdout exceeded `stdout_max_bytes` |
-| `CamelExecStderrTruncated` | output | bool | `true` if stderr exceeded `stderr_max_bytes` |
+| `CamelExecStdoutTruncated` | output | bool | `true` if stdout exceeded `stdout_max_bytes`, or if stdout was unfinished at the post-exit drain freeze or expiry |
+| `CamelExecStderrTruncated` | output | bool | `true` if stderr exceeded `stderr_max_bytes`, or if stderr was unfinished at the post-exit drain freeze or expiry |
 
 With the default `resultBody=json`, the body after a producer call is a JSON `ExecResult`:
 
@@ -233,7 +233,11 @@ Only pre- and during-spawn failures return `Err`: arg policy denial, shell rejec
 
 `timeout_secs` bounds the whole spawn-to-exit window. The `Child` handle is held outside the `tokio::select!` so the kill path can fire after the timeout. On Unix, the producer sends `SIGKILL` to the entire process group (`libc::kill(-pgid, SIGKILL)`). On Windows v1, the producer calls `child.start_kill()` on the immediate child. Process-group tree-kill via Job Objects is a post-v1 change. `kill_on_drop(true)` is set as defense in depth.
 
-When the timeout fires, drain tasks for stdout and stderr keep running. After the kill, pipes close and the tasks finish with whatever bytes they captured. Under `resultBody=json`, the `ExecResult` carries the partial output plus `timed_out: true` and `exit_code: null`; `resultBody=stdout` puts the partial stdout bytes in the body. The headers carry `CamelExecTimedOut: true` in both modes, and `CamelExecExitCode` is omitted because there is no exit code.
+When the timeout fires, drain tasks for stdout and stderr keep running. After the kill and reap, the producer applies the same bounded drain budget as after a normal exit: each drain finishes at EOF or stops when the shared budget expires, because another process can still hold a pipe open. A stream still unfinished at expiry is reported as truncated, and the retained bytes are returned. Under `resultBody=json`, the `ExecResult` carries the partial output plus `timed_out: true` and `exit_code: null`; `resultBody=stdout` puts the partial stdout bytes in the body. The headers carry `CamelExecTimedOut: true` in both modes, and `CamelExecExitCode` is omitted because there is no exit code.
+
+After the child exits, one shared drain budget covers stdin and both output streams. The budget is the remaining profile deadline with a 500 ms grace floor: it is a minimum, never an added extension. On drain expiry with unfinished stdout or stderr, the producer signals the process group on Linux while the child is unreaped (pidfd path), aborts the drain, and reports `timed_out: true` with the retained output. A stdin-only expiry preserves the exit code and sends no group signal. Pipe EOF never clears cap truncation. The Linux post-exit group signal requires that the producer owns child reaping exclusively: no `SIGCHLD=SIG_IGN` or `SA_NOCLDWAIT`, and no external `waitpid` on the spawned child. While the child stays an unreaped zombie, its pid and process-group id cannot be reused, so the group signal is safe. A host that auto-reaps children (`SIGCHLD=SIG_IGN` or `SA_NOCLDWAIT`), or that reaps the spawned child through another waiter, is unsupported and MUST NOT use the `exec` component. On a supported host, when Linux pidfd is unavailable (setup failure or readiness failure) or on a non-Linux platform, the reaping fallback skips only the post-exit group signal; bounded return and permit release still hold.
+
+On platforms without the Linux pidfd non-reaping exit wait, the post-exit drain bound still holds: the producer aborts the stdin/stdout/stderr drain tasks, returns in bounded time, and releases the concurrency permit. On Windows, Tokio implements child stdio with blocking-pool operations, and aborting a drain task does not cancel a blocking pipe read or write that is already running. That blocking worker, and the pipe handle it holds, can stay alive after the exchange returns, until the descendant process that holds the pipe open closes it or exits. Exchanges are not blocked by this, but each such worker uses one blocking-pool thread. Cancellable Windows pipe I/O and descendant cleanup belong to the post-v1 Job Object change (tracked as a follow-up to rc-bqq9f).
 
 ## Errors
 

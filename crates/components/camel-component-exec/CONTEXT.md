@@ -33,7 +33,28 @@ arg-policy eval, shell reject, env build, cwd confinement, stdin cap, semaphore
 acquire, spawn+timeout+drain, result population, metrics+audit. Materialized-only
 in v1. `resultBody=stdout` swaps the `ExecResult` JSON body for
 `Body::Bytes(stdout)` (the truncated bytes when stdout was truncated); the
-headers do not change.
+headers do not change. After the child exits, the producer limits the pipe drain
+to the remaining deadline, with a short grace floor that is a minimum budget and
+never an added extension when time remains; on expiry with unfinished stdout or
+stderr, it signals the process group on Linux while the child is unreaped,
+aborts the drain, reports `timed_out` with the retained output, and releases
+the permit on every path. The Linux post-exit group signal requires that the
+producer owns child reaping exclusively: no `SIGCHLD=SIG_IGN` or `SA_NOCLDWAIT`,
+and no external `waitpid` on the spawned child. While the child stays an
+unreaped zombie, its pid and process-group id cannot be reused, so the group
+signal is safe. A host that auto-reaps children (`SIGCHLD=SIG_IGN` or
+`SA_NOCLDWAIT`), or that reaps the spawned child through another waiter, is
+unsupported and MUST NOT use the `exec` component. On a supported host, when
+Linux pidfd is unavailable (setup failure or readiness failure) or on a
+non-Linux platform, the reaping fallback skips only the post-exit group signal;
+bounded return and permit release still hold, and a stdin-only expiry preserves
+the exit code.
+
+**Post-exit drain bound (Windows residual):** The bound guarantees bounded
+return and permit release on all platforms. On Windows, aborting a drain task
+can leave a Tokio blocking-pool worker in a pipe read or write until the
+descendant that holds the pipe closes it. This is an accepted residual; Job
+Objects (post-v1) remove it (tracked as a follow-up to rc-bqq9f).
 _Avoid_: command runner, process executor
 
 **ArgPolicy**:

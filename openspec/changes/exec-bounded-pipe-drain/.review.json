@@ -1,0 +1,30 @@
+{
+  "kind": "holistic",
+  "change": "exec-bounded-pipe-drain",
+  "mission": 854,
+  "bd": "rc-bqq9f",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_gpt",
+  "date": "2026-12-29",
+  "rounds": 6,
+  "head": "fe0e6b867",
+  "impl_hash": "sha256:see-bless-json-latest",
+  "note": "Round 6 verdict was APPROVE-WITH-FINDINGS with a single Minor doc finding (timeout guide implied the kill always closes pipes); the finding was fixed in commit fe0e6b867 and gates re-ran green. Rounds 1-5 findings (Windows blocking-pool residual via e_opus ruling option (a); lifecycle duplication refactor + test module extraction; Windows -D warnings cfg gates; stale CamelExecExitCode header; zero-copy freeze; exclusive-reaping prerequisite made normative via e_opus escalation) are all resolved. Accepted residuals: Windows blocking-pool worker after abort (documented, post-v1 Job Objects); exec requires exclusive child reaping (normative).",
+  "escalations": [
+    {"kind": "spec close-out", "expert": "experts/e_opus", "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-bqq9f-spec-loop-2026-12-29.md"},
+    {"kind": "plan bless fallback", "expert": "experts/e_opus", "fallback_for": "experts/e_gpt", "verdict_doc": ".opencode/fleet/inbox/reference/verdict-eopus-rc-bqq9f-plan-2026-12-29.md"},
+    {"kind": "Windows residual ruling", "expert": "experts/e_opus", "choice": "(a) spec unchanged; docs residual + follow-up"},
+    {"kind": "spec revision r1", "expert": "experts/e_opus", "hash": "sha256:b15b3d2b91b5f8799599a8fd44ea22702e5fac0429185ab57428ef7f77c06ef1", "note": "exclusive-reaping prerequisite made normative"}
+  ],
+  "gates": {
+    "fmt check": 0,
+    "clippy -p camel-component-exec --all-targets -- -D warnings": 0,
+    "cargo build --workspace": 0,
+    "cargo test --workspace --lib": 0,
+    "cargo test -p camel-core --test hexagonal_architecture_boundaries_test": 0,
+    "cargo test -p camel-component-exec": 0,
+    "openspec validate exec-bounded-pipe-drain --type change --json": 0,
+    "bash scripts/gates-local.sh": 0,
+    "docs mdbook test": 0
+  }
+}

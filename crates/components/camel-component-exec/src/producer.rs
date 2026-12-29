@@ -26,6 +26,9 @@ use crate::headers::{
 use crate::policy;
 use crate::process::{self, RawResult};
 
+#[cfg(all(test, unix))]
+mod drain_tests;
+
 pub struct ExecProducer {
     pub(crate) profile: Arc<ExecProfile>,
     pub(crate) global: Arc<ExecGlobalConfig>,
@@ -92,6 +95,14 @@ impl ExecProducer {
     }
 
     async fn run(&self, ex: &mut Exchange) -> Result<(), CamelError> {
+        self.run_with_mode(ex, process::ExitWatchMode::Auto).await
+    }
+
+    pub(crate) async fn run_with_mode(
+        &self,
+        ex: &mut Exchange,
+        mode: process::ExitWatchMode,
+    ) -> Result<(), CamelError> {
         let start = Instant::now();
         // 1. args
         let args = self.resolve_args(ex)?;
@@ -145,7 +156,7 @@ impl ExecProducer {
         })?;
         // 8. spawn + timeout + drain (child held outside the timeout region — C-1)
         let raw = self
-            .spawn_and_collect(&exe, &args, &env, &cwd, stdin)
+            .spawn_and_collect(&exe, &args, &env, &cwd, stdin, mode)
             .await
             .map_err(|e| pack(&self.route_id, e))?;
         // 9. populate exchange (non-error outcome even on timeout / non-zero exit)
@@ -187,6 +198,7 @@ impl ExecProducer {
                 serde_json::Value::from(accepted),
             );
         } else {
+            h.remove(CAMEL_EXEC_EXIT_CODE);
             h.insert(
                 CAMEL_EXEC_EXIT_ACCEPTED.to_string(),
                 serde_json::Value::from(false),
@@ -241,16 +253,43 @@ impl ExecProducer {
         env: &HashMap<String, String>,
         cwd: &std::path::Path,
         stdin: Bytes,
+        mode: process::ExitWatchMode,
     ) -> Result<RawResult, ExecError> {
         // C-1: spawn OUTSIDE the timeout so the Child handle survives a timeout
         // and kill_tree can fire. kill_on_drop(true) is a belt-and-suspenders guard.
         let mut child = process::spawn(exe, args, env, cwd)?;
+        let mut unreaped_pid: Option<u32> = child.id();
         let stdin_handle = child.stdin.take();
         let out = child.stdout.take();
         let err = child.stderr.take();
+        let pair = process::DrainPair::new();
         // drain + stdin tasks run concurrently; they complete when pipes close.
-        let out_task = tokio::spawn(drain_join(out, self.profile.stdout_max_bytes));
-        let err_task = tokio::spawn(drain_join(err, self.profile.stderr_max_bytes));
+        let out_task = {
+            let pair = Arc::clone(&pair);
+            let cap = self.profile.stdout_max_bytes;
+            tokio::spawn(async move {
+                match out {
+                    Some(reader) => {
+                        process::drain_with_cap_shared(reader, cap, pair, process::DrainStream::Out)
+                            .await
+                    }
+                    None => pair.finish(process::DrainStream::Out),
+                }
+            })
+        };
+        let err_task = {
+            let pair = Arc::clone(&pair);
+            let cap = self.profile.stderr_max_bytes;
+            tokio::spawn(async move {
+                match err {
+                    Some(reader) => {
+                        process::drain_with_cap_shared(reader, cap, pair, process::DrainStream::Err)
+                            .await
+                    }
+                    None => pair.finish(process::DrainStream::Err),
+                }
+            })
+        };
         let stdin_task = tokio::spawn(async move {
             if let Some(mut sin) = stdin_handle {
                 use tokio::io::AsyncWriteExt;
@@ -258,33 +297,152 @@ impl ExecProducer {
                 let _ = sin.shutdown().await;
             }
         });
+        let mut tasks = DrainTasks {
+            stdin: stdin_task,
+            out: out_task,
+            err: err_task,
+        };
 
         let timeout = Duration::from_secs(self.profile.timeout_secs);
-        // select! keeps `child` accessible after either branch (the losing branch's
-        // future is dropped, releasing the &mut borrow). Timeout bounds stdin-write
-        // + wait together (a child that never reads stdin no longer hangs unbounded).
-        let (exit_code, timed_out) = tokio::select! {
-            biased;
-            status = child.wait() => match status {
-                Ok(s) => (s.code(), false),
-                Err(e) => return Err(ExecError::Spawn(e)),
-            },
-            _ = tokio::time::sleep(timeout) => {
-                process::kill_tree(&mut child);
-                let _ = child.wait().await; // reap the killed tree
-                (None, true)
+        let wait_start = Instant::now();
+        let mut exit_code: Option<i32> = None;
+        let mut timed_out = false;
+
+        #[cfg(target_os = "linux")]
+        let pidfd_wait: Option<ExitWait> = {
+            let reap_only = {
+                #[cfg(test)]
+                {
+                    matches!(mode, process::ExitWatchMode::ReapOnly)
+                }
+                #[cfg(not(test))]
+                {
+                    let _ = mode;
+                    false
+                }
+            };
+            if !reap_only && let Some(pid) = unreaped_pid {
+                match process::open_pidfd(pid).and_then(process::register_pidfd) {
+                    Some(afd) => {
+                        let remaining = timeout.saturating_sub(wait_start.elapsed());
+                        tokio::select! {
+                            biased;
+                            ready = process::await_pidfd_readable(&afd) => match ready {
+                                Ok(()) => {
+                                    // Child exited; it stays unreaped so the pid and
+                                    // process-group id cannot be reused while the
+                                    // group signal is still possible.
+                                    Some(ExitWait::Exited { reap_pending: true })
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        error = %e,
+                                        pid,
+                                        "pidfd readability failed; falling back to child.wait"
+                                    );
+                                    None
+                                }
+                            },
+                            _ = tokio::time::sleep(remaining) => Some(ExitWait::TimedOut),
+                        }
+                    }
+                    None => {
+                        tracing::debug!(
+                            pid,
+                            "pidfd exit watch unavailable; falling back to child.wait"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
             }
         };
-        // After success or timeout, collect whatever the drain tasks produced.
-        // (On timeout the pipes close after kill → tasks finish quickly.)
-        let _ = tokio::time::timeout(Duration::from_secs(2), stdin_task).await; // best-effort
-        let (stdout, stdout_tr) = out_task.await.unwrap_or((Bytes::new(), false));
-        let (stderr, stderr_tr) = err_task.await.unwrap_or((Bytes::new(), false));
+
+        #[cfg(not(target_os = "linux"))]
+        let pidfd_wait: Option<ExitWait> = {
+            let _ = mode;
+            None
+        };
+
+        let mut reaped_exit_code: Option<i32> = None;
+        let wait = match pidfd_wait {
+            Some(waited) => waited,
+            None => {
+                let remaining = timeout.saturating_sub(wait_start.elapsed());
+                tokio::select! {
+                    biased;
+                    status = child.wait() => {
+                        let status = status?;
+                        reaped_exit_code = status.code();
+                        ExitWait::Exited { reap_pending: false }
+                    }
+                    _ = tokio::time::sleep(remaining) => ExitWait::TimedOut,
+                }
+            }
+        };
+        match wait {
+            ExitWait::Exited { reap_pending } => {
+                if !reap_pending {
+                    unreaped_pid = None;
+                    exit_code = reaped_exit_code;
+                }
+            }
+            ExitWait::TimedOut => {
+                process::kill_tree(&mut child);
+                let _ = child.wait().await;
+                unreaped_pid = None;
+                timed_out = true;
+                exit_code = None;
+            }
+        }
+
+        // Bounded post-exit drain: remaining time with a short grace floor,
+        // shared by stdin and both output streams.
+        const DRAIN_GRACE: Duration = Duration::from_millis(500);
+        let remaining = timeout.saturating_sub(wait_start.elapsed());
+        let drain_budget = remaining.max(DRAIN_GRACE);
+        let drained = tokio::time::timeout(drain_budget, async {
+            let (s, o, e) = tokio::join!(&mut tasks.stdin, &mut tasks.out, &mut tasks.err);
+            let _ = s;
+            let _ = o;
+            let _ = e;
+        })
+        .await;
+
+        let expired = drained.is_err();
+        let frozen = pair.freeze();
+        if expired {
+            if !frozen.out.done || !frozen.err.done {
+                if let Some(pid) = unreaped_pid {
+                    process::kill_process_group(pid);
+                }
+                tasks.stdin.abort();
+                tasks.out.abort();
+                tasks.err.abort();
+                timed_out = true;
+                exit_code = None;
+            } else {
+                tasks.stdin.abort();
+            }
+        }
+        let stdout = frozen.out.bytes;
+        let stderr = frozen.err.bytes;
+        let stdout_truncated = frozen.out.truncated;
+        let stderr_truncated = frozen.err.truncated;
+
+        if unreaped_pid.take().is_some() {
+            let status = child.wait().await.map_err(ExecError::Spawn)?;
+            if !timed_out {
+                exit_code = status.code();
+            }
+        }
+
         Ok(RawResult {
             stdout,
             stderr,
-            stdout_truncated: stdout_tr,
-            stderr_truncated: stderr_tr,
+            stdout_truncated,
+            stderr_truncated,
             exit_code,
             timed_out,
         })
@@ -349,14 +507,24 @@ impl ExecProducer {
     }
 }
 
-/// Drain an Option<ChildStdout/Stderr> to (Bytes, truncated). Spawned as a task.
-async fn drain_join<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-    r: Option<R>,
-    cap: usize,
-) -> (Bytes, bool) {
-    match r {
-        Some(reader) => process::drain_with_cap(reader, cap).await,
-        None => (Bytes::new(), false),
+/// Outcome of the child exit wait, before ownership and flag transitions.
+enum ExitWait {
+    Exited { reap_pending: bool },
+    TimedOut,
+}
+
+/// Aborts the spawned stdin/stdout/stderr drain tasks when dropped.
+struct DrainTasks {
+    stdin: tokio::task::JoinHandle<()>,
+    out: tokio::task::JoinHandle<()>,
+    err: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DrainTasks {
+    fn drop(&mut self) {
+        self.stdin.abort();
+        self.out.abort();
+        self.err.abort();
     }
 }
 
@@ -423,7 +591,7 @@ mod tests {
         panic!("{name} not found on PATH");
     }
 
-    fn make_global() -> Arc<ExecGlobalConfig> {
+    pub(super) fn make_global() -> Arc<ExecGlobalConfig> {
         let root = std::env::temp_dir().canonicalize().unwrap();
         Arc::new(ExecGlobalConfig {
             canonical_workspace_root: Some(root),
@@ -431,7 +599,7 @@ mod tests {
         })
     }
 
-    fn make_profile(
+    pub(super) fn make_profile(
         exe: &str,
         args_policy: ArgPolicy,
         accepted: Vec<i32>,
@@ -463,7 +631,7 @@ mod tests {
         }
     }
 
-    fn make_producer(profile: ExecProfile) -> ExecProducer {
+    pub(super) fn make_producer(profile: ExecProfile) -> ExecProducer {
         ExecProducer {
             profile: Arc::new(profile),
             global: make_global(),
@@ -476,7 +644,7 @@ mod tests {
     }
 
     /// Helper: set CamelExecArgs header on the exchange.
-    fn set_args(ex: &mut Exchange, args: Vec<&str>) {
+    pub(super) fn set_args(ex: &mut Exchange, args: Vec<&str>) {
         let v: Vec<String> = args.into_iter().map(String::from).collect();
         ex.input.headers.insert(
             crate::headers::CAMEL_EXEC_ARGS.to_string(),
@@ -485,7 +653,7 @@ mod tests {
     }
 
     /// Helper: deserialize the ExecResult JSON from the exchange body.
-    fn result_from_body(ex: &Exchange) -> ExecResult {
+    pub(super) fn result_from_body(ex: &Exchange) -> ExecResult {
         let v = match &ex.input.body {
             Body::Json(v) => v.clone(),
             other => panic!("expected Body::Json, got {other:?}"),
