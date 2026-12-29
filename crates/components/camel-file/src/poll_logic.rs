@@ -114,6 +114,27 @@ impl FileReadLock {
     }
 }
 
+/// Open the consumer's active file with no-follow/nonblocking flags and
+/// verify that the opened handle is a regular file. On Unix, FIFOs, sockets,
+/// devices, and symlink leaves are rejected before any read can block.
+pub(crate) async fn open_consumer_active_file(
+    path: &Path,
+) -> std::io::Result<(fs::File, std::fs::Metadata)> {
+    let f = crate::path_guard::open_options_no_follow_nonblocking()
+        .read(true)
+        .open(path)
+        .await?;
+    let m = f.metadata().await?;
+    #[cfg(unix)]
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok((f, m))
+}
+
 /// Build an idempotency key for a file based on the configured strategy.
 pub(crate) fn build_idempotent_key(
     strategy: crate::IdempotentKey,
@@ -138,8 +159,7 @@ pub(crate) fn build_idempotent_key(
 pub(crate) async fn finalize_locked_file(
     config: &crate::FileConfig,
     lock: &FileReadLock,
-    base_path: &Path,
-    file_name: &str,
+    move_target: Option<&Path>,
 ) {
     match lock {
         FileReadLock::None(path) | FileReadLock::InProcess(path) => {
@@ -150,11 +170,10 @@ pub(crate) async fn finalize_locked_file(
                 if let Err(e) = fs::remove_file(path).await {
                     warn!(file = %path.display(), error = %e, "Failed to delete file");
                 }
-            } else if let Some(ref move_dir) = config.move_to {
-                let target_path = base_path.join(move_dir).join(file_name);
-                if let Err(e) = fs::rename(path, &target_path).await {
-                    warn!(from = %path.display(), to = %target_path.display(), error = %e, "Failed to move file");
-                }
+            } else if let Some(target_path) = move_target
+                && let Err(e) = fs::rename(path, target_path).await
+            {
+                warn!(from = %path.display(), to = %target_path.display(), error = %e, "Failed to move file");
             }
         }
         FileReadLock::Rename { original, locked } => {
@@ -166,13 +185,125 @@ pub(crate) async fn finalize_locked_file(
                 if let Err(e) = fs::remove_file(locked).await {
                     warn!(file = %locked.display(), error = %e, "Failed to delete file");
                 }
-            } else if let Some(ref move_dir) = config.move_to {
-                let target_path = base_path.join(move_dir).join(file_name);
-                if let Err(e) = fs::rename(locked, &target_path).await {
-                    warn!(from = %locked.display(), to = %target_path.display(), error = %e, "Failed to move locked file");
-                }
+            } else if let Some(target_path) = move_target
+                && let Err(e) = fs::rename(locked, target_path).await
+            {
+                warn!(from = %locked.display(), to = %target_path.display(), error = %e, "Failed to move locked file");
             }
         }
+    }
+}
+
+/// Validate a consumer move target directory against the configured base
+/// directory using the strict validator (base canonicalization required, no
+/// lexical fallback). Runs the blocking filesystem validation off the async
+/// runtime.
+async fn validate_move_target(base: &Path, target: &Path) -> Result<(), CamelError> {
+    let base = base.to_path_buf();
+    let target = target.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::path_guard::validate_path_is_within_base_strict(&base, &target)
+    })
+    .await
+    .map_err(|e| CamelError::ProcessorError(format!("Move target validation task failed: {e}")))?
+}
+
+/// Result of preparing a consumer move target before finalization.
+enum MovePreparation {
+    /// Move does not apply (noop, delete, or no `move_to` configured).
+    NotRequested,
+    /// Validated destination file path for the move.
+    Ready(PathBuf),
+    /// Move preparation rejected the target; caller must roll back.
+    Rejected,
+}
+
+/// Validate and create the consumer move target directory, returning the
+/// destination file path only when every containment check passes.
+async fn prepare_move_target(
+    config: &crate::FileConfig,
+    base_path: &Path,
+    file_name: &str,
+) -> MovePreparation {
+    if config.noop || config.delete {
+        return MovePreparation::NotRequested;
+    }
+    let Some(ref move_dir) = config.move_to else {
+        return MovePreparation::NotRequested;
+    };
+
+    if Path::new(move_dir).is_absolute() {
+        warn!(move_to = %move_dir, "Ignoring absolute move_to path outside base directory");
+        return MovePreparation::Rejected;
+    }
+
+    let target_dir = base_path.join(move_dir);
+
+    if let Err(e) = validate_move_target(base_path, &target_dir).await {
+        warn!(dir = %target_dir.display(), error = %e, "Rejecting move_to outside base directory");
+        return MovePreparation::Rejected;
+    }
+
+    if let Err(e) = fs::create_dir_all(&target_dir).await {
+        warn!(dir = %target_dir.display(), error = %e, "Failed to create move directory");
+        return MovePreparation::Rejected;
+    }
+
+    #[cfg(test)]
+    run_post_create_test_hook(&target_dir);
+
+    if let Err(e) = validate_move_target(base_path, &target_dir).await {
+        warn!(dir = %target_dir.display(), error = %e, "Rejecting move_to outside base directory");
+        return MovePreparation::Rejected;
+    }
+
+    MovePreparation::Ready(target_dir.join(file_name))
+}
+
+/// Undo a rejected move attempt: restore or release the read lock and drop any
+/// idempotency key inserted by this attempt so a repaired destination can be
+/// retried on a later poll.
+async fn reject_move_target(
+    lock: &FileReadLock,
+    in_process_locks: &Arc<DashMap<PathBuf, ()>>,
+    idempotent_repo: &Arc<tokio::sync::Mutex<HashSet<String>>>,
+    inserted_idempotency_key: Option<&str>,
+) {
+    if let FileReadLock::Rename { original, locked } = lock {
+        let _ = fs::rename(locked, original).await;
+    }
+    if let FileReadLock::InProcess(path) = lock {
+        in_process_locks.remove(path);
+    }
+    if let Some(key) = inserted_idempotency_key {
+        let mut repo = idempotent_repo.lock().await;
+        repo.remove(key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PostCreateTestHook {
+    pub fixture: PathBuf,
+    pub callback: Box<dyn Fn(&Path) + Send + Sync>,
+}
+
+#[cfg(test)]
+pub(crate) static POST_CREATE_TEST_HOOK: std::sync::Mutex<Option<PostCreateTestHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_post_create_test_hook(target_dir: &Path) {
+    let hook = {
+        let mut guard = POST_CREATE_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(hook) if hook.fixture == target_dir => guard.take(),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        (hook.callback)(target_dir);
     }
 }
 
@@ -316,45 +447,44 @@ pub(crate) async fn poll_one_file(
 
     // --- Read file with timeout ---
 
-    let (file, metadata) = match tokio::time::timeout(config.read_timeout, async {
-        let f = fs::File::open(active_path).await?;
-        let m = f.metadata().await?;
-        Ok::<_, std::io::Error>((f, m))
-    })
-    .await
-    {
-        Ok(Ok((f, m))) => (f, Some(m)),
-        Ok(Err(e)) => {
-            warn!(
-                file = %file_path.display(),
-                error = %e,
-                "Failed to open file"
-            );
-            if let FileReadLock::Rename { original, locked } = &lock {
-                let _ = fs::rename(locked, original).await;
+    let (file, metadata) =
+        match tokio::time::timeout(config.read_timeout, open_consumer_active_file(active_path))
+            .await
+        {
+            Ok(Ok((f, m))) => (f, Some(m)),
+            Ok(Err(e)) => {
+                warn!(
+                    file = %file_path.display(),
+                    error = %e,
+                    "Failed to open file"
+                );
+                if let FileReadLock::Rename { original, locked } = &lock {
+                    let _ = fs::rename(locked, original).await;
+                }
+                if let FileReadLock::InProcess(path) = &lock {
+                    in_process_locks.remove(path);
+                }
+                return Ok(None);
             }
-            if let FileReadLock::InProcess(path) = &lock {
-                in_process_locks.remove(path);
+            Err(_) => {
+                warn!(
+                    file = %file_path.display(),
+                    timeout_ms = config.read_timeout.as_millis(),
+                    "Timeout opening file"
+                );
+                if let FileReadLock::Rename { original, locked } = &lock {
+                    let _ = fs::rename(locked, original).await;
+                }
+                if let FileReadLock::InProcess(path) = &lock {
+                    in_process_locks.remove(path);
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        Err(_) => {
-            warn!(
-                file = %file_path.display(),
-                timeout_ms = config.read_timeout.as_millis(),
-                "Timeout opening file"
-            );
-            if let FileReadLock::Rename { original, locked } = &lock {
-                let _ = fs::rename(locked, original).await;
-            }
-            if let FileReadLock::InProcess(path) = &lock {
-                in_process_locks.remove(path);
-            }
-            return Ok(None);
-        }
-    };
+        };
 
     // --- Idempotency check ---
+
+    let mut inserted_idempotency_key: Option<String> = None;
 
     if let Some(key) = metadata
         .as_ref()
@@ -370,7 +500,8 @@ pub(crate) async fn poll_one_file(
             }
             return Ok(None);
         }
-        repo.insert(key);
+        repo.insert(key.clone());
+        inserted_idempotency_key = Some(key);
     }
 
     // --- Build exchange ---
@@ -475,78 +606,22 @@ pub(crate) async fn poll_one_file(
         seen.insert(file_path.clone());
     }
 
-    if !config.noop
-        && !config.delete
-        && let Some(ref move_dir) = config.move_to
-    {
-        if Path::new(move_dir).is_absolute() {
-            warn!(move_to = %move_dir, "Ignoring absolute move_to path outside base directory");
-            if let FileReadLock::Rename { original, locked } = &lock {
-                let _ = fs::rename(locked, original).await;
-            }
-            if let FileReadLock::InProcess(path) = &lock {
-                in_process_locks.remove(path);
-            }
+    let move_target_path = match prepare_move_target(config, base_path, &file_name).await {
+        MovePreparation::NotRequested => None,
+        MovePreparation::Ready(path) => Some(path),
+        MovePreparation::Rejected => {
+            reject_move_target(
+                &lock,
+                in_process_locks,
+                idempotent_repo,
+                inserted_idempotency_key.as_deref(),
+            )
+            .await;
             return Ok(None);
         }
+    };
 
-        let canonical_base = match fs::canonicalize(base_path).await {
-            Ok(path) => path,
-            Err(e) => {
-                warn!(base = %base_path.display(), error = %e, "Failed to canonicalize base path for move_to validation");
-                if let FileReadLock::Rename { original, locked } = &lock {
-                    let _ = fs::rename(locked, original).await;
-                }
-                if let FileReadLock::InProcess(path) = &lock {
-                    in_process_locks.remove(path);
-                }
-                return Ok(None);
-            }
-        };
-
-        let target_dir = base_path.join(move_dir);
-        let resolved_target_dir = if target_dir.exists() {
-            match fs::canonicalize(&target_dir).await {
-                Ok(path) => path,
-                Err(e) => {
-                    warn!(dir = %target_dir.display(), error = %e, "Failed to canonicalize move target directory");
-                    if let FileReadLock::Rename { original, locked } = &lock {
-                        let _ = fs::rename(locked, original).await;
-                    }
-                    if let FileReadLock::InProcess(path) = &lock {
-                        in_process_locks.remove(path);
-                    }
-                    return Ok(None);
-                }
-            }
-        } else {
-            canonical_base.join(move_dir)
-        };
-
-        if !resolved_target_dir.starts_with(&canonical_base) {
-            warn!(dir = %target_dir.display(), base = %canonical_base.display(), "Skipping move_to outside base directory");
-            if let FileReadLock::Rename { original, locked } = &lock {
-                let _ = fs::rename(locked, original).await;
-            }
-            if let FileReadLock::InProcess(path) = &lock {
-                in_process_locks.remove(path);
-            }
-            return Ok(None);
-        }
-
-        if let Err(e) = fs::create_dir_all(&target_dir).await {
-            warn!(dir = %target_dir.display(), error = %e, "Failed to create move directory");
-            if let FileReadLock::Rename { original, locked } = &lock {
-                let _ = fs::rename(locked, original).await;
-            }
-            if let FileReadLock::InProcess(path) = &lock {
-                in_process_locks.remove(path);
-            }
-            return Ok(None);
-        }
-    }
-
-    finalize_locked_file(config, &lock, base_path, &file_name).await;
+    finalize_locked_file(config, &lock, move_target_path.as_deref()).await;
 
     if !config.noop
         && let Some(ref pattern) = config.done_file_name

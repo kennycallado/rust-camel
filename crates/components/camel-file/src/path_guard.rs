@@ -64,6 +64,28 @@ pub(crate) fn open_options_no_follow() -> OpenOptions {
     opts
 }
 
+/// Open options for the consumer's active-file open: refuse to follow a
+/// symlink leaf (`O_NOFOLLOW`), and set `O_NONBLOCK` so opening a writerless
+/// FIFO does not block waiting for a writer. Device opens are not guaranteed
+/// to be nonblocking under `O_NONBLOCK`; the caller verifies the opened handle
+/// is a regular file after the open returns.
+///
+/// On non-Unix platforms there is no `O_NOFOLLOW`/`O_NONBLOCK` equivalent in
+/// std; fall back to the plain open.
+pub(crate) fn open_options_no_follow_nonblocking() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        // Inherent tokio method (cfg-gated on unix inside tokio); no trait import needed.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        opts
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
+}
+
 pub(crate) fn is_valid_temp_prefix(prefix: &str) -> bool {
     !prefix.contains('\0')
         && !std::path::Path::new(prefix).is_absolute()
@@ -84,69 +106,7 @@ pub(crate) fn validate_path_is_within_base(
         let canonical_base = base_dir.canonicalize().map_err(|e| {
             CamelError::ProcessorError(format!("Cannot canonicalize base directory: {}", e))
         })?;
-
-        // Relative components against the original (non-canonicalized) base.
-        let rel = target_path.strip_prefix(base_dir).map_err(|_| {
-            CamelError::ProcessorError(format!(
-                "Path '{}' is not under base '{}'",
-                target_path.display(),
-                base_dir.display()
-            ))
-        })?;
-        if path_contains_traversal(&rel.to_string_lossy()) {
-            return Err(CamelError::ProcessorError(format!(
-                "Path '{}' contains directory traversal",
-                target_path.display()
-            )));
-        }
-
-        // Symlink-chain rejection: every cumulative component below the base
-        // must be symlink-free at validation time, including symlinks that
-        // resolve inside the canonicalized base (they are mutable
-        // retargeting points). The base itself may be a symlink
-        // (canonicalized above, per the operator contract).
-        let mut cumulative = base_dir.to_path_buf();
-        for component in rel.components() {
-            cumulative.push(component);
-            if std::fs::symlink_metadata(&cumulative).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(CamelError::ProcessorError(format!(
-                    "Path '{}' traverses symlinked component '{}' below base '{}'",
-                    target_path.display(),
-                    cumulative.display(),
-                    base_dir.display()
-                )));
-            }
-        }
-
-        // Nearest-existing-ancestor containment: walk up to the closest
-        // existing ancestor, canonicalize it, and require it to stay within
-        // the canonicalized base. Since the base exists and lexically
-        // prefixes the target, the walk terminates at the base at the
-        // latest; the parent-less fallback degenerates to base containment.
-        let mut ancestor = target_path;
-        while std::fs::symlink_metadata(ancestor).is_err() {
-            match ancestor.parent() {
-                Some(parent) => ancestor = parent,
-                None => {
-                    ancestor = base_dir;
-                    break;
-                }
-            }
-        }
-        let canonical_ancestor = ancestor.canonicalize().map_err(|e| {
-            CamelError::ProcessorError(format!(
-                "Cannot canonicalize existing ancestor '{}': {}",
-                ancestor.display(),
-                e
-            ))
-        })?;
-        if !canonical_ancestor.starts_with(&canonical_base) {
-            return Err(CamelError::ProcessorError(format!(
-                "Path '{}' is outside base directory '{}'",
-                canonical_ancestor.display(),
-                canonical_base.display()
-            )));
-        }
+        validate_with_canonical_base(base_dir, &canonical_base, target_path)
     } else {
         // Base dir doesn't exist yet (auto_create case): nothing below it
         // can be a pre-existing symlink, so a lexical traversal check
@@ -165,7 +125,89 @@ pub(crate) fn validate_path_is_within_base(
                 target_path.display()
             )));
         }
+        Ok(())
+    }
+}
+
+/// Strict variant of [`validate_path_is_within_base`]: the base directory must
+/// exist and canonicalize; there is no lexical fallback. Used by the consumer
+/// move-target confinement path.
+pub(crate) fn validate_path_is_within_base_strict(
+    base_dir: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<(), CamelError> {
+    let canonical_base = base_dir.canonicalize().map_err(|e| {
+        CamelError::ProcessorError(format!("Cannot canonicalize base directory: {}", e))
+    })?;
+    validate_with_canonical_base(base_dir, &canonical_base, target_path)
+}
+
+fn validate_with_canonical_base(
+    base_dir: &std::path::Path,
+    canonical_base: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<(), CamelError> {
+    // Relative components against the original (non-canonicalized) base.
+    let rel = target_path.strip_prefix(base_dir).map_err(|_| {
+        CamelError::ProcessorError(format!(
+            "Path '{}' is not under base '{}'",
+            target_path.display(),
+            base_dir.display()
+        ))
+    })?;
+    if path_contains_traversal(&rel.to_string_lossy()) {
+        return Err(CamelError::ProcessorError(format!(
+            "Path '{}' contains directory traversal",
+            target_path.display()
+        )));
     }
 
+    // Symlink-chain rejection: every cumulative component below the base
+    // must be symlink-free at validation time, including symlinks that
+    // resolve inside the canonicalized base (they are mutable
+    // retargeting points). The base itself may be a symlink
+    // (canonicalized above, per the operator contract).
+    let mut cumulative = base_dir.to_path_buf();
+    for component in rel.components() {
+        cumulative.push(component);
+        if std::fs::symlink_metadata(&cumulative).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(CamelError::ProcessorError(format!(
+                "Path '{}' traverses symlinked component '{}' below base '{}'",
+                target_path.display(),
+                cumulative.display(),
+                base_dir.display()
+            )));
+        }
+    }
+
+    // Nearest-existing-ancestor containment: walk up to the closest
+    // existing ancestor, canonicalize it, and require it to stay within
+    // the canonicalized base. Since the base exists and lexically
+    // prefixes the target, the walk terminates at the base at the
+    // latest; the parent-less fallback degenerates to base containment.
+    let mut ancestor = target_path;
+    while std::fs::symlink_metadata(ancestor).is_err() {
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => {
+                ancestor = base_dir;
+                break;
+            }
+        }
+    }
+    let canonical_ancestor = ancestor.canonicalize().map_err(|e| {
+        CamelError::ProcessorError(format!(
+            "Cannot canonicalize existing ancestor '{}': {}",
+            ancestor.display(),
+            e
+        ))
+    })?;
+    if !canonical_ancestor.starts_with(canonical_base) {
+        return Err(CamelError::ProcessorError(format!(
+            "Path '{}' is outside base directory '{}'",
+            canonical_ancestor.display(),
+            canonical_base.display()
+        )));
+    }
     Ok(())
 }

@@ -1,0 +1,8 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:6154456b756760e0f08f8c46db9042ebf8e67888a54c04c604d173a950830b26",
+  "expert": "@experts/e_gpt",
+  "kind": "plan",
+  "rounds": 3,
+  "recorded_at": "2026-12-29"
+}

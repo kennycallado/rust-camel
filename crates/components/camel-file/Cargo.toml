@@ -38,7 +38,7 @@ dashmap.workspace = true
 camel-api.workspace = true
 camel-component-api = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "process"] }
 
 [lints]
 workspace = true

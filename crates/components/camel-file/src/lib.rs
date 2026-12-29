@@ -3710,6 +3710,485 @@ mod tests {
         assert!(camel_file_canonical_path.ends_with("test.txt"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_open_symlink_leaf_fails_closed_unix() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+        let outside = outside_dir.path();
+        fs::write(outside.join("secret.txt"), b"secret")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), base.join("link.txt")).unwrap();
+
+        let config = FileConfig::from_uri(&format!(
+            "file:{}?noop=true&readLock=Rename",
+            base.display()
+        ))
+        .unwrap();
+
+        let file_path = base.join("link.txt");
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = std::collections::HashSet::new();
+        let in_process_locks = std::sync::Arc::new(DashMap::new());
+        let idempotent_repo = std::sync::Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let result = poll_one_file(
+            &config,
+            file_path,
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            result.is_none(),
+            "symlink leaf must fail closed instead of returning an exchange"
+        );
+        assert!(std::fs::symlink_metadata(base.join("link.txt")).is_ok());
+        assert!(!base.join("link.txt.camel-lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_open_fifo_rejected_without_blocking_unix() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let fifo = base.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `mkfifo` does not retain the pointer.
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert!(
+            std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "expected a FIFO at {}",
+            fifo.display()
+        );
+
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::fifo_probe_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CAMEL_FILE_FIFO_PROBE_DIR", base)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+            .await
+            .expect("FIFO probe blocked")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("FIFO_PROBE_OK"),
+            "missing FIFO_PROBE_OK marker in stdout: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_probe_child() {
+        let Ok(base) = std::env::var("CAMEL_FILE_FIFO_PROBE_DIR") else {
+            return;
+        };
+        let base = std::path::PathBuf::from(base);
+        let fifo = base.join("pipe");
+        let err = crate::poll_logic::open_consumer_active_file(&fifo)
+            .await
+            .expect_err("FIFO open must be rejected as not a regular file");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let config =
+            FileConfig::from_uri(&format!("file:{}?readTimeout=5000", base.display())).unwrap();
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = std::collections::HashSet::new();
+        let in_process_locks = std::sync::Arc::new(DashMap::new());
+        let idempotent_repo = std::sync::Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_one_file(
+                &config,
+                fifo,
+                &base,
+                &include_re,
+                &exclude_re,
+                &mut seen,
+                &in_process_locks,
+                &idempotent_repo,
+            ),
+        )
+        .await
+        .expect("FIFO poll_one_file must not block");
+        let exchange = result.expect("poll_one_file must swallow the open error");
+        assert!(exchange.is_none(), "FIFO must not produce an exchange");
+        println!("FIFO_PROBE_OK");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_move_rejects_planted_ancestor_symlink_unix() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+        let outside = outside_dir.path();
+        fs::write(base.join("in.txt"), b"payload").await.unwrap();
+        std::os::unix::fs::symlink(outside, base.join("moveto")).unwrap();
+
+        let config =
+            FileConfig::from_uri(&format!("file:{}?move=moveto/new", base.display())).unwrap();
+
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = HashSet::new();
+        let in_process_locks = Arc::new(DashMap::new());
+        let idempotent_repo = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let result = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            result.is_none(),
+            "planted symlink move target must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(base.join("in.txt")).unwrap(),
+            b"payload",
+            "source file must stay in place"
+        );
+        assert!(!outside.join("new").exists(), "outside/new must not exist");
+        assert!(!base.join("moveto/new").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_move_rejection_attempts_rename_lock_restore_unix() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+        let outside = outside_dir.path();
+        fs::write(base.join("in.txt"), b"payload").await.unwrap();
+        std::os::unix::fs::symlink(outside, base.join("moveto")).unwrap();
+
+        let config = FileConfig::from_uri(&format!(
+            "file:{}?move=moveto/new&readLock=Rename",
+            base.display()
+        ))
+        .unwrap();
+
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = HashSet::new();
+        let in_process_locks = Arc::new(DashMap::new());
+        let idempotent_repo = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let result = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            result.is_none(),
+            "planted symlink move target must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(base.join("in.txt")).unwrap(),
+            b"payload",
+            "rename lock must be restored to in.txt"
+        );
+        assert!(!base.join("in.txt.camel-lock").exists());
+        assert!(!outside.join("new").exists(), "outside/new must not exist");
+    }
+
+    #[tokio::test]
+    async fn consumer_move_to_nested_nonexistent_dir_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::write(base.join("in.txt"), b"payload").await.unwrap();
+
+        let config = FileConfig::from_uri(&format!("file:{}?move=a/b", base.display())).unwrap();
+
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = HashSet::new();
+        let in_process_locks = Arc::new(DashMap::new());
+        let idempotent_repo = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let result = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_some(), "nested move must produce an exchange");
+        assert_eq!(
+            std::fs::read(base.join("a/b/in.txt")).unwrap(),
+            b"payload",
+            "moved file must land in the nested directory"
+        );
+        assert!(!base.join("in.txt").exists(), "source must be gone");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_move_to_nested_dir_succeeds_with_symlinked_base() {
+        let parent_dir = tempfile::tempdir().unwrap();
+        let parent = parent_dir.path();
+        std::fs::create_dir(parent.join("real")).unwrap();
+        std::os::unix::fs::symlink(parent.join("real"), parent.join("base")).unwrap();
+        let base = parent.join("base");
+        fs::write(base.join("in.txt"), b"payload").await.unwrap();
+
+        let config = FileConfig::from_uri(&format!("file:{}?move=a/b", base.display())).unwrap();
+
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = HashSet::new();
+        let in_process_locks = Arc::new(DashMap::new());
+        let idempotent_repo = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let result = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            &base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            result.is_some(),
+            "move through a symlinked base must produce an exchange"
+        );
+        assert_eq!(
+            std::fs::read(parent.join("real/a/b/in.txt")).unwrap(),
+            b"payload",
+            "moved file must land under the real directory"
+        );
+        assert!(!base.join("in.txt").exists(), "source must be gone");
+    }
+
+    #[test]
+    fn strict_validator_rejects_missing_base_while_producer_accepts() {
+        let parent_dir = tempfile::tempdir().unwrap();
+        let parent = parent_dir.path();
+        let base = parent.join("missing");
+        let target = base.join("a").join("b.txt");
+
+        crate::path_guard::validate_path_is_within_base(&base, &target)
+            .expect("producer validator keeps lexical fallback for a missing base");
+
+        let err = crate::path_guard::validate_path_is_within_base_strict(&base, &target)
+            .expect_err("strict validator must reject a missing base")
+            .to_string();
+        assert!(
+            err.contains("Cannot canonicalize base directory"),
+            "strict error must mention base canonicalization, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_move_post_validation_failure_leaves_no_rename_unix() {
+        use crate::poll_logic::{POST_CREATE_TEST_HOOK, PostCreateTestHook};
+
+        let base_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+        let outside = outside_dir.path();
+        fs::write(base.join("in.txt"), b"payload").await.unwrap();
+
+        let config = FileConfig::from_uri(&format!(
+            "file:{}?move=moveto/new&readLock=InProcess",
+            base.display()
+        ))
+        .unwrap();
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                *POST_CREATE_TEST_HOOK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+        let _guard = HookGuard;
+
+        let fixture = base.join("moveto").join("new");
+        let outside_path = outside.to_path_buf();
+        *POST_CREATE_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PostCreateTestHook {
+            fixture: fixture.clone(),
+            callback: Box::new(move |target_dir: &std::path::Path| {
+                std::fs::remove_dir_all(target_dir).unwrap();
+                std::os::unix::fs::symlink(&outside_path, target_dir).unwrap();
+            }),
+        });
+
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = HashSet::new();
+        let in_process_locks = Arc::new(DashMap::new());
+        let idempotent_repo = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let result = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            result.is_none(),
+            "post-create symlink swap must fail closed"
+        );
+        assert_eq!(
+            std::fs::read(base.join("in.txt")).unwrap(),
+            b"payload",
+            "source file must stay in place"
+        );
+        assert!(
+            !outside.join("in.txt").exists(),
+            "no rename into outside directory"
+        );
+        assert!(
+            in_process_locks.is_empty(),
+            "in-process lock must be released"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumer_move_rejection_releases_idempotency_key_unix() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+        let outside = outside_dir.path();
+        fs::write(base.join("in.txt"), b"payload").await.unwrap();
+        std::os::unix::fs::symlink(outside, base.join("moveto")).unwrap();
+
+        let config = FileConfig::from_uri(&format!(
+            "file:{}?move=moveto/new&idempotentKey=FileName",
+            base.display()
+        ))
+        .unwrap();
+
+        let include_re = None;
+        let exclude_re = None;
+        let mut seen = HashSet::new();
+        let in_process_locks = Arc::new(DashMap::new());
+        let idempotent_repo = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+        let first = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            first.is_none(),
+            "planted symlink move target must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(base.join("in.txt")).unwrap(),
+            b"payload",
+            "source file must stay in place"
+        );
+        assert!(!outside.join("new").exists(), "outside/new must not exist");
+
+        // Repair the destination: replace the symlink with a real directory.
+        std::fs::remove_file(base.join("moveto")).unwrap();
+        std::fs::create_dir(base.join("moveto")).unwrap();
+
+        let second = poll_one_file(
+            &config,
+            base.join("in.txt"),
+            base,
+            &include_re,
+            &exclude_re,
+            &mut seen,
+            &in_process_locks,
+            &idempotent_repo,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            second.is_some(),
+            "a repaired destination must be retried, got no exchange"
+        );
+        assert_eq!(
+            std::fs::read(base.join("moveto/new/in.txt")).unwrap(),
+            b"payload",
+            "moved file must land in the repaired destination"
+        );
+        assert!(
+            !outside.join("new").exists(),
+            "outside/new must still not exist"
+        );
+    }
+
     #[test]
     fn test_try_rename_requires_temp_prefix() {
         let result = FileConfig::from_uri("file:///tmp?fileExist=TryRename");

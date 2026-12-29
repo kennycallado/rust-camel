@@ -98,6 +98,63 @@ Spec reference: `docs/superpowers/specs/2026-06-20-rc-o6o-framework-contract-bug
   header-influenced `file_name`, so it is exchange-data-influenced and needs the full
   confinement of the body write.
 
+## File Consumer: Confinement Contract
+
+Spec reference: `openspec/changes/file-confine-open-move/specs/file-component/spec.md`.
+
+### Active-file open
+
+- The consumer opens the active file with `open_options_no_follow_nonblocking`
+  (`src/path_guard.rs`). On Unix the flags are `O_NOFOLLOW | O_NONBLOCK`. The producer's
+  flag set (`open_options_no_follow`) is unchanged.
+- If the open succeeds, `open_consumer_active_file` (`src/poll_logic.rs`) checks the
+  opened handle's metadata: on Unix any non-regular handle is rejected before any read.
+  A symlink leaf fails at open with `ELOOP`. A socket may fail at open before the metadata
+  check. Open errors also fail closed: the file is not delivered.
+- `O_NONBLOCK` only prevents a writerless FIFO open from blocking. Device opens are not
+  guaranteed to be nonblocking under `O_NONBLOCK`; the handle type check rejects them.
+- On failure the file is not delivered, the read lock is released (an in-process lock is
+  removed; a renamed lock file is renamed back — restoration is attempted, not
+  guaranteed), and the poll continues.
+- The scan-time symlink skip and the behavior for normal regular files are unchanged.
+- On non-Unix platforms the plain open fallback remains.
+
+### Move target
+
+- The consumer's move target is configured with the `move` URI option (`move_to` field).
+  `preMove` and `moveFailed` do not exist in this crate; only `move` (`move_to`) exists.
+- `validate_move_target` (`src/poll_logic.rs`) runs
+  `validate_path_is_within_base_strict` (`src/path_guard.rs`) in `spawn_blocking` before
+  `create_dir_all` and again after it, before the rename. The strict validator requires
+  successful base canonicalization and uses the canonicalized result; there is no lexical
+  fallback.
+- A symlink component below the configured base that is present at pre-validation, or a
+  nearest existing ancestor that canonicalizes outside the canonicalized base, rejects
+  the move before any directory is created. That pre-validation rejection skips the
+  destination rename, produces no exchange, creates no directory or file outside the
+  base, and runs the rejection cleanup. Restoring the original pathname of a renamed
+  lock is attempted, not guaranteed.
+- A post-validation rejection (after `create_dir_all`) prevents the rename and exchange
+  delivery but does not roll back directory creation; directories created before or
+  during the race may remain.
+- A final rename failure after validation is distinct from target rejection: it only logs
+  an error, and the rejection cleanup does not run. Do not assume the file is back at its
+  original pathname.
+- The base itself may be a symlink (canonicalized normally). If the base cannot be
+  canonicalized, the move fails closed.
+- A rejected move releases any idempotency key inserted by that attempt, removes an
+  in-process lock, and attempts to rename a renamed lock file back to its original path
+  (best effort).
+- The check covers the target directory chain (`base/move/...`), not the destination
+  basename; the rename replaces a destination leaf rather than following it. A move into
+  a symlink-free target inside the base succeeds, including target directories that do
+  not yet exist.
+- Residual: a symlink that is present or planted at any point after pre-validation —
+  including before `create_dir_all` starts, during directory creation, or after
+  post-validation — is the documented concurrent-race residual. If post-validation fails,
+  there is no rename and no exchange, but directories created during the race may remain.
+  Rejection clears the in-process lock or attempts rename-lock restoration (best effort).
+
 ## Language
 
 **FileConfig**: URI-deserialized configuration for `file:` endpoints. Holds directory path,
