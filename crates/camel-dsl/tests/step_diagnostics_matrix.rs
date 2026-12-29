@@ -1033,7 +1033,7 @@ fn workspace_dependencies_section(manifest: &str) -> &str {
 /// Pinned checksums: Task 1.5 capture; camel-dsl manifest refreshed for the rc-luew6 contract-test dev-dependencies.
 const CAMEL_DSL_CARGO_TOML_FNV1A_64: u64 = 0xb276_48ba_8169_df54;
 const CAMEL_DSL_CARGO_TOML_BYTES: usize = 2163;
-const WORKSPACE_DEPS_SECTION_FNV1A_64: u64 = 0xbce5_a569_5d9d_e6a2;
+const WORKSPACE_DEPS_SECTION_FNV1A_64: u64 = 0x463d_a319_253f_8c6c;
 const WORKSPACE_DEPS_SECTION_BYTES: usize = 15264;
 
 #[test]
