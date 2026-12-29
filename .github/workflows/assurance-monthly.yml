@@ -811,6 +811,10 @@ jobs:
   kani-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Root rust-toolchain.toml pins stable; override so rustc/cargo resolve to
+      # the Kani nightly the archive's rustc-version check expects.
+      RUSTUP_TOOLCHAIN: ${{ env.KANI_RUST_TOOLCHAIN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

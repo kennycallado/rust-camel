@@ -451,6 +451,9 @@ check_kani_proof_job() {
     "kani-proof toolchain lacks components: llvm-tools, rustc-dev, rust-src, rustfmt" \
     'components: llvm-tools, rustc-dev, rust-src, rustfmt' "$WORK/kani.job"
   require "$ASSERTION" \
+    "kani-proof lacks RUSTUP_TOOLCHAIN override (root rust-toolchain.toml pins stable)" \
+    'RUSTUP_TOOLCHAIN: ${{ env.KANI_RUST_TOOLCHAIN }}' "$WORK/kani.job"
+  require "$ASSERTION" \
     "kani-proof lacks SHA-256 archive verification (sha256sum -c)" \
     'sha256sum -c' "$WORK/kani.job"
   require "$ASSERTION" \
