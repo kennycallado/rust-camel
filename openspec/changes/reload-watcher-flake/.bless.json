@@ -1,0 +1,48 @@
+{
+  "kind": "plan",
+  "verdict": "BLESS",
+  "expert": "@experts/e_gpt",
+  "date": "2026-12-29",
+  "change": "reload-watcher-flake",
+  "bd": "rc-0rt08",
+  "mission": 857,
+  "hash": "sha256:ff06734d28686a61d374b6842865e335c22381d908cbcc06445ced0bc0e481b8",
+  "skip_specs": true,
+  "spec_bless": {
+    "verdict": "BLESS",
+    "hash": "sha256:c7d931f58ec4ea1509b037b4ff8f20cb33272f724cfc3dd13b77ead08ca46416",
+    "session": "ses_d3d9e149fffeR05BKv5BR6v4hD",
+    "commit": "04a304aa6",
+    "rounds": [
+      {
+        "round": 0,
+        "verdict": "BLESS-WITH-FIXES",
+        "session": "ses_d3d9fad45ffetvPNqdypBghOFq",
+        "resolution": "Important fixed: single Write::write (not write_all) + count assert == body.len(), no retry, read-back retained; Linux inotify scope, macOS fence unchanged. Minor fixed: existing route payload b\"routes: []\\nedited: true\" preserved; exact cli-dev-watch scenarios cited; exact counts scoped to route edit, not warm-up."
+      },
+      {
+        "round": 1,
+        "verdict": "BLESS",
+        "hash": "sha256:c7d931f58ec4ea1509b037b4ff8f20cb33272f724cfc3dd13b77ead08ca46416",
+        "session": "ses_d3d9e149fffeR05BKv5BR6v4hD",
+        "resolution": "Minor nonblocking wording left unapplied to preserve blessed hash."
+      }
+    ]
+  },
+  "plan_review": {
+    "reviewer": "@reviewers/r_gpt",
+    "session": "ses_d3d9bf793ffeCK9wLUYcwg2aJL",
+    "rounds": 3,
+    "verdict": "APPROVE",
+    "resolution": "Round 0 REJECT: stress under-count/exit checks + missing workspace-lib and gates-local. Round 1 REJECT: binary selection uniqueness + parallel count validation/per-run exit. Round 2 REJECT: final test checks masked xargs failure (added || exit 1). Round 3 APPROVE, no findings."
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "verdict": "BLESS",
+      "hash": "sha256:ff06734d28686a61d374b6842865e335c22381d908cbcc06445ced0bc0e481b8",
+      "session": "ses_d3d992728ffeyT5kyj2a17zjA6",
+      "resolution": "Minor nonblocking doc-comment line-range citation (tasks.md:38 cites 5102-5126); left unapplied to preserve blessed hash; recorded for park report."
+    }
+  ]
+}

@@ -4998,6 +4998,48 @@ mod tests {
         (shutdown, handle)
     }
 
+    /// Overwrite an existing file in place with ONE `Write::write` syscall and
+    /// NO `O_TRUNC`. On Linux inotify, `O_TRUNC` open emits its own `Modify`
+    /// before the write's `Modify`, and under scheduler delay those two
+    /// reload-kind events can straddle the 20 ms debounce and run a second
+    /// pass (`design.md` §Probe, §Fix). Callers must not shrink the file.
+    fn overwrite_single_write(path: &Path, body: &[u8]) {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for single-write edit");
+        let written = file.write(body).expect("single-write edit");
+        assert_eq!(
+            written,
+            body.len(),
+            "single-write edit must complete in one write syscall"
+        );
+        drop(file);
+        assert_eq!(
+            fs::read(path).expect("read back single-write edit"),
+            body,
+            "single-write edit must leave exactly the requested bytes"
+        );
+    }
+
+    #[test]
+    fn overwrite_single_write_replaces_bytes_in_place() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("route.yaml");
+        fs::write(&path, b"routes: []").expect("seed");
+        overwrite_single_write(&path, b"routes: []\nedited: true");
+        assert_eq!(fs::read(&path).expect("read"), b"routes: []\nedited: true");
+    }
+
+    #[test]
+    #[should_panic(expected = "single-write edit must leave exactly the requested bytes")]
+    fn overwrite_single_write_rejects_shrinking_body() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("route.yaml");
+        fs::write(&path, b"routes: []\nedited: true").expect("seed");
+        overwrite_single_write(&path, b"edited: true");
+    }
+
     /// 65 subdirs `d00`..`d64`, each holding a route yaml.
     fn seed_65_route_folders(root: &Path) -> Vec<PathBuf> {
         let mut route_files = Vec::with_capacity(65);
@@ -5124,6 +5166,10 @@ mod tests {
     /// warm-up delivery moving only the idle sequence and watermark is the
     /// documented after-fence residual.
     /// Every wait names its phase, so a macOS CI timeout reports the exact gate.
+    /// One logical edit is one write syscall (`overwrite_single_write`): no
+    /// truncate-open Modify split on Linux inotify; the exact one-pass and
+    /// one-discovery counts apply to the route edit, not the template warm-up
+    /// (design.md §Fix); the 828 fence stays unchanged.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_edit_runs_exactly_one_pass_over_65_folders() {
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -5207,7 +5253,7 @@ mod tests {
         let _idle_seq_after_first_ack = witness_rx.borrow().0;
         let commits_pre_warmup = target.commits.load(Ordering::SeqCst);
 
-        fs::write(&tracked_path, &warmup_body).expect("warm-up write");
+        overwrite_single_write(&tracked_path, warmup_body.as_bytes());
         // macOS CI load: FSEvents startup-wave settle / event round trip can exceed 5s; headroom is diagnostic, not measured; conditions unchanged
         wait_for_condition_named(
             "warm-up commit payload witness (tracked.jinja dev-target commit)",
@@ -5260,7 +5306,7 @@ mod tests {
             "discovery count moved in the post-drain window"
         );
 
-        fs::write(&route_files[7], "routes: []\nedited: true").expect("edit one route yaml");
+        overwrite_single_write(&route_files[7], b"routes: []\nedited: true");
         // macOS CI load: FSEvents startup-wave settle / event round trip can exceed 5s; headroom is diagnostic, not measured; conditions unchanged
         wait_for_condition_named(
             "post-edit reload pass witness (pass_count > pass_baseline && edited_seen for route_files[7])",

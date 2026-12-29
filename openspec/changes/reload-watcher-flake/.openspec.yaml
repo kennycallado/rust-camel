@@ -1,0 +1,9 @@
+schema: expert-gated
+created: 2026-12-29
+# skip_specs: test-only change (reload_watcher.rs #[cfg(test)] module only);
+# no requirement, scenario, or capability surface changes — cli-dev-watch
+# canon (Bounded watcher event delivery: "one pass per settled edit with
+# more than 64 folders", "reload passes that read more than 64 watched route
+# files settle"; debounce coalesces rapid edits / one batch runs one pass) is
+# untouched. See proposal.md "Spec impact".
+skip_specs: true

@@ -1,0 +1,30 @@
+{
+  "kind": "holistic-review",
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_gpt",
+  "session": "ses_d3d64c8f4ffehntmmzQXAuZ4jj",
+  "date": "2026-12-29",
+  "change": "reload-watcher-flake",
+  "bd": "rc-0rt08",
+  "mission": 857,
+  "impl_head_at_review": "407db6dad",
+  "range_reviewed": "2398cfb9d(merge-base main)...d1a51fe4d",
+  "blessed_hash": "sha256:ff06734d28686a61d374b6842865e335c22381d908cbcc06445ced0bc0e481b8",
+  "findings": [],
+  "discarded_as_absurd_minor": [
+    "tasks.md:38 cites the preceding test's doc-comment range (5102-5126) as the location for the appended doc-comment line; cosmetic, does not obscure the target; left unapplied to preserve the blessed hash."
+  ],
+  "verifications_independent": [
+    "full diff read (only camel-core reload_watcher.rs, test module) plus openspec change dir; production code untouched",
+    "helper: single Write::write, no O_TRUNC, count assert == body.len(), byte-for-byte read-back, no write_all/retry",
+    "both fs::write calls in the one-edit test replaced; payloads preserved (warmup_body, b\"routes: []\\nedited: true\")",
+    "assertions, 828 warm-up fence, 2s quiet window, 500ms observation window, exact +1/+1 attribution unchanged",
+    "helper tests: roundtrip growth + #[should_panic] stale-tail rejection (2 new tests; filter suite 69 -> 71: independently reran 71 passed, 0 failed)",
+    "canonical cli-dev-watch spec untouched (skip_specs true); no API/example/CONTEXT changes needed",
+    "commit series conventional, scoped, no AI attribution; git diff --check clean; worktree clean"
+  ],
+  "residual_risks": [
+    "macOS FSEvents delivery unchanged and covered by existing 828 fence; no macOS host in this mission",
+    "sequential 80-run stress is worker-attested from the original run (holistic reviewer independently reran the filter suite only)"
+  ]
+}
