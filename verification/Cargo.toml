@@ -1,0 +1,20 @@
+[package]
+name = "camel-verification"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+vstd = "=0.0.0-2026-12-20-0236"
+
+[dev-dependencies]
+camel-core = { path = "../crates/camel-core", default-features = false }
+proptest = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

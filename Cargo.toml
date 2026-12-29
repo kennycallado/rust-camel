@@ -54,6 +54,8 @@ exclude = [
     "examples/integration-testing",
     # cargo-fuzz crate: excluded to keep the production lockfile frozen.
     "fuzz",
+    # Verus formal verification crate: excluded to keep workspace crates vstd-free (ADR-0107).
+    "verification",
 ]
 
 [workspace.metadata.crane]

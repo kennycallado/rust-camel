@@ -1,10 +1,11 @@
 name: assurance-monthly
 
 # Monthly deep assurance run (bd rc-2srh, post-epic rc-4g9j cadence decision).
-# Three PARALLEL tool jobs plus a failure-gated baseline retry (D5) — each
-# owns its own 6h budget with a 330min cap — plus a report job that turns
-# findings into a GitHub Issue. The issue is the durable alarm + generated
-# work order; bd remains the tracker.
+# Four PARALLEL tool jobs (fuzz-deep, mutants-baseline, mutants-rotating,
+# verus-proof) plus a failure-gated baseline retry (D5) — fuzz/mutants own a
+# 6h budget with a 330min cap, verus-proof owns a 60min cap — plus a report
+# job that turns findings into a GitHub Issue. The issue is the durable alarm +
+# generated work order; bd remains the tracker.
 #
 # BINDING anti-obstruction policy (inherited from epic rc-4g9j):
 # - Findings NEVER fail the workflow: survivors/crashes become issue content
@@ -56,6 +57,13 @@ env:
   # Pinned by the xtask mutants wrapper (schema + exit codes are 27.x-bound).
   CARGO_MUTANTS_VERSION: "27.1.0"
   FUZZ_SECS: ${{ inputs.fuzz_secs || 900 }}
+  # Verus formal verification pins (ADR-0107 Pilot 1 — lockstep with flake.nix,
+  # verification/Cargo.toml, unpacked version.json, and bundled z3).
+  VERUS_VERSION: "0.2026.12.20.7c69201"
+  VERUS_RUST_VERSION: "1.100.1"
+  VERUS_Z3_VERSION: "4.16.0"
+  VERUS_VSTD_VERSION: "0.0.0-2026-12-20-0236"
+  VERUS_X86_LINUX_SHA256: "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
 
 jobs:
   fuzz-deep:
@@ -584,6 +592,216 @@ jobs:
             ${{ runner.temp }}/mut-wt/target-mutants/stderr.log
             ${{ runner.temp }}/rotation-rationale.txt
 
+  verus-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: ${{ env.VERUS_RUST_VERSION }}
+          components: rustc-dev, llvm-tools
+
+      - name: Verus pin lockstep (flake.nix + verification/Cargo.toml == CI pins)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          flake = pathlib.Path("flake.nix").read_text()
+          cargo = tomllib.loads(pathlib.Path("verification/Cargo.toml").read_text())
+
+          def extract(pattern, text, label):
+              m = re.search(pattern, text, re.DOTALL)
+              if not m or not m.group(1):
+                  sys.exit(f"lockstep error: {label} not found")
+              return m.group(1)
+
+          flake_verus = extract(r'verusVersion\s*=\s*"([^"]+)"', flake, "flake.nix verusVersion")
+          flake_rust = extract(r'verusRustVersion\s*=\s*"([^"]+)"', flake, "flake.nix verusRustVersion")
+          flake_z3 = extract(r'verusZ3Version\s*=\s*"([^"]+)"', flake, "flake.nix verusZ3Version")
+          x86_block = extract(
+              r'verusSources\s*=\s*\{.*?x86_64-linux\s*=\s*\{(.*?)\n\s*\};',
+              flake,
+              "flake.nix verusSources.x86_64-linux",
+          )
+          flake_sha = extract(
+              r'sha256\s*=\s*"([0-9a-f]{64})"',
+              x86_block,
+              "flake.nix verusSources.x86_64-linux.sha256",
+          )
+
+          vstd_dep = cargo.get("dependencies", {}).get("vstd")
+          vstd_raw = (
+              vstd_dep
+              if isinstance(vstd_dep, str)
+              else (vstd_dep.get("version") if isinstance(vstd_dep, dict) else None)
+          )
+          if not vstd_raw:
+              sys.exit("lockstep error: vstd dependency not found in verification/Cargo.toml")
+
+          expected_vstd = "=" + os.environ["VERUS_VSTD_VERSION"]
+          checks = [
+              ("VERUS_VERSION", flake_verus, os.environ["VERUS_VERSION"]),
+              ("VERUS_RUST_VERSION", flake_rust, os.environ["VERUS_RUST_VERSION"]),
+              ("VERUS_Z3_VERSION", flake_z3, os.environ["VERUS_Z3_VERSION"]),
+              ("VERUS_X86_LINUX_SHA256", flake_sha, os.environ["VERUS_X86_LINUX_SHA256"]),
+              ("VERUS_VSTD_VERSION", vstd_raw, expected_vstd),
+          ]
+          for name, actual, expected in checks:
+              if not expected or actual != expected:
+                  sys.exit(f"lockstep drift on {name}: repo={actual!r} ci={expected!r}")
+          print(f"verus pin lockstep OK: verus={flake_verus} rust={flake_rust} z3={flake_z3} vstd={vstd_raw}")
+          PY
+
+      - name: Verification lockfile drift check
+        run: cargo metadata --locked --format-version 1 --manifest-path verification/Cargo.toml > /dev/null
+
+      - id: cache-verus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/verus-bin
+          key: verus-bin-${{ env.VERUS_VERSION }}-${{ env.VERUS_X86_LINUX_SHA256 }}-${{ runner.os }}
+
+      - name: Download, verify SHA-256, and unpack Verus
+        if: steps.cache-verus.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          url="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/verus.zip"
+          printf '%s  %s\n' "$VERUS_X86_LINUX_SHA256" "$RUNNER_TEMP/verus.zip" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/verus-unpack" "$RUNNER_TEMP/verus-bin"
+          mkdir -p "$RUNNER_TEMP/verus-unpack" "$RUNNER_TEMP/verus-bin"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus-unpack"
+          top_entries=("$RUNNER_TEMP/verus-unpack"/*)
+          if [ "${#top_entries[@]}" -eq 1 ] && [ -d "${top_entries[0]}" ]; then
+            mv "${top_entries[0]}"/* "$RUNNER_TEMP/verus-bin/"
+          else
+            mv "$RUNNER_TEMP/verus-unpack"/* "$RUNNER_TEMP/verus-bin/"
+          fi
+          for bin in verus cargo-verus rust_verify z3; do
+            if [ -f "$RUNNER_TEMP/verus-bin/$bin" ]; then
+              chmod +x "$RUNNER_TEMP/verus-bin/$bin"
+            fi
+          done
+          rm -rf "$RUNNER_TEMP/verus-unpack" "$RUNNER_TEMP/verus.zip"
+
+      - name: Expose Verus on PATH + verify archive version.json and bundled Z3
+        run: |
+          set -euo pipefail
+          echo "$RUNNER_TEMP/verus-bin" >> "$GITHUB_PATH"
+          echo "VERUS_Z3_PATH=$RUNNER_TEMP/verus-bin/z3" >> "$GITHUB_ENV"
+          export PATH="$RUNNER_TEMP/verus-bin:$PATH"
+          export VERUS_Z3_PATH="$RUNNER_TEMP/verus-bin/z3"
+          test -f "$RUNNER_TEMP/verus-bin/version.json"
+          arch_ver=$(jq -r '.verus.version // ""' "$RUNNER_TEMP/verus-bin/version.json")
+          arch_tc=$(jq -r '.verus.toolchain // ""' "$RUNNER_TEMP/verus-bin/version.json")
+          if [ -z "$arch_ver" ] || [ "$arch_ver" != "$VERUS_VERSION" ]; then
+            echo "version.json version drift: archive='$arch_ver' expected='$VERUS_VERSION'"
+            exit 1
+          fi
+          if [ -z "$arch_tc" ] || ! printf '%s\n' "$arch_tc" | grep -F "$VERUS_RUST_VERSION" >/dev/null; then
+            echo "version.json toolchain drift: archive='$arch_tc' expected='$VERUS_RUST_VERSION'"
+            exit 1
+          fi
+          z3_out=$("$RUNNER_TEMP/verus-bin/z3" --version)
+          if ! printf '%s\n' "$z3_out" | grep -F "$VERUS_Z3_VERSION" >/dev/null; then
+            echo "bundled z3 drift: got='$z3_out' expected='$VERUS_Z3_VERSION'"
+            exit 1
+          fi
+          verus --version
+          # Upstream cargo-verus 0.2026.12.20.7c69201 exits 2 on `--version`;
+          # verify wrapper discovery via `--help` and `toolchain list` without
+          # `grep -q` (avoids SIGPIPE/EPIPE under `bash -eo pipefail`).
+          cargo verus --help >/dev/null
+          cargo verus toolchain list | grep -F "$VERUS_VERSION" >/dev/null
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          cache-targets: false
+
+      - name: Linked worktree for verification runs
+        run: |
+          mkdir -p "$RUNNER_TEMP/verus-evidence"
+          git worktree add "$RUNNER_TEMP/verus-wt" HEAD
+
+      - name: Run Verus proofs and differential proptest oracle (anti-obstruction)
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/verus-wt"
+          verify_t0=$(date +%s)
+          verify_ec=0
+          CARGO_TARGET_DIR="$RUNNER_TEMP/verus-target" \
+            cargo verus verify --manifest-path verification/Cargo.toml \
+            > "$RUNNER_TEMP/verus-evidence/verus-verify.log" 2>&1 || verify_ec=$?
+          verify_secs=$(( $(date +%s) - verify_t0 ))
+
+          oracle_t0=$(date +%s)
+          oracle_ec=0
+          CARGO_TARGET_DIR="$RUNNER_TEMP/verus-target" \
+            cargo test --manifest-path verification/Cargo.toml \
+            > "$RUNNER_TEMP/verus-evidence/oracle-test.log" 2>&1 || oracle_ec=$?
+          oracle_secs=$(( $(date +%s) - oracle_t0 ))
+
+          verify_results=$(grep "verification results::" "$RUNNER_TEMP/verus-evidence/verus-verify.log" | tail -n 1 || true)
+          rlimit_excerpt=$(grep -iE 'rlimit' "$RUNNER_TEMP/verus-evidence/verus-verify.log" | head -n 20 || true)
+          verify_excerpt=""
+          if [ "$verify_ec" -ne 0 ]; then
+            verify_excerpt=$(grep -iE 'error|rlimit|FAILED|panicked at|assertion' "$RUNNER_TEMP/verus-evidence/verus-verify.log" | grep -vE 'verification results::.*0 errors' | head -n 20 || true)
+          elif [ -n "$rlimit_excerpt" ]; then
+            verify_excerpt="$rlimit_excerpt"
+          fi
+          oracle_excerpt=""
+          if [ "$oracle_ec" -ne 0 ]; then
+            oracle_excerpt=$(grep -iE 'FAILED|panicked at|assertion|Test failed' "$RUNNER_TEMP/verus-evidence/oracle-test.log" | head -n 20 || true)
+          fi
+
+          status="PASS"
+          if [ "$verify_ec" -ne 0 ] || [ "$oracle_ec" -ne 0 ]; then
+            status="FAIL"
+          fi
+
+          {
+            echo "status=$status"
+            echo "verus_version=$VERUS_VERSION"
+            echo "rust_version=$VERUS_RUST_VERSION"
+            echo "z3_version=$VERUS_Z3_VERSION"
+            echo "vstd_version=$VERUS_VSTD_VERSION"
+            echo "verify_exit=$verify_ec"
+            echo "verify_secs=$verify_secs"
+            echo "verify_results=${verify_results:-<none>}"
+            echo "oracle_exit=$oracle_ec"
+            echo "oracle_secs=$oracle_secs"
+            if [ -n "$verify_excerpt" ]; then
+              echo "--- verify excerpt ---"
+              printf '%s\n' "$verify_excerpt"
+            fi
+            if [ -n "$oracle_excerpt" ]; then
+              echo "--- oracle excerpt ---"
+              printf '%s\n' "$oracle_excerpt"
+            fi
+          } > "$RUNNER_TEMP/verus-evidence/verus-summary.txt"
+
+          cat "$RUNNER_TEMP/verus-evidence/verus-summary.txt"
+          # Findings are issue content, not a job failure (anti-obstruction).
+          exit 0
+
+      - name: Cold-checkout assertion
+        if: always()
+        run: if [ -d ./target ]; then echo "./target created in checkout"; exit 1; fi
+
+      - name: Upload Verus evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: art-verus-proof
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/verus-evidence/verus-summary.txt
+            ${{ runner.temp }}/verus-evidence/verus-verify.log
+            ${{ runner.temp }}/verus-evidence/oracle-test.log
+
   report:
     # Body construction is extracted to scripts/assurance-report-body.sh so it
     # can be tested offline. Post-mortem of run 41999707610: runner comms were
@@ -595,7 +813,7 @@ jobs:
     # Contract preserved: findings never fail the job, only missing evidence
     # does, and the baseline-data markers stay byte-identical for next month's
     # survivor diff.
-    needs: [fuzz-deep, mutants-baseline, mutants-baseline-retry, mutants-rotating]
+    needs: [fuzz-deep, mutants-baseline, mutants-baseline-retry, mutants-rotating, verus-proof]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -606,6 +824,7 @@ jobs:
       BASE_RESULT: ${{ needs.mutants-baseline.result }}
       RETRY_RESULT: ${{ needs.mutants-baseline-retry.result }}
       ROT_RESULT: ${{ needs.mutants-rotating.result }}
+      VERUS_RESULT: ${{ needs.verus-proof.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

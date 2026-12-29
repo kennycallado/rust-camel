@@ -24,6 +24,7 @@
 #   BASE_RESULT     (unknown)
 #   RETRY_RESULT    (unknown)
 #   ROT_RESULT      (unknown)
+#   VERUS_RESULT    (unknown)
 #   FUZZ_SECS       (900)
 #   OUT_BODY        (required) issue body output path (overwritten)
 #   OUT_ENV         (required) env file, appended (GITHUB_ENV semantics)
@@ -35,6 +36,7 @@ FUZZ_RESULT="${FUZZ_RESULT:-unknown}"
 BASE_RESULT="${BASE_RESULT:-unknown}"
 RETRY_RESULT="${RETRY_RESULT:-unknown}"
 ROT_RESULT="${ROT_RESULT:-unknown}"
+VERUS_RESULT="${VERUS_RESULT:-unknown}"
 FUZZ_SECS="${FUZZ_SECS:-900}"
 
 if [[ -z "${OUT_BODY:-}" || -z "${OUT_ENV:-}" ]]; then
@@ -227,6 +229,7 @@ fi
 
 OUT_ROT="$(find_artifact art-mutants-rotating outcomes.json)"
 FUZZF="$(find_artifact art-fuzz-deep fuzz-findings.txt)"
+VERUSF="$(find_artifact art-verus-proof verus-summary.txt)"
 
 STAMP="$(date -u +%Y-%m)"
 
@@ -247,6 +250,7 @@ STAMP="$(date -u +%Y-%m)"
   printf '| mutants-baseline | %s |\n' "$BASE_RESULT"
   printf '| mutants-baseline-retry | %s |\n' "$RETRY_RESULT"
   printf '| mutants-rotating | %s |\n' "$ROT_RESULT"
+  printf '| verus-proof | %s |\n' "$VERUS_RESULT"
   printf '\n'
   printf 'failure here means infrastructure, not findings.\n'
   printf '## Fuzz deep (target matrix, %ss each)\n' "$FUZZ_SECS"
@@ -319,6 +323,16 @@ STAMP="$(date -u +%Y-%m)"
       done <<<"$expected_legs"
     fi
   done
+  printf '## Verus formal verification\n'
+  printf '\n'
+  printf '```\n'
+  if is_present "$VERUSF"; then
+    cat "$VERUSF"
+  else
+    printf 'MISSING VERUS SUMMARY (infra failure)\n'
+  fi
+  printf '```\n'
+  printf '\n'
   # Literal backticks in this block are intentional: single-quoted format
   # strings keep bash from command-substituting them.
   printf '%s\n' '## Triage checklist (dedup is mandatory)'
@@ -375,11 +389,15 @@ fi
 if ! is_present "$FUZZF"; then
   INFRA_MISSING="${INFRA_MISSING:+$INFRA_MISSING }fuzz"
 fi
+if ! is_present "$VERUSF"; then
+  INFRA_MISSING="${INFRA_MISSING:+$INFRA_MISSING }verus"
+fi
 
 {
   printf 'OUT_BASE=%s\n' "$OUT_BASE"
   printf 'OUT_ROT=%s\n' "$OUT_ROT"
   printf 'FUZZF=%s\n' "$FUZZF"
+  printf 'VERUSF=%s\n' "$VERUSF"
   printf 'STAMP=%s\n' "$STAMP"
   printf 'INFRA_MISSING=%s\n' "$INFRA_MISSING"
 } >> "$OUT_ENV"

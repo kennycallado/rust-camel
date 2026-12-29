@@ -358,6 +358,75 @@ check_report_needs_retry() {
     'RETRY_RESULT: ${{ needs.mutants-baseline-retry.result }}' "$WORK/report.job"
 }
 
+# j. verus-proof job (ADR-0107 Pilot 1): 5 workflow pins, pinned toolchain
+#    components, lockfile drift check, SHA-256 verification, version.json check,
+#    cold-checkout assertion, and fail-closed evidence upload.
+check_verus_proof_job() {
+  ASSERTION="verus-proof job"
+  require "$ASSERTION" \
+    "workflow env does not define VERUS_VERSION" \
+    '  VERUS_VERSION:' "$WORKFLOW"
+  require "$ASSERTION" \
+    "workflow env does not define VERUS_RUST_VERSION" \
+    '  VERUS_RUST_VERSION:' "$WORKFLOW"
+  require "$ASSERTION" \
+    "workflow env does not define VERUS_Z3_VERSION" \
+    '  VERUS_Z3_VERSION:' "$WORKFLOW"
+  require "$ASSERTION" \
+    "workflow env does not define VERUS_VSTD_VERSION" \
+    '  VERUS_VSTD_VERSION:' "$WORKFLOW"
+  require "$ASSERTION" \
+    "workflow env does not define VERUS_X86_LINUX_SHA256" \
+    '  VERUS_X86_LINUX_SHA256:' "$WORKFLOW"
+
+  extract_job "$WORKFLOW" verus-proof "$WORK/verus.job"
+  if [[ ! -s "$WORK/verus.job" ]]; then
+    fail "$ASSERTION" "job verus-proof not found in $WORKFLOW"
+  fi
+
+  require "$ASSERTION" \
+    "verus-proof toolchain lacks components: rustc-dev, llvm-tools" \
+    'components: rustc-dev, llvm-tools' "$WORK/verus.job"
+  require "$ASSERTION" \
+    "verus-proof lacks verification lockfile drift check" \
+    'cargo metadata --locked --format-version 1 --manifest-path verification/Cargo.toml' \
+    "$WORK/verus.job"
+  require "$ASSERTION" \
+    "verus-proof lacks SHA-256 archive verification (sha256sum -c)" \
+    'sha256sum -c' "$WORK/verus.job"
+  require "$ASSERTION" \
+    "verus-proof lacks unpacked version.json check" \
+    'version.json' "$WORK/verus.job"
+  require "$ASSERTION" \
+    "verus-proof lacks Cold-checkout assertion" \
+    'Cold-checkout assertion' "$WORK/verus.job"
+  require "$ASSERTION" \
+    "verus-proof lacks art-verus-proof artifact upload" \
+    'art-verus-proof' "$WORK/verus.job"
+  require "$ASSERTION" \
+    "verus-proof artifact upload lacks if-no-files-found: error" \
+    'if-no-files-found: error' "$WORK/verus.job"
+}
+
+# k. report wiring: verus-proof is a report dependency and its raw result is
+#    passed to the body script.
+check_report_needs_verus() {
+  ASSERTION="report needs verus"
+  extract_job "$WORKFLOW" report "$WORK/report.job"
+  if [[ ! -s "$WORK/report.job" ]]; then
+    fail "$ASSERTION" "job report not found in $WORKFLOW"
+  fi
+
+  local needs_line
+  needs_line="$(grep -E '^    needs:' "$WORK/report.job" || true)"
+  if ! grep -Fq 'verus-proof' <<<"$needs_line"; then
+    fail "$ASSERTION" "report job needs does not list verus-proof"
+  fi
+  require "$ASSERTION" \
+    "report job does not pass VERUS_RESULT to the body script" \
+    'VERUS_RESULT: ${{ needs.verus-proof.result }}' "$WORK/report.job"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -383,6 +452,8 @@ main() {
     check_retry_job
     check_rotating_evidence
     check_report_needs_retry
+    check_verus_proof_job
+    check_report_needs_verus
   )
 
   local name

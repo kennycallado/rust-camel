@@ -1,6 +1,7 @@
 /target
 /target-fuzz/
 /target-mutants/
+/verification/target/
 /.worktrees
 /pages-artifact/
 docs/*

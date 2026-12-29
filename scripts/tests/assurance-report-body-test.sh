@@ -202,14 +202,40 @@ make_config_artifact() {
   make_config "$root"
 }
 
+make_verus_artifact() {
+  local root="$1"
+  local dir="$root/art-verus-proof"
+  mkdir -p "$dir"
+  cat >"$dir/verus-summary.txt" <<'TXT'
+status=PASS
+verify_exit=0
+oracle_exit=0
+verify_results=verification results:: 12 verified, 0 errors
+TXT
+}
+
+make_verus_failed_proof_artifact() {
+  local root="$1"
+  local dir="$root/art-verus-proof"
+  mkdir -p "$dir"
+  cat >"$dir/verus-summary.txt" <<'TXT'
+status=FAIL
+verify_exit=1
+oracle_exit=0
+verify_results=verification results:: 11 verified, 1 errors
+error: assertion failed in lemma_compaction_replay_equivalence
+TXT
+}
+
 # Complete evidence tree: baseline outcomes + rotating outcomes/rationale +
-# fuzz findings + rotation config.
+# fuzz findings + rotation config + verus summary.
 make_all_present() {
   local root="$1"
   make_baseline_artifact "$root"
   make_rotating_artifact "$root"
   make_fuzz_artifact "$root"
   make_config_artifact "$root"
+  make_verus_artifact "$root"
 }
 
 # ---------------------------------------------------------------------------
@@ -363,6 +389,7 @@ run_body_to() {
     BASE_RESULT="${SCEN_BASE_RESULT:-unknown}" \
     RETRY_RESULT="${SCEN_RETRY_RESULT:-unknown}" \
     ROT_RESULT="${SCEN_ROT_RESULT:-unknown}" \
+    VERUS_RESULT="${SCEN_VERUS_RESULT:-unknown}" \
     bash "$BODY_SCRIPT" >"$WORK/stdout.log" 2>"$WORK/stderr.log"
   STATUS=$?
   set -e
@@ -394,6 +421,7 @@ run_publish() {
     OUT_BASE="$OUT_BASE" \
     OUT_ROT="$OUT_ROT" \
     FUZZF="$FUZZF" \
+    VERUSF="$VERUSF" \
     INFRA_MISSING="$INFRA_MISSING" \
     RUNNER_TEMP="$runner_temp" \
     STUB_PREV_EXISTS="$prev_exists" \
@@ -646,6 +674,7 @@ t_baseline_missing() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "## Mutants baseline: MISSING OUTCOMES (infra failure)" || return 1
@@ -657,6 +686,7 @@ t_baseline_missing() {
 t_fuzz_missing() {
   make_baseline_artifact "$WORK/artifacts"
   make_rotating_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "MISSING FUZZ FINDINGS (infra failure)" || return 1
@@ -668,6 +698,7 @@ t_rotation_missing() {
   make_outcomes "$WORK/artifacts/art-mutants-rotating/mut-wt/target-mutants/run-2026-11"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "MISSING ROTATION RATIONALE (infra failure)" || return 1
@@ -682,12 +713,15 @@ t_zero_artifacts() {
   assert_body_line "| fuzz-deep | unknown |" || return 1
   assert_body_line "| mutants-baseline | unknown |" || return 1
   assert_body_line "| mutants-rotating | unknown |" || return 1
+  assert_body_line "| verus-proof | unknown |" || return 1
   assert_body_line "MISSING FUZZ FINDINGS (infra failure)" || return 1
   assert_body_line "## Mutants baseline: MISSING OUTCOMES (infra failure)" || return 1
   assert_body_line "## Mutants rotating: MISSING OUTCOMES (infra failure)" || return 1
+  assert_body_line "MISSING VERUS SUMMARY (infra failure)" || return 1
   assert_body_line "MISSING ROTATION RATIONALE (infra failure)" || return 1
-  assert_env_value INFRA_MISSING "baseline rotating fuzz" || return 1
+  assert_env_value INFRA_MISSING "baseline rotating fuzz verus" || return 1
   assert_env_value OUT_BASE "" || return 1
+  assert_env_value VERUSF "" || return 1
 }
 
 t_markers_preserved() {
@@ -708,6 +742,7 @@ t_baseline_legs_all_present() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   # 3 legs x (caught+missed+unviable) + one merged baseline entry.
@@ -732,6 +767,7 @@ t_baseline_legs_one_missing() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_contains "MISSING baseline leg: $LEG_JMS" || return 1
@@ -746,6 +782,7 @@ t_baseline_legs_partial() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_contains "PARTIAL baseline leg: $LEG_JMS (run did not complete)" || return 1
@@ -829,6 +866,7 @@ t_retry_no_config_falls_back_to_legacy() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_markers_exactly "$RETRY_A_BASE" || return 1
@@ -850,6 +888,65 @@ t_retry_table_row() {
   following="$(awk '/^\| mutants-baseline \|/ { getline; print; exit }' "$WORK/body.md")"
   if [[ "$following" != "| mutants-baseline-retry | failure |" ]]; then
     FAIL_DETAIL="retry row must directly follow the base row, got '$following'"
+    return 1
+  fi
+}
+
+# --- Verus formal verification (ADR-0107 Pilot 1) ---------------------------
+
+t_verus_missing() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_JMS" "$LEG_SURV_JMS" 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_line "## Verus formal verification" || return 1
+  assert_body_line "MISSING VERUS SUMMARY (infra failure)" || return 1
+  assert_env_value INFRA_MISSING "verus" || return 1
+  assert_env_value VERUSF "" || return 1
+}
+
+t_verus_proof_failure_non_infra() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_JMS" "$LEG_SURV_JMS" 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  make_verus_failed_proof_artifact "$WORK/artifacts"
+  SCEN_VERUS_RESULT=success
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_line "| verus-proof | success |" || return 1
+  assert_body_line "## Verus formal verification" || return 1
+  assert_body_line "status=FAIL" || return 1
+  assert_body_line "verify_exit=1" || return 1
+  assert_no_missing_lines || return 1
+  assert_env_value INFRA_MISSING "" || return 1
+}
+
+t_verus_table_row_placement() {
+  mkdir -p "$WORK/artifacts"
+  SCEN_BASE_RESULT=failure
+  SCEN_RETRY_RESULT=failure
+  SCEN_ROT_RESULT=success
+  SCEN_VERUS_RESULT=success
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  local after_base after_rot
+  after_base="$(awk '/^\| mutants-baseline \|/ { getline; print; exit }' "$WORK/body.md")"
+  if [[ "$after_base" != "| mutants-baseline-retry | failure |" ]]; then
+    FAIL_DETAIL="retry row must directly follow mutants-baseline, got '$after_base'"
+    return 1
+  fi
+  after_rot="$(awk '/^\| mutants-rotating \|/ { getline; print; exit }' "$WORK/body.md")"
+  if [[ "$after_rot" != "| verus-proof | success |" ]]; then
+    FAIL_DETAIL="verus-proof row must directly follow mutants-rotating, got '$after_rot'"
     return 1
   fi
 }
@@ -918,6 +1015,7 @@ prepare_publish_env() {
   OUT_BASE="$(env_value OUT_BASE)"
   OUT_ROT="$(env_value OUT_ROT)"
   FUZZF="$(env_value FUZZF)"
+  VERUSF="$(env_value VERUSF)"
   INFRA_MISSING="$(env_value INFRA_MISSING)"
 
   cp "$runner_temp/issue-body.md" "$WORK/expected-body.md"
@@ -932,8 +1030,8 @@ t_publish_zero_artifacts_prev_exists() {
   run_body_to "$WORK/artifacts" "$runner_temp/issue-body.md"
   assert_status 0 || return 1
   prepare_publish_env "$runner_temp" || return 1
-  if [[ "$INFRA_MISSING" != "baseline rotating fuzz" ]]; then
-    FAIL_DETAIL="expected INFRA_MISSING='baseline rotating fuzz', got '$INFRA_MISSING'"
+  if [[ "$INFRA_MISSING" != "baseline rotating fuzz verus" ]]; then
+    FAIL_DETAIL="expected INFRA_MISSING='baseline rotating fuzz verus', got '$INFRA_MISSING'"
     return 1
   fi
 
@@ -957,6 +1055,7 @@ t_publish_zero_survivors_prev_exists() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
 
   run_body_to "$WORK/artifacts" "$runner_temp/issue-body.md"
   assert_status 0 || return 1
@@ -1025,6 +1124,9 @@ main() {
     t_retry_unrecovered
     t_retry_no_config_falls_back_to_legacy
     t_retry_table_row
+    t_verus_missing
+    t_verus_proof_failure_non_infra
+    t_verus_table_row_placement
     t_malformed_present_file
     t_unwritable_output
     t_usage_errors
@@ -1045,8 +1147,8 @@ main() {
     FAIL_DETAIL=""
     SKIP_DETAIL=""
     BODY_SOURCE=""
-    unset SCEN_FUZZ_RESULT SCEN_BASE_RESULT SCEN_RETRY_RESULT SCEN_ROT_RESULT
-    unset STAMP OUT_BASE OUT_ROT FUZZF INFRA_MISSING
+    unset SCEN_FUZZ_RESULT SCEN_BASE_RESULT SCEN_RETRY_RESULT SCEN_ROT_RESULT SCEN_VERUS_RESULT
+    unset STAMP OUT_BASE OUT_ROT FUZZF VERUSF INFRA_MISSING
     rc=0
     "$name" || rc=$?
 
