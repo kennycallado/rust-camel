@@ -279,7 +279,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camel-api"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "camel-auth"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "camel-bean"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "camel-bean-macros"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "camel-component-api"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "camel-core"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "camel-endpoint"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "camel-endpoint-macros"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "camel-json-schema"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "jsonschema",
  "noyalib",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "camel-language-api"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "camel-language-simple"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "camel-processor"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "async-stream",
  "async-trait",
