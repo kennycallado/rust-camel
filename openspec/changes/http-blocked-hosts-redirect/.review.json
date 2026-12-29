@@ -1,0 +1,16 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "fallback_for": "reviewers/r_gpt",
+  "fallback_reason": "r_gpt usage limit / 429 pool exhausted (mission order fallback channel, mission 849 precedent)",
+  "change": "http-blocked-hosts-redirect",
+  "bd": "rc-h2sfl",
+  "impl_hash": "8e0e4ce29a45a547f630d9e88a23b023c1c762ed",
+  "base": "4cfe8420da62851b4b5278b3c0a12e8167575cec",
+  "bless_hash": "sha256:f5c7c8d626680ba3ff52519aac20596b609d3b20aa2f06e7f0308ec311f64e64",
+  "history": [
+    "holistic review: APPROVE-WITH-FINDINGS (all Minor: IPv6-literal bracket matching pre-existing/out-of-scope; README blockedHosts row; optional hop IP-literal/trailing-dot test; duplicated 6-line rejection block noted)",
+    "minors 2 and 3 fixed in 8e0e4ce29; minor 1 deferred to park recommendation (no bd create allowed by order); minor 4 accepted",
+    "confirm re-review: APPROVE"
+  ]
+}

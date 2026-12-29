@@ -11,6 +11,17 @@ use camel_component_api::CamelError;
 use crate::config::HttpConfig;
 use crate::{HttpEndpointConfig, build_client, redact_url_for_diagnostics, uri_host_allowed};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RESOLVER_SPY: std::sync::Arc<ResolverSpy>;
+}
+
+#[cfg(test)]
+pub(crate) struct ResolverSpy {
+    pub(crate) calls: std::sync::atomic::AtomicUsize,
+    pub(crate) addrs: Vec<std::net::SocketAddr>,
+}
+
 /// Whether a header carries credentials that must not be replayed to a
 /// cross-origin redirect target (F2-5). Header names are case-insensitive
 /// per RFC 9110; `HeaderName` comparison is already normalized, so match on
@@ -27,6 +38,24 @@ fn is_sensitive_redirect_header(name: &reqwest::header::HeaderName, is_downgrade
         // Proxy credentials are additionally stripped on https→http downgrade
         // (same-origin proxy creds must never ride a cleartext hop).
         || (is_downgrade && n == "proxy-authorization")
+}
+
+/// Whether `host` matches any entry in `blocked_hosts`.
+///
+/// Matching normalizes case and a trailing root dot (`host.` == `host`, per
+/// DNS FQDN semantics), and treats a blocklist entry as covering its
+/// subdomains: blocking `internal.example` must also block
+/// `api.internal.example` — operators read a blocklist entry as "this host
+/// and everything under it".
+pub(crate) fn host_is_blocked(host: &str, blocked_hosts: &[String]) -> bool {
+    let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
+    blocked_hosts.iter().any(|blocked| {
+        let norm_blocked = blocked.trim_end_matches('.').to_ascii_lowercase();
+        norm_host == norm_blocked
+            || norm_host
+                .strip_suffix(norm_blocked.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 pub(crate) fn validate_url_for_ssrf(
@@ -47,26 +76,14 @@ pub(crate) fn validate_url_for_ssrf(
         }
     }
 
-    // Check blocked hosts (audit 2026-08-31, F2-2). Matching normalizes case
-    // and a trailing root dot (`host.` == `host`, per DNS FQDN semantics), and
-    // treats a blocklist entry as covering its subdomains: blocking
-    // `internal.example` must also block `api.internal.example` — operators
-    // read a blocklist entry as "this host and everything under it".
-    if let Some(host) = parsed.host_str() {
-        let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
-        let is_blocked = config.blocked_hosts.iter().any(|blocked| {
-            let norm_blocked = blocked.trim_end_matches('.').to_ascii_lowercase();
-            norm_host == norm_blocked
-                || norm_host
-                    .strip_suffix(norm_blocked.as_str())
-                    .is_some_and(|prefix| prefix.ends_with('.'))
-        });
-        if is_blocked {
-            return Err(CamelError::ProcessorError(format!(
-                "Host '{}' is blocked",
-                host
-            )));
-        }
+    // Check blocked hosts (audit 2026-08-31, F2-2).
+    if let Some(host) = parsed.host_str()
+        && self::host_is_blocked(host, &config.blocked_hosts)
+    {
+        return Err(CamelError::ProcessorError(format!(
+            "Host '{}' is blocked",
+            host
+        )));
     }
 
     // Check IP literals
@@ -135,14 +152,21 @@ pub(crate) async fn resolve_and_validate_host(
     port: u16,
     allow_internal: bool,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
-    let resolved: Vec<std::net::SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host, port)),
-    )
+    let resolved: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(5), async {
+        #[cfg(test)]
+        if let Ok(addrs) = RESOLVER_SPY.try_with(|spy| {
+            spy.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            spy.addrs.clone()
+        }) {
+            return Ok(addrs);
+        }
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(|it| it.collect::<Vec<_>>())
+    })
     .await
     .map_err(|_| "DNS resolution timed out (5s)".to_string())?
-    .map_err(|e| format!("DNS resolution failed: {e}"))?
-    .collect();
+    .map_err(|e| format!("DNS resolution failed: {e}"))?;
 
     // An empty resolution must fail closed on both branches: under
     // allow_internal=true it would otherwise return an empty pin set, which
@@ -454,6 +478,15 @@ pub(crate) async fn send_with_ssrf_safe_redirects(
             )));
         }
 
+        if let Some(host) = redirect_url.host_str()
+            && self::host_is_blocked(host, &endpoint_config.blocked_hosts)
+        {
+            return Err(CamelError::ProcessorError(format!(
+                "Host '{}' is blocked",
+                host
+            )));
+        }
+
         // SSRF validation: resolve and validate the redirect target
         let resolved_addrs = validate_redirect_target_for_ssrf(
             &redirect_url,
@@ -556,6 +589,47 @@ mod tests {
         cfg.allow_internal = true;
         let allowed = validate_url_for_ssrf("http://127.0.0.1/api", &cfg);
         assert!(allowed.is_ok());
+    }
+
+    #[test]
+    fn host_is_blocked_semantics_table() {
+        let blocked = ["blocked.local".to_string(), "10.0.0.5".to_string()];
+        for host in [
+            "blocked.local",
+            "blocked.local.",
+            "BLOCKED.LOCAL",
+            "api.blocked.local",
+            "a.b.blocked.local.",
+            "10.0.0.5",
+        ] {
+            assert!(
+                super::host_is_blocked(host, &blocked),
+                "{host} must be blocked"
+            );
+        }
+        for host in ["evilblocked.local", "blocked.local.evil"] {
+            assert!(
+                !super::host_is_blocked(host, &blocked),
+                "{host} must be allowed"
+            );
+        }
+        assert!(
+            !super::host_is_blocked("blocked.local", &[]),
+            "empty blocklist must allow everything"
+        );
+    }
+
+    #[test]
+    fn test_validate_url_initial_blocked_host_exact_error() {
+        let mut cfg = HttpEndpointConfig::from_uri("http://example.com").unwrap();
+        cfg.blocked_hosts = vec!["blocked.local".to_string()];
+        let result = super::validate_url_for_ssrf("http://blocked.local/api", &cfg);
+        match result {
+            Err(CamelError::ProcessorError(m)) => {
+                assert_eq!(m, "Host 'blocked.local' is blocked");
+            }
+            other => panic!("expected ProcessorError, got: {other:?}"),
+        }
     }
 
     /// Audit 2026-08-31, F2-2: blocklist matching must not be bypassable by
@@ -1217,5 +1291,284 @@ mod tests {
                 "credential header '{name}' must be stripped at the cross-origin hop"
             );
         }
+    }
+
+    fn loopback_addr(port: u16) -> std::net::SocketAddr {
+        format!("127.0.0.1:{port}")
+            .parse()
+            .expect("loopback socket address parses")
+    }
+
+    /// Shared wiring for redirect-hop policy tests: a 302 entry responder, a
+    /// 200 hop responder, a pinned-client cache, a shared client, the parsed
+    /// endpoint config, and a resolver spy preloaded with `127.0.0.1:hop_port`.
+    struct RedirectHarness {
+        cache: PinnedClientCache,
+        shared: reqwest::Client,
+        endpoint_config: HttpEndpointConfig,
+        spy: std::sync::Arc<ResolverSpy>,
+        entry_port: u16,
+    }
+
+    impl RedirectHarness {
+        /// `make_location` receives the hop responder port so each test can
+        /// spell its own redirect target host.
+        async fn new(endpoint_uri: &str, make_location: impl FnOnce(u16) -> String) -> Self {
+            let (hop_base, _hop_handle) = self::spawn_200_responder().await;
+            let hop_port = self::responder_port(&hop_base);
+            let (entry_base, _entry_handle) =
+                self::spawn_302_responder(make_location(hop_port)).await;
+            let entry_port = self::responder_port(&entry_base);
+
+            let cache = PinnedClientCache::new(PINNED_CLIENT_TTL, PINNED_CLIENT_MAX_ENTRIES);
+            let shared =
+                super::build_client(&HttpConfig::default(), None).expect("client must build");
+            let endpoint_config =
+                HttpEndpointConfig::from_uri(endpoint_uri).expect("endpoint config parses");
+            let spy = std::sync::Arc::new(ResolverSpy {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                addrs: vec![self::loopback_addr(hop_port)],
+            });
+            Self {
+                cache,
+                shared,
+                endpoint_config,
+                spy,
+                entry_port,
+            }
+        }
+
+        async fn send(
+            &self,
+            initial_client: &reqwest::Client,
+            initial_url: &str,
+        ) -> Result<reqwest::Response, CamelError> {
+            super::RESOLVER_SPY
+                .scope(self.spy.clone(), async {
+                    super::send_with_ssrf_safe_redirects(
+                        initial_client,
+                        &self.shared,
+                        &self.cache,
+                        &HttpConfig::default(),
+                        &self.endpoint_config,
+                        reqwest::Method::GET,
+                        initial_url,
+                        vec![],
+                        None,
+                        3,
+                        None,
+                    )
+                    .await
+                })
+                .await
+        }
+
+        fn resolver_calls(&self) -> usize {
+            self.spy.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_redirect_host_rejected_before_dns() {
+        let harness = self::RedirectHarness::new(
+            "http://127.0.0.1/?allowInternal=true&blockedHosts=blocked.local",
+            |hop_port| format!("http://blocked.local:{hop_port}/hop"),
+        )
+        .await;
+
+        let result = harness
+            .send(
+                &harness.shared,
+                &format!("http://127.0.0.1:{}/start", harness.entry_port),
+            )
+            .await;
+
+        match result {
+            Err(CamelError::ProcessorError(m)) => {
+                assert_eq!(m, "Host 'blocked.local' is blocked");
+            }
+            other => panic!("expected ProcessorError, got: {other:?}"),
+        }
+        assert_eq!(
+            harness.resolver_calls(),
+            0,
+            "blocked redirect host must be rejected before DNS"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_redirect_subdomain_rejected_before_dns() {
+        let harness = self::RedirectHarness::new(
+            "http://127.0.0.1/?allowInternal=true&blockedHosts=blocked.local",
+            |hop_port| format!("http://api.blocked.local:{hop_port}/hop"),
+        )
+        .await;
+
+        let result = harness
+            .send(
+                &harness.shared,
+                &format!("http://127.0.0.1:{}/start", harness.entry_port),
+            )
+            .await;
+
+        match result {
+            Err(CamelError::ProcessorError(m)) => {
+                assert_eq!(m, "Host 'api.blocked.local' is blocked");
+            }
+            other => panic!("expected ProcessorError, got: {other:?}"),
+        }
+        assert_eq!(
+            harness.resolver_calls(),
+            0,
+            "blocked redirect subdomain must be rejected before DNS"
+        );
+    }
+
+    #[tokio::test]
+    async fn allowed_redirect_still_followed_with_blocklist() {
+        let harness = self::RedirectHarness::new(
+            "http://entry.example/?allowInternal=true&blockedHosts=127.0.0.1",
+            |hop_port| format!("http://allowed.example:{hop_port}/hop"),
+        )
+        .await;
+        let initial_addrs = [self::loopback_addr(harness.entry_port)];
+        let initial_client = super::build_client(
+            &HttpConfig::default(),
+            Some(("entry.example", &initial_addrs)),
+        )
+        .expect("pinned initial client must build");
+        assert!(
+            super::validate_url_for_ssrf(
+                &format!("http://entry.example:{}/start", harness.entry_port),
+                &harness.endpoint_config
+            )
+            .is_ok(),
+            "initial host must be allowed"
+        );
+
+        let result = harness
+            .send(
+                &initial_client,
+                &format!("http://entry.example:{}/start", harness.entry_port),
+            )
+            .await;
+
+        let response = result.expect("allowed redirect must still be followed");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            harness.resolver_calls(),
+            1,
+            "only the allowed hop lookup may consult the resolver"
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_error_precedes_blocklist_for_dual_denied_host() {
+        let harness = self::RedirectHarness::new(
+            "http://127.0.0.1/?allowInternal=true&allowedUriHosts=localhost&blockedHosts=evil.example",
+            |hop_port| format!("http://x.evil.example:{hop_port}/hop"),
+        )
+        .await;
+
+        let result = harness
+            .send(
+                &harness.shared,
+                &format!("http://127.0.0.1:{}/start", harness.entry_port),
+            )
+            .await;
+
+        let err = result.expect_err("dual-denied host must be rejected");
+        assert!(
+            err.to_string().contains("allowedUriHosts"),
+            "fence error must precede blocklist error, got: {err}"
+        );
+        assert_eq!(
+            harness.resolver_calls(),
+            0,
+            "fence rejection must short-circuit before DNS"
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_admitted_blocked_host_rejected_before_dns() {
+        let harness = self::RedirectHarness::new(
+            "http://127.0.0.1/?allowInternal=true&allowedUriHosts=blocked.local&blockedHosts=blocked.local",
+            |hop_port| format!("http://blocked.local:{hop_port}/hop"),
+        )
+        .await;
+
+        let result = harness
+            .send(
+                &harness.shared,
+                &format!("http://127.0.0.1:{}/start", harness.entry_port),
+            )
+            .await;
+
+        match result {
+            Err(CamelError::ProcessorError(m)) => {
+                assert_eq!(m, "Host 'blocked.local' is blocked");
+            }
+            other => panic!("expected ProcessorError, got: {other:?}"),
+        }
+        assert_eq!(
+            harness.resolver_calls(),
+            0,
+            "fence-admitted blocked host must still be rejected before DNS"
+        );
+    }
+
+    /// Hop-level blocking also covers a trailing-dot blocked hostname and an
+    /// exact IP-literal blocklist entry, both before DNS.
+    #[tokio::test]
+    async fn blocked_redirect_ip_literal_and_trailing_dot_rejected_before_dns() {
+        let trailing_dot = self::RedirectHarness::new(
+            "http://127.0.0.1/?allowInternal=true&blockedHosts=blocked.local,10.0.0.5",
+            |hop_port| format!("http://blocked.local.:{hop_port}/hop"),
+        )
+        .await;
+
+        let result = trailing_dot
+            .send(
+                &trailing_dot.shared,
+                &format!("http://127.0.0.1:{}/start", trailing_dot.entry_port),
+            )
+            .await;
+
+        match result {
+            Err(CamelError::ProcessorError(m)) => {
+                assert_eq!(m, "Host 'blocked.local.' is blocked");
+            }
+            other => panic!("expected ProcessorError, got: {other:?}"),
+        }
+        assert_eq!(
+            trailing_dot.resolver_calls(),
+            0,
+            "trailing-dot blocked redirect host must be rejected before DNS"
+        );
+
+        let ip_literal = self::RedirectHarness::new(
+            "http://127.0.0.1/?allowInternal=true&blockedHosts=blocked.local,10.0.0.5",
+            |hop_port| format!("http://10.0.0.5:{hop_port}/hop"),
+        )
+        .await;
+
+        let result = ip_literal
+            .send(
+                &ip_literal.shared,
+                &format!("http://127.0.0.1:{}/start", ip_literal.entry_port),
+            )
+            .await;
+
+        match result {
+            Err(CamelError::ProcessorError(m)) => {
+                assert_eq!(m, "Host '10.0.0.5' is blocked");
+            }
+            other => panic!("expected ProcessorError, got: {other:?}"),
+        }
+        assert_eq!(
+            ip_literal.resolver_calls(),
+            0,
+            "blocked IP-literal redirect host must be rejected before DNS"
+        );
     }
 }

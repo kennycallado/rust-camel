@@ -32,7 +32,11 @@ its `tls` field, so its `Debug` output is safe.
 
 ### Outbound SSRF and TLS defaults
 
-The Producer validates each outbound URL and redirect hop. By default,
+The Producer validates each outbound URL and redirect hop. The configured
+`blockedHosts` deny list (`blocked_hosts`, including inherited defaults)
+applies to the initial URL and to every followed redirect hop before DNS
+resolution; on redirect hops it is checked after the `allowedUriHosts` fence.
+It is independent of `allowInternal`/`allowCleartext`. By default,
 `allow_internal=false` rejects internal addresses. DNS resolution pins validated
 addresses with `resolve_to_addrs` to prevent DNS rebinding. Cross-origin
 redirects remove `Authorization` and `Cookie` headers. Cleartext HTTP to

@@ -56,7 +56,7 @@ https://host:port/path[?options]
 | `responseTimeout` | Global default | Response timeout (ms) |
 | `allowInternal` | Global default | Allow requests to private IPs |
 | `allowCleartext` | `false` | Allow cleartext `http://` to public targets (ADR-0081 transport consent) |
-| `blockedHosts` | Global default | Comma-separated blocked hosts |
+| `blockedHosts` | Global default | Comma-separated blocked hosts; applies to the initial URL and every followed redirect hop (before DNS) |
 | `maxBodySize` | Global default | Max response body size (bytes) |
 | `bridgeEndpoint` | `false` | When `true`, ignore exchange URL headers (`CamelHttpUri`, `CamelHttpPath`, `CamelHttpQuery`) and send to the endpoint URI as-is. Also skips configured auth/`userAgent` headers and OTel trace-context injection. See [URL header inheritance and bridgeEndpoint](#url-header-inheritance-and-bridgeendpoint). |
 

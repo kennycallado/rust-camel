@@ -1,0 +1,18 @@
+{
+  "verdict": "APPROVED",
+  "hash": "sha256:f5c7c8d626680ba3ff52519aac20596b609d3b20aa2f06e7f0308ec311f64e64",
+  "expert": "experts/e_gpt",
+  "kind": "plan",
+  "change": "http-blocked-hosts-redirect",
+  "bd": "rc-h2sfl",
+  "spec_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:521dd7b48810e31d7f3eda9ff8da2754b385a1f2bc4d712ecb01da17aacec617",
+    "rounds": 3,
+    "note": "plan bless supersedes; one minor wording edit to design.md after spec bless was re-confirmed at plan bless."
+  },
+  "plan_bless": {
+    "rounds": 2,
+    "reviewer": "reviewers/r_gpt APPROVED round 4"
+  }
+}
