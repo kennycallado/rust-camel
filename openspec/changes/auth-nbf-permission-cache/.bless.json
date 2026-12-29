@@ -1,0 +1,17 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "hash": "sha256:c661ac5533fd42e3e41d1ccdfd0f093cd279151ea9804c02f72e510e2802d0e1",
+  "expert": "@experts/e_gpt",
+  "date": "2026-12-29",
+  "session": "ses_d3ef0e76effeQl4ln3tsTZrSdP",
+  "mission": 852,
+  "bd": "rc-6sc5g",
+  "rounds": 4,
+  "spec_bless": {
+    "hash": "sha256:439f54b36e8f331ebef1681808641ef123d9e6f901a3360c8c5f85e8750b9a31",
+    "rounds": 2,
+    "session": "ses_d3ef74d72ffeXadWYvdQPQ4VUY"
+  },
+  "findings": "round 1 BLESS-WITH-FIXES (preserve list order in generic key; add keycloak uma test; nbf rounding wording) -> round 2 BLESS-WITH-FIXES (preserve serialized claims/context key order; red summary) -> round 3 BLESSED for sha256:cb4d2f91... with one non-blocking minor (stale design alternative rationale) -> minor fixed post-bless; round 4 (hash reconciliation, within 4-dispatch cap) BLESSED current artifacts sha256:c661ac55... only design rationale + task checkboxes changed"
+}

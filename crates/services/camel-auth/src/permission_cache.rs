@@ -4,7 +4,7 @@
 //! `RwLock<HashMap>` for reads, `Mutex<()>` to prevent thundering-herd stampedes,
 //! and lazy eviction when the cache exceeds capacity.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,8 +46,12 @@ struct CachedPermissionEntry {
 
 /// Generic caching wrapper around any [`PermissionEvaluator`].
 ///
-/// Uses SHA-256 over the canonicalised request fields (null-byte separated) as
-/// the cache key, so no sensitive principal data is stored verbatim.
+/// Derives the cache key from a fixed-framing JSON view of the full request
+/// and full principal, with no sorting of list elements or JSON object keys
+/// (list order and serialized claims/context key order are preserved). The key
+/// is a SHA-256 hex digest: no raw claims are placed in the cache key or in
+/// wrapper `Debug`/cache logs. The cache still stores evaluator decisions
+/// unchanged, including arbitrary denial reasons.
 pub struct CachingPermissionEvaluator {
     inner: Arc<dyn PermissionEvaluator>,
     cache: Arc<RwLock<HashMap<String, CachedPermissionEntry>>>,
@@ -67,32 +71,35 @@ impl CachingPermissionEvaluator {
         }
     }
 
-    /// Deterministic SHA-256 cache key derived from all request fields.
+    /// Deterministic SHA-256 cache key derived from the full request and full
+    /// principal.
     ///
-    /// Each field is separated by a `\x00` null byte so that `"ab" + "c"` and
-    /// `"a" + "bc"` cannot collide. Scopes are hashed in order with their own
-    /// separators. The JSON `context` is canonicalised (object keys sorted
-    /// recursively via BTreeMap) before serialisation so that semantically
-    /// equivalent inputs `{"b":2,"a":1}` and `{"a":1,"b":2}` produce the same
-    /// key regardless of serde_json's `preserve_order` feature being enabled.
-    fn cache_key(request: &PermissionRequest) -> String {
+    /// The key is the SHA-256 hex digest of one JSON object with a fixed outer
+    /// field order (`PermissionCacheKey`). List elements are never sorted, and
+    /// JSON object keys inside `context` and `claims` are never sorted: the
+    /// serialized key order of those values is preserved. No raw claims are
+    /// placed in the cache key or in wrapper `Debug`/cache logs; only the
+    /// digest is kept. Cached evaluator decisions are stored unchanged,
+    /// including arbitrary denial reasons.
+    fn cache_key(request: &PermissionRequest) -> Result<String, AuthError> {
+        let key = PermissionCacheKey {
+            subject: &request.principal.subject,
+            issuer: &request.principal.issuer,
+            resource: &request.resource,
+            action: &request.action,
+            requested_scopes: &request.requested_scopes,
+            context: &request.context,
+            principal_roles: &request.principal.roles,
+            principal_scopes: &request.principal.scopes,
+            principal_audience: &request.principal.audience,
+            principal_claims: &request.principal.claims,
+        };
+        let serialized = serde_json::to_string(&key).map_err(|e| {
+            AuthError::ConfigError(format!("permission cache key serialization failed: {e}"))
+        })?;
         let mut hasher = Sha256::new();
-        hasher.update(request.principal.subject.as_bytes());
-        hasher.update(b"\x00");
-        hasher.update(request.principal.issuer.as_bytes());
-        hasher.update(b"\x00");
-        hasher.update(request.resource.as_bytes());
-        hasher.update(b"\x00");
-        hasher.update(request.action.as_bytes());
-        hasher.update(b"\x00");
-        for s in &request.requested_scopes {
-            hasher.update(s.as_bytes());
-            hasher.update(b"\x00");
-        }
-        let canonical = canonicalize_json(&request.context);
-        let context_str = serde_json::to_string(&canonical).unwrap_or_default();
-        hasher.update(context_str.as_bytes());
-        hex::encode(hasher.finalize())
+        hasher.update(serialized.as_bytes());
+        Ok(hex::encode(hasher.finalize()))
     }
 
     /// Current monotonic time from the cache clock.
@@ -148,7 +155,7 @@ impl fmt::Debug for CachingPermissionEvaluator {
 #[async_trait]
 impl PermissionEvaluator for CachingPermissionEvaluator {
     async fn evaluate(&self, request: PermissionRequest) -> Result<PermissionDecision, AuthError> {
-        let key = Self::cache_key(&request);
+        let key = Self::cache_key(&request)?;
         let now = self.now();
 
         // 1. Fast-path: read cache, check TTL based on decision type.
@@ -225,25 +232,19 @@ impl PermissionEvaluator for CachingPermissionEvaluator {
     }
 }
 
-/// Recursively sort all JSON object keys in a value tree.
-///
-/// Arrays are recursed into; leaves (string, number, bool, null) are unchanged.
-/// Uses BTreeMap for deterministic ordering regardless of serde_json's
-/// `preserve_order` feature being enabled workspace-wide.
-fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let sorted: BTreeMap<String, serde_json::Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), canonicalize_json(v)))
-                .collect();
-            serde_json::Value::Object(sorted.into_iter().collect())
-        }
-        serde_json::Value::Array(arr) => {
-            serde_json::Value::Array(arr.iter().map(canonicalize_json).collect())
-        }
-        other => other.clone(),
-    }
+/// Fixed outer field order for the JSON view hashed into the cache key.
+#[derive(serde::Serialize)]
+struct PermissionCacheKey<'a> {
+    subject: &'a str,
+    issuer: &'a str,
+    resource: &'a str,
+    action: &'a str,
+    requested_scopes: &'a [String],
+    context: &'a serde_json::Value,
+    principal_roles: &'a [String],
+    principal_scopes: &'a [String],
+    principal_audience: &'a [String],
+    principal_claims: &'a serde_json::Value,
 }
 
 #[cfg(test)]
@@ -265,8 +266,16 @@ mod tests {
     }
 
     fn test_request(resource: &str, context: serde_json::Value) -> PermissionRequest {
+        request_with_principal(test_principal(), resource, context)
+    }
+
+    fn request_with_principal(
+        principal: Principal,
+        resource: &str,
+        context: serde_json::Value,
+    ) -> PermissionRequest {
         PermissionRequest {
-            principal: test_principal(),
+            principal,
             resource: resource.into(),
             action: "read".into(),
             requested_scopes: vec!["read".into()],
@@ -306,6 +315,50 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             self.count.fetch_add(1, Ordering::SeqCst);
             Ok(self.decision.clone())
+        }
+    }
+
+    struct RoleOrderEvaluator {
+        count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PermissionEvaluator for RoleOrderEvaluator {
+        async fn evaluate(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, AuthError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if request.principal.roles == vec!["a".to_string(), "b".to_string()] {
+                Ok(PermissionDecision::Granted)
+            } else {
+                Ok(PermissionDecision::Denied {
+                    reason: "role order".into(),
+                })
+            }
+        }
+    }
+
+    struct ClaimsOrderEvaluator {
+        count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PermissionEvaluator for ClaimsOrderEvaluator {
+        async fn evaluate(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, AuthError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            let serialized =
+                serde_json::to_string(&request.principal.claims).expect("claims serialize");
+            if serialized.starts_with("{\"b\"") {
+                Ok(PermissionDecision::Granted)
+            } else {
+                Ok(PermissionDecision::Denied {
+                    reason: "claims order".into(),
+                })
+            }
         }
     }
 
@@ -395,8 +448,8 @@ mod tests {
     #[test]
     fn cache_key_is_deterministic() {
         let req = test_request("/orders/123", json!({"source": "api"}));
-        let key1 = CachingPermissionEvaluator::cache_key(&req);
-        let key2 = CachingPermissionEvaluator::cache_key(&req);
+        let key1 = CachingPermissionEvaluator::cache_key(&req).expect("cache key serializes");
+        let key2 = CachingPermissionEvaluator::cache_key(&req).expect("cache key serializes");
         assert_eq!(key1, key2, "same request must produce the same key");
         assert_eq!(key1.len(), 64, "SHA-256 hex digest is 64 chars");
     }
@@ -405,8 +458,8 @@ mod tests {
     fn cache_key_differs_for_different_resources() {
         let req_a = test_request("/orders/123", json!({}));
         let req_b = test_request("/orders/456", json!({}));
-        let key_a = CachingPermissionEvaluator::cache_key(&req_a);
-        let key_b = CachingPermissionEvaluator::cache_key(&req_b);
+        let key_a = CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
         assert_ne!(
             key_a, key_b,
             "different resources must produce different keys"
@@ -414,16 +467,300 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_stable_for_json_context_with_same_semantics() {
-        // serde_json serialises maps with sorted keys, so {"b":"2","a":"1"} and
-        // {"a":"1","b":"2"} must produce identical cache keys.
+    fn cache_key_preserves_context_key_order() {
         let req_a = test_request("/orders", json!({"b":"2","a":"1"}));
         let req_b = test_request("/orders", json!({"a":"1","b":"2"}));
-        let key_a = CachingPermissionEvaluator::cache_key(&req_a);
-        let key_b = CachingPermissionEvaluator::cache_key(&req_b);
-        assert_eq!(
+        let key_a = CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
+        assert_ne!(
             key_a, key_b,
-            "semantically equivalent JSON contexts must produce the same key"
+            "context object key order must be preserved in the cache key"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evaluate_misses_when_principal_field_differs() {
+        let base = test_principal();
+        let mut roles_a = base.clone();
+        roles_a.roles = vec!["admin".into(), "viewer".into()];
+        let mut roles_b = base.clone();
+        roles_b.roles = vec!["admin".into()];
+        let mut scopes_a = base.clone();
+        scopes_a.scopes = vec!["read".into(), "write".into()];
+        let mut scopes_b = base.clone();
+        scopes_b.scopes = vec!["read".into()];
+        let mut audience_a = base.clone();
+        audience_a.audience = vec!["camel-api".into()];
+        let mut audience_b = base.clone();
+        audience_b.audience = vec!["other-api".into()];
+        let mut claims_a = base.clone();
+        claims_a.claims = json!({"tenant": "a"});
+        let mut claims_b = base.clone();
+        claims_b.claims = json!({"tenant": "b"});
+
+        let cases = [
+            ("roles", roles_a, roles_b),
+            ("principal scopes", scopes_a, scopes_b),
+            ("audience", audience_a, audience_b),
+            ("claims", claims_a, claims_b),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, principal_a, principal_b) in cases {
+            let inner = Arc::new(CountingEvaluator {
+                count: AtomicUsize::new(0),
+                decision: PermissionDecision::Granted,
+            });
+            let mut caching = CachingPermissionEvaluator::new(inner.clone(), default_opts());
+            caching.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+
+            let req_a = request_with_principal(principal_a, "/orders/123", json!({}));
+            let req_b = request_with_principal(principal_b, "/orders/123", json!({}));
+            let key_a =
+                CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+            let key_b =
+                CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
+            if key_a == key_b {
+                failures.push(format!("{label}: cache keys are equal"));
+            }
+            let decision_a = caching.evaluate(req_a).await.expect("evaluate ok");
+            let decision_b = caching.evaluate(req_b).await.expect("evaluate ok");
+            if decision_a != PermissionDecision::Granted {
+                failures.push(format!(
+                    "{label}: req_a decision was {decision_a:?}, expected Granted"
+                ));
+            }
+            if decision_b != PermissionDecision::Granted {
+                failures.push(format!(
+                    "{label}: req_b decision was {decision_b:?}, expected Granted"
+                ));
+            }
+            let count = inner.count.load(Ordering::SeqCst);
+            if count != 2 {
+                failures.push(format!(
+                    "{label}: inner evaluator called {count} times, expected 2"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "principal-dependent cache key failures: {failures:#?}"
+        );
+    }
+
+    #[test]
+    fn cache_key_distinguishes_embedded_nul_field_boundaries() {
+        let mut principal_a = test_principal();
+        principal_a.subject = "a\u{0}b".into();
+        principal_a.issuer = "c".into();
+        let mut principal_b = test_principal();
+        principal_b.subject = "a".into();
+        principal_b.issuer = "b\u{0}c".into();
+        let req_a = request_with_principal(principal_a, "/orders", json!({}));
+        let req_b = request_with_principal(principal_b, "/orders", json!({}));
+        let key_a = CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
+        assert_ne!(
+            key_a, key_b,
+            "embedded NUL bytes must not collide across field boundaries"
+        );
+    }
+
+    #[test]
+    fn cache_key_preserves_principal_list_order() {
+        let base = test_principal();
+
+        let mut roles_a = base.clone();
+        roles_a.roles = vec!["b".into(), "a".into()];
+        let mut roles_b = base.clone();
+        roles_b.roles = vec!["a".into(), "b".into()];
+        let key_a = CachingPermissionEvaluator::cache_key(&request_with_principal(
+            roles_a,
+            "/orders",
+            json!({}),
+        ))
+        .expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&request_with_principal(
+            roles_b,
+            "/orders",
+            json!({}),
+        ))
+        .expect("cache key serializes");
+        assert_ne!(key_a, key_b, "principal role order must be preserved");
+
+        let mut scopes_a = base.clone();
+        scopes_a.scopes = vec!["write".into(), "read".into()];
+        let mut scopes_b = base.clone();
+        scopes_b.scopes = vec!["read".into(), "write".into()];
+        let key_a = CachingPermissionEvaluator::cache_key(&request_with_principal(
+            scopes_a,
+            "/orders",
+            json!({}),
+        ))
+        .expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&request_with_principal(
+            scopes_b,
+            "/orders",
+            json!({}),
+        ))
+        .expect("cache key serializes");
+        assert_ne!(key_a, key_b, "principal scope order must be preserved");
+
+        let mut audience_a = base.clone();
+        audience_a.audience = vec!["z".into(), "a".into()];
+        let mut audience_b = base.clone();
+        audience_b.audience = vec!["a".into(), "z".into()];
+        let key_a = CachingPermissionEvaluator::cache_key(&request_with_principal(
+            audience_a,
+            "/orders",
+            json!({}),
+        ))
+        .expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&request_with_principal(
+            audience_b,
+            "/orders",
+            json!({}),
+        ))
+        .expect("cache key serializes");
+        assert_ne!(key_a, key_b, "principal audience order must be preserved");
+    }
+
+    #[test]
+    fn cache_key_preserves_claims_object_key_order() {
+        let mut principal_a = test_principal();
+        principal_a.claims = json!({"b": 2, "a": 1});
+        let mut principal_b = test_principal();
+        principal_b.claims = json!({"a": 1, "b": 2});
+        let req_a = request_with_principal(principal_a, "/orders", json!({}));
+        let req_b = request_with_principal(principal_b, "/orders", json!({}));
+        let key_a = CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
+        assert_ne!(
+            key_a, key_b,
+            "claims object key order must be preserved in the cache key"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn order_sensitive_evaluator_does_not_reuse_grant() {
+        let inner = Arc::new(RoleOrderEvaluator {
+            count: AtomicUsize::new(0),
+        });
+        let mut caching = CachingPermissionEvaluator::new(inner.clone(), default_opts());
+        caching.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+
+        let mut principal_a = test_principal();
+        principal_a.roles = vec!["a".into(), "b".into()];
+        let mut principal_b = test_principal();
+        principal_b.roles = vec!["b".into(), "a".into()];
+        let req_a = request_with_principal(principal_a, "/orders", json!({}));
+        let req_b = request_with_principal(principal_b, "/orders", json!({}));
+
+        let decision_a = caching.evaluate(req_a).await.expect("evaluate ok");
+        assert_eq!(decision_a, PermissionDecision::Granted);
+        let decision_b = caching.evaluate(req_b).await.expect("evaluate ok");
+        assert_eq!(
+            decision_b,
+            PermissionDecision::Denied {
+                reason: "role order".into()
+            }
+        );
+        assert_eq!(inner.count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn order_sensitive_evaluator_does_not_reuse_grant_across_claims_key_order() {
+        let inner = Arc::new(ClaimsOrderEvaluator {
+            count: AtomicUsize::new(0),
+        });
+        let mut caching = CachingPermissionEvaluator::new(inner.clone(), default_opts());
+        caching.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+
+        let mut principal_a = test_principal();
+        principal_a.claims = json!({"b": 2, "a": 1});
+        let mut principal_b = test_principal();
+        principal_b.claims = json!({"a": 1, "b": 2});
+        let req_a = request_with_principal(principal_a, "/orders", json!({}));
+        let req_b = request_with_principal(principal_b, "/orders", json!({}));
+
+        let decision_a = caching.evaluate(req_a).await.expect("evaluate ok");
+        assert_eq!(decision_a, PermissionDecision::Granted);
+        let decision_b = caching.evaluate(req_b).await.expect("evaluate ok");
+        assert_eq!(
+            decision_b,
+            PermissionDecision::Denied {
+                reason: "claims order".into()
+            }
+        );
+        assert_eq!(inner.count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cache_key_preserves_requested_scope_and_claims_array_order() {
+        let mut req_a = test_request("/orders", json!({}));
+        req_a.requested_scopes = vec!["a".into(), "b".into()];
+        let mut req_b = test_request("/orders", json!({}));
+        req_b.requested_scopes = vec!["b".into(), "a".into()];
+        let key_a = CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
+        assert_ne!(key_a, key_b, "requested scope order must be preserved");
+
+        let mut principal_a = test_principal();
+        principal_a.claims = json!({"ids": [1, 2]});
+        let mut principal_b = test_principal();
+        principal_b.claims = json!({"ids": [2, 1]});
+        let req_a = request_with_principal(principal_a, "/orders", json!({}));
+        let req_b = request_with_principal(principal_b, "/orders", json!({}));
+        let key_a = CachingPermissionEvaluator::cache_key(&req_a).expect("cache key serializes");
+        let key_b = CachingPermissionEvaluator::cache_key(&req_b).expect("cache key serializes");
+        assert_ne!(key_a, key_b, "claims array order must be preserved");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_full_principal_hits_cache() {
+        let inner = Arc::new(CountingEvaluator {
+            count: AtomicUsize::new(0),
+            decision: PermissionDecision::Granted,
+        });
+        let mut caching = CachingPermissionEvaluator::new(inner.clone(), default_opts());
+        caching.clock = Arc::new(|| tokio::time::Instant::now().into_std());
+
+        let req = test_request("/orders/123", json!({}));
+        let d1 = caching.evaluate(req.clone()).await.expect("evaluate ok");
+        let d2 = caching.evaluate(req).await.expect("evaluate ok");
+        assert_eq!(d1, PermissionDecision::Granted);
+        assert_eq!(d2, PermissionDecision::Granted);
+        assert_eq!(inner.count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_key_and_debug_do_not_leak_claims() {
+        let inner = Arc::new(CountingEvaluator {
+            count: AtomicUsize::new(0),
+            decision: PermissionDecision::Granted,
+        });
+        let caching = CachingPermissionEvaluator::new(inner, default_opts());
+        let mut principal = test_principal();
+        principal.claims = json!({"secret": "SENTINEL_CLAIM_VALUE_9kq2"});
+        let req = request_with_principal(principal, "/orders/123", json!({}));
+
+        let decision = caching.evaluate(req.clone()).await.expect("evaluate ok");
+        assert_eq!(decision, PermissionDecision::Granted);
+
+        let key = CachingPermissionEvaluator::cache_key(&req).expect("cache key serializes");
+        let debug = format!("{caching:?}");
+        assert_eq!(key.len(), 64, "SHA-256 hex digest is 64 chars");
+        assert!(
+            key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "cache key must be ASCII hex"
+        );
+        assert!(
+            !key.contains("SENTINEL_CLAIM_VALUE_9kq2"),
+            "cache key must not leak claims"
+        );
+        assert!(
+            !debug.contains("SENTINEL_CLAIM_VALUE_9kq2"),
+            "Debug must not leak claims"
         );
     }
 

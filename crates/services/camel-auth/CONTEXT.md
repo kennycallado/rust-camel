@@ -35,6 +35,10 @@ _Avoid_: token verifier (use the specific trait), key store
 Authorization engine (`permission.rs`) backing `security_policy.permission`. Evaluates a
 `PermissionRequest` (resource/action/scope) and returns a `PermissionDecision`. One decision *source*
 behind the SecurityPolicy boundary — not the boundary itself. `CachingPermissionEvaluator` wraps it.
+`CachingPermissionEvaluator` keys decisions on a SHA-256 digest of one fixed-framing JSON view of the
+full request and full principal with no sorting (list order and serialized claims/context key order
+preserved); no raw claims are placed in the cache key or in wrapper `Debug`/cache logs, while cached
+evaluator decisions (including arbitrary denial reasons) are stored unchanged.
 _Avoid_: SecurityPolicy (SecurityPolicy is the route boundary type in camel-api; this is one source)
 
 **SecurityPolicyRegistry / PermissionEvaluatorRegistry**:
@@ -124,6 +128,14 @@ with 5s connect timeout and 10s request timeout.
 - `kid` matches token header.
 - `alg` is absent (spec default) OR equals `EXPECTED_ALG` (`"RS256"`).
 - `use` is absent (spec default) OR equals `"sig"`.
+
+### Local JWT nbf enforcement
+
+`LocalJwtValidator` (`validate_signature`, jwt.rs) sets `validate_nbf = true` with the
+`jsonwebtoken` default 60 s leeway. `nbf` is optional: a token without it passes the check.
+The check covers the shared signature-validation path used by both constructor-fixed and
+request-scoped validation. The introspection path's zero-leeway `nbf > now` check is
+unchanged.
 
 ### Constant-time comparison (`fn lookup`, native_auth.rs:118-137)
 

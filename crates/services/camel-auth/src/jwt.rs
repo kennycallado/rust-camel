@@ -131,6 +131,10 @@ impl JwtValidator for LocalJwtValidator {
         // Configure validation — signature/validity only, NO issuer/audience check.
         let mut validation = Validation::new(Algorithm::RS256);
         validation.validate_aud = false;
+        // jsonwebtoken 11 defaults `validate_nbf = false`; enable it with the
+        // library default leeway (60 s), while introspection rejects `nbf > now`
+        // with zero leeway. Shared by fixed and request-scoped validation.
+        validation.validate_nbf = true;
 
         // Decode and verify
         let token_data =
@@ -153,6 +157,9 @@ mod tests {
     use super::*;
     use crate::claims::{ClaimPaths, JsonPointerClaimsMapper};
     use crate::jwks::Jwk;
+    use crate::token_authenticator::{AuthnRequest, TokenAuthenticator};
+    use camel_api::CamelError;
+    use camel_api::security_policy::TransportId;
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
 
@@ -810,5 +817,87 @@ mod tests {
         assert!(principal.has_role("admin"));
         assert!(principal.has_role("editor"));
         assert!(principal.has_role("viewer"));
+    }
+
+    #[tokio::test]
+    async fn rejects_token_with_future_nbf() {
+        let v = validator(vec!["my-api"], multi_role_mapper(vec!["/groups".into()]));
+        let now = chrono::Utc::now().timestamp() as u64;
+        let claims = json!({
+            "sub": "user-123",
+            "iss": "http://localhost:8080/realms/test",
+            "aud": "my-api",
+            "exp": now + 7200,
+            "iat": now,
+            "nbf": now + 3600,
+        });
+        let token = make_token("test-key", &claims);
+        match v.validate(&token).await {
+            Err(AuthError::TokenInvalid(msg)) => {
+                assert!(!msg.contains(&token), "error must not include token bytes");
+            }
+            other => panic!("expected TokenInvalid for future nbf, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_token_with_future_nbf_on_request_scoped_path() {
+        let v = validator(vec!["my-api"], multi_role_mapper(vec!["/groups".into()]));
+        let now = chrono::Utc::now().timestamp() as u64;
+        let claims = json!({
+            "sub": "user-123",
+            "iss": "http://localhost:8080/realms/test",
+            "aud": "my-api",
+            "exp": now + 7200,
+            "iat": now,
+            "nbf": now + 3600,
+        });
+        let token = make_token("test-key", &claims);
+        let audiences = ["my-api".to_string()];
+        match v
+            .authenticate(AuthnRequest {
+                token: &token,
+                audiences: &audiences,
+                accepted_issuers: &[],
+                transport: TransportId::Http,
+            })
+            .await
+        {
+            Err(CamelError::Unauthenticated(msg)) => {
+                assert!(!msg.contains(&token), "error must not include token bytes");
+            }
+            other => panic!("expected Unauthenticated for future nbf, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_token_with_nbf_at_or_before_now() {
+        let v = validator(vec!["my-api"], multi_role_mapper(vec!["/groups".into()]));
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut claims = claims_with_defaults();
+        claims["nbf"] = json!(now);
+        let token = make_token("test-key", &claims);
+        let principal = v.validate(&token).await.unwrap();
+        assert_eq!(principal.subject, "user-123");
+    }
+
+    #[tokio::test]
+    async fn accepts_token_with_nbf_within_leeway() {
+        let v = validator(vec!["my-api"], multi_role_mapper(vec!["/groups".into()]));
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut claims = claims_with_defaults();
+        claims["nbf"] = json!(now + 10);
+        let token = make_token("test-key", &claims);
+        let principal = v.validate(&token).await.unwrap();
+        assert_eq!(principal.subject, "user-123");
+    }
+
+    #[tokio::test]
+    async fn accepts_token_without_nbf() {
+        let v = validator(vec!["my-api"], multi_role_mapper(vec!["/groups".into()]));
+        let claims = claims_with_defaults();
+        let token = make_token("test-key", &claims);
+        let principal = v.validate(&token).await.unwrap();
+        assert_eq!(principal.subject, "user-123");
     }
 }

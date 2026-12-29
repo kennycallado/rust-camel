@@ -54,6 +54,9 @@ remote = ["dep:reqwest", "tokio/net"]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 wiremock.workspace = true
 trybuild = "1"
+# Focused `cargo test -p camel-auth` builds must enable preserve_order to match
+# the workspace-wide feature unification from camel-language-rhai.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [lints]
 workspace = true
