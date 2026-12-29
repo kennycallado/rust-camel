@@ -1,0 +1,4 @@
+schema: expert-gated
+created: 2026-12-29
+skip_specs: true
+skip_specs_reason: Decision record only. The change writes ADR-0109 and cross-references; it adds no requirement, changes no runtime behavior, and changes no API.

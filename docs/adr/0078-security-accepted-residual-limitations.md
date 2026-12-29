@@ -6,6 +6,7 @@
   are decisions. Decisions go to ADRs.
 - Companion: ADR-0077 section "Consequences" (already excludes the JS
   sandbox from OOM fuzzing because of F3-2)
+- Extended by: [ADR-0109](0109-file-path-race-accepted-residual.md)
 
 ## Context
 

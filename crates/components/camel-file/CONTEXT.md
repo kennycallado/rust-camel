@@ -34,6 +34,7 @@ Spec reference: `docs/superpowers/specs/2026-06-20-rc-o6o-framework-contract-bug
   mkdir/open (post-create re-verification blocks the write but cannot undo
   directories created during the race). The base itself may be a symlink
   (canonicalized normally).
+  See ADR-0109 for the accepted-residual record.
 - **`tempPrefix` URI param**: a plain filename prefix (no path separators, no absolute paths,
   no null bytes). Validated by `is_valid_temp_prefix` (`src/path_guard.rs`). Required when
   `fileExist=TryRename`. The generated temp name carries an additional unpredictable

@@ -1,0 +1,12 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:68940a2a5abfadf1d886eff6f80e1527789b164140622006149e8d65915711f2",
+  "expert": "experts/e_opus",
+  "fallback_for": "experts/e_gpt",
+  "fallback_reason": "experts/e_gpt returned usage limit on 2026-12-29 during the plan bless",
+  "kind": "plan",
+  "hash_method": "scripts/bless-hash.sh",
+  "rounds": 2,
+  "date": "2026-12-29",
+  "notes": "Round 1 BLESS-WITH-FIXES (I1 gates-local N/A list and camel-component-file lane run, M1-M6 tests/prose); round 2 BLESSED. Spec bless hash sha256:ed7ee58fc40d3e77abb7f6675255180a38c1c4d590a74992967b18960a6e05cf (fallback experts/e_opus for experts/e_gpt)."
+}

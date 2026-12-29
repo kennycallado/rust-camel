@@ -1,0 +1,54 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "fallback_for": "reviewers/r_gpt",
+  "fallback_reason": "reviewers/r_gpt returned usage limit on 2026-12-29 (observed on missions 854/855 and again on this mission)",
+  "kind": "holistic",
+  "date": "2026-12-29",
+  "reviewed_commit": "a30306674 (plan bless) plus working-tree implementation",
+  "impl_hash": "sha256:3c7fb3c62d8853398879631d757632e1fb243e7fc9c0a1a15213c59242a7d196",
+  "impl_hash_scope": "git diff --cached -- docs crates/components/camel-file/CONTEXT.md",
+  "plan_hash": "sha256:68940a2a5abfadf1d886eff6f80e1527789b164140622006149e8d65915711f2",
+  "task_review": "Task 1.1 APPROVE after four minor prose fixes (holistic later found and fixed I1 exposure, M1 mkdir window, M2 rc-0ks57 accuracy, M3 governance sentence split); Task 1.2 APPROVE; Task 1.3 gates run, exit 0. Task 1.4 commit performed after this review.",
+  "findings": [
+    "critical: none",
+    "important: I1 Section 3 exposure understated (active-file open disclosure and delete integrity loss) — fixed and re-reviewed",
+    "minor: M1 producer window mkdir; M2 rc-0ks57 summary precision; M3 governance mapping sentence split — fixed and re-reviewed"
+  ],
+  "verification": {
+    "openspec_validate_strict_exit": 0,
+    "openspec_validate_default_exit": 0,
+    "openspec_validate_note": "valid true, skip_specs INFO (no behavioral delta; decision record only)",
+    "lint_doc_links_exit": 0,
+    "lint_doc_links_result": "OK (863 relative links in 154 pages)",
+    "lint_context_citations_exit": 0,
+    "lint_ignore_exit": 0,
+    "mdbook_test_exit": 0,
+    "gates_local_exit": 0,
+    "gates_local_summary": "31 passed, 0 failed, 4 skipped by registry default (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit)",
+    "gates_local_lanes": "lane camel-component-file RUN and PASSED (149 lib + 4 integration tests; 1 ignored durable ntfs3-skip note), 1 lane passed, 0 failed, 0 skipped",
+    "gates_local_note": "lint-commits skipped by registry default; doc-guide-test covered by separate mdbook test; no docker lane for camel-file",
+    "disk_free_gib_before_sweep": 63,
+    "disk_floor_gib": 15
+  },
+  "cross_references": {
+    "adr_number": "0109 (0108 was the highest; no ADR index file, mdbook-adrs.py generates index.md from numbered files)",
+    "extends": "ADR-0078 (header bullet Extended by)",
+    "threat_model": "ADR-0032 referenced; ADR-0109 classifies in-base writer as trusted operator configuration",
+    "fixes_cited": ["rc-0ks57", "rc-74n5d"],
+    "cleanup_path": "rc-5izks (P4 descriptor-relative confinement)",
+    "governance_mapping": "AGENTS.md ## DOCS GOVERNANCE + ADR-0078 cited; ADR-0076 named in mission is URL redaction, not governance"
+  },
+  "commit": {
+    "subject": "docs(adr): record file-path race residual",
+    "trailer": "Bd: rc-ih9so",
+    "pending_at_review_time": true,
+    "performed_by": "conductor Task 1.4 after this review"
+  },
+  "scope_verified": [
+    "docs/adr/0109-file-path-race-accepted-residual.md (new)",
+    "docs/adr/0078-security-accepted-residual-limitations.md (one header bullet)",
+    "crates/components/camel-file/CONTEXT.md (one continuation line)",
+    "openspec/changes/file-path-race-adr/**"
+  ]
+}
