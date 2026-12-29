@@ -30,7 +30,9 @@ compiled access mode that skips credential extraction, not the absence of securi
 a denial rejects with 403 before the upgrade with no registry insert; `Public` and `Authenticated`
 plans perform no policy evaluation at upgrade. The per-frame policy layer keeps evaluating every
 inbound frame. An in-flight upgrade verifies the same binding (dispatch sender identity) before
-registering.
+registering. Admission also computes the connection deadline and refuses an already-expired
+connection without a registry insert. A managed path with an absent plan rejects new admission
+with 403; a legacy path without a plan stays `Public` pass-through.
 
 ## Test seam
 
@@ -156,6 +158,36 @@ deterministic trust.
   a reachable binding never appears without its compiled plan (a path whose consumer has no
   security context has no compiled plan; that is distinct from a compiled `Public` plan).
   Query-token values are redacted before logging.
+- Server-mode connection lifetime: each connection has a deadline from the authenticated
+  principal integer `exp` claim (Unix seconds) and from `maxConnectionLifetimeMs` /
+  `max_connection_lifetime_ms` (default `0` = unlimited). The earlier bound applies. A
+  non-integer or negative `exp` adds no bound. Deadline arithmetic is checked or saturating and
+  does not panic. An already-expired connection is not registered and closes with `1008`. At the
+  deadline the close decision removes the registry key and closes the per-connection gate. No
+  application write starts after the gate closes. An idle sink that accepts the close frame
+  within the 1 s close deadline gets close code `1008`. An in-flight application write or a
+  blocked sink is disconnected without `1008`. The deadline stays live while an inbound dispatch
+  or a policy evaluation is pending.
+- In-place policy change closure: supported publication uses
+  `WsAppState::publish_path_policy`. It holds the dispatch write guard, returns `false` and
+  writes nothing when the path has no dispatch entry or no registry, marks the path managed,
+  and writes the plan. Each established connection checks the path policy on a 1 s tick. The
+  admitted authentication snapshot holds the plan `provider_ref`, the retained `ProviderEntry`
+  identity (compared with `Arc::ptr_eq`), and the effective audience binding (the plan binding
+  when present, else the provider entry binding; compared as normalized sets). An equal-content provider rebuild is a different
+  `ProviderEntry` instance and closes protected sockets (fail-closed). A missing carrier, missing provider, or non-equivalent snapshot closes with
+  `1008`. An equivalent snapshot under a different plan fingerprint runs `enforce_dispatch` and
+  the `Authorized` policy evaluation within one shared 2 s episode budget. Replacements share
+  that budget. A stale grant is discarded. A timeout, error, or non-`Granted` decision closes
+  with `1008`. An absent policy entry, absent plan, or `Public` plan keeps an established
+  connection open and does not overwrite the admitted snapshot.
+- Managed marker: `finish_start` with a security context or the first `publish_path_policy`
+  marks the path managed. Only a later start without a security context clears the marker and
+  removes the plan. A managed path with an absent plan refuses new admission with 403. A legacy
+  path that was never managed keeps the `Public` pass-through. Stop removes the path state.
+- Accepted per-frame denial residual: the route policy layer denies an offending inbound frame
+  Exchange, but the WebSocket loop does not close the socket. The connection stays registered
+  and still receives server pushes.
 - A route may declare `credential_sources` (ADR-0059). The kernel resolves them in declared order
   through the shared camel-auth extraction and authenticates the token; the resulting principal
   rides the kernel carrier and the pipeline policy layer evaluates it. The removed
@@ -195,6 +227,10 @@ Per ADR-0012, this component's `error!` sites are outside the handler contract:
 
 Kernel authentication rejections in `dispatch_handler` log at `warn!` and increment
 `e:ws:authn` first; the metric is the operator signal.
+
+A policy revocation close increments `e:ws:authz` and logs at `warn!` without principal
+claims; the metric is the operator signal. A lifetime expiry close logs at `info!` with the
+connection key and path only.
 
 Client-consumer oversized-frame drops log at `warn!` and increment
 `increment_errors(route_id, "e:ws:client-frame-drop")` first; the metric is the operator signal.

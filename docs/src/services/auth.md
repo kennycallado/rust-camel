@@ -131,14 +131,46 @@ lookups run in constant time.
 A server-mode `ws://`/`wss://` route whose compiled plan is `Authorized`
 evaluates its policy once at the upgrade handshake against an admission
 Exchange with an empty body; a denied principal returns `403` at the
-upgrade (no connection, no pushes), and the per-frame policy layer
-continues to evaluate inbound frames. `Authenticated` and `Public` plans
+upgrade (no connection, no pushes). `Authenticated` and `Public` plans
 perform no policy evaluation at upgrade. Because the admission Exchange
 has no frame content, a policy that requires frame content can deny the
-handshake (fail closed). On a `ws://` route, a `roles` or `scopes` policy
-authenticates the token extracted from the declared sources; the removed
-`trust_upstream_principal` flag no longer exists, and exchange-property
-principal evidence never authorizes.
+handshake (fail closed). The per-frame policy layer continues to evaluate
+every inbound frame. A per-frame denial in the route policy layer is an
+accepted residual: the socket stays open and registered, and it still
+receives server pushes.
+
+Each server-mode connection has a lifetime deadline from the principal
+integer `exp` claim (Unix seconds) and from `maxConnectionLifetimeMs` or
+`max_connection_lifetime_ms` (default `0` = unlimited). The earlier bound
+applies. An already-expired connection is not registered. At the deadline
+the server removes the registry key at the close decision. An idle sink
+that accepts the close frame within the 1 s close deadline gets close code
+`1008`; an in-flight application write or a blocked sink is disconnected.
+
+In-place path policy publication uses `WsAppState::publish_path_policy`
+under the dispatch write guard. Established connections observe the current
+path policy on a 1 s tick. The admitted authentication snapshot holds the
+plan `provider_ref`, the retained `ProviderEntry` identity, and the
+effective audience binding. An equal-content provider rebuild is a
+different entry instance and fails closed: it closes protected sockets with
+`1008`. A changed plan is evaluated within one shared 2 s evaluation
+episode. Replacements share the budget and stale grants are discarded. A
+timeout, error, or denial closes with `1008`; an absent entry or `Public`
+plan keeps an established connection open.
+
+The first `publish_path_policy` call or a start with a security context
+marks the path managed. A managed path with an absent plan refuses new
+admission with `403`. A legacy path that was never managed keeps the
+`Public` pass-through. Stop removes the path state.
+
+On a `ws://` route, a `roles` or `scopes` policy authenticates the token
+extracted from the declared sources; the removed `trust_upstream_principal`
+flag no longer exists, and exchange-property principal evidence never
+authorizes.
+
+Long-lived gRPC streaming responses are not re-checked against the token
+`exp` after admission. That residual is tracked by `rc-d6rt5` and has no
+code change in this work.
 
 Load-time validation rejects malformed declarations: an unknown source form,
 an empty cookie name, or a header name that is not a valid RFC 9110 token.

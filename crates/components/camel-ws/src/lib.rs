@@ -18,7 +18,7 @@ pub use bundle::WsBundle;
 pub use config::{WsClientConfig, WsConfig, WsEndpointConfig, WsServerConfig};
 pub use health::WsHealthCheck;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -30,7 +30,8 @@ use axum::response::IntoResponse;
 use axum::{Router, serve};
 use camel_api::InFlightGauge;
 use camel_api::security_policy::{
-    AccessMode, AuthContext, AuthPrincipal, AuthorizationDecision, RouteSecurityPlan, TransportId,
+    AccessMode, AudienceBinding, AuthContext, AuthPrincipal, AuthorizationDecision,
+    CredentialSource, RouteSecurityPlan, SecurityPolicy, TransportId,
 };
 use camel_auth::{AuthenticatedPrincipal, ProviderRegistry};
 use camel_component_api::tls_source::ServerTlsSource;
@@ -869,13 +870,64 @@ pub struct WsAppState {
     pub in_flight: Arc<std::sync::OnceLock<Arc<InFlightGauge>>>,
 }
 
+impl WsAppState {
+    /// Publish an in-place security policy replacement for a bound path.
+    ///
+    /// Under the dispatch write guard, returns `false` and writes nothing
+    /// when the path has no dispatch entry or no connection registry.
+    /// Otherwise marks the path registry managed and replaces the stored
+    /// plan, returning `true`. The dispatch write guard serializes the
+    /// publication against admission registration, which compares the
+    /// plan fingerprint and authentication snapshot under the read guard.
+    #[must_use]
+    pub async fn publish_path_policy(
+        &self,
+        path: &str,
+        ctx: camel_component_api::SecurityContext,
+    ) -> bool {
+        let table = self.dispatch.write().await;
+        if table.get(path).is_none() {
+            return false;
+        }
+        let Some(registry) = self.registries.get(path).map(|e| Arc::clone(e.value())) else {
+            return false;
+        };
+        if !registry.is_policy_managed() {
+            registry.set_policy_managed(true);
+        }
+        self.path_policies.insert(path.to_string(), ctx);
+        true
+    }
+}
+
+struct ConnectionEntry {
+    tx: mpsc::Sender<WsMessage>,
+    gate: Option<Arc<CloseGate>>,
+    close_tx: Option<mpsc::Sender<CloseSignal>>,
+}
+
+impl ConnectionEntry {
+    fn is_closed(&self) -> bool {
+        self.gate.as_ref().is_some_and(|gate| gate.is_closed())
+    }
+}
+
 pub struct WsConnectionRegistry {
-    connections: DashMap<String, mpsc::Sender<WsMessage>>,
+    connections: DashMap<String, ConnectionEntry>,
     /// Owning route id of the consumer that published this per-path registry
     /// (`finish_start`). Replaced on every publish (restart-safe); used to
     /// attribute upgrade authorization metrics to the matched binding rather
     /// than the server-creating route.
     route_id: std::sync::RwLock<Option<String>>,
+    /// Configured maximum connection lifetime (`finish_start`). Zero means
+    /// unlimited.
+    max_connection_lifetime: std::sync::RwLock<std::time::Duration>,
+    /// True once the path binding carries a managed security policy
+    /// (`finish_start` with a security context, or
+    /// `WsAppState::publish_path_policy`). A managed path with an absent
+    /// plan fails closed for new admissions; a legacy path stays Public
+    /// pass-through.
+    policy_managed: AtomicBool,
 }
 
 static GLOBAL_CONNECTION_REGISTRIES: OnceLock<
@@ -897,7 +949,33 @@ impl WsConnectionRegistry {
         Self {
             connections: DashMap::new(),
             route_id: std::sync::RwLock::new(None),
+            max_connection_lifetime: std::sync::RwLock::new(std::time::Duration::ZERO),
+            policy_managed: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn set_max_connection_lifetime(&self, d: std::time::Duration) {
+        let mut guard = match self.max_connection_lifetime.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = d;
+    }
+
+    pub(crate) fn max_connection_lifetime(&self) -> std::time::Duration {
+        let guard = match self.max_connection_lifetime.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard
+    }
+
+    pub(crate) fn set_policy_managed(&self, v: bool) {
+        self.policy_managed.store(v, Ordering::Release);
+    }
+
+    pub(crate) fn is_policy_managed(&self) -> bool {
+        self.policy_managed.load(Ordering::Acquire)
     }
 
     fn set_route_id(&self, route_id: String) {
@@ -917,7 +995,48 @@ impl WsConnectionRegistry {
     }
 
     pub fn insert(&self, key: String, tx: mpsc::Sender<WsMessage>) {
-        self.connections.insert(key, tx);
+        self.connections.insert(
+            key,
+            ConnectionEntry {
+                tx,
+                gate: None,
+                close_tx: None,
+            },
+        );
+    }
+
+    pub(crate) fn insert_connection(
+        &self,
+        key: String,
+        tx: mpsc::Sender<WsMessage>,
+        gate: Arc<CloseGate>,
+        close_tx: mpsc::Sender<CloseSignal>,
+    ) {
+        self.connections.insert(
+            key,
+            ConnectionEntry {
+                tx,
+                gate: Some(gate),
+                close_tx: Some(close_tx),
+            },
+        );
+    }
+
+    pub(crate) fn close_connection(&self, key: &str, signal: CloseSignal) -> bool {
+        let (gate, close_tx) = {
+            let Some(entry) = self.connections.get(key) else {
+                return false;
+            };
+            (entry.gate.clone(), entry.close_tx.clone())
+        };
+        if let Some(gate) = gate {
+            let _ = gate.close();
+        }
+        self.connections.remove(key);
+        if let Some(close_tx) = close_tx {
+            let _ = close_tx.try_send(signal);
+        }
+        true
     }
 
     pub fn remove(&self, key: &str) {
@@ -925,20 +1044,34 @@ impl WsConnectionRegistry {
     }
 
     pub fn len(&self) -> usize {
-        self.connections.len()
+        self.connections
+            .iter()
+            .filter(|e| !e.value().is_closed())
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.connections.is_empty()
+        self.len() == 0
     }
 
     pub fn snapshot_senders(&self) -> Vec<mpsc::Sender<WsMessage>> {
-        self.connections.iter().map(|e| e.value().clone()).collect()
+        self.connections
+            .iter()
+            .filter(|e| !e.value().is_closed())
+            .map(|e| e.value().tx.clone())
+            .collect()
     }
 
     pub fn get_senders_for_keys(&self, keys: &[String]) -> Vec<mpsc::Sender<WsMessage>> {
         keys.iter()
-            .filter_map(|k| self.connections.get(k).map(|e| e.value().clone()))
+            .filter_map(|k| {
+                let entry = self.connections.get(k)?;
+                if entry.is_closed() {
+                    None
+                } else {
+                    Some(entry.tx.clone())
+                }
+            })
             .collect()
     }
 }
@@ -993,12 +1126,599 @@ impl WsKernelAuth {
     }
 }
 
+/// Resolved authentication binding captured from the admission-time security
+/// context: the provider reference, the resolved provider entry identity,
+/// and the effective audience/issuer sets. `equivalent` requires pointer
+/// identity for the provider entry so an in-place provider replacement is
+/// detected even when the new entry has identical content.
+#[derive(Clone)]
+struct AuthSnapshot {
+    provider_ref: String,
+    entry: Arc<camel_auth::ProviderEntry>,
+    audiences: BTreeSet<String>,
+    issuers: BTreeSet<String>,
+}
+
+impl AuthSnapshot {
+    fn from_context(ctx: Option<&camel_component_api::SecurityContext>) -> Option<Self> {
+        let ctx = ctx?;
+        let plan = ctx.plan.as_ref()?;
+        if matches!(plan.access_mode, AccessMode::Public) {
+            return None;
+        }
+        let provider_ref = plan.provider_ref.as_ref()?.clone();
+        let providers = ctx.providers.as_ref()?;
+        let entry = providers.resolve(&provider_ref)?;
+        let binding = plan
+            .audience_binding
+            .as_ref()
+            .or(entry.audience_binding.as_ref());
+        let (audiences, issuers) = match binding {
+            Some(binding) => (
+                binding.audiences.iter().cloned().collect(),
+                binding.issuers.iter().cloned().collect(),
+            ),
+            None => (BTreeSet::new(), BTreeSet::new()),
+        };
+        Some(Self {
+            provider_ref,
+            entry,
+            audiences,
+            issuers,
+        })
+    }
+
+    fn equivalent(&self, other: &Self) -> bool {
+        self.provider_ref == other.provider_ref
+            && Arc::ptr_eq(&self.entry, &other.entry)
+            && self.audiences == other.audiences
+            && self.issuers == other.issuers
+    }
+}
+
+enum FingerprintAccess {
+    Public,
+    Authenticated,
+    Authorized(Arc<dyn SecurityPolicy>),
+}
+
+/// Semantic identity of a path's published security policy at admission time.
+/// `Authorized` policies compare by `Arc` pointer identity; all other fields
+/// compare by value. A plan-less or absent context carries `plan_present =
+/// false` and empty fields.
+struct PolicyFingerprint {
+    plan_present: bool,
+    access: Option<FingerprintAccess>,
+    provider_ref: Option<String>,
+    credential_sources: Vec<CredentialSource>,
+    raw_audience_binding: Option<AudienceBinding>,
+}
+
+impl PolicyFingerprint {
+    fn from_context(ctx: Option<&camel_component_api::SecurityContext>) -> Self {
+        let Some(plan) = ctx.and_then(|ctx| ctx.plan.as_ref()) else {
+            return Self {
+                plan_present: false,
+                access: None,
+                provider_ref: None,
+                credential_sources: Vec::new(),
+                raw_audience_binding: None,
+            };
+        };
+        let access = Some(match &plan.access_mode {
+            AccessMode::Public => FingerprintAccess::Public,
+            AccessMode::Authenticated => FingerprintAccess::Authenticated,
+            AccessMode::Authorized(policy) => FingerprintAccess::Authorized(Arc::clone(policy)),
+        });
+        Self {
+            plan_present: true,
+            access,
+            provider_ref: plan.provider_ref.clone(),
+            credential_sources: plan.credential_sources.clone(),
+            raw_audience_binding: plan.audience_binding.clone(),
+        }
+    }
+}
+
+impl Clone for PolicyFingerprint {
+    fn clone(&self) -> Self {
+        Self {
+            plan_present: self.plan_present,
+            access: self.access.as_ref().map(|access| match access {
+                FingerprintAccess::Public => FingerprintAccess::Public,
+                FingerprintAccess::Authenticated => FingerprintAccess::Authenticated,
+                FingerprintAccess::Authorized(policy) => {
+                    FingerprintAccess::Authorized(Arc::clone(policy))
+                }
+            }),
+            provider_ref: self.provider_ref.clone(),
+            credential_sources: self.credential_sources.clone(),
+            raw_audience_binding: self.raw_audience_binding.clone(),
+        }
+    }
+}
+
+impl PartialEq for PolicyFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.plan_present == other.plan_present
+            && self.provider_ref == other.provider_ref
+            && self.credential_sources == other.credential_sources
+            && self.raw_audience_binding == other.raw_audience_binding
+            && match (&self.access, &other.access) {
+                (None, None) => true,
+                (Some(FingerprintAccess::Public), Some(FingerprintAccess::Public)) => true,
+                (
+                    Some(FingerprintAccess::Authenticated),
+                    Some(FingerprintAccess::Authenticated),
+                ) => true,
+                (
+                    Some(FingerprintAccess::Authorized(left)),
+                    Some(FingerprintAccess::Authorized(right)),
+                ) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+}
+
 /// One consistent snapshot of the admission binding for an upgraded path:
-/// config, server-scoped connection registry, and dispatch envelope sender.
+/// config, server-scoped connection registry, dispatch envelope sender, and
+/// the policy/authentication identity captured under the dispatch read guard.
 struct WsPathBinding {
     config: WsPathConfig,
     registry: Option<Arc<WsConnectionRegistry>>,
     env_tx: mpsc::Sender<ExchangeEnvelope>,
+    policy_fingerprint: PolicyFingerprint,
+    auth_snapshot: Option<AuthSnapshot>,
+}
+
+/// Compute the connection lifetime deadline from the configured maximum
+/// lifetime and the authenticated principal's `exp` claim. Uses only
+/// checked/saturating arithmetic: no input can panic.
+fn connection_lifetime_deadline(
+    carrier: Option<&AuthenticatedPrincipal>,
+    max_lifetime: std::time::Duration,
+) -> Option<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    let mut deadline = if max_lifetime > std::time::Duration::ZERO {
+        now.checked_add(max_lifetime)
+    } else {
+        None
+    };
+    if let Some(carrier) = carrier
+        && let Some(exp) = carrier
+            .principal()
+            .claims
+            .get("exp")
+            .and_then(serde_json::Value::as_u64)
+        && let Some(exp_wall) =
+            camel_api::clock::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(exp))
+        && let Some(token_deadline) = now.checked_add(
+            exp_wall
+                .duration_since(camel_api::clock::wall_now())
+                .unwrap_or(std::time::Duration::ZERO),
+        )
+    {
+        deadline = Some(deadline.map_or(token_deadline, |d| d.min(token_deadline)));
+    }
+    deadline
+}
+
+/// The inputs needed to re-verify a path binding and register a connection
+/// under the same dispatch read guard.
+struct RegistrationRequest<'a> {
+    state: &'a WsAppState,
+    path: &'a str,
+    binding: &'a WsPathBinding,
+    connection_key: &'a str,
+    out_tx: &'a mpsc::Sender<WsMessage>,
+    deadline: Option<tokio::time::Instant>,
+    gate: &'a Arc<CloseGate>,
+    close_tx: &'a mpsc::Sender<CloseSignal>,
+}
+
+/// Verify the binding admitted against is still the registered binding and
+/// re-check the lifetime deadline under the dispatch read guard BEFORE any
+/// insert. No `.await` after acquiring the guard.
+async fn verify_binding_and_register(req: &RegistrationRequest<'_>) -> Result<(), &'static str> {
+    let table = req.state.dispatch.read().await;
+    if !table
+        .get(req.path)
+        .is_some_and(|tx| tx.same_channel(&req.binding.env_tx))
+    {
+        return Err("stale binding");
+    }
+    if req
+        .deadline
+        .is_some_and(|d| d <= tokio::time::Instant::now())
+    {
+        return Err("connection lifetime expired");
+    }
+    let current = req
+        .state
+        .path_policies
+        .get(req.path)
+        .map(|entry| entry.value().clone());
+    let current_fp = PolicyFingerprint::from_context(current.as_ref());
+    if current_fp != req.binding.policy_fingerprint {
+        return Err("security policy changed");
+    }
+    let current_snap = AuthSnapshot::from_context(current.as_ref());
+    match (&req.binding.auth_snapshot, &current_snap) {
+        (Some(expected), Some(current)) => {
+            if !current.equivalent(expected) {
+                return Err("security policy changed");
+            }
+        }
+        (None, None) => {}
+        _ => return Err("security policy changed"),
+    }
+    if let Some(registry) = &req.binding.registry {
+        registry.insert_connection(
+            req.connection_key.to_string(),
+            req.out_tx.clone(),
+            Arc::clone(req.gate),
+            req.close_tx.clone(),
+        );
+    }
+    Ok(())
+}
+
+const WS_POLICY_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const WS_POLICY_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Per-connection policy recheck state. `episode` is the shared lifetime of
+/// one evaluation episode (set once and never extended by later replacements);
+/// `evaluating_fp` identifies the snapshot whose evaluation is in flight.
+struct PolicyWatch {
+    admitted_snapshot: Option<AuthSnapshot>,
+    last_observed_fp: PolicyFingerprint,
+    episode: Option<tokio::time::Instant>,
+    evaluating_fp: Option<PolicyFingerprint>,
+}
+
+struct PolicyOutcome {
+    evaluated_fp: PolicyFingerprint,
+    granted: bool,
+}
+
+type PolicyEvalFuture = Pin<Box<dyn Future<Output = PolicyOutcome> + Send>>;
+type PendingSendFuture = Pin<Box<dyn Future<Output = Result<(), ()>> + Send>>;
+
+// The judgement is a stack value held across one synchronous checkpoint; the
+// Evaluate payload carries the cloned context and fingerprint as specified.
+#[allow(clippy::large_enum_variant)]
+enum PolicyJudgement {
+    Keep,
+    Close {
+        reason: &'static str,
+    },
+    Evaluate {
+        ctx: camel_component_api::SecurityContext,
+        fp: PolicyFingerprint,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PolicyCheckpointOutcome {
+    LifetimeExpired,
+    Keep {
+        drop_evaluation: bool,
+    },
+    Evaluate {
+        ctx: camel_component_api::SecurityContext,
+        fp: PolicyFingerprint,
+    },
+    Close {
+        reason: &'static str,
+        committed: bool,
+    },
+}
+
+struct PolicyTickContext<'a> {
+    connection_key: &'a str,
+    path: &'a str,
+    route_id: &'a str,
+    state: &'a WsAppState,
+    binding: &'a WsPathBinding,
+    path_registry: Option<&'a Arc<WsConnectionRegistry>>,
+    gate: &'a Arc<CloseGate>,
+    close_tx: &'a mpsc::Sender<CloseSignal>,
+}
+
+fn admission_exchange(path: &str, remote_addr: &str, carrier: &AuthenticatedPrincipal) -> Exchange {
+    let mut message = CamelMessage::new(CamelBody::Empty);
+    message.set_header("CamelWsPath", serde_json::Value::String(path.to_string()));
+    message.set_header(
+        "CamelWsRemoteAddress",
+        serde_json::Value::String(remote_addr.to_string()),
+    );
+    let mut exchange = Exchange::new(message);
+    camel_auth::install_carrier(&mut exchange, carrier);
+    exchange
+}
+
+async fn read_dispatch_before(
+    dispatch: &RwLock<HashMap<String, mpsc::Sender<ExchangeEnvelope>>>,
+    lifetime_deadline: Option<tokio::time::Instant>,
+) -> Option<tokio::sync::RwLockReadGuard<'_, HashMap<String, mpsc::Sender<ExchangeEnvelope>>>> {
+    let Some(deadline) = lifetime_deadline else {
+        return Some(dispatch.read().await);
+    };
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        guard = dispatch.read() => {
+            if tokio::time::Instant::now() >= deadline {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            }
+        }
+    }
+}
+
+fn judge_policy(
+    table: &HashMap<String, mpsc::Sender<ExchangeEnvelope>>,
+    ctl: &PolicyTickContext<'_>,
+    watch: &mut PolicyWatch,
+    now: tokio::time::Instant,
+    completion: Option<&PolicyOutcome>,
+) -> PolicyJudgement {
+    let binding_current = table
+        .get(ctl.path)
+        .is_some_and(|tx| tx.same_channel(&ctl.binding.env_tx));
+    let current = ctl
+        .state
+        .path_policies
+        .get(ctl.path)
+        .map(|entry| entry.value().clone());
+    let current_fp = PolicyFingerprint::from_context(current.as_ref());
+
+    // Rule 1: a replacement or removal binding owns teardown; never revoke
+    // under another binding's policy.
+    if !binding_current {
+        watch.episode = None;
+        watch.evaluating_fp = None;
+        return PolicyJudgement::Keep;
+    }
+
+    // Rule 2: absent entry, plan-less context, or Public plan never revokes.
+    let current_ctx = match current {
+        Some(ctx)
+            if ctx
+                .plan
+                .as_ref()
+                .is_some_and(|plan| !matches!(plan.access_mode, AccessMode::Public)) =>
+        {
+            ctx
+        }
+        _ => {
+            watch.last_observed_fp = current_fp;
+            watch.episode = None;
+            watch.evaluating_fp = None;
+            return PolicyJudgement::Keep;
+        }
+    };
+
+    // Rule 3: protected plan requires the admitted authentication snapshot;
+    // any provider/effective-binding change closes even with an unchanged
+    // policy fingerprint.
+    let snapshot_current = AuthSnapshot::from_context(Some(&current_ctx));
+    let snapshot_ok = match (&watch.admitted_snapshot, &snapshot_current) {
+        (Some(admitted), Some(current_snapshot)) => admitted.equivalent(current_snapshot),
+        _ => false,
+    };
+    if !snapshot_ok {
+        return PolicyJudgement::Close {
+            reason: "provider changed",
+        };
+    }
+
+    // Rule 4: a ready grant at or after the episode deadline never wins.
+    if watch.episode.is_some_and(|deadline| now >= deadline) {
+        return PolicyJudgement::Close {
+            reason: "authorization evaluation timed out",
+        };
+    }
+
+    // Rules 5-6: a completion matches the current plan only when its
+    // fingerprint is equal; a stale completion restarts evaluation at once.
+    if let Some(outcome) = completion {
+        if outcome.evaluated_fp == current_fp {
+            if outcome.granted {
+                watch.last_observed_fp = current_fp;
+                watch.episode = None;
+                watch.evaluating_fp = None;
+                return PolicyJudgement::Keep;
+            }
+            return PolicyJudgement::Close {
+                reason: "authorization revoked",
+            };
+        }
+        if watch.episode.is_none() {
+            watch.episode = Some(now + WS_POLICY_EVAL_TIMEOUT);
+        }
+        watch.evaluating_fp = Some(current_fp.clone());
+        return PolicyJudgement::Evaluate {
+            ctx: current_ctx,
+            fp: current_fp,
+        };
+    }
+
+    // Rule 7: supersession replaces an in-flight evaluation with the latest
+    // snapshot; an equal snapshot keeps the in-flight evaluation.
+    if let Some(evaluating) = &watch.evaluating_fp {
+        if *evaluating != current_fp {
+            if watch.episode.is_none() {
+                watch.episode = Some(now + WS_POLICY_EVAL_TIMEOUT);
+            }
+            watch.evaluating_fp = Some(current_fp.clone());
+            return PolicyJudgement::Evaluate {
+                ctx: current_ctx,
+                fp: current_fp,
+            };
+        }
+        return PolicyJudgement::Keep;
+    }
+
+    // Rule 8: no evaluation in flight and the plan changed since the last
+    // observed fingerprint.
+    if current_fp != watch.last_observed_fp {
+        if watch.episode.is_none() {
+            watch.episode = Some(now + WS_POLICY_EVAL_TIMEOUT);
+        }
+        watch.evaluating_fp = Some(current_fp.clone());
+        return PolicyJudgement::Evaluate {
+            ctx: current_ctx,
+            fp: current_fp,
+        };
+    }
+
+    PolicyJudgement::Keep
+}
+
+/// Policy close: committed while the dispatch read guard used for the
+/// judgement is held, so a granting publication cannot land between
+/// validation and cutoff.
+fn commit_close(ctl: &PolicyTickContext<'_>) -> bool {
+    commit_close_once(
+        ctl.path_registry,
+        ctl.connection_key,
+        ctl.gate,
+        ctl.close_tx,
+        CloseSignal {
+            code: 1008,
+            reason: "authorization revoked".into(),
+        },
+    )
+}
+
+fn telemetry_after_close(ctl: &PolicyTickContext<'_>, reason: &str) {
+    ctl.state
+        .runtime
+        .metrics()
+        .increment_errors(ctl.route_id, "e:ws:authz");
+    tracing::warn!(
+        connection_key = %ctl.connection_key,
+        path = %ctl.path,
+        reason = %reason,
+        "WS connection closed: security policy no longer admits connection"
+    );
+}
+
+/// Lifetime close: policy-independent and never waits for a dispatch guard.
+fn commit_lifetime_close(ctl: &PolicyTickContext<'_>) {
+    commit_close_once(
+        ctl.path_registry,
+        ctl.connection_key,
+        ctl.gate,
+        ctl.close_tx,
+        CloseSignal {
+            code: 1008,
+            reason: "connection lifetime expired".into(),
+        },
+    );
+    tracing::info!(
+        connection_key = ctl.connection_key,
+        path = ctl.path,
+        "WebSocket connection lifetime expired"
+    );
+}
+
+/// Build the pinned evaluation future for one snapshot. The future is not
+/// wrapped in `timeout_at`: the shared `watch.episode` timer arm owns expiry,
+/// so evaluation never blocks the read-loop deadlines.
+fn spawn_policy_evaluation(
+    ctx: camel_component_api::SecurityContext,
+    evaluated_fp: PolicyFingerprint,
+    carrier: Option<AuthenticatedPrincipal>,
+    path: String,
+    remote_addr: String,
+) -> PolicyEvalFuture {
+    Box::pin(async move {
+        let granted = async {
+            let Some(plan) = ctx.plan.as_ref() else {
+                return false;
+            };
+            let Some(carrier) = carrier.as_ref() else {
+                return false;
+            };
+            let mut exchange = admission_exchange(&path, &remote_addr, carrier);
+            if camel_auth::enforce_dispatch(plan, &exchange).is_err() {
+                return false;
+            }
+            match &plan.access_mode {
+                AccessMode::Authorized(policy) => {
+                    let auth = AuthContext {
+                        principal: carrier,
+                        transport: TransportId::Ws,
+                    };
+                    matches!(
+                        policy.evaluate(&mut exchange, &auth).await,
+                        Ok(AuthorizationDecision::Granted { .. })
+                    )
+                }
+                AccessMode::Public | AccessMode::Authenticated => true,
+            }
+        };
+        PolicyOutcome {
+            evaluated_fp,
+            granted: granted.await,
+        }
+    })
+}
+
+async fn wait_policy_eval(eval: &mut Option<PolicyEvalFuture>) -> PolicyOutcome {
+    match eval.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_pending_send(pending: &mut Option<PendingSendFuture>) -> Result<(), ()> {
+    match pending.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One policy recheck checkpoint: acquire the dispatch read guard bounded
+/// only by the lifetime deadline, judge synchronously under the guard, and
+/// commit a policy close while it is still held. No `.await` occurs under the
+/// guard; the guard is dropped before telemetry or any further await.
+async fn run_policy_checkpoint(
+    ctl: &PolicyTickContext<'_>,
+    watch: &mut PolicyWatch,
+    completion: Option<PolicyOutcome>,
+    lifetime_deadline: Option<tokio::time::Instant>,
+) -> PolicyCheckpointOutcome {
+    let Some(table) = read_dispatch_before(&ctl.state.dispatch, lifetime_deadline).await else {
+        return PolicyCheckpointOutcome::LifetimeExpired;
+    };
+    let judgement = judge_policy(
+        &table,
+        ctl,
+        watch,
+        tokio::time::Instant::now(),
+        completion.as_ref(),
+    );
+    match judgement {
+        PolicyJudgement::Close { reason } => {
+            let committed = commit_close(ctl);
+            drop(table);
+            PolicyCheckpointOutcome::Close { reason, committed }
+        }
+        PolicyJudgement::Keep => {
+            let drop_evaluation = watch.evaluating_fp.is_none();
+            drop(table);
+            PolicyCheckpointOutcome::Keep { drop_evaluation }
+        }
+        PolicyJudgement::Evaluate { ctx, fp } => {
+            drop(table);
+            PolicyCheckpointOutcome::Evaluate { ctx, fp }
+        }
+    }
 }
 
 /// Map an authentication failure to the upgrade-rejection response — the
@@ -1073,7 +1793,15 @@ pub async fn dispatch_handler(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.to_string())
         .unwrap_or_default();
-    let (path_config, path_registry, policy_gate, route_id, env_tx) = {
+    let (
+        path_config,
+        path_registry,
+        policy_gate,
+        policy_fingerprint,
+        auth_snapshot,
+        route_id,
+        env_tx,
+    ) = {
         let table = state.dispatch.read().await;
         let Some(env_tx) = table.get(&path).cloned() else {
             return (
@@ -1091,16 +1819,46 @@ pub async fn dispatch_handler(
             .registries
             .get(&path)
             .map(|entry| Arc::clone(entry.value()));
-        let policy_gate = state
+        let sec_ctx_opt = state
             .path_policies
             .get(&path)
-            .map(|ctx| WsKernelAuth::classify(ctx.value()))
-            .unwrap_or(WsPolicyGate::PassThrough);
+            .map(|entry| entry.value().clone());
         let route_id = path_registry
             .as_ref()
             .and_then(|registry| registry.route_id())
             .unwrap_or_else(|| state.route_id.clone());
-        (path_config, path_registry, policy_gate, route_id, env_tx)
+        if sec_ctx_opt.is_none()
+            && path_registry
+                .as_ref()
+                .is_some_and(|registry| registry.is_policy_managed())
+        {
+            state
+                .runtime
+                .metrics()
+                .increment_errors(&route_id, "e:ws:authz");
+            tracing::warn!(
+                path = %path,
+                "WS upgrade rejected: managed path has no security policy"
+            );
+            return ws_upgrade_auth_error(&CamelError::Unauthorized(
+                "security policy missing".into(),
+            ));
+        }
+        let policy_gate = sec_ctx_opt
+            .as_ref()
+            .map(WsKernelAuth::classify)
+            .unwrap_or(WsPolicyGate::PassThrough);
+        let policy_fingerprint = PolicyFingerprint::from_context(sec_ctx_opt.as_ref());
+        let auth_snapshot = AuthSnapshot::from_context(sec_ctx_opt.as_ref());
+        (
+            path_config,
+            path_registry,
+            policy_gate,
+            policy_fingerprint,
+            auth_snapshot,
+            route_id,
+            env_tx,
+        )
     };
 
     if !is_origin_allowed(&path_config.allow_origin, origin.as_deref()) {
@@ -1165,17 +1923,8 @@ pub async fn dispatch_handler(
                             );
                             match &kernel.plan.access_mode {
                                 AccessMode::Authorized(policy) => {
-                                    let mut message = CamelMessage::new(CamelBody::Empty);
-                                    message.set_header(
-                                        "CamelWsPath",
-                                        serde_json::Value::String(path.clone()),
-                                    );
-                                    message.set_header(
-                                        "CamelWsRemoteAddress",
-                                        serde_json::Value::String(remote_addr.clone()),
-                                    );
-                                    let mut exchange = Exchange::new(message);
-                                    camel_auth::install_carrier(&mut exchange, &carrier);
+                                    let mut exchange =
+                                        admission_exchange(&path, &remote_addr, &carrier);
                                     let auth = AuthContext {
                                         principal: &carrier,
                                         transport: TransportId::Ws,
@@ -1269,6 +2018,8 @@ pub async fn dispatch_handler(
         config: path_config,
         registry: path_registry,
         env_tx,
+        policy_fingerprint,
+        auth_snapshot,
     };
     ws.on_upgrade(move |socket| {
         ws_handler(
@@ -1294,48 +2045,71 @@ async fn ws_handler(
     carrier: Option<AuthenticatedPrincipal>,
     binding: WsPathBinding,
 ) {
-    let WsPathBinding {
-        config: path_config,
-        registry: path_registry,
-        env_tx,
-    } = binding;
     let connection_key = uuid::Uuid::new_v4().to_string();
 
-    let (mut sink, mut stream) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<WsMessage>(32);
+    let (sink, mut stream) = socket.split();
+    let (out_tx, out_rx) = mpsc::channel::<WsMessage>(32);
+    let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(1);
+    let gate = Arc::new(CloseGate::default());
+
+    let writer_gate = Arc::clone(&gate);
+    let mut writer = tokio::spawn(async move {
+        run_ws_writer(sink, out_rx, close_rx, writer_gate).await;
+    });
+
+    let max_lifetime = binding
+        .registry
+        .as_ref()
+        .map(|r| r.max_connection_lifetime())
+        .unwrap_or(std::time::Duration::ZERO);
+    let deadline = connection_lifetime_deadline(carrier.as_ref(), max_lifetime);
 
     // Verify the binding admitted against is still the registered binding,
-    // and register under the same dispatch read guard so a replacement can
-    // never observe a stale connection (nor a stale one a replacement).
-    let binding_current = {
-        let table = state.dispatch.read().await;
-        let current = table.get(&path).is_some_and(|tx| tx.same_channel(&env_tx));
-        if current && let Some(registry) = &path_registry {
-            registry.insert(connection_key.clone(), out_tx.clone());
-        }
-        current
-    };
-    if !binding_current {
+    // re-check the deadline, and register under the same dispatch read guard
+    // so a replacement can never observe a stale connection (nor a stale one
+    // a replacement).
+    if let Err(reason) = verify_binding_and_register(&RegistrationRequest {
+        state: &state,
+        path: &path,
+        binding: &binding,
+        connection_key: &connection_key,
+        out_tx: &out_tx,
+        deadline,
+        gate: &gate,
+        close_tx: &close_tx,
+    })
+    .await
+    {
+        gate.close();
+        let _ = close_tx
+            .send(CloseSignal {
+                code: 1008,
+                reason: reason.into(),
+            })
+            .await;
+        drop(out_tx);
+        let _ = writer.await;
+        tracing::info!(
+            connection_key = connection_key,
+            path = path,
+            "WebSocket connection rejected"
+        );
         return;
     }
 
-    // Clone for writer closure and subsequent tracing (WS-009)
-    let conn_key_for_writer = connection_key.clone();
-    let path_for_writer = path.clone();
-
-    let mut writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if let Err(e) = sink.send(msg).await {
-                tracing::warn!(
-                    connection_key = conn_key_for_writer,
-                    path = path_for_writer,
-                    error = %e,
-                    "WebSocket writer send error — closing connection"
-                );
-                break;
-            }
-        }
-    });
+    let mut policy_watch = PolicyWatch {
+        admitted_snapshot: binding.auth_snapshot.clone(),
+        last_observed_fp: binding.policy_fingerprint.clone(),
+        episode: None,
+        evaluating_fp: None,
+    };
+    let path_config = binding.config.clone();
+    let path_registry = binding.registry.clone();
+    let env_tx = binding.env_tx.clone();
+    let route_id = path_registry
+        .as_ref()
+        .and_then(|registry| registry.route_id())
+        .unwrap_or_else(|| state.route_id.clone());
 
     tracing::info!(
         connection_key = connection_key,
@@ -1386,182 +2160,333 @@ async fn ws_handler(
         None
     };
 
-    loop {
-        let next_msg = if path_config.idle_timeout > std::time::Duration::ZERO {
-            match tokio::time::timeout(path_config.idle_timeout, stream.next()).await {
-                Ok(msg) => msg,
-                Err(_) => {
-                    try_send_with_backpressure(
-                        &out_tx,
-                        WsMessage::Close(Some(CloseFrame {
-                            code: CloseCode::from(1000u16),
-                            reason: "idle timeout".into(),
-                        })),
-                        "idle-timeout-close",
-                    );
-                    break;
-                }
-            }
+    let idle_timeout = path_config.idle_timeout;
+    let mut idle_deadline: Option<tokio::time::Instant> =
+        if idle_timeout > std::time::Duration::ZERO {
+            Some(tokio::time::Instant::now() + idle_timeout)
         } else {
-            stream.next().await
+            None
+        };
+    let mut close_committed = false;
+    let mut policy_ticker = tokio::time::interval(WS_POLICY_RECHECK_INTERVAL);
+    policy_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick synchronously: awaiting it yields, and a
+    // paused clock could advance the interval anchor before loop entry.
+    policy_ticker.reset();
+
+    let ctl = PolicyTickContext {
+        connection_key: &connection_key,
+        path: &path,
+        route_id: &route_id,
+        state: &state,
+        binding: &binding,
+        path_registry: path_registry.as_ref(),
+        gate: &gate,
+        close_tx: &close_tx,
+    };
+    let mut policy_eval: Option<PolicyEvalFuture> = None;
+    let mut pending_send: Option<PendingSendFuture> = None;
+
+    enum LoopEvent {
+        Lifetime,
+        Policy {
+            completion: Option<PolicyOutcome>,
+            eval_completed: bool,
+        },
+        Idle,
+        Sent(Result<(), ()>),
+        Message(Option<Result<WsMessage, axum::Error>>),
+    }
+
+    loop {
+        let episode_deadline = policy_watch.episode;
+        let has_evaluation = policy_eval.is_some();
+        let has_pending_send = pending_send.is_some();
+        let event = tokio::select! {
+            biased;
+            _ = wait_until(deadline) => LoopEvent::Lifetime,
+            _ = wait_until(episode_deadline), if episode_deadline.is_some() => LoopEvent::Policy {
+                completion: None,
+                eval_completed: false,
+            },
+            outcome = wait_policy_eval(&mut policy_eval), if has_evaluation => LoopEvent::Policy {
+                completion: Some(outcome),
+                eval_completed: true,
+            },
+            _ = policy_ticker.tick() => LoopEvent::Policy {
+                completion: None,
+                eval_completed: false,
+            },
+            _ = wait_until(idle_deadline) => LoopEvent::Idle,
+            res = wait_pending_send(&mut pending_send), if has_pending_send => LoopEvent::Sent(res),
+            msg = stream.next(), if !has_pending_send => LoopEvent::Message(msg),
         };
 
-        let Some(msg) = next_msg else {
-            break;
-        };
-
-        match msg {
-            Ok(WsMessage::Ping(data)) => {
-                tracing::debug!(
-                    connection_key = connection_key,
-                    path = path,
-                    "WebSocket ping received — sending pong"
+        match event {
+            LoopEvent::Lifetime => {
+                // Drop the evaluation future before committing the
+                // policy-independent lifetime close (no dispatch guard).
+                drop(policy_eval.take());
+                // Drop the pending send future so its in-flight claim releases.
+                drop(pending_send.take());
+                commit_close_once(
+                    path_registry.as_ref(),
+                    &connection_key,
+                    &gate,
+                    &close_tx,
+                    CloseSignal {
+                        code: 1008,
+                        reason: "connection lifetime expired".into(),
+                    },
                 );
-                let _ = try_send_with_backpressure(
-                    &out_tx,
-                    WsMessage::Pong(data),
-                    "ping-pong-response",
-                );
-            }
-            Ok(WsMessage::Pong(_)) => {
-                tracing::debug!(
-                    connection_key = connection_key,
-                    path = path,
-                    "WebSocket pong received"
-                );
-            }
-            Ok(WsMessage::Text(text)) => {
-                if text.len() > path_config.max_message_size as usize {
-                    try_send_with_backpressure(
-                        &out_tx,
-                        WsMessage::Close(Some(CloseFrame {
-                            code: CloseCode::from(1009u16),
-                            reason: "message too large".into(),
-                        })),
-                        "max-message-size-close-text",
-                    );
-                    break;
-                }
-
-                let mut message = CamelMessage::new(CamelBody::Text(text.to_string()));
-                message.set_header(
-                    "CamelWsConnectionKey",
-                    serde_json::Value::String(connection_key.clone()),
-                );
-                message.set_header("CamelWsPath", serde_json::Value::String(path.clone()));
-                message.set_header(
-                    "CamelWsRemoteAddress",
-                    serde_json::Value::String(remote_addr.clone()),
-                );
-
-                #[allow(unused_mut)]
-                let mut exchange = Exchange::new(message);
-                // Kernel-minted typed carrier (Task 2.8): a FRESH exchange is
-                // built per inbound message, so every one must carry the
-                // connection's authenticated principal — Task 2.9's dispatch
-                // enforcement reads it off each exchange, not just the first.
-                if let Some(ref carrier) = carrier {
-                    camel_auth::install_carrier(&mut exchange, carrier);
-                }
-                #[cfg(feature = "otel")]
-                {
-                    camel_otel::extract_into_exchange(&mut exchange, &upgrade_headers);
-                }
-                if env_tx
-                    .send(ExchangeEnvelope {
-                        exchange,
-                        reply_tx: None,
-                        // rc-nftni: mint at acceptance — the frame dequeue is
-                        // where this route takes ownership of the wire
-                        // message. The claim covers the per-path env_tx
-                        // queue, the forwarder, the route channel, and the
-                        // pipeline; a failed push or route shutdown drops it
-                        // (RAII rollback).
-                        in_flight_claim: state.in_flight.get().map(InFlightClaim::attach),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(WsMessage::Binary(data)) => {
-                if data.len() > path_config.max_message_size as usize {
-                    try_send_with_backpressure(
-                        &out_tx,
-                        WsMessage::Close(Some(CloseFrame {
-                            code: CloseCode::from(1009u16),
-                            reason: "message too large".into(),
-                        })),
-                        "max-message-size-close-binary",
-                    );
-                    break;
-                }
-
-                let mut message = CamelMessage::new(CamelBody::Bytes(data));
-                message.set_header(
-                    "CamelWsConnectionKey",
-                    serde_json::Value::String(connection_key.clone()),
-                );
-                message.set_header("CamelWsPath", serde_json::Value::String(path.clone()));
-                message.set_header(
-                    "CamelWsRemoteAddress",
-                    serde_json::Value::String(remote_addr.clone()),
-                );
-
-                #[allow(unused_mut)]
-                let mut exchange = Exchange::new(message);
-                // Kernel-minted typed carrier (Task 2.8): same mandate as the
-                // text site — every binary message exchange carries it too.
-                if let Some(ref carrier) = carrier {
-                    camel_auth::install_carrier(&mut exchange, carrier);
-                }
-                #[cfg(feature = "otel")]
-                {
-                    camel_otel::extract_into_exchange(&mut exchange, &upgrade_headers);
-                }
-                if env_tx
-                    .send(ExchangeEnvelope {
-                        exchange,
-                        reply_tx: None,
-                        // rc-nftni: binary frames mint at acceptance exactly
-                        // like text frames (see the text site above).
-                        in_flight_claim: state.in_flight.get().map(InFlightClaim::attach),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(WsMessage::Close(cf)) => {
-                let reason = cf
-                    .as_ref()
-                    .map(|f| f.reason.to_string())
-                    .unwrap_or_default();
                 tracing::info!(
                     connection_key = connection_key,
                     path = path,
-                    reason = reason,
-                    "WebSocket connection closed by peer"
+                    "WebSocket connection lifetime expired"
+                );
+                close_committed = true;
+                break;
+            }
+            LoopEvent::Policy {
+                completion,
+                eval_completed,
+            } => {
+                if eval_completed {
+                    drop(policy_eval.take());
+                }
+                let step =
+                    run_policy_checkpoint(&ctl, &mut policy_watch, completion, deadline).await;
+                match step {
+                    PolicyCheckpointOutcome::LifetimeExpired => {
+                        drop(policy_eval.take());
+                        commit_lifetime_close(&ctl);
+                        close_committed = true;
+                        break;
+                    }
+                    PolicyCheckpointOutcome::Keep { drop_evaluation } => {
+                        if drop_evaluation {
+                            drop(policy_eval.take());
+                        }
+                    }
+                    PolicyCheckpointOutcome::Evaluate { ctx, fp } => {
+                        // Supersession replaces any in-flight evaluation with
+                        // the latest snapshot under the same shared episode.
+                        policy_eval = Some(spawn_policy_evaluation(
+                            ctx,
+                            fp,
+                            carrier.clone(),
+                            path.clone(),
+                            remote_addr.clone(),
+                        ));
+                    }
+                    PolicyCheckpointOutcome::Close { reason, committed } => {
+                        drop(policy_eval.take());
+                        if committed {
+                            telemetry_after_close(&ctl, reason);
+                        }
+                        tracing::debug!(
+                            connection_key = connection_key,
+                            path = path,
+                            reason = reason,
+                            "WebSocket policy checkpoint closed connection"
+                        );
+                        close_committed = true;
+                        break;
+                    }
+                }
+            }
+            LoopEvent::Idle => {
+                try_send_with_backpressure(
+                    &out_tx,
+                    WsMessage::Close(Some(CloseFrame {
+                        code: CloseCode::from(1000u16),
+                        reason: "idle timeout".into(),
+                    })),
+                    "idle-timeout-close",
                 );
                 break;
             }
-            Err(e) => {
-                if is_protocol_message_too_long(&e) {
-                    protocol_close_deadline =
-                        Some(tokio::time::Instant::now() + WS_PROTOCOL_CLOSE_DEADLINE);
+            LoopEvent::Sent(res) => {
+                pending_send = None;
+                match res {
+                    Ok(()) => {
+                        if idle_timeout > std::time::Duration::ZERO {
+                            idle_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+                        }
+                    }
+                    Err(()) => break,
                 }
-                tracing::warn!(
-                    connection_key = connection_key,
-                    path = path,
-                    error = %e,
-                    "WebSocket receive error"
-                );
-                break;
+            }
+            LoopEvent::Message(next_msg) => {
+                let msg = match next_msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(e)) => {
+                        if is_protocol_message_too_long(&e) {
+                            protocol_close_deadline =
+                                Some(tokio::time::Instant::now() + WS_PROTOCOL_CLOSE_DEADLINE);
+                        }
+                        tracing::warn!(
+                            connection_key = connection_key,
+                            path = path,
+                            error = %e,
+                            "WebSocket receive error"
+                        );
+                        break;
+                    }
+                    None => break,
+                };
+
+                if idle_timeout > std::time::Duration::ZERO {
+                    idle_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+                }
+
+                let mut pending_envelope = None;
+                match msg {
+                    WsMessage::Ping(data) => {
+                        tracing::debug!(
+                            connection_key = connection_key,
+                            path = path,
+                            "WebSocket ping received — sending pong"
+                        );
+                        let _ = try_send_with_backpressure(
+                            &out_tx,
+                            WsMessage::Pong(data),
+                            "ping-pong-response",
+                        );
+                    }
+                    WsMessage::Pong(_) => {
+                        tracing::debug!(
+                            connection_key = connection_key,
+                            path = path,
+                            "WebSocket pong received"
+                        );
+                    }
+                    WsMessage::Text(text) => {
+                        if text.len() > path_config.max_message_size as usize {
+                            try_send_with_backpressure(
+                                &out_tx,
+                                WsMessage::Close(Some(CloseFrame {
+                                    code: CloseCode::from(1009u16),
+                                    reason: "message too large".into(),
+                                })),
+                                "max-message-size-close-text",
+                            );
+                            break;
+                        }
+
+                        let mut message = CamelMessage::new(CamelBody::Text(text.to_string()));
+                        message.set_header(
+                            "CamelWsConnectionKey",
+                            serde_json::Value::String(connection_key.clone()),
+                        );
+                        message.set_header("CamelWsPath", serde_json::Value::String(path.clone()));
+                        message.set_header(
+                            "CamelWsRemoteAddress",
+                            serde_json::Value::String(remote_addr.clone()),
+                        );
+
+                        #[allow(unused_mut)]
+                        let mut exchange = Exchange::new(message);
+                        // Kernel-minted typed carrier (Task 2.8): a FRESH exchange is
+                        // built per inbound message, so every one must carry the
+                        // connection's authenticated principal — Task 2.9's dispatch
+                        // enforcement reads it off each exchange, not just the first.
+                        if let Some(ref carrier) = carrier {
+                            camel_auth::install_carrier(&mut exchange, carrier);
+                        }
+                        #[cfg(feature = "otel")]
+                        {
+                            camel_otel::extract_into_exchange(&mut exchange, &upgrade_headers);
+                        }
+                        pending_envelope = Some(ExchangeEnvelope {
+                            exchange,
+                            reply_tx: None,
+                            // rc-nftni: mint at acceptance — the frame dequeue is
+                            // where this route takes ownership of the wire
+                            // message. The claim covers the per-path env_tx
+                            // queue, the forwarder, the route channel, and the
+                            // pipeline; a failed push or route shutdown drops it
+                            // (RAII rollback).
+                            in_flight_claim: state.in_flight.get().map(InFlightClaim::attach),
+                        });
+                    }
+                    WsMessage::Binary(data) => {
+                        if data.len() > path_config.max_message_size as usize {
+                            try_send_with_backpressure(
+                                &out_tx,
+                                WsMessage::Close(Some(CloseFrame {
+                                    code: CloseCode::from(1009u16),
+                                    reason: "message too large".into(),
+                                })),
+                                "max-message-size-close-binary",
+                            );
+                            break;
+                        }
+
+                        let mut message = CamelMessage::new(CamelBody::Bytes(data));
+                        message.set_header(
+                            "CamelWsConnectionKey",
+                            serde_json::Value::String(connection_key.clone()),
+                        );
+                        message.set_header("CamelWsPath", serde_json::Value::String(path.clone()));
+                        message.set_header(
+                            "CamelWsRemoteAddress",
+                            serde_json::Value::String(remote_addr.clone()),
+                        );
+
+                        #[allow(unused_mut)]
+                        let mut exchange = Exchange::new(message);
+                        // Kernel-minted typed carrier (Task 2.8): same mandate as the
+                        // text site — every binary message exchange carries it too.
+                        if let Some(ref carrier) = carrier {
+                            camel_auth::install_carrier(&mut exchange, carrier);
+                        }
+                        #[cfg(feature = "otel")]
+                        {
+                            camel_otel::extract_into_exchange(&mut exchange, &upgrade_headers);
+                        }
+                        pending_envelope = Some(ExchangeEnvelope {
+                            exchange,
+                            reply_tx: None,
+                            // rc-nftni: binary frames mint at acceptance exactly
+                            // like text frames (see the text site above).
+                            in_flight_claim: state.in_flight.get().map(InFlightClaim::attach),
+                        });
+                    }
+                    WsMessage::Close(cf) => {
+                        let reason = cf
+                            .as_ref()
+                            .map(|f| f.reason.to_string())
+                            .unwrap_or_default();
+                        tracing::info!(
+                            connection_key = connection_key,
+                            path = path,
+                            reason = reason,
+                            "WebSocket connection closed by peer"
+                        );
+                        break;
+                    }
+                }
+
+                let Some(envelope) = pending_envelope else {
+                    continue;
+                };
+
+                // Idle timeout is active only while waiting on the inbound
+                // stream; clear it while a route dispatch send is pending.
+                idle_deadline = None;
+                let sender = env_tx.clone();
+                pending_send = Some(Box::pin(async move {
+                    sender.send(envelope).await.map_err(|_| ())
+                }));
             }
         }
     }
+
+    // Drop any in-flight evaluation and pending send before draining the
+    // writer so the in-flight claim releases.
+    drop(policy_eval.take());
+    drop(pending_send.take());
 
     if let Some(task) = heartbeat_task {
         task.abort();
@@ -1570,12 +2495,31 @@ async fn ws_handler(
     if let Some(registry) = &path_registry {
         registry.remove(&connection_key);
     }
-    if let Some(deadline) = protocol_close_deadline {
-        let _ = finish_protocol_close(out_tx, &mut writer, deadline).await;
+    let drain_mode = if close_committed {
+        DrainMode::Committed
+    } else if let Some(protocol_deadline) = protocol_close_deadline {
+        DrainMode::ProtocolClose {
+            protocol_deadline,
+            lifetime_deadline: deadline,
+        }
     } else {
-        drop(out_tx);
-        let _ = writer.await;
-    }
+        DrainMode::Open {
+            lifetime_deadline: deadline,
+        }
+    };
+    let _ = drain_writer(&mut writer, out_tx, drain_mode, || {
+        commit_close_once(
+            path_registry.as_ref(),
+            &connection_key,
+            &gate,
+            &close_tx,
+            CloseSignal {
+                code: 1008,
+                reason: "connection lifetime expired".into(),
+            },
+        );
+    })
+    .await;
 
     tracing::info!(
         connection_key = connection_key,
@@ -1876,6 +2820,10 @@ impl WsConsumer {
         // server-scoped registry precedes the process-global one (rc-9xzlw).
         {
             let mut table = state.dispatch.write().await;
+            self.registry
+                .set_max_connection_lifetime(self.cfg.inner.max_connection_lifetime);
+            self.registry
+                .set_policy_managed(self.security_ctx.is_some());
             self.registry.set_route_id(route_id.clone());
             state
                 .registries
@@ -2547,6 +3495,234 @@ fn try_send_with_backpressure(tx: &mpsc::Sender<WsMessage>, msg: WsMessage, cont
 
 const WS_PROTOCOL_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
+const WS_CONTROL_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct CloseGateState {
+    closed: bool,
+    write_in_flight: bool,
+    closed_during_write: bool,
+}
+
+#[derive(Default)]
+struct CloseGate {
+    state: std::sync::Mutex<CloseGateState>,
+}
+
+impl CloseGate {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CloseGateState::default()),
+        }
+    }
+
+    fn try_begin_write(&self) -> bool {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.closed {
+            return false;
+        }
+        state.write_in_flight = true;
+        true
+    }
+
+    fn end_write(&self) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.write_in_flight = false;
+    }
+
+    fn close(&self) -> bool {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !state.closed {
+            state.closed = true;
+            state.closed_during_write = state.write_in_flight;
+        }
+        state.closed_during_write
+    }
+
+    fn was_writing_at_close(&self) -> bool {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.closed_during_write
+    }
+
+    fn is_closed(&self) -> bool {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.closed
+    }
+}
+
+#[derive(Clone)]
+struct CloseSignal {
+    code: u16,
+    reason: String,
+}
+
+fn commit_close_once(
+    registry: Option<&Arc<WsConnectionRegistry>>,
+    connection_key: &str,
+    gate: &CloseGate,
+    close_tx: &mpsc::Sender<CloseSignal>,
+    signal: CloseSignal,
+) -> bool {
+    if gate.is_closed() {
+        return false;
+    }
+    if let Some(registry) = registry
+        && registry.close_connection(connection_key, signal.clone())
+    {
+        return true;
+    }
+    let _ = gate.close();
+    let _ = close_tx.try_send(signal);
+    true
+}
+
+async fn wait_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn run_ws_writer<S>(
+    mut sink: S,
+    mut out_rx: mpsc::Receiver<WsMessage>,
+    mut close_rx: mpsc::Receiver<CloseSignal>,
+    gate: Arc<CloseGate>,
+) where
+    S: futures::Sink<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let mut close_open = true;
+    loop {
+        let next = if close_open {
+            tokio::select! {
+                biased;
+                sig = close_rx.recv() => {
+                    match sig {
+                        Some(sig) => {
+                            // Idempotent: records the in-flight outcome for
+                            // signals delivered without a prior close.
+                            let _ = gate.close();
+                            if gate.was_writing_at_close() {
+                                // A send completed between gate closure and
+                                // signal delivery: disconnect without a close
+                                // frame.
+                                return;
+                            }
+                            let close = WsMessage::Close(Some(CloseFrame {
+                                code: CloseCode::from(sig.code),
+                                reason: sig.reason.into(),
+                            }));
+                            match tokio::time::timeout(
+                                WS_CONTROL_CLOSE_DEADLINE,
+                                sink.send(close),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "WebSocket writer close-frame send error"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "WebSocket writer close-frame send timed out"
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        None => {
+                            // Close sender dropped: disable the close arm and
+                            // keep draining `out_rx` so queued control frames
+                            // (idle 1000, 1009, stop 1001) still send.
+                            close_open = false;
+                            continue;
+                        }
+                    }
+                }
+                msg = out_rx.recv() => msg,
+            }
+        } else {
+            out_rx.recv().await
+        };
+
+        let Some(msg) = next else {
+            // Queue drained: drop the sink and return normally.
+            return;
+        };
+
+        if !gate.try_begin_write() {
+            // Gate stopped this write; the biased close arm will deliver the
+            // pending signal.
+            continue;
+        }
+
+        // One pinned send future per data message. A close signal aborts it
+        // and drops the sink without sending a close frame; close-channel EOF
+        // keeps the same future alive and awaits it to completion.
+        let send = sink.send(msg);
+        tokio::pin!(send);
+        let mut send_result = None;
+        while close_open {
+            tokio::select! {
+                biased;
+                sig = close_rx.recv() => {
+                    match sig {
+                        Some(_) => {
+                            gate.end_write();
+                            return;
+                        }
+                        None => {
+                            close_open = false;
+                        }
+                    }
+                }
+                res = send.as_mut() => {
+                    gate.end_write();
+                    send_result = Some(res);
+                    break;
+                }
+            }
+        }
+        if send_result.is_none() {
+            let res = send.as_mut().await;
+            gate.end_write();
+            send_result = Some(res);
+        }
+        if let Some(Err(e)) = send_result {
+            tracing::warn!(
+                error = %e,
+                "WebSocket writer send error — closing connection"
+            );
+            return;
+        }
+        if gate.is_closed() {
+            // Do not start another write after the close decision; loop so
+            // the biased close arm delivers the pending signal.
+            continue;
+        }
+    }
+}
+
 fn is_protocol_message_too_long(err: &axum::Error) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(source) = current {
@@ -2609,6 +3785,76 @@ async fn finish_protocol_close(
     drop(out_tx);
     let writer_ok = shutdown_writer_within(writer, deadline).await;
     queued && writer_ok
+}
+
+enum DrainMode {
+    Committed,
+    Open {
+        lifetime_deadline: Option<tokio::time::Instant>,
+    },
+    ProtocolClose {
+        protocol_deadline: tokio::time::Instant,
+        lifetime_deadline: Option<tokio::time::Instant>,
+    },
+}
+
+async fn drain_writer(
+    writer: &mut JoinHandle<()>,
+    out_tx: mpsc::Sender<WsMessage>,
+    mode: DrainMode,
+    commit_lifetime_close: impl FnOnce(),
+) -> bool {
+    match mode {
+        DrainMode::Committed => {
+            drop(out_tx);
+            shutdown_writer_within(
+                writer,
+                tokio::time::Instant::now() + WS_CONTROL_CLOSE_DEADLINE * 2,
+            )
+            .await
+        }
+        DrainMode::Open {
+            lifetime_deadline: None,
+        } => {
+            drop(out_tx);
+            let _ = (&mut *writer).await;
+            true
+        }
+        DrainMode::Open {
+            lifetime_deadline: Some(lifetime_deadline),
+        } => {
+            drop(out_tx);
+            tokio::select! {
+                biased;
+                _ = &mut *writer => true,
+                _ = tokio::time::sleep_until(lifetime_deadline) => {
+                    commit_lifetime_close();
+                    shutdown_writer_within(
+                        writer,
+                        tokio::time::Instant::now() + WS_CONTROL_CLOSE_DEADLINE * 2,
+                    )
+                    .await
+                }
+            }
+        }
+        DrainMode::ProtocolClose {
+            protocol_deadline,
+            lifetime_deadline,
+        } => {
+            tokio::select! {
+                biased;
+                ok = finish_protocol_close(out_tx, writer, protocol_deadline) => ok,
+                _ = wait_until(lifetime_deadline) => {
+                    commit_lifetime_close();
+                    shutdown_writer_within(
+                        writer,
+                        tokio::time::Instant::now() + WS_CONTROL_CLOSE_DEADLINE * 2,
+                    )
+                    .await
+                }
+            }
+        }
+    }
 }
 
 async fn send_with_timeout(
@@ -2801,6 +4047,7 @@ mod tests {
 
     use super::*;
     use camel_component_api::NoOpComponentContext;
+    use camel_component_api::SecurityContext;
     use camel_component_api::test_support::{TEST_LOCK_DEADLINE, acquire_deadline};
     use std::time::Duration;
 
@@ -6122,6 +7369,794 @@ mod tests {
         .expect("shared deadline must fire within 1100ms");
     }
 
+    // ---------------------------------------------------------------------
+    // Task 2.3: generic writer over a gated Sink
+    // ---------------------------------------------------------------------
+
+    #[derive(Debug)]
+    struct TestSinkError(&'static str);
+
+    impl std::fmt::Display for TestSinkError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    struct TestSink {
+        items: Arc<std::sync::Mutex<Vec<WsMessage>>>,
+        permits: Arc<tokio::sync::Semaphore>,
+        fail_send: bool,
+        dropped: Arc<AtomicBool>,
+        blocked: Arc<AtomicBool>,
+        ready: bool,
+        held_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        pending_acquire: Option<
+            futures::future::BoxFuture<
+                'static,
+                Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>,
+            >,
+        >,
+    }
+
+    impl TestSink {
+        fn with_permits(permits: usize) -> Self {
+            Self {
+                items: Arc::new(std::sync::Mutex::new(Vec::new())),
+                permits: Arc::new(tokio::sync::Semaphore::new(permits)),
+                fail_send: false,
+                dropped: Arc::new(AtomicBool::new(false)),
+                blocked: Arc::new(AtomicBool::new(false)),
+                ready: false,
+                held_permit: None,
+                pending_acquire: None,
+            }
+        }
+
+        fn open() -> Self {
+            Self::with_permits(1)
+        }
+
+        fn blocked() -> Self {
+            Self::with_permits(0)
+        }
+
+        fn failing() -> Self {
+            let mut sink = Self::open();
+            sink.fail_send = true;
+            sink
+        }
+
+        fn items_handle(&self) -> Arc<std::sync::Mutex<Vec<WsMessage>>> {
+            Arc::clone(&self.items)
+        }
+
+        fn permits_handle(&self) -> Arc<tokio::sync::Semaphore> {
+            Arc::clone(&self.permits)
+        }
+
+        fn dropped_handle(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.dropped)
+        }
+
+        fn blocked_handle(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.blocked)
+        }
+    }
+
+    impl Drop for TestSink {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl futures::Sink<WsMessage> for TestSink {
+        type Error = TestSinkError;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.ready || self.fail_send {
+                return Poll::Ready(Ok(()));
+            }
+            if self.pending_acquire.is_none() {
+                let permits = Arc::clone(&self.permits);
+                self.pending_acquire = Some(Box::pin(async move { permits.acquire_owned().await }));
+            }
+            let outcome = match self.pending_acquire.as_mut() {
+                Some(pending) => pending.as_mut().poll(cx),
+                None => return Poll::Ready(Ok(())),
+            };
+            match outcome {
+                Poll::Ready(Ok(permit)) => {
+                    self.held_permit = Some(permit);
+                    self.pending_acquire = None;
+                    self.ready = true;
+                    self.blocked.store(false, Ordering::SeqCst);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(_)) => {
+                    self.pending_acquire = None;
+                    self.blocked.store(false, Ordering::SeqCst);
+                    Poll::Ready(Err(TestSinkError("semaphore closed")))
+                }
+                Poll::Pending => {
+                    self.blocked.store(true, Ordering::SeqCst);
+                    Poll::Pending
+                }
+            }
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: WsMessage) -> Result<(), Self::Error> {
+            self.ready = false;
+            if self.fail_send {
+                self.held_permit = None;
+                return Err(TestSinkError("configured send failure"));
+            }
+            {
+                let mut items = match self.items.lock() {
+                    Ok(items) => items,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                items.push(item);
+            }
+            self.held_permit = None;
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.held_permit = None;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn recorded_count(items: &Arc<std::sync::Mutex<Vec<WsMessage>>>) -> usize {
+        match items.lock() {
+            Ok(items) => items.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        }
+    }
+
+    async fn yield_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition not reached within bounded yields");
+    }
+
+    async fn finish_writer(mut writer: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(2), &mut writer)
+            .await
+            .expect("writer must finish within the bounded test wait")
+            .expect("writer task must not panic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_idle_receives_1008_within_deadline() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let dropped = sink.dropped_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        close_tx
+            .try_send(CloseSignal {
+                code: 1008,
+                reason: "test".into(),
+            })
+            .expect("close signal enqueues");
+        finish_writer(writer).await;
+        assert!(dropped.load(Ordering::SeqCst), "writer must drop the sink");
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(items.len(), 1, "idle close must write exactly one frame");
+        match &items[0] {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1008u16, "close frame must carry 1008");
+                assert_eq!(frame.reason.to_string(), "test");
+            }
+            other => panic!("expected Close 1008, got {other:?}"),
+        }
+        drop(out_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_in_flight_write_aborts_without_close() {
+        let sink = TestSink::blocked();
+        let items = sink.items_handle();
+        let dropped = sink.dropped_handle();
+        let blocked = sink.blocked_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        out_tx
+            .try_send(WsMessage::Text("blocked".into()))
+            .expect("data message enqueues");
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        yield_until(|| blocked.load(Ordering::SeqCst)).await;
+        close_tx
+            .try_send(CloseSignal {
+                code: 1008,
+                reason: "test".into(),
+            })
+            .expect("close signal enqueues");
+        finish_writer(writer).await;
+        assert!(dropped.load(Ordering::SeqCst), "writer must drop the sink");
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "blocked send must be abandoned without writing a close frame"
+        );
+        drop(out_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_queued_data_not_written_with_close_signal_withheld() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let gate = Arc::new(CloseGate::new());
+        let _ = gate.close();
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        out_tx
+            .try_send(WsMessage::Text("queued".into()))
+            .expect("data message enqueues");
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "queued data must not be written after the gate closed"
+        );
+        close_tx
+            .try_send(CloseSignal {
+                code: 1008,
+                reason: "test".into(),
+            })
+            .expect("close signal enqueues");
+        finish_writer(writer).await;
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(items.len(), 1, "only the 1008 close frame is written");
+        match &items[0] {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1008u16, "close frame must carry 1008");
+            }
+            other => panic!("expected only Close 1008, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_write_never_starts_after_gate_closed() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let gate = Arc::new(CloseGate::new());
+        let _ = gate.close();
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (_close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        out_tx
+            .try_send(WsMessage::Text("never".into()))
+            .expect("data message enqueues");
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "no message may be written once the gate is closed"
+        );
+        drop(out_tx);
+        finish_writer(writer).await;
+        assert_eq!(recorded_count(&items), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_blocked_idle_close_disconnects_at_deadline() {
+        let sink = TestSink::blocked();
+        let items = sink.items_handle();
+        let dropped = sink.dropped_handle();
+        let blocked = sink.blocked_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        close_tx
+            .try_send(CloseSignal {
+                code: 1008,
+                reason: "test".into(),
+            })
+            .expect("close signal enqueues");
+        yield_until(|| blocked.load(Ordering::SeqCst)).await;
+        assert!(
+            !writer.is_finished(),
+            "writer must remain blocked on the sink permit before the deadline"
+        );
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        finish_writer(writer).await;
+        assert!(dropped.load(Ordering::SeqCst), "writer must drop the sink");
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "timed-out close frame must not be recorded"
+        );
+        drop(out_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_send_completing_between_close_and_signal_disconnects_without_1008() {
+        let sink = TestSink::blocked();
+        let items = sink.items_handle();
+        let dropped = sink.dropped_handle();
+        let blocked = sink.blocked_handle();
+        let permits = sink.permits_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        out_tx
+            .try_send(WsMessage::Text("in-flight".into()))
+            .expect("data message enqueues");
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        yield_until(|| blocked.load(Ordering::SeqCst)).await;
+        assert!(
+            gate.close(),
+            "close during an in-flight write must record closed_during_write"
+        );
+        permits.add_permits(1);
+        yield_until(|| recorded_count(&items) == 1).await;
+        close_tx
+            .try_send(CloseSignal {
+                code: 1008,
+                reason: "test".into(),
+            })
+            .expect("close signal enqueues");
+        finish_writer(writer).await;
+        assert!(dropped.load(Ordering::SeqCst), "writer must drop the sink");
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(
+            items.len(),
+            1,
+            "writer must not write a close frame after a completing send"
+        );
+        match &items[0] {
+            WsMessage::Text(text) => assert_eq!(text.to_string(), "in-flight"),
+            other => panic!("expected only the in-flight Text, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_send_error_exits_writer() {
+        let sink = TestSink::failing();
+        let items = sink.items_handle();
+        let dropped = sink.dropped_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (_close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        out_tx
+            .try_send(WsMessage::Text("first".into()))
+            .expect("first message enqueues");
+        out_tx
+            .try_send(WsMessage::Text("second".into()))
+            .expect("second message enqueues");
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        finish_writer(writer).await;
+        assert!(dropped.load(Ordering::SeqCst), "writer must drop the sink");
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "a failed send must exit before the second message is written"
+        );
+        drop(out_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gated_sink_close_eof_during_blocked_send_completes_write() {
+        let sink = TestSink::blocked();
+        let items = sink.items_handle();
+        let dropped = sink.dropped_handle();
+        let blocked = sink.blocked_handle();
+        let permits = sink.permits_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        out_tx
+            .try_send(WsMessage::Text("first".into()))
+            .expect("first message enqueues");
+        out_tx
+            .try_send(WsMessage::Text("second".into()))
+            .expect("second message enqueues");
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        yield_until(|| blocked.load(Ordering::SeqCst)).await;
+        drop(close_tx);
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "send must stay pending while the permit is withheld"
+        );
+        permits.add_permits(1);
+        drop(out_tx);
+        finish_writer(writer).await;
+        assert!(dropped.load(Ordering::SeqCst), "writer must drop the sink");
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(items.len(), 2, "both queued data messages must be written");
+        match (&items[0], &items[1]) {
+            (WsMessage::Text(first), WsMessage::Text(second)) => {
+                assert_eq!(first.to_string(), "first");
+                assert_eq!(second.to_string(), "second");
+            }
+            other => panic!("expected two Text frames, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_connection_removes_key_at_decision_and_gate_blocks_cloned_sender() {
+        let registry = WsConnectionRegistry::new();
+        let gate = Arc::new(CloseGate::new());
+        let (tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        registry.insert_connection("k".into(), tx.clone(), Arc::clone(&gate), close_tx);
+
+        let existed = registry.close_connection(
+            "k",
+            CloseSignal {
+                code: 1008,
+                reason: "connection lifetime expired".into(),
+            },
+        );
+        assert!(existed, "close_connection must report the existing entry");
+        assert_eq!(registry.len(), 0, "key must be gone at the close decision");
+        assert!(
+            registry.snapshot_senders().is_empty(),
+            "snapshot must skip the closed entry"
+        );
+        assert!(
+            registry.get_senders_for_keys(&["k".to_string()]).is_empty(),
+            "targeted lookup must skip the closed entry"
+        );
+        assert!(
+            gate.is_closed(),
+            "gate must be closed at the close decision"
+        );
+
+        tx.try_send(WsMessage::Text("late".into()))
+            .expect("cloned sender must still enqueue");
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        finish_writer(writer).await;
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(
+            items.len(),
+            1,
+            "cloned sender's queued data must not be written after the close decision"
+        );
+        match &items[0] {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1008u16, "close frame must carry 1008");
+            }
+            other => panic!("expected only Close 1008, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_writer_committed_close_with_expired_deadline_sends_1008() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        let mut writer = writer;
+        assert!(
+            commit_close_once(
+                None,
+                "k",
+                &gate,
+                &close_tx,
+                CloseSignal {
+                    code: 1008,
+                    reason: "connection lifetime expired".into(),
+                },
+            ),
+            "first commit must succeed"
+        );
+        let ok = drain_writer(&mut writer, out_tx, DrainMode::Committed, || {
+            panic!("must not re-commit")
+        })
+        .await;
+        assert!(ok, "committed drain must let the writer exit by itself");
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(items.len(), 1, "sink must record exactly one close frame");
+        match &items[0] {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1008u16, "close frame must carry 1008");
+            }
+            other => panic!("expected Close 1008, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_writer_lifetime_deadline_during_open_drain_commits_then_sends_1008() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        let producer_tx = out_tx.clone();
+        let lifetime_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let gate_for_commit = Arc::clone(&gate);
+        let close_tx_for_commit = close_tx.clone();
+        let drain = tokio::spawn(async move {
+            let mut writer = writer;
+            drain_writer(
+                &mut writer,
+                out_tx,
+                DrainMode::Open {
+                    lifetime_deadline: Some(lifetime_deadline),
+                },
+                || {
+                    commit_close_once(
+                        None,
+                        "k",
+                        &gate_for_commit,
+                        &close_tx_for_commit,
+                        CloseSignal {
+                            code: 1008,
+                            reason: "connection lifetime expired".into(),
+                        },
+                    );
+                },
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let ok = tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .expect("drain timeout")
+            .expect("drain task must not panic");
+        assert!(ok, "lifetime drain must let the writer exit by itself");
+        assert!(gate.is_closed(), "lifetime deadline must commit the close");
+        {
+            let items = match items.lock() {
+                Ok(items) => items,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            assert_eq!(
+                items.len(),
+                1,
+                "sink must record exactly the 1008 close frame"
+            );
+            match &items[0] {
+                WsMessage::Close(Some(frame)) => {
+                    assert_eq!(frame.code, 1008u16, "close frame must carry 1008");
+                }
+                other => panic!("expected Close 1008, got {other:?}"),
+            }
+        }
+        let _ = producer_tx.try_send(WsMessage::Text("after-close".into()));
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            recorded_count(&items),
+            1,
+            "no data may be written after the committed close"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_writer_lifetime_deadline_with_in_flight_write_disconnects() {
+        let sink = TestSink::blocked();
+        let items = sink.items_handle();
+        let blocked = sink.blocked_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        out_tx
+            .try_send(WsMessage::Text("blocked".into()))
+            .expect("data message enqueues");
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        yield_until(|| blocked.load(Ordering::SeqCst)).await;
+        let lifetime_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let gate_for_commit = Arc::clone(&gate);
+        let drain = tokio::spawn(async move {
+            let mut writer = writer;
+            drain_writer(
+                &mut writer,
+                out_tx,
+                DrainMode::Open {
+                    lifetime_deadline: Some(lifetime_deadline),
+                },
+                || {
+                    commit_close_once(
+                        None,
+                        "k",
+                        &gate_for_commit,
+                        &close_tx,
+                        CloseSignal {
+                            code: 1008,
+                            reason: "connection lifetime expired".into(),
+                        },
+                    );
+                },
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let ok = tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .expect("drain timeout")
+            .expect("drain task must not panic");
+        assert!(ok, "lifetime drain must let the writer exit by itself");
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "in-flight write must disconnect without writing a close frame"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_writer_returns_normally_before_deadline() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        out_tx
+            .try_send(WsMessage::Text("queued".into()))
+            .expect("data message enqueues");
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        let mut writer = writer;
+        let lifetime_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let ok = drain_writer(
+            &mut writer,
+            out_tx,
+            DrainMode::Open {
+                lifetime_deadline: Some(lifetime_deadline),
+            },
+            || panic!("must not commit"),
+        )
+        .await;
+        assert!(ok, "writer draining before the deadline must return true");
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(items.len(), 1, "queued message must be written");
+        match &items[0] {
+            WsMessage::Text(text) => assert_eq!(text.to_string(), "queued"),
+            other => panic!("expected queued Text frame, got {other:?}"),
+        }
+        drop(close_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_writer_protocol_close_delivers_1009_before_lifetime() {
+        let sink = TestSink::open();
+        let items = sink.items_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        let mut writer = writer;
+        let now = tokio::time::Instant::now();
+        let ok = drain_writer(
+            &mut writer,
+            out_tx,
+            DrainMode::ProtocolClose {
+                protocol_deadline: now + Duration::from_secs(1),
+                lifetime_deadline: Some(now + Duration::from_secs(30)),
+            },
+            || panic!("must not commit"),
+        )
+        .await;
+        assert!(ok, "protocol close within deadline must return true");
+        let items = match items.lock() {
+            Ok(items) => items,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert_eq!(items.len(), 1, "sink must record exactly one close frame");
+        match &items[0] {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1009u16, "close frame must carry 1009");
+            }
+            other => panic!("expected Close 1009, got {other:?}"),
+        }
+        drop(close_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_writer_lifetime_preempts_blocked_protocol_close() {
+        let sink = TestSink::blocked();
+        let items = sink.items_handle();
+        let blocked = sink.blocked_handle();
+        let gate = Arc::new(CloseGate::new());
+        let (out_tx, out_rx) = mpsc::channel::<WsMessage>(4);
+        let (close_tx, close_rx) = mpsc::channel::<CloseSignal>(4);
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, close_rx, Arc::clone(&gate)));
+        let now = tokio::time::Instant::now();
+        let protocol_deadline = now + Duration::from_secs(1);
+        let lifetime_deadline = now + Duration::from_millis(100);
+        let gate_for_commit = Arc::clone(&gate);
+        let drain = tokio::spawn(async move {
+            let mut writer = writer;
+            drain_writer(
+                &mut writer,
+                out_tx,
+                DrainMode::ProtocolClose {
+                    protocol_deadline,
+                    lifetime_deadline: Some(lifetime_deadline),
+                },
+                || {
+                    commit_close_once(
+                        None,
+                        "k",
+                        &gate_for_commit,
+                        &close_tx,
+                        CloseSignal {
+                            code: 1008,
+                            reason: "connection lifetime expired".into(),
+                        },
+                    );
+                },
+            )
+            .await
+        });
+        yield_until(|| blocked.load(Ordering::SeqCst)).await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let ok = tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .expect("drain timeout")
+            .expect("drain task must not panic");
+        assert!(ok, "lifetime preemption must let the writer exit by itself");
+        assert!(gate.is_closed(), "lifetime deadline must commit the close");
+        assert!(
+            tokio::time::Instant::now() < protocol_deadline,
+            "lifetime must preempt the blocked protocol close before its deadline"
+        );
+        assert_eq!(
+            recorded_count(&items),
+            0,
+            "in-flight 1009 write must disconnect without recording a close frame"
+        );
+    }
+
     // WS-017: send_with_timeout fires when the underlying send future exceeds the budget.
     #[tokio::test(start_paused = true)]
     async fn send_with_timeout_fires_on_elapsed() {
@@ -8106,5 +10141,1302 @@ mod tests {
         );
 
         consumer.stop().await.unwrap();
+    }
+
+    fn publication_test_plan() -> RouteSecurityPlan {
+        RouteSecurityPlan {
+            access_mode: AccessMode::Public,
+            provider_ref: None,
+            transport: TransportId::Ws,
+            credential_sources: Vec::new(),
+            audience_binding: None,
+        }
+    }
+
+    fn publication_test_state() -> WsAppState {
+        WsAppState {
+            dispatch: Arc::new(RwLock::new(HashMap::new())),
+            path_configs: Arc::new(DashMap::new()),
+            path_policies: Arc::new(DashMap::new()),
+            registries: Arc::default(),
+            server_error: new_atomic_false(),
+            runtime: test_rt(),
+            route_id: "ws-publish-policy-route".into(),
+            in_flight: Arc::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_path_policy_returns_false_on_unbound_path() {
+        let state = publication_test_state();
+        let ctx = SecurityContext::from_plan(publication_test_plan());
+        assert!(
+            !state.publish_path_policy("/unbound", ctx).await,
+            "publishing to a path without a dispatch entry must return false"
+        );
+        assert_eq!(
+            state.path_policies.len(),
+            0,
+            "unbound publication must not write a plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_path_policy_returns_false_when_registry_missing() {
+        let state = publication_test_state();
+        let (env_tx, _env_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+        state
+            .dispatch
+            .write()
+            .await
+            .insert("/no-registry".to_string(), env_tx);
+        let ctx = SecurityContext::from_plan(publication_test_plan());
+        assert!(
+            !state.publish_path_policy("/no-registry", ctx).await,
+            "publishing without a registry entry must return false"
+        );
+        assert_eq!(
+            state.path_policies.len(),
+            0,
+            "registry-missing publication must not write a plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_path_policy_marks_registry_managed() {
+        let state = publication_test_state();
+        let registry = Arc::new(WsConnectionRegistry::new());
+        let (env_tx, _env_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+        state
+            .dispatch
+            .write()
+            .await
+            .insert("/bound".to_string(), env_tx);
+        state
+            .registries
+            .insert("/bound".to_string(), Arc::clone(&registry));
+        let ctx = SecurityContext::from_plan(publication_test_plan());
+        assert!(
+            state.publish_path_policy("/bound", ctx.clone()).await,
+            "publication to a bound path must return true"
+        );
+        assert!(
+            registry.is_policy_managed(),
+            "publication must mark the path registry managed"
+        );
+        assert!(
+            state.path_policies.get("/bound").is_some(),
+            "publication must store the plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_path_policy_waits_for_dispatch_write_guard() {
+        let state = publication_test_state();
+        let registry = Arc::new(WsConnectionRegistry::new());
+        let (env_tx, _env_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+        state
+            .dispatch
+            .write()
+            .await
+            .insert("/contended".to_string(), env_tx);
+        state
+            .registries
+            .insert("/contended".to_string(), Arc::clone(&registry));
+
+        let guard = state.dispatch.write().await;
+        let state_for_task = state.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            state_for_task
+                .publish_path_policy(
+                    "/contended",
+                    SecurityContext::from_plan(publication_test_plan()),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("started timeout")
+            .expect("started signal");
+        assert!(
+            !handle.is_finished(),
+            "publication must be parked on the contended dispatch write guard"
+        );
+        assert!(
+            state.path_policies.get("/contended").is_none(),
+            "no plan may be written before the write guard is released"
+        );
+        drop(guard);
+        let published = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("join timeout")
+            .expect("task not panicked");
+        assert!(published, "publication must succeed after the guard drops");
+        assert!(
+            state.path_policies.get("/contended").is_some(),
+            "plan must be stored after publication"
+        );
+    }
+
+    #[test]
+    fn set_max_connection_lifetime_stores_value() {
+        let registry = WsConnectionRegistry::new();
+        let initial = *registry
+            .max_connection_lifetime
+            .read()
+            .expect("lifetime lock readable");
+        assert_eq!(initial, Duration::ZERO, "default lifetime is unlimited");
+        registry.set_max_connection_lifetime(Duration::from_millis(2500));
+        let stored = *registry
+            .max_connection_lifetime
+            .read()
+            .expect("lifetime lock readable");
+        assert_eq!(
+            stored,
+            Duration::from_millis(2500),
+            "configured lifetime must be stored"
+        );
+    }
+
+    fn registration_test_setup() -> (WsAppState, WsPathBinding) {
+        let state = publication_test_state();
+        let (env_tx, _env_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+        state
+            .dispatch
+            .try_write()
+            .expect("fresh state dispatch writable")
+            .insert("/verify".to_string(), env_tx.clone());
+        let binding = WsPathBinding {
+            config: WsPathConfig::default(),
+            registry: Some(Arc::new(WsConnectionRegistry::new())),
+            env_tx,
+            policy_fingerprint: PolicyFingerprint::from_context(None),
+            auth_snapshot: None,
+        };
+        (state, binding)
+    }
+
+    #[tokio::test]
+    async fn verify_binding_and_register_refuses_expired_deadline_without_insert() {
+        let (state, binding) = registration_test_setup();
+        let registry = binding.registry.as_ref().expect("registry configured");
+        let (out_tx, _out_rx) = mpsc::channel::<WsMessage>(1);
+        let gate = Arc::new(CloseGate::new());
+        let (close_tx, _close_rx) = mpsc::channel::<CloseSignal>(1);
+
+        let expired = RegistrationRequest {
+            state: &state,
+            path: "/verify",
+            binding: &binding,
+            connection_key: "expired-key",
+            out_tx: &out_tx,
+            deadline: Some(tokio::time::Instant::now()),
+            gate: &gate,
+            close_tx: &close_tx,
+        };
+        assert_eq!(
+            verify_binding_and_register(&expired).await,
+            Err("connection lifetime expired")
+        );
+        assert_eq!(registry.len(), 0, "expired admission must not insert");
+
+        let future = RegistrationRequest {
+            state: &state,
+            path: "/verify",
+            binding: &binding,
+            connection_key: "future-key",
+            out_tx: &out_tx,
+            deadline: Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+            gate: &gate,
+            close_tx: &close_tx,
+        };
+        assert_eq!(verify_binding_and_register(&future).await, Ok(()));
+        assert_eq!(registry.len(), 1, "future admission must insert once");
+    }
+
+    #[tokio::test]
+    async fn verify_binding_and_register_refuses_expiry_that_occurs_while_guarded() {
+        let (state, binding) = registration_test_setup();
+        let registry = Arc::clone(binding.registry.as_ref().expect("registry configured"));
+        let guard = state.dispatch.write().await;
+        let state_for_task = state.clone();
+        let (out_tx, _out_rx) = mpsc::channel::<WsMessage>(1);
+        let gate = Arc::new(CloseGate::new());
+        let (close_tx, _close_rx) = mpsc::channel::<CloseSignal>(1);
+        let deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            verify_binding_and_register(&RegistrationRequest {
+                state: &state_for_task,
+                path: "/verify",
+                binding: &binding,
+                connection_key: "guarded-key",
+                out_tx: &out_tx,
+                deadline,
+                gate: &gate,
+                close_tx: &close_tx,
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("started timeout")
+            .expect("started signal");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(600)).await;
+        drop(guard);
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("join timeout")
+            .expect("task not panicked");
+        assert_eq!(result, Err("connection lifetime expired"));
+        assert_eq!(
+            registry.len(),
+            0,
+            "expired guarded admission must not insert"
+        );
+    }
+
+    #[test]
+    fn registry_lifetime_roundtrip() {
+        let registry = WsConnectionRegistry::new();
+        assert_eq!(
+            registry.max_connection_lifetime(),
+            Duration::ZERO,
+            "default lifetime is unlimited"
+        );
+        registry.set_max_connection_lifetime(Duration::from_millis(2500));
+        assert_eq!(
+            registry.max_connection_lifetime(),
+            Duration::from_millis(2500),
+            "getter must return the configured lifetime"
+        );
+    }
+
+    async fn deadline_test_carrier(claims: serde_json::Value) -> AuthenticatedPrincipal {
+        use camel_api::security_policy::{AccessMode, Principal, RouteSecurityPlan, TransportId};
+        use camel_auth::credential_source::ExtractedToken;
+        use camel_auth::native_auth::{
+            NativeCredential, NativeCredentialSecret, NativeCredentialStore,
+        };
+        use camel_auth::{CredentialSource, ProviderEntry, StaticTokenAuthenticator};
+
+        let store = NativeCredentialStore::try_new(vec![NativeCredential {
+            secret: NativeCredentialSecret::Plaintext {
+                value: "DEADLINE_TOKEN".to_string().into(),
+            },
+            principal: Principal {
+                subject: "deadline-test".into(),
+                issuer: "deadline-test".into(),
+                audience: Vec::new(),
+                scopes: Vec::new(),
+                roles: Vec::new(),
+                claims,
+            },
+        }])
+        .expect("credential store");
+        let providers = ProviderRegistry::new();
+        providers.register(
+            "idp-deadline",
+            ProviderEntry {
+                authenticator: Arc::new(StaticTokenAuthenticator::new(store)),
+                audience_binding: None,
+            },
+        );
+        let plan = RouteSecurityPlan {
+            access_mode: AccessMode::Public,
+            provider_ref: Some("idp-deadline".into()),
+            transport: TransportId::Ws,
+            credential_sources: vec![CredentialSource::Cookie {
+                name: "session".into(),
+            }],
+            audience_binding: None,
+        };
+        let credentials = ExtractedToken {
+            token: "DEADLINE_TOKEN".into(),
+            source: CredentialSource::Cookie {
+                name: "session".into(),
+            },
+        };
+        camel_auth::kernel_authenticate(&plan, &providers, &credentials)
+            .await
+            .expect("mint deadline test carrier")
+    }
+
+    #[tokio::test]
+    async fn connection_lifetime_deadline_ignores_non_integer_exp() {
+        for claims in [
+            serde_json::json!({"exp": "soon"}),
+            serde_json::json!({"exp": -5}),
+            serde_json::json!({"exp": 1.5}),
+            serde_json::Value::Null,
+        ] {
+            let carrier = deadline_test_carrier(claims).await;
+            assert!(
+                connection_lifetime_deadline(Some(&carrier), Duration::ZERO).is_none(),
+                "non-integer exp must not bound the lifetime"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_lifetime_deadline_uses_earlier_bound() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("wall clock after epoch")
+            .as_secs();
+        let far = deadline_test_carrier(serde_json::json!({"exp": now_secs + 3600})).await;
+        let deadline = connection_lifetime_deadline(Some(&far), Duration::from_secs(1))
+            .expect("configured lifetime yields a deadline");
+        assert!(
+            deadline <= tokio::time::Instant::now() + Duration::from_secs(2),
+            "configured lifetime must beat the far exp bound"
+        );
+
+        let past =
+            deadline_test_carrier(serde_json::json!({"exp": now_secs.saturating_sub(5)})).await;
+        let deadline = connection_lifetime_deadline(Some(&past), Duration::ZERO)
+            .expect("past exp still yields a deadline");
+        assert!(
+            deadline <= tokio::time::Instant::now(),
+            "past exp deadline must already be elapsed"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_lifetime_deadline_handles_extreme_exp() {
+        let carrier = deadline_test_carrier(serde_json::json!({"exp": u64::MAX})).await;
+        assert!(
+            connection_lifetime_deadline(Some(&carrier), Duration::ZERO).is_none(),
+            "u64::MAX exp must not panic or yield a spurious deadline"
+        );
+    }
+
+    fn register_test_provider(
+        providers: &ProviderRegistry,
+        name: &str,
+        binding: Option<AudienceBinding>,
+    ) {
+        let store = camel_auth::native_auth::NativeCredentialStore::try_new(Vec::new())
+            .expect("empty credential store");
+        providers.register(
+            name,
+            camel_auth::ProviderEntry {
+                authenticator: Arc::new(camel_auth::StaticTokenAuthenticator::new(store)),
+                audience_binding: binding,
+            },
+        );
+    }
+
+    fn snapshot_providers(name: &str, binding: Option<AudienceBinding>) -> Arc<ProviderRegistry> {
+        let providers = ProviderRegistry::new();
+        register_test_provider(&providers, name, binding);
+        Arc::new(providers)
+    }
+
+    fn snapshot_ctx(
+        provider_ref: &str,
+        providers: Arc<ProviderRegistry>,
+        plan_binding: Option<AudienceBinding>,
+    ) -> SecurityContext {
+        SecurityContext::from_plan(RouteSecurityPlan {
+            access_mode: AccessMode::Authenticated,
+            provider_ref: Some(provider_ref.to_string()),
+            transport: TransportId::Ws,
+            credential_sources: vec![CredentialSource::AuthorizationHeader],
+            audience_binding: plan_binding,
+        })
+        .with_providers(providers)
+    }
+
+    struct JudgeFixture {
+        state: WsAppState,
+        binding: WsPathBinding,
+        path: String,
+        registry: Arc<WsConnectionRegistry>,
+        gate: Arc<CloseGate>,
+        close_tx: mpsc::Sender<CloseSignal>,
+        _close_rx: mpsc::Receiver<CloseSignal>,
+        _env_rx: mpsc::Receiver<ExchangeEnvelope>,
+        _other_rx: mpsc::Receiver<ExchangeEnvelope>,
+    }
+
+    impl JudgeFixture {
+        fn new(
+            path: &str,
+            admitted_ctx: &SecurityContext,
+            current_ctx: Option<SecurityContext>,
+            sender_matches: bool,
+        ) -> Self {
+            let state = publication_test_state();
+            let (env_tx, env_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+            let (other_tx, other_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+            let dispatch_sender = if sender_matches {
+                env_tx.clone()
+            } else {
+                other_tx
+            };
+            state
+                .dispatch
+                .try_write()
+                .expect("fresh state dispatch writable")
+                .insert(path.to_string(), dispatch_sender);
+            if let Some(ctx) = current_ctx {
+                state.path_policies.insert(path.to_string(), ctx);
+            }
+            let registry = Arc::new(WsConnectionRegistry::new());
+            let binding = WsPathBinding {
+                config: WsPathConfig::default(),
+                registry: Some(Arc::clone(&registry)),
+                env_tx,
+                policy_fingerprint: PolicyFingerprint::from_context(Some(admitted_ctx)),
+                auth_snapshot: AuthSnapshot::from_context(Some(admitted_ctx)),
+            };
+            let gate = Arc::new(CloseGate::new());
+            let (close_tx, close_rx) = mpsc::channel(1);
+            Self {
+                state,
+                binding,
+                path: path.to_string(),
+                registry,
+                gate,
+                close_tx,
+                _close_rx: close_rx,
+                _env_rx: env_rx,
+                _other_rx: other_rx,
+            }
+        }
+
+        fn watch(&self) -> PolicyWatch {
+            PolicyWatch {
+                admitted_snapshot: self.binding.auth_snapshot.clone(),
+                last_observed_fp: self.binding.policy_fingerprint.clone(),
+                episode: None,
+                evaluating_fp: None,
+            }
+        }
+
+        fn ctl(&self) -> PolicyTickContext<'_> {
+            PolicyTickContext {
+                connection_key: "judge-connection",
+                path: &self.path,
+                route_id: &self.state.route_id,
+                state: &self.state,
+                binding: &self.binding,
+                path_registry: Some(&self.registry),
+                gate: &self.gate,
+                close_tx: &self.close_tx,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn judge_policy_public_before_episode_expiry_keeps_and_clears_episode() {
+        let providers = snapshot_providers("idp-judge-public", None);
+        let admitted_ctx = snapshot_ctx("idp-judge-public", Arc::clone(&providers), None);
+        let public_ctx = SecurityContext::from_plan(publication_test_plan());
+        let fixture = JudgeFixture::new(
+            "/judge-public",
+            &admitted_ctx,
+            Some(public_ctx.clone()),
+            true,
+        );
+        let now = tokio::time::Instant::now();
+        let mut watch = fixture.watch();
+        watch.episode = Some(now - Duration::from_secs(1));
+        watch.evaluating_fp = Some(PolicyFingerprint::from_context(Some(&admitted_ctx)));
+
+        let ctl = fixture.ctl();
+        let table = fixture
+            .state
+            .dispatch
+            .try_read()
+            .expect("dispatch readable");
+        let judgement = judge_policy(&table, &ctl, &mut watch, now, None);
+
+        assert!(matches!(judgement, PolicyJudgement::Keep));
+        assert!(watch.episode.is_none(), "rule 2 clears the episode");
+        assert!(
+            watch.evaluating_fp.is_none(),
+            "rule 2 clears the in-flight fingerprint"
+        );
+        assert!(
+            watch.last_observed_fp == PolicyFingerprint::from_context(Some(&public_ctx)),
+            "rule 2 records the Public fingerprint"
+        );
+    }
+
+    #[tokio::test]
+    async fn judge_policy_replaced_binding_keeps_and_clears_episode() {
+        let providers = snapshot_providers("idp-judge-replaced", None);
+        let admitted_ctx = snapshot_ctx("idp-judge-replaced", Arc::clone(&providers), None);
+        let current_ctx = admitted_ctx.clone();
+        let fixture = JudgeFixture::new("/judge-replaced", &admitted_ctx, Some(current_ctx), false);
+        let now = tokio::time::Instant::now();
+        let mut watch = fixture.watch();
+        watch.episode = Some(now - Duration::from_secs(1));
+        watch.evaluating_fp = Some(PolicyFingerprint::from_context(Some(&admitted_ctx)));
+
+        let ctl = fixture.ctl();
+        let table = fixture
+            .state
+            .dispatch
+            .try_read()
+            .expect("dispatch readable");
+        let judgement = judge_policy(&table, &ctl, &mut watch, now, None);
+
+        assert!(matches!(judgement, PolicyJudgement::Keep));
+        assert!(
+            watch.episode.is_none(),
+            "rule 1 clears the episode for a replacement binding"
+        );
+        assert!(watch.evaluating_fp.is_none());
+    }
+
+    #[tokio::test]
+    async fn judge_policy_ready_grant_at_episode_deadline_closes() {
+        let providers = snapshot_providers("idp-judge-deadline", None);
+        let ctx = snapshot_ctx("idp-judge-deadline", Arc::clone(&providers), None);
+        let fixture = JudgeFixture::new("/judge-deadline", &ctx, Some(ctx.clone()), true);
+        let now = tokio::time::Instant::now();
+        let fp = PolicyFingerprint::from_context(Some(&ctx));
+        let mut watch = fixture.watch();
+        watch.episode = Some(now);
+        watch.evaluating_fp = Some(fp.clone());
+        let outcome = PolicyOutcome {
+            evaluated_fp: fp,
+            granted: true,
+        };
+
+        let ctl = fixture.ctl();
+        let table = fixture
+            .state
+            .dispatch
+            .try_read()
+            .expect("dispatch readable");
+        let judgement = judge_policy(&table, &ctl, &mut watch, now, Some(&outcome));
+
+        match judgement {
+            PolicyJudgement::Close { reason } => assert_eq!(
+                reason, "authorization evaluation timed out",
+                "rule 4 must defeat a ready grant at the episode deadline"
+            ),
+            _ => panic!("ready grant at episode deadline must close"),
+        }
+    }
+
+    #[tokio::test]
+    async fn judge_policy_stale_completion_restarts_within_same_episode() {
+        let providers = snapshot_providers("idp-judge-stale", None);
+        let admitted_ctx = snapshot_ctx("idp-judge-stale", Arc::clone(&providers), None);
+        let mut current_plan = admitted_ctx.plan.clone().expect("admitted plan");
+        current_plan.credential_sources = vec![CredentialSource::Cookie {
+            name: "session".into(),
+        }];
+        let current_ctx =
+            SecurityContext::from_plan(current_plan).with_providers(Arc::clone(&providers));
+        assert!(
+            AuthSnapshot::from_context(Some(&admitted_ctx))
+                .expect("admitted snapshot")
+                .equivalent(
+                    &AuthSnapshot::from_context(Some(&current_ctx)).expect("current snapshot")
+                ),
+            "test setup requires equivalent authentication snapshots"
+        );
+        let fixture = JudgeFixture::new(
+            "/judge-stale",
+            &admitted_ctx,
+            Some(current_ctx.clone()),
+            true,
+        );
+        let now = tokio::time::Instant::now();
+        let episode = now + Duration::from_secs(1);
+        let stale_fp = PolicyFingerprint::from_context(Some(&admitted_ctx));
+        let current_fp = PolicyFingerprint::from_context(Some(&current_ctx));
+        assert!(stale_fp != current_fp, "test setup requires distinct plans");
+        let mut watch = fixture.watch();
+        watch.episode = Some(episode);
+        let outcome = PolicyOutcome {
+            evaluated_fp: stale_fp,
+            granted: true,
+        };
+
+        let ctl = fixture.ctl();
+        let table = fixture
+            .state
+            .dispatch
+            .try_read()
+            .expect("dispatch readable");
+        let judgement = judge_policy(&table, &ctl, &mut watch, now, Some(&outcome));
+
+        match judgement {
+            PolicyJudgement::Evaluate { fp, .. } => {
+                assert!(fp == current_fp, "restart must target the current plan")
+            }
+            _ => panic!("stale completion must restart evaluation immediately"),
+        }
+        assert_eq!(
+            watch.episode,
+            Some(episode),
+            "restart must reuse the existing episode deadline"
+        );
+        assert!(watch.evaluating_fp.as_ref() == Some(&current_fp));
+    }
+
+    #[tokio::test]
+    async fn judge_policy_provider_change_closes_with_unchanged_fingerprint() {
+        let providers = snapshot_providers("idp-judge-provider", None);
+        let ctx = snapshot_ctx("idp-judge-provider", Arc::clone(&providers), None);
+        let fixture = JudgeFixture::new("/judge-provider", &ctx, Some(ctx.clone()), true);
+        let now = tokio::time::Instant::now();
+        let fp_before = PolicyFingerprint::from_context(Some(&ctx));
+        register_test_provider(&providers, "idp-judge-provider", None);
+        assert!(
+            PolicyFingerprint::from_context(Some(&ctx)) == fp_before,
+            "provider replacement must leave the plan fingerprint unchanged"
+        );
+
+        let mut watch = fixture.watch();
+        let ctl = fixture.ctl();
+        let table = fixture
+            .state
+            .dispatch
+            .try_read()
+            .expect("dispatch readable");
+        let judgement = judge_policy(&table, &ctl, &mut watch, now, None);
+
+        match judgement {
+            PolicyJudgement::Close { reason } => assert_eq!(reason, "provider changed"),
+            _ => panic!("provider entry replacement must close under rule 3"),
+        }
+    }
+
+    #[test]
+    fn auth_snapshot_normalizes_audience_and_issuer_sets() {
+        let provider_binding = Some(AudienceBinding {
+            audiences: vec!["web".into(), "api".into(), "web".into()],
+            issuers: vec!["iss2".into(), "iss1".into(), "iss2".into()],
+        });
+        let providers = snapshot_providers("idp-norm", provider_binding);
+        let fallback_ctx = snapshot_ctx("idp-norm", Arc::clone(&providers), None);
+        let fallback = AuthSnapshot::from_context(Some(&fallback_ctx)).expect("snapshot");
+        assert_eq!(
+            fallback.audiences,
+            BTreeSet::from(["api".to_string(), "web".to_string()])
+        );
+        assert_eq!(
+            fallback.issuers,
+            BTreeSet::from(["iss1".to_string(), "iss2".to_string()])
+        );
+
+        let plan_ctx = snapshot_ctx(
+            "idp-norm",
+            Arc::clone(&providers),
+            Some(AudienceBinding {
+                audiences: vec!["api".into(), "web".into(), "api".into()],
+                issuers: vec!["iss1".into(), "iss2".into(), "iss1".into()],
+            }),
+        );
+        let plan_snap = AuthSnapshot::from_context(Some(&plan_ctx)).expect("snapshot");
+        assert!(
+            fallback.equivalent(&plan_snap),
+            "order and duplicate differences must normalize to equal sets"
+        );
+        assert!(plan_snap.equivalent(&fallback));
+
+        let empty_override_ctx = snapshot_ctx(
+            "idp-norm",
+            Arc::clone(&providers),
+            Some(AudienceBinding {
+                audiences: Vec::new(),
+                issuers: Vec::new(),
+            }),
+        );
+        let empty_override =
+            AuthSnapshot::from_context(Some(&empty_override_ctx)).expect("snapshot");
+        assert!(empty_override.audiences.is_empty());
+        assert!(empty_override.issuers.is_empty());
+        assert!(
+            !empty_override.equivalent(&fallback),
+            "explicit empty plan binding must not fall back to a non-empty provider binding"
+        );
+        assert!(!fallback.equivalent(&empty_override));
+
+        assert!(AuthSnapshot::from_context(None).is_none());
+        let plan_less = SecurityContext::new(camel_auth::RolePolicy::new(Vec::new(), true));
+        assert!(AuthSnapshot::from_context(Some(&plan_less)).is_none());
+        let public_ctx = SecurityContext::from_plan(publication_test_plan());
+        assert!(AuthSnapshot::from_context(Some(&public_ctx)).is_none());
+    }
+
+    #[test]
+    fn auth_snapshot_pointer_identity() {
+        let binding = || {
+            Some(AudienceBinding {
+                audiences: vec!["api".into()],
+                issuers: vec!["iss".into()],
+            })
+        };
+        let providers_a = snapshot_providers("idp-id", binding());
+        let providers_b = snapshot_providers("idp-id", binding());
+        let ctx_a = snapshot_ctx("idp-id", providers_a, None);
+        let ctx_b = snapshot_ctx("idp-id", providers_b, None);
+        let snap_a = AuthSnapshot::from_context(Some(&ctx_a)).expect("snapshot a");
+        let snap_b = AuthSnapshot::from_context(Some(&ctx_b)).expect("snapshot b");
+        assert!(
+            !snap_a.equivalent(&snap_b),
+            "same content from distinct provider registries must not be equivalent"
+        );
+        let ctx_a_clone = ctx_a.clone();
+        let snap_a_clone = AuthSnapshot::from_context(Some(&ctx_a_clone)).expect("snapshot clone");
+        assert!(snap_a.equivalent(&snap_a_clone));
+        assert!(snap_a_clone.equivalent(&snap_a));
+    }
+
+    #[tokio::test]
+    async fn verify_binding_and_register_refuses_snapshot_mismatch_without_insert() {
+        let state = publication_test_state();
+        let providers = snapshot_providers("idp-current", None);
+        let current_ctx = snapshot_ctx("idp-current", Arc::clone(&providers), None);
+        state
+            .path_policies
+            .insert("/verify-snapshot".to_string(), current_ctx.clone());
+        let (env_tx, _env_rx) = mpsc::channel::<ExchangeEnvelope>(1);
+        state
+            .dispatch
+            .try_write()
+            .expect("fresh state dispatch writable")
+            .insert("/verify-snapshot".to_string(), env_tx.clone());
+        let registry = Arc::new(WsConnectionRegistry::new());
+        let (out_tx, _out_rx) = mpsc::channel::<WsMessage>(1);
+        let gate = Arc::new(CloseGate::new());
+        let (close_tx, _close_rx) = mpsc::channel::<CloseSignal>(1);
+
+        let mismatched = WsPathBinding {
+            config: WsPathConfig::default(),
+            registry: Some(Arc::clone(&registry)),
+            env_tx: env_tx.clone(),
+            policy_fingerprint: PolicyFingerprint::from_context(None),
+            auth_snapshot: None,
+        };
+        let mismatched_req = RegistrationRequest {
+            state: &state,
+            path: "/verify-snapshot",
+            binding: &mismatched,
+            connection_key: "mismatched-key",
+            out_tx: &out_tx,
+            deadline: None,
+            gate: &gate,
+            close_tx: &close_tx,
+        };
+        assert_eq!(
+            verify_binding_and_register(&mismatched_req).await,
+            Err("security policy changed")
+        );
+        assert_eq!(
+            registry.len(),
+            0,
+            "mismatched policy fingerprint admission must not insert"
+        );
+
+        let old_snapshot =
+            AuthSnapshot::from_context(Some(&current_ctx)).expect("old auth snapshot");
+        register_test_provider(&providers, "idp-current", None);
+        let fresh_snapshot =
+            AuthSnapshot::from_context(Some(&current_ctx)).expect("fresh auth snapshot");
+        assert!(
+            !fresh_snapshot.equivalent(&old_snapshot),
+            "in-place provider replacement must change the auth snapshot"
+        );
+        let stale_snapshot_binding = WsPathBinding {
+            config: WsPathConfig::default(),
+            registry: Some(Arc::clone(&registry)),
+            env_tx: env_tx.clone(),
+            policy_fingerprint: PolicyFingerprint::from_context(Some(&current_ctx)),
+            auth_snapshot: Some(old_snapshot),
+        };
+        let stale_req = RegistrationRequest {
+            state: &state,
+            path: "/verify-snapshot",
+            binding: &stale_snapshot_binding,
+            connection_key: "stale-snapshot-key",
+            out_tx: &out_tx,
+            deadline: None,
+            gate: &gate,
+            close_tx: &close_tx,
+        };
+        assert_eq!(
+            verify_binding_and_register(&stale_req).await,
+            Err("security policy changed")
+        );
+        assert_eq!(
+            registry.len(),
+            0,
+            "stale auth snapshot admission must not insert"
+        );
+
+        let matching = WsPathBinding {
+            config: WsPathConfig::default(),
+            registry: Some(Arc::clone(&registry)),
+            env_tx: env_tx.clone(),
+            policy_fingerprint: PolicyFingerprint::from_context(Some(&current_ctx)),
+            auth_snapshot: Some(fresh_snapshot),
+        };
+        let matching_req = RegistrationRequest {
+            state: &state,
+            path: "/verify-snapshot",
+            binding: &matching,
+            connection_key: "matching-key",
+            out_tx: &out_tx,
+            deadline: None,
+            gate: &gate,
+            close_tx: &close_tx,
+        };
+        assert_eq!(verify_binding_and_register(&matching_req).await, Ok(()));
+        assert_eq!(registry.len(), 1, "matching admission must insert once");
+    }
+
+    struct ReaderObservation {
+        sender: Option<mpsc::Sender<ExchangeEnvelope>>,
+        marker: Option<u32>,
+        registry_ptr: Option<usize>,
+        policy: Option<PolicyFingerprint>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ObservedKind {
+        A,
+        B,
+        Absent,
+    }
+
+    struct ExpectedBinding {
+        marker: u32,
+        registry_ptr: usize,
+        policy: PolicyFingerprint,
+    }
+
+    fn is_fully_absent(obs: &ReaderObservation) -> bool {
+        obs.sender.is_none()
+            && obs.marker.is_none()
+            && obs.registry_ptr.is_none()
+            && obs.policy.is_none()
+    }
+
+    fn describe_reader_observation(obs: &ReaderObservation) -> String {
+        format!(
+            "dispatch_present={} marker={:?} registry_ptr={:?} policy_present={}",
+            obs.sender.is_some(),
+            obs.marker,
+            obs.registry_ptr,
+            obs.policy.is_some()
+        )
+    }
+
+    fn classify_start_stop_observation(
+        obs: &ReaderObservation,
+        expected_a: &ExpectedBinding,
+        expected_b: &ExpectedBinding,
+    ) -> ObservedKind {
+        let matches_a = obs.sender.is_some()
+            && obs.marker == Some(expected_a.marker)
+            && obs.registry_ptr == Some(expected_a.registry_ptr)
+            && obs.policy.as_ref() == Some(&expected_a.policy);
+        let matches_b = obs.sender.is_some()
+            && obs.marker == Some(expected_b.marker)
+            && obs.registry_ptr == Some(expected_b.registry_ptr)
+            && obs.policy.as_ref() == Some(&expected_b.policy);
+        let absent = is_fully_absent(obs);
+        assert!(
+            matches_a || matches_b || absent,
+            "start/stop observed partial or mismatched binding: {} (a={}, b={}, absent={})",
+            describe_reader_observation(obs),
+            matches_a,
+            matches_b,
+            absent
+        );
+        if matches_a {
+            ObservedKind::A
+        } else if matches_b {
+            ObservedKind::B
+        } else {
+            ObservedKind::Absent
+        }
+    }
+
+    fn classify_mixed_observation(
+        obs: &ReaderObservation,
+        sender_a: &mpsc::Sender<ExchangeEnvelope>,
+        expected_a: &ExpectedBinding,
+        sender_b: &mpsc::Sender<ExchangeEnvelope>,
+        expected_b: &ExpectedBinding,
+    ) -> ObservedKind {
+        let matches_a = obs
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.same_channel(sender_a))
+            && obs.marker == Some(expected_a.marker)
+            && obs.registry_ptr == Some(expected_a.registry_ptr)
+            && obs.policy.as_ref() == Some(&expected_a.policy);
+        let matches_b = obs
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.same_channel(sender_b))
+            && obs.marker == Some(expected_b.marker)
+            && obs.registry_ptr == Some(expected_b.registry_ptr)
+            && obs.policy.as_ref() == Some(&expected_b.policy);
+        let absent = is_fully_absent(obs);
+        assert!(
+            matches_a || matches_b || absent,
+            "mixed binding observed: {} (a={}, b={}, absent={})",
+            describe_reader_observation(obs),
+            matches_a,
+            matches_b,
+            absent
+        );
+        if matches_a {
+            ObservedKind::A
+        } else if matches_b {
+            ObservedKind::B
+        } else {
+            ObservedKind::Absent
+        }
+    }
+
+    fn reader_test_state(route_id: &str) -> WsAppState {
+        WsAppState {
+            dispatch: Arc::new(RwLock::new(HashMap::new())),
+            path_configs: Arc::new(DashMap::new()),
+            path_policies: Arc::new(DashMap::new()),
+            registries: Arc::default(),
+            server_error: new_atomic_false(),
+            runtime: test_rt(),
+            route_id: route_id.to_string(),
+            in_flight: Arc::default(),
+        }
+    }
+
+    fn reader_security_context(tag: &str) -> SecurityContext {
+        let provider = format!("idp-reader-{tag}");
+        let providers = ProviderRegistry::new();
+        register_test_provider(
+            &providers,
+            &provider,
+            Some(AudienceBinding {
+                audiences: vec![format!("aud-provider-{tag}")],
+                issuers: vec![format!("iss-provider-{tag}")],
+            }),
+        );
+        SecurityContext::from_plan(RouteSecurityPlan {
+            access_mode: AccessMode::Authorized(Arc::new(camel_auth::RolePolicy::new(
+                vec!["otro".to_string()],
+                true,
+            ))),
+            provider_ref: Some(provider),
+            transport: TransportId::Ws,
+            credential_sources: vec![CredentialSource::Cookie {
+                name: "session".into(),
+            }],
+            audience_binding: Some(AudienceBinding {
+                audiences: vec![format!("aud-plan-{tag}")],
+                issuers: vec![format!("iss-plan-{tag}")],
+            }),
+        })
+        .with_providers(Arc::new(providers))
+    }
+
+    fn reader_test_consumer(
+        path: &str,
+        port: u16,
+        marker: u32,
+        ctx: SecurityContext,
+        server_registry: Arc<ServerRegistry>,
+    ) -> WsConsumer {
+        let uri = format!("ws://127.0.0.1:{port}{path}?maxConnections={marker}");
+        let cfg = WsEndpointConfig::from_uri(&uri).expect("valid ws uri");
+        let mut consumer =
+            WsConsumer::with_server_registry(cfg.server_config(), test_rt(), server_registry);
+        consumer.set_security_context(ctx);
+        consumer
+    }
+
+    fn reader_consumer_context(route_id: &str) -> ConsumerContext {
+        let (route_tx, _route_rx) = mpsc::channel(16);
+        ConsumerContext::new(route_tx, CancellationToken::new(), route_id.to_string())
+    }
+
+    fn spawn_binding_reader(
+        state: WsAppState,
+        path: &'static str,
+    ) -> (
+        mpsc::UnboundedReceiver<ReaderObservation>,
+        CancellationToken,
+        JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel::<ReaderObservation>();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if cancel_clone.is_cancelled() {
+                    break;
+                }
+                let observation = {
+                    let table = state.dispatch.read().await;
+                    let sender = table.get(path).cloned();
+                    let marker = state
+                        .path_configs
+                        .get(path)
+                        .map(|entry| entry.value().max_connections);
+                    let registry_ptr = state
+                        .registries
+                        .get(path)
+                        .map(|entry| Arc::as_ptr(entry.value()) as usize);
+                    let policy = state
+                        .path_policies
+                        .get(path)
+                        .map(|entry| PolicyFingerprint::from_context(Some(entry.value())));
+                    ReaderObservation {
+                        sender,
+                        marker,
+                        registry_ptr,
+                        policy,
+                    }
+                };
+                if tx.send(observation).is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        (rx, cancel, handle)
+    }
+
+    async fn recv_binding_observation(
+        rx: &mut mpsc::UnboundedReceiver<ReaderObservation>,
+        what: &str,
+    ) -> ReaderObservation {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+            .unwrap_or_else(|| panic!("binding reader closed before {what}"))
+    }
+
+    async fn finish_reader_start(
+        consumer: &mut WsConsumer,
+        state: &WsAppState,
+        path: &str,
+        port: u16,
+        route_id: &str,
+    ) {
+        let ctx = reader_consumer_context(route_id);
+        consumer
+            .finish_start(
+                &ctx,
+                state.clone(),
+                ("127.0.0.1".to_string(), port, path.to_string()),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("finish_start must succeed");
+    }
+
+    async fn stop_reader_task(cancel: CancellationToken, handle: JoinHandle<()>) {
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("binding reader join timeout")
+            .expect("binding reader must not panic");
+    }
+
+    #[tokio::test]
+    async fn finish_start_publishes_plan_before_dispatch_entry_and_stop_removes_dispatch_before_plan()
+     {
+        const READER_PATH: &str = "/ws/start-stop-reader";
+        let state = reader_test_state("ws-start-stop-reader");
+        let server_registry = Arc::new(ServerRegistry::new());
+        let ctx_a = reader_security_context("a");
+        let ctx_b = reader_security_context("b");
+        let expected_a = ExpectedBinding {
+            marker: 7,
+            registry_ptr: 0,
+            policy: PolicyFingerprint::from_context(Some(&ctx_a)),
+        };
+        let mut expected_b = ExpectedBinding {
+            marker: 11,
+            registry_ptr: 0,
+            policy: PolicyFingerprint::from_context(Some(&ctx_b)),
+        };
+        let mut consumer_a =
+            reader_test_consumer(READER_PATH, 49201, 7, ctx_a, Arc::clone(&server_registry));
+        let mut consumer_b =
+            reader_test_consumer(READER_PATH, 49202, 11, ctx_b, Arc::clone(&server_registry));
+        let expected_a = ExpectedBinding {
+            registry_ptr: Arc::as_ptr(&consumer_a.registry) as usize,
+            ..expected_a
+        };
+        expected_b.registry_ptr = Arc::as_ptr(&consumer_b.registry) as usize;
+
+        finish_reader_start(&mut consumer_a, &state, READER_PATH, 49201, "reader-a").await;
+        let (mut rx, cancel, handle) = spawn_binding_reader(state.clone(), READER_PATH);
+
+        let first = recv_binding_observation(&mut rx, "initial A observation").await;
+        assert_eq!(
+            classify_start_stop_observation(&first, &expected_a, &expected_b),
+            ObservedKind::A,
+            "reader must observe marker 7 + registry A Arc + policy A"
+        );
+
+        finish_reader_start(&mut consumer_b, &state, READER_PATH, 49202, "reader-b").await;
+        let mut saw_b = false;
+        for _ in 0..1024 {
+            let obs = recv_binding_observation(&mut rx, "B observation").await;
+            let kind = classify_start_stop_observation(&obs, &expected_a, &expected_b);
+            assert_ne!(
+                kind,
+                ObservedKind::Absent,
+                "observed absent binding while A/B were published"
+            );
+            if kind == ObservedKind::B {
+                saw_b = true;
+                break;
+            }
+        }
+        assert!(saw_b, "reader must observe the B binding");
+
+        consumer_b.stop().await.expect("consumer B stop");
+        let mut saw_absent = false;
+        for _ in 0..1024 {
+            let obs = recv_binding_observation(&mut rx, "absent observation").await;
+            if classify_start_stop_observation(&obs, &expected_a, &expected_b)
+                == ObservedKind::Absent
+            {
+                saw_absent = true;
+                break;
+            }
+        }
+        assert!(saw_absent, "reader must observe the absent binding");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            while let Ok(obs) = rx.try_recv() {
+                assert_eq!(
+                    classify_start_stop_observation(&obs, &expected_a, &expected_b),
+                    ObservedKind::Absent,
+                    "no dispatch entry may remain paired with a removed plan after stop"
+                );
+            }
+        }
+        stop_reader_task(cancel, handle).await;
+        consumer_a.stop().await.expect("consumer A stop");
+    }
+
+    #[tokio::test]
+    async fn binding_snapshot_never_observes_mixed_binding() {
+        const MIXED_PATH: &str = "/ws/mixed-binding-reader";
+        let state = reader_test_state("ws-mixed-reader");
+        let server_registry = Arc::new(ServerRegistry::new());
+        let ctx_a = reader_security_context("mixed-a");
+        let ctx_b = reader_security_context("mixed-b");
+        let expected_a = ExpectedBinding {
+            marker: 7,
+            registry_ptr: 0,
+            policy: PolicyFingerprint::from_context(Some(&ctx_a)),
+        };
+        let mut expected_b = ExpectedBinding {
+            marker: 11,
+            registry_ptr: 0,
+            policy: PolicyFingerprint::from_context(Some(&ctx_b)),
+        };
+        let mut consumer_a =
+            reader_test_consumer(MIXED_PATH, 49203, 7, ctx_a, Arc::clone(&server_registry));
+        let mut consumer_b =
+            reader_test_consumer(MIXED_PATH, 49204, 11, ctx_b, Arc::clone(&server_registry));
+        let expected_a = ExpectedBinding {
+            registry_ptr: Arc::as_ptr(&consumer_a.registry) as usize,
+            ..expected_a
+        };
+        expected_b.registry_ptr = Arc::as_ptr(&consumer_b.registry) as usize;
+
+        finish_reader_start(&mut consumer_a, &state, MIXED_PATH, 49203, "mixed-a").await;
+        let sender_a = {
+            let table = state.dispatch.read().await;
+            table
+                .get(MIXED_PATH)
+                .cloned()
+                .expect("A dispatch sender published")
+        };
+        let (mut rx, cancel, handle) = spawn_binding_reader(state.clone(), MIXED_PATH);
+        let first = recv_binding_observation(&mut rx, "A observation").await;
+        let matches_a = first
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.same_channel(&sender_a))
+            && first.marker == Some(expected_a.marker)
+            && first.registry_ptr == Some(expected_a.registry_ptr)
+            && first.policy.as_ref() == Some(&expected_a.policy);
+        assert!(
+            matches_a,
+            "expected A observation, got {}",
+            describe_reader_observation(&first)
+        );
+
+        finish_reader_start(&mut consumer_b, &state, MIXED_PATH, 49204, "mixed-b").await;
+        let sender_b = {
+            let table = state.dispatch.read().await;
+            table
+                .get(MIXED_PATH)
+                .cloned()
+                .expect("B dispatch sender published")
+        };
+        let mut saw_b = false;
+        for _ in 0..1024 {
+            let obs = recv_binding_observation(&mut rx, "B observation").await;
+            let kind =
+                classify_mixed_observation(&obs, &sender_a, &expected_a, &sender_b, &expected_b);
+            assert_ne!(
+                kind,
+                ObservedKind::Absent,
+                "observed absent binding while B was published"
+            );
+            if kind == ObservedKind::B {
+                saw_b = true;
+                break;
+            }
+        }
+        assert!(saw_b, "reader must observe the B binding");
+
+        consumer_b.stop().await.expect("consumer B stop");
+        let mut saw_absent = false;
+        for _ in 0..1024 {
+            let obs = recv_binding_observation(&mut rx, "absent observation").await;
+            if classify_mixed_observation(&obs, &sender_a, &expected_a, &sender_b, &expected_b)
+                == ObservedKind::Absent
+            {
+                saw_absent = true;
+                break;
+            }
+        }
+        assert!(saw_absent, "reader must observe the absent binding");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            while let Ok(obs) = rx.try_recv() {
+                assert_eq!(
+                    classify_mixed_observation(
+                        &obs,
+                        &sender_a,
+                        &expected_a,
+                        &sender_b,
+                        &expected_b
+                    ),
+                    ObservedKind::Absent,
+                    "no binding may remain after stop"
+                );
+            }
+        }
+        stop_reader_task(cancel, handle).await;
+        consumer_a.stop().await.expect("consumer A stop");
     }
 }

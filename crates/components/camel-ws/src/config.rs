@@ -11,6 +11,7 @@ pub struct WsConfig {
     pub max_message_size: Option<u32>,
     pub heartbeat_interval_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
+    pub max_connection_lifetime_ms: Option<u64>,
     pub connect_timeout_ms: Option<u64>,
     pub response_timeout_ms: Option<u64>,
     pub send_timeout_ms: Option<u64>,
@@ -84,6 +85,12 @@ struct WsUriConfig {
     )]
     idle_timeout_ms: u64,
     #[uri_param(
+        name = "maxConnectionLifetimeMs",
+        default = "0",
+        desc = "Maximum connection lifetime in milliseconds (0 = unlimited)"
+    )]
+    max_connection_lifetime_ms: u64,
+    #[uri_param(
         name = "connectTimeoutMs",
         default = "10000",
         desc = "Connection timeout in milliseconds"
@@ -137,6 +144,7 @@ pub struct WsEndpointConfig {
     pub consume_as_client: bool,
     pub heartbeat_interval: Duration,
     pub idle_timeout: Duration,
+    pub max_connection_lifetime: Duration,
     pub connect_timeout: Duration,
     pub response_timeout: Duration,
     pub allow_origin: String,
@@ -169,6 +177,7 @@ impl std::fmt::Debug for WsEndpointConfig {
             .field("consume_as_client", &self.consume_as_client)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("idle_timeout", &self.idle_timeout)
+            .field("max_connection_lifetime", &self.max_connection_lifetime)
             .field("connect_timeout", &self.connect_timeout)
             .field("response_timeout", &self.response_timeout)
             .field("allow_origin", &self.allow_origin)
@@ -211,6 +220,7 @@ impl Default for WsEndpointConfig {
             consume_as_client: false,
             heartbeat_interval: Duration::ZERO,
             idle_timeout: Duration::ZERO,
+            max_connection_lifetime: Duration::ZERO,
             connect_timeout: Duration::from_secs(10),
             response_timeout: Duration::from_secs(30),
             allow_origin: "*".into(),
@@ -241,6 +251,7 @@ impl Default for WsConfig {
             max_message_size: None,
             heartbeat_interval_ms: None,
             idle_timeout_ms: None,
+            max_connection_lifetime_ms: None,
             connect_timeout_ms: None,
             response_timeout_ms: None,
             send_timeout_ms: None,
@@ -282,6 +293,9 @@ impl WsConfig {
         }
         if let Some(v) = self.idle_timeout_ms {
             cfg.idle_timeout = Duration::from_millis(v);
+        }
+        if let Some(v) = self.max_connection_lifetime_ms {
+            cfg.max_connection_lifetime = Duration::from_millis(v);
         }
         if let Some(v) = self.connect_timeout_ms {
             cfg.connect_timeout = Duration::from_millis(v);
@@ -481,6 +495,14 @@ impl WsEndpointConfig {
                 ))
             })?;
             cfg.idle_timeout = Duration::from_millis(v);
+        }
+        if let Some(raw) = params.get("maxConnectionLifetimeMs") {
+            let v = raw.parse::<u64>().map_err(|_| {
+                CamelError::InvalidUri(format!(
+                    "maxConnectionLifetimeMs must be an unsigned integer, got '{raw}'"
+                ))
+            })?;
+            cfg.max_connection_lifetime = Duration::from_millis(v);
         }
         if let Some(raw) = params.get("connectTimeoutMs") {
             let v = raw.parse::<u64>().map_err(|_| {
@@ -1197,6 +1219,31 @@ mod config_validation_tests {
         assert_eq!(cfg.heartbeat_interval, Duration::from_millis(30000));
         assert_eq!(cfg.idle_timeout, Duration::from_millis(90000));
     }
+
+    #[test]
+    fn from_uri_parses_max_connection_lifetime_ms() {
+        let cfg =
+            WsEndpointConfig::from_uri("ws://localhost:8080?maxConnectionLifetimeMs=1000").unwrap();
+        assert_eq!(cfg.max_connection_lifetime, Duration::from_millis(1000));
+        let defaulted = WsEndpointConfig::from_uri("ws://localhost:8080").unwrap();
+        assert_eq!(defaulted.max_connection_lifetime, Duration::ZERO);
+    }
+
+    #[test]
+    fn from_uri_rejects_invalid_max_connection_lifetime_ms() {
+        let err = WsEndpointConfig::from_uri("ws://localhost:8080?maxConnectionLifetimeMs=abc")
+            .unwrap_err();
+        assert!(err.to_string().contains("maxConnectionLifetimeMs"));
+    }
+
+    #[test]
+    fn component_config_overrides_max_connection_lifetime_ms() {
+        let config: WsConfig = toml::from_str("max_connection_lifetime_ms = 2500").unwrap();
+        let cfg = config
+            .build_endpoint_config("ws://localhost:8080?maxConnectionLifetimeMs=1000")
+            .unwrap();
+        assert_eq!(cfg.max_connection_lifetime, Duration::from_millis(2500));
+    }
 }
 
 #[cfg(test)]
@@ -1205,7 +1252,7 @@ mod uri_parity_tests {
     fn uri_options_count_parity() {
         assert_eq!(
             super::WsUriConfig::uri_options().len(),
-            14,
+            15,
             "WsUriConfig #[uri_param] count drifted from parser"
         );
     }

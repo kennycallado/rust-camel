@@ -42,6 +42,7 @@ camel-component-ws = "*"
 | `sendToAll` | `false` | Default producer behavior for local server-send mode |
 | `heartbeatIntervalMs` | `0` | Ping interval in milliseconds (`0` disables heartbeat) |
 | `idleTimeoutMs` | `0` | Idle timeout in milliseconds (`0` disables timeout) |
+| `maxConnectionLifetimeMs` | `0` | Maximum server-mode connection lifetime in milliseconds (`0` disables; the earlier of the token `exp` and this bound applies) |
 | `connectTimeoutMs` | `10000` | Client connect timeout in milliseconds (10s) |
 | `responseTimeoutMs` | `30000` | Client response timeout in milliseconds |
 | `allowOrigin` | `*` | Allowed Origin header for WS upgrade requests |
@@ -87,6 +88,40 @@ before assembly; the connection closes with code 1009 when the transport permits
 (bounded close-send deadline). The frame cap also covers control frames (Ping, Pong, Close),
 so a `maxMessageSize` below 125 bytes rejects larger control frames; a limit above 16 MiB
 raises the frame ceiling above the tungstenite 16 MiB default.
+
+### Connection lifetime and policy closure
+
+A server-mode connection has a deadline. The deadline uses the authenticated principal integer
+`exp` claim (Unix seconds) and the `maxConnectionLifetimeMs` URI parameter or the
+`max_connection_lifetime_ms` component option (default `0` = unlimited). The earlier bound
+applies. A non-integer or negative `exp` adds no bound. An already-expired connection is not
+registered and closes with close code `1008`. At the deadline the server removes the registry
+key at the close decision and closes the connection gate. No application write starts after the
+gate closes. An idle sink that accepts the close frame within the 1 s close deadline gets close
+code `1008`. An in-flight application write or a blocked sink is disconnected without `1008`.
+The deadline stays live while an inbound dispatch or a policy evaluation is pending.
+
+In-place policy publication uses `WsAppState::publish_path_policy`. It holds the dispatch write
+guard, returns `false` and writes nothing when the path has no dispatch entry or no registry,
+marks the path managed, and writes the plan. Each established connection checks the path policy
+on a 1 s tick. The admitted authentication snapshot holds the plan `provider_ref`, the retained
+`ProviderEntry` identity, and the effective audience binding (the plan binding when present,
+else the provider entry binding). An equal-content provider rebuild is a different entry
+instance and closes protected sockets (fail-closed). A missing carrier, missing provider, or
+non-equivalent snapshot closes with `1008`. An equivalent snapshot under a changed plan runs
+`enforce_dispatch` and the `Authorized` policy evaluation in one shared 2 s evaluation episode.
+Replacements share that episode budget. A stale grant is discarded. A timeout, error, or
+non-`Granted` decision closes with `1008`. An absent policy entry, absent plan, or `Public` plan
+keeps an established connection open and keeps the admitted snapshot.
+
+The first policy publication marks the path managed. `finish_start` with a security context
+also marks it managed. Only a later start without a security context clears the marker and
+removes the plan. A managed path with an absent plan refuses new admission with 403. A legacy
+path that was never managed keeps the `Public` pass-through. Stop removes the path state.
+
+A per-frame policy denial is an accepted residual. The route policy layer denies the offending
+inbound frame Exchange, but the WebSocket loop does not close the socket. The connection stays
+registered and still receives server pushes.
 
 ### WebSocket Client Consumer
 
@@ -167,6 +202,7 @@ max_connections = 200
 max_message_size = 131072
 heartbeat_interval_ms = 15000
 idle_timeout_ms = 60000
+max_connection_lifetime_ms = 0
 connect_timeout_ms = 5000
 response_timeout_ms = 10000
 ```

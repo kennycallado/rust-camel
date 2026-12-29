@@ -1,0 +1,117 @@
+{
+  "kind": "plan",
+  "change": "ws-connection-lifetime",
+  "mission": 858,
+  "bd": "rc-6rhvr",
+  "verdict": "BLESSED",
+  "blessed": true,
+  "hash": "sha256:4bfedcf39af0a258ad606189cbc3b035649dd0a33189d93fe8941dc85ef43b0d",
+  "expert": "experts/e_opus",
+  "date": "2026-12-29",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-6rhvr-plan-loop-2026-12-29.md",
+  "rationale": "e_opus escalation close-out after the plan blessing-loop park (first pass + 3 re-blesses, all REJECTED; round 3: 2 Critical, 2 Important at 107aac5a...). All four confirmed against lib.rs at 2398cfb9d. Root cause: one guarded-commit mechanism served both the policy-independent lifetime cutoff and policy revocation, and the episode deadline was used both as a lock bound and as a verdict. Fixed by commit_close_once (commit at most once; post-commit drain backstop 2x the writer's 1 s close budget, never aborting first), an unguarded lifetime close, one synchronous judge_policy under a lifetime-only-bounded guard with Public/absent/replaced-binding precedence before episode expiry, the no-await-under-guard invariant as the no-lifetime bound, and DrainMode::ProtocolClose racing both 1009 waits against the lifetime. Real-writer drain tests. Edits E1-E7 applied verbatim to tasks.md only; spec record 38b07c13... unchanged. No semantic finding open.",
+  "spec_bless": {
+    "kind": "spec",
+    "change": "ws-connection-lifetime",
+    "mission": 858,
+    "bd": "rc-6rhvr",
+    "verdict": "BLESSED",
+    "blessed": true,
+    "hash": "sha256:38b07c1380ebeb15f8c328d66014e7df67e6f5e423f5cb56b4e077adadd042cd",
+    "expert": "experts/e_opus",
+    "date": "2026-12-29",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-6rhvr-spec-loop-2026-12-29.md",
+    "rationale": "e_opus escalation close-out after the spec blessing-loop park (first pass + 3 re-blesses; round 3 REJECTED: 1 Critical, 2 Important, 1 Minor). Code facts verified at 2398cfb9d; artifacts unchanged since round 3 (hash aec09cab...). Critical confirmed and widened: provider entries change behind identical plan fields via republished registry or in-place ProviderRegistry::register; fixed by an authentication snapshot (provider_ref + retained Arc<ProviderEntry> ptr_eq + normalized effective audience binding) checked at registration, on every protected tick, and before committing a result. publish_path_policy marks the binding managed under the write guard (returns false on unbound paths). Admission presence invariant scoped to start/stop. 1008 qualified by idle writable sink; observation/decision/teardown bounds separated. Ruling edits P1-P3, D1-D5, S1, S3-S5 applied verbatim. No semantic finding open.",
+    "history": [
+      {
+        "kind": "spec",
+        "round": "first pass",
+        "hash": "sha256:8e75696ee32f5a0966333040b01b38ddf1fc678fdfb8acc01e2345ab7cfd8968",
+        "verdict": "APPROVED-WITH-FIXES",
+        "expert": "experts/e_gpt"
+      },
+      {
+        "kind": "spec",
+        "round": "re-bless 1",
+        "hash": "sha256:085389016c05660760713c62f0b91088e8c5d990b51ca2dba691d9972064a314",
+        "verdict": "APPROVED-WITH-FIXES",
+        "expert": "experts/e_gpt"
+      },
+      {
+        "kind": "spec",
+        "round": "re-bless 2",
+        "hash": "sha256:8dfdc09570a59108bffbe6f2ec8937799c2e2d8df6f0f6205a054a8a4c1bb364",
+        "verdict": "APPROVED-WITH-FIXES",
+        "expert": "experts/e_gpt"
+      },
+      {
+        "kind": "spec",
+        "round": "re-bless 3 (cap)",
+        "hash": "sha256:aec09cab2e76fe482fd177c4a5a680a0c8790439f27e3434bd11a6c636db14fe",
+        "verdict": "REJECTED",
+        "expert": "experts/e_gpt",
+        "note": "1 Critical (provider-only change), 2 Important (legacy->managed, invariant wording), 1 Minor (1008 qualification); parked blocked: blessing-loop"
+      },
+      {
+        "kind": "spec",
+        "round": "escalation close-out",
+        "hash": "sha256:38b07c1380ebeb15f8c328d66014e7df67e6f5e423f5cb56b4e077adadd042cd",
+        "verdict": "BLESSED",
+        "expert": "experts/e_opus",
+        "note": "ruling edits applied verbatim; 5th e_gpt dispatch not authorized"
+      }
+    ]
+  },
+  "plan_review": {
+    "reviewer": "reviewers/r_gpt",
+    "session": "ses_d3d8d88e2ffeKoKi2KtCge92M5",
+    "verdict": "APPROVE",
+    "rounds": 7
+  },
+  "history": [
+    {
+      "kind": "plan",
+      "round": "first pass",
+      "hash": "sha256:098f3be1d22d279a7196b30cb9d1a5a7df7322092704167776a5e40215490460",
+      "verdict": "REJECTED",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 1",
+      "hash": "sha256:7b96c44cc7bc3766873de1471964d069e722979e100201a983f1d27070af4a5b",
+      "verdict": "REJECTED",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 2",
+      "hash": "sha256:ef5a0309f01f9a7d44a0c60d5f06c82c3f999f9766518d0a3922ba8984f3a1ab",
+      "verdict": "REJECTED",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 3 (cap)",
+      "hash": "sha256:107aac5ac766175b0b4c1b030c647f5adf0e691a9b7ae251909cba9f06e2d612",
+      "verdict": "REJECTED",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "close-out (truncated commit)",
+      "hash": "sha256:aae5405ccf26830162af9d741669cc59284c1268645bb924ee6be6d7ddb3562d",
+      "verdict": "SUPERSEDED",
+      "expert": "experts/e_opus",
+      "note": "5af5df570 missing the 143-line E5 body of Task 2.7 steps 2-3; not the blessed plan"
+    },
+    {
+      "kind": "plan",
+      "round": "escalation close-out",
+      "hash": "sha256:4bfedcf39af0a258ad606189cbc3b035649dd0a33189d93fe8941dc85ef43b0d",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "E1-E7 applied verbatim; E5 body restored 2026-12-29 (dropped from 5af5df570), byte-identical to ruling \u00a72 E5; 5th dispatch not authorized"
+    }
+  ]
+}

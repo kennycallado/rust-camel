@@ -1,0 +1,18 @@
+{
+  "kind": "review",
+  "change": "ws-connection-lifetime",
+  "mission": 858,
+  "bd": "rc-6rhvr",
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "fallback_for": "reviewers/r_gpt",
+  "fallback_reason": "r_gpt usage limit reached (quota)",
+  "date": "2026-12-29",
+  "impl_hash": "sha256:3fd8211170f53cedb51010fdabe20575712b360dadca16990a262bd540e4b351",
+  "findings": [],
+  "resolved_findings": [
+    "docs/src/components/ws-soap.md missing maxConnectionLifetimeMs row and lifetime/policy-change/managed/per-frame paragraph \u2014 fixed and re-reviewed"
+  ],
+  "e1_acceptance": "judge_policy/commit_close/commit_close_once synchronous (rg empty); no dispatch guard held across .await at all non-test sites (listed in review); finish_protocol_close non-test call only inside drain_writer",
+  "gates_local": "exit 0 (camel-component-ws lane passed, required infra none)"
+}
