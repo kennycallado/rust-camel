@@ -59,31 +59,7 @@ impl SsrfPolicy {
 /// Public, routable addresses (e.g. 8.8.8.8, 2001:4860:4860::8888) return `false`.
 pub fn is_ssrf_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || v4.octets()[0] == 0
-                // CGN 100.64.0.0/10 (RFC 6598) — carrier-grade NAT range,
-                // commonly used as shared address space inside ISPs and
-                // occasionally leaked to internal networks.
-                || (v4.octets()[0] == 100
-                    && (v4.octets()[1] >= 64 && v4.octets()[1] <= 127))
-                // Network interconnect benchmark 198.18.0.0/15 (RFC 2544) —
-                // reserved for benchmarking; never appears on the public
-                // internet, only on lab equipment that an attacker could
-                // pivot through.
-                || (v4.octets()[0] == 198
-                    && (v4.octets()[1] == 18 || v4.octets()[1] == 19))
-                // Reserved future-use 240.0.0.0/4 (RFC 1112) — covers
-                // 240.0.0.0..255.255.255.254. Currently unallocated;
-                // blocking prevents any surprise assignment from becoming
-                // an SSRF target.
-                || v4.octets()[0] >= 240
-        }
+        IpAddr::V4(v4) => is_ssrf_blocked_v4(v4),
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_multicast()
@@ -97,23 +73,7 @@ pub fn is_ssrf_blocked_ip(ip: &IpAddr) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfec0
                 // IPv4-mapped IPv6: recurse into the embedded IPv4 to
                 // close the rebinding bypass.
-                || v6
-                    .to_ipv4_mapped()
-                    .map(|v4| {
-                        v4.is_private()
-                            || v4.is_loopback()
-                            || v4.is_link_local()
-                            || v4.is_broadcast()
-                            || v4.is_multicast()
-                            || v4.is_unspecified()
-                            || v4.octets()[0] == 0
-                            || (v4.octets()[0] == 100
-                                && (v4.octets()[1] >= 64 && v4.octets()[1] <= 127))
-                            || (v4.octets()[0] == 198
-                                && (v4.octets()[1] == 18 || v4.octets()[1] == 19))
-                            || v4.octets()[0] >= 240
-                    })
-                    .unwrap_or(false)
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_ssrf_blocked_v4(&v4))
                 // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052): the last
                 // 32 bits are an embedded IPv4 — recurse so a NAT64 address
                 // translating an internal IPv4 is blocked (IPv6-only fabrics
@@ -131,6 +91,34 @@ pub fn is_ssrf_blocked_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Canonical IPv4 SSRF block predicate shared by direct IPv4, IPv4-mapped IPv6
+/// (`::ffff:0:0/96`), and NAT64 Well-Known Prefix (`64:ff9b::/96`).
+fn is_ssrf_blocked_v4(v4: &std::net::Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || v4.octets()[0] == 0
+        // CGN 100.64.0.0/10 (RFC 6598) — carrier-grade NAT range,
+        // commonly used as shared address space inside ISPs and
+        // occasionally leaked to internal networks.
+        || (v4.octets()[0] == 100
+            && (v4.octets()[1] >= 64 && v4.octets()[1] <= 127))
+        // Network interconnect benchmark 198.18.0.0/15 (RFC 2544) —
+        // reserved for benchmarking; never appears on the public
+        // internet, only on lab equipment that an attacker could
+        // pivot through.
+        || (v4.octets()[0] == 198
+            && (v4.octets()[1] == 18 || v4.octets()[1] == 19))
+        // Reserved future-use 240.0.0.0/4 (RFC 1112) — covers
+        // 240.0.0.0..255.255.255.254. Currently unallocated;
+        // blocking prevents any surprise assignment from becoming
+        // an SSRF target.
+        || v4.octets()[0] >= 240
+}
+
 /// NAT64 WKP `64:ff9b::/96` (RFC 6052): extract the embedded IPv4 from the
 /// last 32 bits and apply the IPv4 blocked-range classification.
 fn nat64_embedded_blocked(v6: &std::net::Ipv6Addr) -> bool {
@@ -140,8 +128,12 @@ fn nat64_embedded_blocked(v6: &std::net::Ipv6Addr) -> bool {
         return false;
     }
     let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
-    is_ssrf_blocked_ip(&IpAddr::V4(v4))
+    is_ssrf_blocked_v4(&v4)
 }
+
+#[cfg(kani)]
+#[path = "ssrf_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests {

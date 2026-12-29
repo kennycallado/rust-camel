@@ -227,8 +227,31 @@ error: assertion failed in lemma_compaction_replay_equivalence
 TXT
 }
 
+make_kani_artifact() {
+  local root="$1"
+  local dir="$root/art-kani-proof"
+  mkdir -p "$dir"
+  cat >"$dir/kani-summary.txt" <<'TXT'
+status=PASS
+kani_exit=0
+kani_results=Complete - 4 successfully verified harnesses, 0 failures, 4 total
+TXT
+}
+
+make_kani_failed_proof_artifact() {
+  local root="$1"
+  local dir="$root/art-kani-proof"
+  mkdir -p "$dir"
+  cat >"$dir/kani-summary.txt" <<'TXT'
+status=FAIL
+kani_exit=1
+kani_results=Complete - 3 successfully verified harnesses, 1 failures, 4 total
+FAILED: assertion failed in kani_ipv4_mapped_parity
+TXT
+}
+
 # Complete evidence tree: baseline outcomes + rotating outcomes/rationale +
-# fuzz findings + rotation config + verus summary.
+# fuzz findings + rotation config + verus summary + kani summary.
 make_all_present() {
   local root="$1"
   make_baseline_artifact "$root"
@@ -236,6 +259,7 @@ make_all_present() {
   make_fuzz_artifact "$root"
   make_config_artifact "$root"
   make_verus_artifact "$root"
+  make_kani_artifact "$root"
 }
 
 # ---------------------------------------------------------------------------
@@ -390,6 +414,7 @@ run_body_to() {
     RETRY_RESULT="${SCEN_RETRY_RESULT:-unknown}" \
     ROT_RESULT="${SCEN_ROT_RESULT:-unknown}" \
     VERUS_RESULT="${SCEN_VERUS_RESULT:-unknown}" \
+    KANI_RESULT="${SCEN_KANI_RESULT:-unknown}" \
     bash "$BODY_SCRIPT" >"$WORK/stdout.log" 2>"$WORK/stderr.log"
   STATUS=$?
   set -e
@@ -422,6 +447,7 @@ run_publish() {
     OUT_ROT="$OUT_ROT" \
     FUZZF="$FUZZF" \
     VERUSF="$VERUSF" \
+    KANIF="$KANIF" \
     INFRA_MISSING="$INFRA_MISSING" \
     RUNNER_TEMP="$runner_temp" \
     STUB_PREV_EXISTS="$prev_exists" \
@@ -675,6 +701,7 @@ t_baseline_missing() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "## Mutants baseline: MISSING OUTCOMES (infra failure)" || return 1
@@ -687,6 +714,7 @@ t_fuzz_missing() {
   make_baseline_artifact "$WORK/artifacts"
   make_rotating_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "MISSING FUZZ FINDINGS (infra failure)" || return 1
@@ -699,6 +727,7 @@ t_rotation_missing() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "MISSING ROTATION RATIONALE (infra failure)" || return 1
@@ -714,14 +743,17 @@ t_zero_artifacts() {
   assert_body_line "| mutants-baseline | unknown |" || return 1
   assert_body_line "| mutants-rotating | unknown |" || return 1
   assert_body_line "| verus-proof | unknown |" || return 1
+  assert_body_line "| kani-proof | unknown |" || return 1
   assert_body_line "MISSING FUZZ FINDINGS (infra failure)" || return 1
   assert_body_line "## Mutants baseline: MISSING OUTCOMES (infra failure)" || return 1
   assert_body_line "## Mutants rotating: MISSING OUTCOMES (infra failure)" || return 1
   assert_body_line "MISSING VERUS SUMMARY (infra failure)" || return 1
+  assert_body_line "MISSING KANI SUMMARY (infra failure)" || return 1
   assert_body_line "MISSING ROTATION RATIONALE (infra failure)" || return 1
-  assert_env_value INFRA_MISSING "baseline rotating fuzz verus" || return 1
+  assert_env_value INFRA_MISSING "baseline rotating fuzz verus kani" || return 1
   assert_env_value OUT_BASE "" || return 1
   assert_env_value VERUSF "" || return 1
+  assert_env_value KANIF "" || return 1
 }
 
 t_markers_preserved() {
@@ -743,6 +775,7 @@ t_baseline_legs_all_present() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   # 3 legs x (caught+missed+unviable) + one merged baseline entry.
@@ -768,6 +801,7 @@ t_baseline_legs_one_missing() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_contains "MISSING baseline leg: $LEG_JMS" || return 1
@@ -783,6 +817,7 @@ t_baseline_legs_partial() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_contains "PARTIAL baseline leg: $LEG_JMS (run did not complete)" || return 1
@@ -867,6 +902,7 @@ t_retry_no_config_falls_back_to_legacy() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_markers_exactly "$RETRY_A_BASE" || return 1
@@ -902,6 +938,7 @@ t_verus_missing() {
   make_rotating_artifact "$WORK/artifacts"
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
   assert_body_line "## Verus formal verification" || return 1
@@ -919,6 +956,7 @@ t_verus_proof_failure_non_infra() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_failed_proof_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
   SCEN_VERUS_RESULT=success
   run_body "$WORK/artifacts"
   assert_status 0 || return 1
@@ -947,6 +985,73 @@ t_verus_table_row_placement() {
   after_rot="$(awk '/^\| mutants-rotating \|/ { getline; print; exit }' "$WORK/body.md")"
   if [[ "$after_rot" != "| verus-proof | success |" ]]; then
     FAIL_DETAIL="verus-proof row must directly follow mutants-rotating, got '$after_rot'"
+    return 1
+  fi
+}
+
+# --- Kani bounded model checking (ADR-0107 Stage 0b-b) ----------------------
+
+t_kani_missing() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_JMS" "$LEG_SURV_JMS" 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_line "## Kani bounded model checking" || return 1
+  assert_body_line "MISSING KANI SUMMARY (infra failure)" || return 1
+  assert_env_value INFRA_MISSING "kani" || return 1
+  assert_env_value KANIF "" || return 1
+}
+
+t_kani_proof_failure_non_infra() {
+  make_mutants_toml "$WORK/artifacts" "$LEG_SSRF" "$LEG_MQTT" "$LEG_JMS"
+  make_baseline_leg "$WORK/artifacts" "$LEG_SSRF" "$LEG_SURV_SSRF" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_MQTT" "$LEG_SURV_MQTT" 0
+  make_baseline_leg "$WORK/artifacts" "$LEG_JMS" "$LEG_SURV_JMS" 0
+  make_rotating_artifact "$WORK/artifacts"
+  make_fuzz_artifact "$WORK/artifacts"
+  make_config_artifact "$WORK/artifacts"
+  make_verus_artifact "$WORK/artifacts"
+  make_kani_failed_proof_artifact "$WORK/artifacts"
+  SCEN_KANI_RESULT=success
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  assert_body_line "| kani-proof | success |" || return 1
+  assert_body_line "## Kani bounded model checking" || return 1
+  assert_body_line "status=FAIL" || return 1
+  assert_body_line "kani_exit=1" || return 1
+  assert_no_missing_lines || return 1
+  assert_env_value INFRA_MISSING "" || return 1
+}
+
+t_kani_table_row_placement() {
+  mkdir -p "$WORK/artifacts"
+  SCEN_BASE_RESULT=failure
+  SCEN_RETRY_RESULT=failure
+  SCEN_ROT_RESULT=success
+  SCEN_VERUS_RESULT=success
+  SCEN_KANI_RESULT=success
+  run_body "$WORK/artifacts"
+  assert_status 0 || return 1
+  local after_base after_rot after_verus
+  after_base="$(awk '/^\| mutants-baseline \|/ { getline; print; exit }' "$WORK/body.md")"
+  if [[ "$after_base" != "| mutants-baseline-retry | failure |" ]]; then
+    FAIL_DETAIL="retry row must directly follow mutants-baseline, got '$after_base'"
+    return 1
+  fi
+  after_rot="$(awk '/^\| mutants-rotating \|/ { getline; print; exit }' "$WORK/body.md")"
+  if [[ "$after_rot" != "| verus-proof | success |" ]]; then
+    FAIL_DETAIL="verus-proof row must directly follow mutants-rotating, got '$after_rot'"
+    return 1
+  fi
+  after_verus="$(awk '/^\| verus-proof \|/ { getline; print; exit }' "$WORK/body.md")"
+  if [[ "$after_verus" != "| kani-proof | success |" ]]; then
+    FAIL_DETAIL="kani-proof row must directly follow verus-proof, got '$after_verus'"
     return 1
   fi
 }
@@ -1016,6 +1121,7 @@ prepare_publish_env() {
   OUT_ROT="$(env_value OUT_ROT)"
   FUZZF="$(env_value FUZZF)"
   VERUSF="$(env_value VERUSF)"
+  KANIF="$(env_value KANIF)"
   INFRA_MISSING="$(env_value INFRA_MISSING)"
 
   cp "$runner_temp/issue-body.md" "$WORK/expected-body.md"
@@ -1030,8 +1136,8 @@ t_publish_zero_artifacts_prev_exists() {
   run_body_to "$WORK/artifacts" "$runner_temp/issue-body.md"
   assert_status 0 || return 1
   prepare_publish_env "$runner_temp" || return 1
-  if [[ "$INFRA_MISSING" != "baseline rotating fuzz verus" ]]; then
-    FAIL_DETAIL="expected INFRA_MISSING='baseline rotating fuzz verus', got '$INFRA_MISSING'"
+  if [[ "$INFRA_MISSING" != "baseline rotating fuzz verus kani" ]]; then
+    FAIL_DETAIL="expected INFRA_MISSING='baseline rotating fuzz verus kani', got '$INFRA_MISSING'"
     return 1
   fi
 
@@ -1056,6 +1162,7 @@ t_publish_zero_survivors_prev_exists() {
   make_fuzz_artifact "$WORK/artifacts"
   make_config_artifact "$WORK/artifacts"
   make_verus_artifact "$WORK/artifacts"
+  make_kani_artifact "$WORK/artifacts"
 
   run_body_to "$WORK/artifacts" "$runner_temp/issue-body.md"
   assert_status 0 || return 1
@@ -1127,6 +1234,9 @@ main() {
     t_verus_missing
     t_verus_proof_failure_non_infra
     t_verus_table_row_placement
+    t_kani_missing
+    t_kani_proof_failure_non_infra
+    t_kani_table_row_placement
     t_malformed_present_file
     t_unwritable_output
     t_usage_errors
@@ -1147,8 +1257,8 @@ main() {
     FAIL_DETAIL=""
     SKIP_DETAIL=""
     BODY_SOURCE=""
-    unset SCEN_FUZZ_RESULT SCEN_BASE_RESULT SCEN_RETRY_RESULT SCEN_ROT_RESULT SCEN_VERUS_RESULT
-    unset STAMP OUT_BASE OUT_ROT FUZZF VERUSF INFRA_MISSING
+    unset SCEN_FUZZ_RESULT SCEN_BASE_RESULT SCEN_RETRY_RESULT SCEN_ROT_RESULT SCEN_VERUS_RESULT SCEN_KANI_RESULT
+    unset STAMP OUT_BASE OUT_ROT FUZZF VERUSF KANIF INFRA_MISSING
     rc=0
     "$name" || rc=$?
 

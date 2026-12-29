@@ -1,0 +1,6 @@
+{
+  "verdict": "BLESSED",
+  "hash": "sha256:75d7167541aa8ef1d4664ae826d3854b744d83e6b8cf58aa5c72cadab2c682cb",
+  "expert": "bless-plan-kani-2b",
+  "kind": "plan"
+}

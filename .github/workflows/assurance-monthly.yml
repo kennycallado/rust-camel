@@ -1,11 +1,12 @@
 name: assurance-monthly
 
 # Monthly deep assurance run (bd rc-2srh, post-epic rc-4g9j cadence decision).
-# Four PARALLEL tool jobs (fuzz-deep, mutants-baseline, mutants-rotating,
-# verus-proof) plus a failure-gated baseline retry (D5) — fuzz/mutants own a
-# 6h budget with a 330min cap, verus-proof owns a 60min cap — plus a report
-# job that turns findings into a GitHub Issue. The issue is the durable alarm +
-# generated work order; bd remains the tracker.
+# Five PARALLEL tool jobs (fuzz-deep, mutants-baseline, mutants-rotating,
+# verus-proof, kani-proof) plus a failure-gated baseline retry (D5) —
+# fuzz/mutants own a 6h budget with a 330min cap, verus-proof and kani-proof
+# each own a 60min cap — plus a report job that turns findings into a GitHub
+# Issue. The issue is the durable alarm + generated work order; bd remains
+# the tracker.
 #
 # BINDING anti-obstruction policy (inherited from epic rc-4g9j):
 # - Findings NEVER fail the workflow: survivors/crashes become issue content
@@ -64,6 +65,11 @@ env:
   VERUS_Z3_VERSION: "4.16.0"
   VERUS_VSTD_VERSION: "0.0.0-2026-12-20-0236"
   VERUS_X86_LINUX_SHA256: "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
+  # Kani bounded model-checking pins (ADR-0107 Stage 0b-b — lockstep with
+  # flake.nix kaniVersion, kaniRustDate, and kaniSources.x86_64-linux.sha256).
+  KANI_VERSION: "0.68.0"
+  KANI_RUST_TOOLCHAIN: "nightly-2026-08-21"
+  KANI_X86_LINUX_SHA256: "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3"
 
 jobs:
   fuzz-deep:
@@ -802,6 +808,176 @@ jobs:
             ${{ runner.temp }}/verus-evidence/verus-verify.log
             ${{ runner.temp }}/verus-evidence/oracle-test.log
 
+  kani-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: ${{ env.KANI_RUST_TOOLCHAIN }}
+          components: llvm-tools, rustc-dev, rust-src, rustfmt
+
+      - name: Kani pin lockstep (flake.nix == CI pins)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          flake = pathlib.Path("flake.nix").read_text()
+
+          def extract(pattern, text, label):
+              m = re.search(pattern, text, re.DOTALL)
+              if not m or not m.group(1):
+                  sys.exit(f"lockstep error: {label} not found")
+              return m.group(1)
+
+          flake_kani = extract(r'kaniVersion\s*=\s*"([^"]+)"', flake, "flake.nix kaniVersion")
+          flake_rust_date = extract(r'kaniRustDate\s*=\s*"([^"]+)"', flake, "flake.nix kaniRustDate")
+          x86_block = extract(
+              r'kaniSources\s*=\s*\{.*?x86_64-linux\s*=\s*\{(.*?)\n\s*\};',
+              flake,
+              "flake.nix kaniSources.x86_64-linux",
+          )
+          flake_sha = extract(
+              r'sha256\s*=\s*"([0-9a-f]{64})"',
+              x86_block,
+              "flake.nix kaniSources.x86_64-linux.sha256",
+          )
+
+          checks = [
+              ("KANI_VERSION", flake_kani, os.environ["KANI_VERSION"]),
+              ("KANI_RUST_TOOLCHAIN", "nightly-" + flake_rust_date, os.environ["KANI_RUST_TOOLCHAIN"]),
+              ("KANI_X86_LINUX_SHA256", flake_sha, os.environ["KANI_X86_LINUX_SHA256"]),
+          ]
+          for name, actual, expected in checks:
+              if not expected or actual != expected:
+                  sys.exit(f"lockstep drift on {name}: repo={actual!r} ci={expected!r}")
+          print(f"kani pin lockstep OK: kani={flake_kani} rust=nightly-{flake_rust_date}")
+          PY
+
+      - id: cache-kani
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kani-bin
+          key: kani-bin-${{ env.KANI_VERSION }}-${{ env.KANI_X86_LINUX_SHA256 }}-${{ runner.os }}
+
+      - name: Download, verify SHA-256, and unpack Kani
+        if: steps.cache-kani.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          url="https://github.com/model-checking/kani/releases/download/kani-${KANI_VERSION}/kani-${KANI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/kani.tar.gz"
+          printf '%s  %s\n' "$KANI_X86_LINUX_SHA256" "$RUNNER_TEMP/kani.tar.gz" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/kani-unpack" "$RUNNER_TEMP/kani-bin"
+          mkdir -p "$RUNNER_TEMP/kani-unpack" "$RUNNER_TEMP/kani-bin"
+          tar -xzf "$RUNNER_TEMP/kani.tar.gz" -C "$RUNNER_TEMP/kani-unpack"
+          top_entries=("$RUNNER_TEMP/kani-unpack"/*)
+          if [ "${#top_entries[@]}" -eq 1 ] && [ -d "${top_entries[0]}" ]; then
+            mv "${top_entries[0]}"/* "$RUNNER_TEMP/kani-bin/"
+          else
+            mv "$RUNNER_TEMP/kani-unpack"/* "$RUNNER_TEMP/kani-bin/"
+          fi
+          for f in "$RUNNER_TEMP/kani-bin/bin/"*; do
+            if [ -f "$f" ]; then
+              chmod +x "$f"
+            fi
+          done
+          ln -sf kani-driver "$RUNNER_TEMP/kani-bin/bin/cargo-kani"
+          ln -sf kani-driver "$RUNNER_TEMP/kani-bin/bin/kani"
+          rm -rf "$RUNNER_TEMP/kani-unpack" "$RUNNER_TEMP/kani.tar.gz"
+
+      - name: Expose Kani on PATH + verify archive rust-toolchain-version, rustc-version, and cargo kani --version
+        run: |
+          set -euo pipefail
+          ln -sfn "$(rustc --print sysroot)" "$RUNNER_TEMP/kani-bin/toolchain"
+          echo "$RUNNER_TEMP/kani-bin/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/kani-bin/bin:$PATH"
+          test -f "$RUNNER_TEMP/kani-bin/rust-toolchain-version"
+          arch_tc=$(tr -d '\r\n' < "$RUNNER_TEMP/kani-bin/rust-toolchain-version")
+          expected_tc="${KANI_RUST_TOOLCHAIN}-x86_64-unknown-linux-gnu"
+          if [ "$arch_tc" != "$expected_tc" ]; then
+            echo "rust-toolchain-version drift: archive='$arch_tc' expected='$expected_tc'"
+            exit 1
+          fi
+          test -f "$RUNNER_TEMP/kani-bin/rustc-version"
+          arch_rustc=$(tr -d '\r\n' < "$RUNNER_TEMP/kani-bin/rustc-version")
+          actual_rustc=$(rustc --version)
+          if [ "$arch_rustc" != "$actual_rustc" ]; then
+            echo "rustc-version drift: archive='$arch_rustc' actual='$actual_rustc'"
+            exit 1
+          fi
+          "$RUNNER_TEMP/kani-bin/bin/cbmc" --version
+          cargo kani --version | grep -F "$KANI_VERSION" >/dev/null
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          cache-targets: false
+
+      - name: Linked worktree for Kani runs
+        run: |
+          mkdir -p "$RUNNER_TEMP/kani-evidence"
+          git worktree add "$RUNNER_TEMP/kani-wt" HEAD
+
+      - name: Run Kani bounded model checking (anti-obstruction)
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/kani-wt"
+          kani_t0=$(date +%s)
+          kani_ec=0
+          CARGO_TARGET_DIR="$RUNNER_TEMP/kani-target" \
+            cargo kani -p camel-api \
+            > "$RUNNER_TEMP/kani-evidence/kani-verify.log" 2>&1 || kani_ec=$?
+          kani_secs=$(( $(date +%s) - kani_t0 ))
+
+          kani_results=$(grep -F "Complete -" "$RUNNER_TEMP/kani-evidence/kani-verify.log" | tail -n 1 || true)
+          kani_timings=$(grep -E '^(Checking harness |Verification Time:)' "$RUNNER_TEMP/kani-evidence/kani-verify.log" || true)
+          kani_excerpt=""
+          if [ "$kani_ec" -ne 0 ]; then
+            kani_excerpt=$(grep -iE 'FAILED|FAILURE|error|panicked at|assertion' "$RUNNER_TEMP/kani-evidence/kani-verify.log" | grep -vF '0 failures' | head -n 20 || true)
+          fi
+
+          status="PASS"
+          if [ "$kani_ec" -ne 0 ]; then
+            status="FAIL"
+          fi
+
+          {
+            echo "status=$status"
+            echo "kani_version=$KANI_VERSION"
+            echo "rust_toolchain=$KANI_RUST_TOOLCHAIN"
+            echo "kani_exit=$kani_ec"
+            echo "kani_secs=$kani_secs"
+            echo "kani_results=${kani_results:-<none>}"
+            if [ -n "$kani_timings" ]; then
+              echo "--- timings ---"
+              printf '%s\n' "$kani_timings"
+            fi
+            if [ -n "$kani_excerpt" ]; then
+              echo "--- failure excerpt ---"
+              printf '%s\n' "$kani_excerpt"
+            fi
+          } > "$RUNNER_TEMP/kani-evidence/kani-summary.txt"
+
+          cat "$RUNNER_TEMP/kani-evidence/kani-summary.txt"
+          # Findings are issue content, not a job failure (anti-obstruction).
+          exit 0
+
+      - name: Cold-checkout assertion
+        if: always()
+        run: if [ -d ./target ]; then echo "./target created in checkout"; exit 1; fi
+
+      - name: Upload Kani evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: art-kani-proof
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/kani-evidence/kani-summary.txt
+            ${{ runner.temp }}/kani-evidence/kani-verify.log
+
   report:
     # Body construction is extracted to scripts/assurance-report-body.sh so it
     # can be tested offline. Post-mortem of run 41999707610: runner comms were
@@ -813,7 +989,7 @@ jobs:
     # Contract preserved: findings never fail the job, only missing evidence
     # does, and the baseline-data markers stay byte-identical for next month's
     # survivor diff.
-    needs: [fuzz-deep, mutants-baseline, mutants-baseline-retry, mutants-rotating, verus-proof]
+    needs: [fuzz-deep, mutants-baseline, mutants-baseline-retry, mutants-rotating, verus-proof, kani-proof]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -825,6 +1001,7 @@ jobs:
       RETRY_RESULT: ${{ needs.mutants-baseline-retry.result }}
       ROT_RESULT: ${{ needs.mutants-rotating.result }}
       VERUS_RESULT: ${{ needs.verus-proof.result }}
+      KANI_RESULT: ${{ needs.kani-proof.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

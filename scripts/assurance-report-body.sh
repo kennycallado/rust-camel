@@ -25,6 +25,7 @@
 #   RETRY_RESULT    (unknown)
 #   ROT_RESULT      (unknown)
 #   VERUS_RESULT    (unknown)
+#   KANI_RESULT     (unknown)
 #   FUZZ_SECS       (900)
 #   OUT_BODY        (required) issue body output path (overwritten)
 #   OUT_ENV         (required) env file, appended (GITHUB_ENV semantics)
@@ -37,6 +38,7 @@ BASE_RESULT="${BASE_RESULT:-unknown}"
 RETRY_RESULT="${RETRY_RESULT:-unknown}"
 ROT_RESULT="${ROT_RESULT:-unknown}"
 VERUS_RESULT="${VERUS_RESULT:-unknown}"
+KANI_RESULT="${KANI_RESULT:-unknown}"
 FUZZ_SECS="${FUZZ_SECS:-900}"
 
 if [[ -z "${OUT_BODY:-}" || -z "${OUT_ENV:-}" ]]; then
@@ -230,6 +232,7 @@ fi
 OUT_ROT="$(find_artifact art-mutants-rotating outcomes.json)"
 FUZZF="$(find_artifact art-fuzz-deep fuzz-findings.txt)"
 VERUSF="$(find_artifact art-verus-proof verus-summary.txt)"
+KANIF="$(find_artifact art-kani-proof kani-summary.txt)"
 
 STAMP="$(date -u +%Y-%m)"
 
@@ -251,6 +254,7 @@ STAMP="$(date -u +%Y-%m)"
   printf '| mutants-baseline-retry | %s |\n' "$RETRY_RESULT"
   printf '| mutants-rotating | %s |\n' "$ROT_RESULT"
   printf '| verus-proof | %s |\n' "$VERUS_RESULT"
+  printf '| kani-proof | %s |\n' "$KANI_RESULT"
   printf '\n'
   printf 'failure here means infrastructure, not findings.\n'
   printf '## Fuzz deep (target matrix, %ss each)\n' "$FUZZ_SECS"
@@ -333,6 +337,16 @@ STAMP="$(date -u +%Y-%m)"
   fi
   printf '```\n'
   printf '\n'
+  printf '## Kani bounded model checking\n'
+  printf '\n'
+  printf '```\n'
+  if is_present "$KANIF"; then
+    cat "$KANIF"
+  else
+    printf 'MISSING KANI SUMMARY (infra failure)\n'
+  fi
+  printf '```\n'
+  printf '\n'
   # Literal backticks in this block are intentional: single-quoted format
   # strings keep bash from command-substituting them.
   printf '%s\n' '## Triage checklist (dedup is mandatory)'
@@ -392,12 +406,16 @@ fi
 if ! is_present "$VERUSF"; then
   INFRA_MISSING="${INFRA_MISSING:+$INFRA_MISSING }verus"
 fi
+if ! is_present "$KANIF"; then
+  INFRA_MISSING="${INFRA_MISSING:+$INFRA_MISSING }kani"
+fi
 
 {
   printf 'OUT_BASE=%s\n' "$OUT_BASE"
   printf 'OUT_ROT=%s\n' "$OUT_ROT"
   printf 'FUZZF=%s\n' "$FUZZF"
   printf 'VERUSF=%s\n' "$VERUSF"
+  printf 'KANIF=%s\n' "$KANIF"
   printf 'STAMP=%s\n' "$STAMP"
   printf 'INFRA_MISSING=%s\n' "$INFRA_MISSING"
 } >> "$OUT_ENV"

@@ -161,6 +161,76 @@
           else
             null;
 
+        # Isolated Kani bounded model-checking toolchain (ADR-0107 Stage 0b-b).
+        # Confined to devShells.kani so devShells.default, devShells.verus,
+        # rustToolchain, fuzzNightly, sccache, and flake.lock stay untouched.
+        kaniVersion = "0.68.0";
+        kaniRustDate = "2026-08-21";
+        kaniSources = {
+          x86_64-linux = {
+            url = "https://github.com/model-checking/kani/releases/download/kani-${kaniVersion}/kani-${kaniVersion}-x86_64-unknown-linux-gnu.tar.gz";
+            sha256 = "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3";
+          };
+          aarch64-linux = {
+            url = "https://github.com/model-checking/kani/releases/download/kani-${kaniVersion}/kani-${kaniVersion}-aarch64-unknown-linux-gnu.tar.gz";
+            sha256 = "0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c";
+          };
+        };
+
+        kaniToolchain = pkgs.rust-bin.nightly.${kaniRustDate}.default.override {
+          extensions = [
+            "llvm-tools"
+            "rustc-dev"
+            "rust-src"
+            "rustfmt"
+          ];
+        };
+
+        kaniBin =
+          if kaniSources ? ${system} then
+            pkgs.stdenv.mkDerivation {
+              pname = "kani";
+              version = kaniVersion;
+              src = pkgs.fetchurl {
+                inherit (kaniSources.${system}) url sha256;
+              };
+              dontConfigure = true;
+              dontBuild = true;
+              dontStrip = true;
+              nativeBuildInputs = [
+                pkgs.autoPatchelfHook
+                pkgs.makeWrapper
+              ];
+              buildInputs = [
+                kaniToolchain
+                pkgs.stdenv.cc.cc.lib
+                pkgs.zlib
+              ];
+              appendRunpaths = [
+                "${kaniToolchain}/lib"
+              ];
+              installPhase = ''
+                runHook preInstall
+                mkdir -p "$out/libexec/kani" "$out/bin"
+                cp -a . "$out/libexec/kani/"
+                for f in "$out/libexec/kani/bin/"*; do
+                  if [ -f "$f" ]; then
+                    chmod +x "$f"
+                  fi
+                done
+                ln -s "${kaniToolchain}" "$out/libexec/kani/toolchain"
+                makeWrapper "$out/libexec/kani/bin/kani-driver" "$out/bin/cargo-kani" \
+                  --argv0 cargo-kani \
+                  --prefix PATH : "$out/libexec/kani/bin"
+                makeWrapper "$out/libexec/kani/bin/kani-driver" "$out/bin/kani" \
+                  --argv0 kani \
+                  --prefix PATH : "$out/libexec/kani/bin"
+                runHook postInstall
+              '';
+            }
+          else
+            null;
+
         src = craneLib.cleanCargoSource ./.;
 
         commonArgs = {
@@ -361,6 +431,24 @@
                 else
                   export CARGO_TARGET_DIR="$HOME/.cache/rust-camel-verus-target"
                 fi
+              '';
+            };
+          }
+          // pkgs.lib.optionalAttrs (kaniSources ? ${system}) {
+            kani = pkgs.mkShell {
+              packages = [
+                kaniToolchain
+                kaniBin
+                pkgs.pkg-config
+                pkgs.libclang
+                pkgs.python3
+                pkgs.jq
+              ];
+              LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+              BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include";
+              shellHook = ''
+                unset RUSTC_WRAPPER
+                export CARGO_TARGET_DIR="$HOME/.cache/rust-camel-kani-target"
               '';
             };
           };

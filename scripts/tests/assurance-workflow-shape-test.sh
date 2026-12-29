@@ -427,6 +427,71 @@ check_report_needs_verus() {
     'VERUS_RESULT: ${{ needs.verus-proof.result }}' "$WORK/report.job"
 }
 
+# l. kani-proof job (ADR-0107 Stage 0b-b): 3 workflow pins, pinned toolchain
+#    components, SHA-256 verification, archive toolchain/rustc version checks,
+#    cache-targets: false, cold-checkout assertion, and fail-closed upload.
+check_kani_proof_job() {
+  ASSERTION="kani-proof job"
+  require "$ASSERTION" \
+    "workflow env does not define KANI_VERSION" \
+    '  KANI_VERSION:' "$WORKFLOW"
+  require "$ASSERTION" \
+    "workflow env does not define KANI_RUST_TOOLCHAIN" \
+    '  KANI_RUST_TOOLCHAIN:' "$WORKFLOW"
+  require "$ASSERTION" \
+    "workflow env does not define KANI_X86_LINUX_SHA256" \
+    '  KANI_X86_LINUX_SHA256:' "$WORKFLOW"
+
+  extract_job "$WORKFLOW" kani-proof "$WORK/kani.job"
+  if [[ ! -s "$WORK/kani.job" ]]; then
+    fail "$ASSERTION" "job kani-proof not found in $WORKFLOW"
+  fi
+
+  require "$ASSERTION" \
+    "kani-proof toolchain lacks components: llvm-tools, rustc-dev, rust-src, rustfmt" \
+    'components: llvm-tools, rustc-dev, rust-src, rustfmt' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof lacks SHA-256 archive verification (sha256sum -c)" \
+    'sha256sum -c' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof lacks unpacked rust-toolchain-version check" \
+    'rust-toolchain-version' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof lacks unpacked rustc-version check" \
+    'rustc-version' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof rust-cache lacks cache-targets: false" \
+    'cache-targets: false' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof lacks Cold-checkout assertion" \
+    'Cold-checkout assertion' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof lacks art-kani-proof artifact upload" \
+    'art-kani-proof' "$WORK/kani.job"
+  require "$ASSERTION" \
+    "kani-proof artifact upload lacks if-no-files-found: error" \
+    'if-no-files-found: error' "$WORK/kani.job"
+}
+
+# m. report wiring: kani-proof is a report dependency and its raw result is
+#    passed to the body script.
+check_report_needs_kani() {
+  ASSERTION="report needs kani"
+  extract_job "$WORKFLOW" report "$WORK/report.job"
+  if [[ ! -s "$WORK/report.job" ]]; then
+    fail "$ASSERTION" "job report not found in $WORKFLOW"
+  fi
+
+  local needs_line
+  needs_line="$(grep -E '^    needs:' "$WORK/report.job" || true)"
+  if ! grep -Fq 'kani-proof' <<<"$needs_line"; then
+    fail "$ASSERTION" "report job needs does not list kani-proof"
+  fi
+  require "$ASSERTION" \
+    "report job does not pass KANI_RESULT to the body script" \
+    'KANI_RESULT: ${{ needs.kani-proof.result }}' "$WORK/report.job"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -454,6 +519,8 @@ main() {
     check_report_needs_retry
     check_verus_proof_job
     check_report_needs_verus
+    check_kani_proof_job
+    check_report_needs_kani
   )
 
   local name

@@ -352,6 +352,7 @@ codegen-units = 1
 unused_must_use = "warn"
 unused_imports  = "warn"
 dead_code       = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = "warn"
