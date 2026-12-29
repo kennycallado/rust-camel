@@ -5,7 +5,6 @@ Path confinement in the camel-file producer. Every write whose target escapes
 the configured base directory through an intermediate path component is
 rejected, for every `fileExist` strategy, including symlinked escapes that
 exist at validation time.
-
 ## Requirements
 ### Requirement: Producer path confinement across intermediate components
 
@@ -54,4 +53,94 @@ unchanged.
 - **GIVEN** a producer whose configured base directory is itself a symlink to a real directory
 - **WHEN** the producer processes a write to a symlink-free relative fileName
 - **THEN** the write succeeds and confinement is enforced relative to the canonicalized base
+
+### Requirement: Consumer active-file open confinement
+
+The camel-file consumer SHALL open the active file without following a
+symlink in the final path component (Unix: `O_NOFOLLOW | O_NONBLOCK`, via a
+consumer open helper; the producer's flag set is unchanged). `O_NONBLOCK`
+prevents a FIFO open from waiting for a writer; it does not make device opens
+nonblocking. After opening, the consumer SHALL verify from the opened handle
+that the file is a regular file (Unix) and reject any non-regular handle
+before reading, so a symlink leaf fails at open and a FIFO, device, or
+directory fails by type check. On failure
+the file is not delivered, the read lock is released (an in-process lock is
+removed; a renamed lock file is renamed back — restoration is attempted, not
+guaranteed), and the poll continues. The scan-time symlink skip and the
+behavior for normal regular files SHALL remain unchanged. On non-Unix
+platforms the plain open fallback remains.
+
+#### Scenario: Symlink leaf at open time fails the read (Unix)
+
+- **GIVEN** (on Unix) a poll directory containing a regular file and an
+  outside file, where the candidate path is a symlink to the outside file
+  presented to the consumer open after scan
+- **WHEN** the consumer opens the candidate
+- **THEN** the open fails closed (no exchange is produced), the outside file
+  is not read into an exchange, and a rename lock is restored (attempted) or
+  an in-process lock is removed
+
+#### Scenario: FIFO is rejected without blocking (Unix)
+
+- **GIVEN** (on Unix) a FIFO at the candidate path
+- **WHEN** the consumer opens the candidate with a short read timeout
+- **THEN** the open completes promptly and the FIFO is rejected as a
+  non-regular file (no exchange is produced), rather than timing out or
+  blocking
+
+#### Scenario: Normal regular file is read
+
+- **GIVEN** a poll directory containing a regular file
+- **WHEN** the consumer polls
+- **THEN** the exchange body equals the file content
+
+### Requirement: Consumer move-target containment
+
+The camel-file consumer's `move` option (the `move_to` configuration field)
+SHALL validate the target directory chain below the configured base with the
+producer's path-confinement helper (`validate_path_is_within_base`) before
+creating directories and SHALL re-verify containment after `create_dir_all`
+and before the rename, running the synchronous checks off the async executor.
+When pre-validation finds any symlinked component below the configured base,
+or a nearest existing ancestor that canonicalizes outside the canonicalized
+base, the move SHALL be rejected: the file stays in its original location, no
+exchange is produced, and no directory or file is created outside the base.
+The no-outside-creation guarantee applies to symlinks present at
+pre-validation only. A symlink present or planted at any point after
+pre-validation (including before `create_dir_all` starts, during creation, or
+after post-validation) remains the documented concurrent-race residual; if
+post-validation fails there is no rename and no exchange, though directories
+created during the race may remain. The check covers the target directory
+chain (`base/move/...`), not the destination basename; the rename replaces a
+destination leaf rather than following it. The base itself MAY be a symlink;
+if the base cannot be canonicalized the move is rejected (fail closed). A
+move into a symlink-free target inside the base SHALL still succeed,
+including target directories that do not yet exist.
+
+#### Scenario: Planted ancestor symlink rejects the move (Unix)
+
+- **GIVEN** (on Unix) a poll directory with a symlink planted below the base
+  pointing outside the base, configured `move` target traversing that symlink,
+  and a regular file to process
+- **WHEN** the consumer polls
+- **THEN** the move is rejected, no exchange is produced, the file stays in
+  the polled directory, no directory or file is created outside the base,
+  and any held lock is released (in-process removed; rename lock restored,
+  attempted)
+
+#### Scenario: Normal move to a nonexistent nested directory succeeds
+
+- **GIVEN** a poll directory with no symlinks below the base and a `move`
+  target directory that does not exist yet
+- **WHEN** the consumer polls
+- **THEN** the target directory is created inside the base and the file is
+  moved into it
+
+#### Scenario: Nested move succeeds with a symlinked base
+
+- **GIVEN** a configured base directory that is itself a symlink to a real
+  directory, no symlinks below it, and a nonexistent nested `move` target
+- **WHEN** the consumer polls
+- **THEN** the target directory is created under the canonicalized base and
+  the file is moved into it
 
