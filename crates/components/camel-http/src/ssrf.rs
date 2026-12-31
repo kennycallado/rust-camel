@@ -3,6 +3,7 @@
 //! Validates URLs, resolves hostnames, and enforces DNS pinning to prevent
 //! attackers from using the HTTP producer to reach internal/private networks.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use camel_api::is_ssrf_blocked_ip;
@@ -40,18 +41,44 @@ fn is_sensitive_redirect_header(name: &reqwest::header::HeaderName, is_downgrade
         || (is_downgrade && n == "proxy-authorization")
 }
 
+/// Normalize a host string for blocklist matching: strip a trailing root dot
+/// and lowercase ASCII.
+fn normalize_host(s: &str) -> String {
+    s.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Parse an already-normalized host string as an IP literal. Accepts a bare
+/// IP address or one surrounding pair of IPv6 literal brackets; brackets are
+/// stripped here only and never for DNS matching.
+fn parse_ip_literal(s: &str) -> Option<IpAddr> {
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+    inner.parse::<IpAddr>().ok()
+}
+
 /// Whether `host` matches any entry in `blocked_hosts`.
 ///
-/// Matching normalizes case and a trailing root dot (`host.` == `host`, per
-/// DNS FQDN semantics), and treats a blocklist entry as covering its
-/// subdomains: blocking `internal.example` must also block
-/// `api.internal.example` — operators read a blocklist entry as "this host
-/// and everything under it".
+/// IP literals compare by parsed address equality (with IPv4-mapped IPv6
+/// canonicalized to IPv4), so bracketed and bare IPv6 entries, expanded or
+/// mixed-case spellings, and IPv4-mapped forms all normalize equal. DNS names
+/// keep case-insensitive, trailing-root-dot, exact + dot-separated-subdomain
+/// matching (`host.` == `host`); brackets are not stripped for DNS matching,
+/// so `[blocked.local]` does not match `blocked.local`. A blocklist entry
+/// covers its dot-separated subdomains: blocking `internal.example` must
+/// also block `api.internal.example` — operators read a blocklist entry as
+/// "this host and everything under it".
 pub(crate) fn host_is_blocked(host: &str, blocked_hosts: &[String]) -> bool {
-    let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
+    let norm_host = normalize_host(host);
+    let host_ip = parse_ip_literal(&norm_host).map(|ip| ip.to_canonical());
     blocked_hosts.iter().any(|blocked| {
-        let norm_blocked = blocked.trim_end_matches('.').to_ascii_lowercase();
-        norm_host == norm_blocked
+        let norm_blocked = normalize_host(blocked);
+        let parsed_ips_match = host_ip.is_some_and(|host_ip| {
+            parse_ip_literal(&norm_blocked).map(|ip| ip.to_canonical()) == Some(host_ip)
+        });
+        parsed_ips_match
+            || norm_host == norm_blocked
             || norm_host
                 .strip_suffix(norm_blocked.as_str())
                 .is_some_and(|prefix| prefix.ends_with('.'))
@@ -616,6 +643,108 @@ mod tests {
         assert!(
             !super::host_is_blocked("blocked.local", &[]),
             "empty blocklist must allow everything"
+        );
+    }
+
+    #[test]
+    fn host_is_blocked_ipv6_semantics_table() {
+        for (entry, hosts) in [
+            ("[::1]", vec!["[::1]", "::1", "[0:0:0:0:0:0:0:1]"]),
+            ("::1", vec!["[::1]", "::1"]),
+            ("[::1].", vec!["[::1]", "::1"]),
+            (
+                "[2001:db8::1]",
+                vec!["[2001:DB8::1]", "[2001:0DB8:0000:0000:0000:0000:0000:0001]"],
+            ),
+        ] {
+            let blocked = [entry.to_string()];
+            for host in hosts {
+                assert!(
+                    super::host_is_blocked(host, &blocked),
+                    "{host} must match blocked entry {entry}"
+                );
+            }
+        }
+
+        for entry in ["[::ffff:127.0.0.1]", "::ffff:127.0.0.1"] {
+            let blocked = [entry.to_string()];
+            for host in [
+                "[::ffff:127.0.0.1]",
+                "::ffff:127.0.0.1",
+                "[::ffff:7f00:1]",
+                "127.0.0.1",
+            ] {
+                assert!(
+                    super::host_is_blocked(host, &blocked),
+                    "{host} must match blocked IPv4-mapped entry {entry}"
+                );
+            }
+            for host in ["[::2]", "[2001:db8::1]"] {
+                assert!(
+                    !super::host_is_blocked(host, &blocked),
+                    "{host} must not match blocked IPv4-mapped entry {entry}"
+                );
+            }
+        }
+
+        assert!(
+            !super::host_is_blocked("[blocked.local]", &["blocked.local".to_string()]),
+            "brackets must not be stripped for DNS matching"
+        );
+        assert!(
+            super::host_is_blocked("10.0.0.5", &["0.5".to_string()]),
+            "existing suffix deny 0.5 must still cover 10.0.0.5"
+        );
+        assert!(
+            super::host_is_blocked("api.10.0.0.5", &["10.0.0.5".to_string()]),
+            "existing subdomain deny 10.0.0.5 must still cover api.10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn initial_url_blocked_ipv6_literal_rejected_bracket_and_bare_entries() {
+        for entry in ["[::1]", "::1"] {
+            let mut cfg = HttpEndpointConfig::from_uri("http://example.com/?allowInternal=true")
+                .expect("endpoint config parses");
+            cfg.blocked_hosts = vec![entry.to_string()];
+            let result = super::validate_url_for_ssrf("http://[::1]:8080/api", &cfg);
+            match result {
+                Err(CamelError::ProcessorError(m)) => {
+                    assert_eq!(m, "Host '[::1]' is blocked", "entry: {entry}");
+                }
+                other => panic!("expected ProcessorError for entry {entry}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn initial_url_blocked_ipv4_mapped_ipv6_rejected_both_entry_forms() {
+        for entry in ["[::ffff:127.0.0.1]", "::ffff:127.0.0.1"] {
+            let mut cfg = HttpEndpointConfig::from_uri("http://example.com/?allowInternal=true")
+                .expect("endpoint config parses");
+            cfg.allow_internal = true;
+            cfg.blocked_hosts = vec![entry.to_string()];
+            let result = super::validate_url_for_ssrf("http://[::ffff:127.0.0.1]:8080/api", &cfg);
+            match result {
+                Err(CamelError::ProcessorError(m)) => {
+                    assert_eq!(m, "Host '[::ffff:7f00:1]' is blocked", "entry: {entry}");
+                }
+                other => panic!("expected ProcessorError for entry {entry}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn initial_url_allowed_ipv6_literal_not_blocked() {
+        let mut cfg = HttpEndpointConfig::from_uri(
+            "http://example.com/?allowInternal=true&allowCleartext=true",
+        )
+        .expect("endpoint config parses");
+        cfg.blocked_hosts = vec!["[::1]".to_string()];
+        let result = super::validate_url_for_ssrf("http://[2001:db8::1]/api", &cfg);
+        assert!(
+            result.is_ok(),
+            "allowed IPv6 literal must not be rejected: {result:?}"
         );
     }
 
@@ -1570,5 +1699,81 @@ mod tests {
             0,
             "blocked IP-literal redirect host must be rejected before DNS"
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_redirect_ipv6_literal_rejected_before_dns() {
+        for entry in ["[::1]", "::1"] {
+            let mut harness = self::RedirectHarness::new(
+                "http://127.0.0.1/?allowInternal=true&followRedirects=true",
+                |hop_port| format!("http://[::1]:{hop_port}/hop"),
+            )
+            .await;
+            harness.endpoint_config.blocked_hosts = vec![entry.to_string()];
+
+            let result = harness
+                .send(
+                    &harness.shared,
+                    &format!("http://127.0.0.1:{}/start", harness.entry_port),
+                )
+                .await;
+
+            match result {
+                Err(CamelError::ProcessorError(m)) => {
+                    assert_eq!(m, "Host '[::1]' is blocked", "entry: {entry}");
+                }
+                other => panic!("expected ProcessorError for entry {entry}, got: {other:?}"),
+            }
+            assert_eq!(
+                harness.resolver_calls(),
+                0,
+                "blocked IPv6 redirect host must be rejected before DNS (entry {entry})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_redirect_ipv4_mapped_ipv6_literal_rejected_before_dns() {
+        for entry in ["[::ffff:127.0.0.1]", "::ffff:127.0.0.1"] {
+            let mut harness = self::RedirectHarness::new(
+                "http://entry.example/?allowInternal=true&followRedirects=true",
+                |hop_port| format!("http://[::ffff:127.0.0.1]:{hop_port}/hop"),
+            )
+            .await;
+            harness.endpoint_config.blocked_hosts = vec![entry.to_string()];
+            let initial_addrs = [self::loopback_addr(harness.entry_port)];
+            let initial_client = super::build_client(
+                &HttpConfig::default(),
+                Some(("entry.example", &initial_addrs)),
+            )
+            .expect("pinned initial client must build");
+            assert!(
+                super::validate_url_for_ssrf(
+                    &format!("http://entry.example:{}/start", harness.entry_port),
+                    &harness.endpoint_config
+                )
+                .is_ok(),
+                "initial host must be admitted (entry {entry})"
+            );
+
+            let result = harness
+                .send(
+                    &initial_client,
+                    &format!("http://entry.example:{}/start", harness.entry_port),
+                )
+                .await;
+
+            match result {
+                Err(CamelError::ProcessorError(m)) => {
+                    assert_eq!(m, "Host '[::ffff:7f00:1]' is blocked", "entry: {entry}");
+                }
+                other => panic!("expected ProcessorError for entry {entry}, got: {other:?}"),
+            }
+            assert_eq!(
+                harness.resolver_calls(),
+                0,
+                "blocked IPv4-mapped redirect host must be rejected before DNS (entry {entry})"
+            );
+        }
     }
 }

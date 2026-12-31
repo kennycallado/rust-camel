@@ -42,7 +42,7 @@ addresses with `resolve_to_addrs` to prevent DNS rebinding. Cross-origin
 redirects remove `Authorization` and `Cookie` headers. Cleartext HTTP to
 public addresses is rejected by default and under `allow_internal=true`;
 the `allowCleartext` endpoint option is the per-endpoint consent that
-permits it (ADR-0081).
+permits it (ADR-0081). Blocklist matching compares IP literals by parsed address, so bracketed `[::1]` and bare `::1` entries, expanded or mixed-case IPv6 spellings, and IPv4-mapped forms compare equal; DNS names keep case-insensitive, trailing-dot-stripped exact/subdomain matching.
 
 `TlsConfig` verifies peer certificates by default. The Producer disables
 verification only when an operator sets `tls.insecure=true` or

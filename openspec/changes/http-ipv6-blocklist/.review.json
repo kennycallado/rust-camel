@@ -1,0 +1,14 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_gpt",
+  "change": "http-ipv6-blocklist",
+  "bd": "rc-s9ihn",
+  "impl_hash": "ed2fe46e052b39ad16ef74e717b6bb0861271905",
+  "base": "a3767a0afce6683cbe4de2d605e25ef114ffece0",
+  "bless_hash": "sha256:40d6f0d39585449a399c3413df3164c5228939087e09c637828cf19f9f81d56c",
+  "history": [
+    "holistic review: APPROVE-WITH-FINDINGS (Minor: canonical_ip duplicated IpAddr::to_canonical; all other checks clean)",
+    "minor fixed in ed2fe46e0 (helper removed, to_canonical used)",
+    "confirm re-review: APPROVE"
+  ]
+}

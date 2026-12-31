@@ -1,0 +1,20 @@
+{
+  "verdict": "APPROVED",
+  "hash": "sha256:40d6f0d39585449a399c3413df3164c5228939087e09c637828cf19f9f81d56c",
+  "expert": "experts/e_gpt",
+  "kind": "plan",
+  "change": "http-ipv6-blocklist",
+  "bd": "rc-s9ihn",
+  "spec_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:8faf2826da13acbc80e50ffe3220cb81fd54fd9bafcccb54c5038340379289d1",
+    "rounds": 3
+  },
+  "plan_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:40d6f0d39585449a399c3413df3164c5228939087e09c637828cf19f9f81d56c",
+    "rounds": 2,
+    "reviewer": "reviewers/r_gpt 3 rounds (final APPROVE-WITH-FINDINGS, minor per-row notes fixed)",
+    "note": "design.md tests section aligned with tasks after round 1; plan bless hash covers proposal+design+specs+tasks. Non-blocking minor: proposal.md acceptance wording says 'extended' while design/tasks specify a separate IPv6 table."
+  }
+}
