@@ -3,7 +3,7 @@ name: assurance-monthly
 # Monthly deep assurance run (bd rc-2srh, post-epic rc-4g9j cadence decision).
 # Five PARALLEL tool jobs (fuzz-deep, mutants-baseline, mutants-rotating,
 # verus-proof, kani-proof) plus a failure-gated baseline retry (D5) —
-# fuzz/mutants own a 6h budget with a 330min cap, verus-proof and kani-proof
+# fuzz/mutants own a 6h budget with a 330min job cap (mutants run steps cap at 300min so summary and evidence upload still run on overrun), verus-proof and kani-proof
 # each own a 60min cap — plus a report job that turns findings into a GitHub
 # Issue. The issue is the durable alarm + generated work order; bd remains
 # the tracker.
@@ -228,6 +228,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/google/chrome /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          df -h /
+
       # Must precede the run step and carry if: always(): a failed run step
       # would otherwise skip slug computation and every failed leg would
       # upload under an empty name (upload-artifact names are immutable).
@@ -288,6 +295,7 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/xtask-build" cargo build -p xtask
 
       - name: Baseline run (${{ matrix.file }})
+        timeout-minutes: 300
         env:
           MUT_FILE: ${{ matrix.file }}
         run: |
@@ -316,6 +324,8 @@ jobs:
             echo "## mutants-baseline leg: ${MUT_FILE}"
             echo '- runner memory at summary time:'
             free -m || true
+            echo '- runner disk at summary time:'
+            df -h / || true
             echo '- OOM / kill traces (dmesg):'
             (sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20) || true
             echo '- stderr tail (last 50 lines):'
@@ -361,6 +371,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/google/chrome /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          df -h /
+
       # Must precede the run step and carry if: always(): a failed run step
       # would otherwise skip slug computation and every failed leg would
       # upload under an empty name (upload-artifact names are immutable).
@@ -421,6 +438,7 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/xtask-build" cargo build -p xtask
 
       - name: Baseline run (${{ matrix.file }})
+        timeout-minutes: 300
         env:
           MUT_FILE: ${{ matrix.file }}
         run: |
@@ -449,6 +467,8 @@ jobs:
             echo "## mutants-baseline leg (RETRY): ${MUT_FILE}"
             echo '- runner memory at summary time:'
             free -m || true
+            echo '- runner disk at summary time:'
+            df -h / || true
             echo '- OOM / kill traces (dmesg):'
             (sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20) || true
             echo '- stderr tail (last 50 lines):'
@@ -479,6 +499,13 @@ jobs:
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/google/chrome /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          df -h /
 
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
@@ -537,6 +564,7 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/xtask-build" cargo build -p xtask
 
       - name: Rotating run (${{ steps.pick-file.outputs.file }})
+        timeout-minutes: 300
         env:
           ROT_FILE: ${{ steps.pick-file.outputs.file }}
           ROT_FEATURES: ${{ steps.pick-file.outputs.features }}
@@ -572,6 +600,8 @@ jobs:
             echo "## mutants-rotating leg: ${ROT_FILE}"
             echo '- runner memory at summary time:'
             free -m || true
+            echo '- runner disk at summary time:'
+            df -h / || true
             echo '- OOM / kill traces (dmesg):'
             (sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20) || true
             echo '- stderr tail (last 50 lines):'

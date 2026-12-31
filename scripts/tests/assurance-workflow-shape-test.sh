@@ -339,7 +339,45 @@ check_rotating_evidence() {
   fi
 }
 
-# i. report wiring: the retry job is a report dependency and its raw result is
+
+# i. mutants run-step timeout cap: each mutants job's xtask mutants run step
+#    carries timeout-minutes: 300 (smaller than the job's timeout-minutes),
+#    so summary and evidence upload still run after an overrun (ruling
+#    e_opus 2026-12-31, run 52605125810).
+check_mutants_step_timeout() {
+  ASSERTION="mutants run-step timeout cap"
+  local job job_timeout step found
+  for job in mutants-baseline mutants-baseline-retry mutants-rotating; do
+    extract_job "$WORKFLOW" "$job" "$WORK/${job}.timeout.job"
+    if [[ ! -s "$WORK/${job}.timeout.job" ]]; then
+      fail "$ASSERTION" "job $job not found in $WORKFLOW"
+    fi
+    job_timeout=$(grep -E '^    timeout-minutes: [0-9]+$' "$WORK/${job}.timeout.job" | head -1 | awk '{print $2}' || true)
+    if [[ -z "$job_timeout" ]]; then
+      fail "$ASSERTION" "job $job lacks job-level timeout-minutes"
+    fi
+    rm -rf "$WORK/${job}-timeout-steps"
+    split_steps "$WORK/${job}.timeout.job" "$WORK/${job}-timeout-steps"
+    found=0
+    for step in "$WORK/${job}-timeout-steps"/step-*; do
+      [[ -f "$step" ]] || continue
+      if grep -Fq 'xtask" mutants' "$step"; then
+        if ! grep -Eq '^        timeout-minutes: 300$' "$step"; then
+          fail "$ASSERTION" "run step in $job lacks timeout-minutes: 300"
+        fi
+        found=1
+      fi
+    done
+    if [[ "$found" -eq 0 ]]; then
+      fail "$ASSERTION" "no xtask mutants run step with timeout-minutes: 300 found in $job"
+    fi
+    if [[ "$job_timeout" -le 300 ]]; then
+      fail "$ASSERTION" "$job timeout-minutes ($job_timeout) must exceed the 300min step cap"
+    fi
+  done
+}
+
+# j. report wiring: the retry job is a report dependency and its raw result is
 #    passed to the body script (design D5/D6).
 check_report_needs_retry() {
   ASSERTION="report needs retry"
@@ -519,6 +557,7 @@ main() {
     check_summary_and_slug
     check_retry_job
     check_rotating_evidence
+    check_mutants_step_timeout
     check_report_needs_retry
     check_verus_proof_job
     check_report_needs_verus

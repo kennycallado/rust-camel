@@ -1,12 +1,11 @@
 {
-  "mutants_rotating_file": "crates/camel-dsl/src/route_ast.rs",
+  "mutants_rotating_file": "crates/camel-dsl/src/rest.rs",
   "mutants_rotating_features": "schema",
-  "rationale": "AST core under the differential fuzz harness lens; 2347 LoC ~= 280 mutants ~= 2h on a 2-core runner — fills the monthly budget headroom without approaching the 6h job limit. Too big for the baseline tier (compile.rs/yaml.rs at 5k+ LoC exceed one month's window).",
+  "rationale": "REST DSL lowering, measured 149 mutants (cargo mutants --no-config --list --file) ~= 1-1.5h on a 2-core runner. Sizing rule: a window must list <= ~300 mutants (jms config.rs: 259 ~= 1.7h); route_ast.rs grew to 905 mutants and timed out at the 330min cap in run 52605125810, so it needs sharding before it can rotate back in.",
   "next_candidates": [
     "crates/camel-core/src/lifecycle/adapters/route_controller.rs",
-    "crates/camel-dsl/src/model.rs",
     "crates/camel-dsl/src/discovery.rs",
-    "crates/camel-dsl/src/rest.rs"
+    "crates/camel-dsl/src/model.rs"
   ],
-  "rotated_on": "2026-09-05"
+  "rotated_on": "2026-12-31"
 }
