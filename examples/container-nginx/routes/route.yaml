@@ -27,5 +27,5 @@ routes:
       - set_header:
           key: "CamelContainerCmd"
           value: "nginx -v"
-      - to: "container:exec"
+      - to: "container:exec?allowHeaderOverrides=true"
       - log: "message=Nginx version: ${body} (exit: ${header.CamelContainerExitCode})"

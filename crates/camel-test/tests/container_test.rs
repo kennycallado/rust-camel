@@ -65,7 +65,7 @@ async fn test_container_producer_run_with_volumes() {
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
     let uri = format!(
-        "container:run?image=alpine&cmd=cat /mnt/test.txt&volumes={}:/mnt/test.txt:ro&autoRemove=true",
+        "container:run?image=alpine&cmd=cat /mnt/test.txt&volumes={}:/mnt/test.txt:ro&autoRemove=true&allowHeaderOverrides=true",
         volume_path
     );
     let endpoint = component.create_endpoint(&uri, &ctx).unwrap();
@@ -115,7 +115,7 @@ async fn test_container_producer_exec() {
     let ctx = NoOpComponentContext;
     let endpoint = component
         .create_endpoint(
-            "container:run?image=alpine&cmd=sleep 30&autoRemove=true",
+            "container:run?image=alpine&cmd=sleep 30&autoRemove=true&allowHeaderOverrides=true",
             &ctx,
         )
         .unwrap();
@@ -210,7 +210,9 @@ async fn test_container_producer_resolves_operation_from_header() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:run", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:run?allowHeaderOverrides=true", &ctx)
+        .unwrap();
 
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
@@ -247,7 +249,9 @@ async fn test_container_producer_lifecycle_operations_missing_id() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:start", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:start?allowHeaderOverrides=true", &ctx)
+        .unwrap();
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
 
@@ -289,7 +293,9 @@ async fn test_container_producer_stop_nonexistent() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:stop", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:stop?allowHeaderOverrides=true", &ctx)
+        .unwrap();
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
 
@@ -333,7 +339,9 @@ async fn test_container_producer_run_missing_image() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:run", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:run?allowHeaderOverrides=true", &ctx)
+        .unwrap();
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
 
@@ -371,7 +379,9 @@ async fn test_container_producer_run_image_from_header() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:run", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:run?allowHeaderOverrides=true", &ctx)
+        .unwrap();
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
 
@@ -438,7 +448,9 @@ async fn test_container_producer_run_alpine_container() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:run", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:run?allowHeaderOverrides=true", &ctx)
+        .unwrap();
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
 
@@ -559,7 +571,9 @@ async fn test_container_producer_list_containers() {
 
     let component = ContainerComponent::new();
     let ctx = NoOpComponentContext;
-    let endpoint = component.create_endpoint("container:list", &ctx).unwrap();
+    let endpoint = component
+        .create_endpoint("container:list?allowHeaderOverrides=true", &ctx)
+        .unwrap();
 
     let ctx = ProducerContext::new();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
@@ -604,7 +618,10 @@ async fn test_container_producer_network_lifecycle() {
 
     let endpoint = component
         .create_endpoint(
-            &format!("container:network-create?name={}", network_name),
+            &format!(
+                "container:network-create?name={}&allowHeaderOverrides=true",
+                network_name
+            ),
             &component_ctx,
         )
         .unwrap();
@@ -633,7 +650,10 @@ async fn test_container_producer_network_lifecycle() {
     assert!(!network_id.is_empty());
 
     let endpoint = component
-        .create_endpoint("container:network-list", &component_ctx)
+        .create_endpoint(
+            "container:network-list?allowHeaderOverrides=true",
+            &component_ctx,
+        )
         .unwrap();
     let mut producer = endpoint.create_producer(rt(), &ctx).unwrap();
 
@@ -659,7 +679,10 @@ async fn test_container_producer_network_lifecycle() {
 
     let endpoint = component
         .create_endpoint(
-            &format!("container:network-remove?network={}", network_name),
+            &format!(
+                "container:network-remove?network={}&allowHeaderOverrides=true",
+                network_name
+            ),
             &component_ctx,
         )
         .unwrap();

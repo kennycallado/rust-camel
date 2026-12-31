@@ -62,7 +62,7 @@ async fn main() -> Result<(), CamelError> {
             Ok(exchange)
         })
         .to("log:info?message=🚀%20Starting%20container...")
-        .to("container:run?image=alpine:latest&cmd=sleep 15")
+        .to("container:run?image=alpine:latest&cmd=sleep 15&allowHeaderOverrides=true")
         .to("log:info?showHeaders=true")
         .build()?;
 
@@ -86,7 +86,7 @@ async fn main() -> Result<(), CamelError> {
                 .set_header(HEADER_CONTAINER_NAME, Value::String(name));
             Ok(exchange)
         })
-        .to("container:run?image=alpine:latest&cmd=sleep 30&autoRemove=true")
+        .to("container:run?image=alpine:latest&cmd=sleep 30&autoRemove=true&allowHeaderOverrides=true")
         .process(|mut exchange| async move {
             let container_id = exchange
                 .input
@@ -105,7 +105,7 @@ async fn main() -> Result<(), CamelError> {
             );
             Ok(exchange)
         })
-        .to("container:exec")
+        .to("container:exec?allowHeaderOverrides=true")
         .to("log:info?showHeaders=true&showBody=true")
         .build()?;
 
@@ -127,7 +127,7 @@ async fn main() -> Result<(), CamelError> {
                 .set_header("CamelContainerName", Value::String(name));
             Ok(exchange)
         })
-        .to("container:network-create")
+        .to("container:network-create?allowHeaderOverrides=true")
         .process(|mut exchange| async move {
             let network_id = exchange
                 .input
@@ -141,7 +141,7 @@ async fn main() -> Result<(), CamelError> {
             );
             Ok(exchange)
         })
-        .to("container:network-remove")
+        .to("container:network-remove?allowHeaderOverrides=true")
         .to("log:info?showHeaders=true")
         .build()?;
 
