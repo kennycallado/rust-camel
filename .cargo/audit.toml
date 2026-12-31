@@ -81,7 +81,7 @@
 # `cargo tree -i crypto-bigint@0.5.5 --workspace --target wasm32-unknown-unknown`
 # failing with "did not match any packages" (exit 101); an empty unversioned
 # inverse tree is insufficient (tracked in bd rc-83l5f / rc-h7huz).
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0620", "RUSTSEC-2026-0733"]
 informational_warnings = ["unmaintained"]
 
 # RUSTSEC-2026-0620 (curve25519-dalek, AVX-512 scalar multiplication) -
@@ -113,3 +113,34 @@ informational_warnings = ["unmaintained"]
 # `cargo tree -i curve25519-dalek@4.1.3 --workspace --target wasm32-unknown-unknown`
 # failing with "did not match any packages" (exit 101); an empty unversioned
 # inverse tree is insufficient.
+
+# RUSTSEC-2026-0733 (eventsource-stream 0.2.3, panic on a stream that starts
+# with a UTF-8 byte order mark) - accepted DoS-only risk, no patched release.
+# The advisory lists no fixed version (patched: []); the fix is upstream PR #10,
+# unreleased, and 0.2.3 is the latest crates.io release. Chain:
+# eventsource-stream 0.2.3 -> genai 0.6.5 (pinned `=0.6.5`) ->
+# camel-component-llm (features openai / ollama / generic-providers) ->
+# camel-bundles / camel-cli / camel-integration-test / llm-example. Verify with
+# `cargo tree -i eventsource-stream@0.2.3 --workspace --all-features`.
+#
+# Reachability: only the streaming path. GenaiProvider::chat_stream
+# (provider/genai_adapter.rs) -> genai exec_chat_stream -> EventStream
+# poll_next, which slices byte index 1 of a 3-byte U+FEFF. The bytes come
+# from the LLM endpoint the operator configured; an attacker must control
+# that endpoint or break its TLS. Non-streaming chat and embed do not reach
+# the crate. The effect is a panic (no memory unsafety, no data exposure).
+# Workspace profiles do not set panic = "abort", so the panic unwinds the
+# task that polls that exchange, not the process. An embedder that builds
+# with panic = "abort" accepts a process abort on this input.
+#
+# Rejected mitigations: a [patch.crates-io] path/git override removes the
+# registry entry that cargo audit checks (false green) and does not reach
+# crates.io consumers; eventsource-stream2 0.4.0 does not satisfy genai's
+# ^0.2 requirement; genai 0.8 is only a pre-release (0.8.0-alpha.2).
+#
+# Remove this entry when the workspace no longer resolves
+# eventsource-stream 0.2.3 (a fixed eventsource-stream release taken through
+# cargo update, or a stable genai upgrade that drops or fixes it): verify with
+# `cargo tree -i eventsource-stream@0.2.3 --workspace --all-features`
+# failing with "did not match any packages" (exit 101), then `cargo audit`
+# exit 0 without this ignore (tracked in bd rc-fr1pl, from rc-rhh5x).
