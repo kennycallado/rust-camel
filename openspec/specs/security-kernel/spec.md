@@ -23,20 +23,32 @@ gate.
 
 Classification SHALL unwrap delegating wrapper schemes
 (`master:<lock>:<delegate>`) with the core wrapper helper before
-applying the server-transport classifier. Wrapped server routes are
-explicitly exempt from successful compilation when security is
-declared: a wrapped route whose effective consumer is a server
-transport and that declares any security (security policy, security
-authenticator, or security provider) SHALL fail compilation with a
-route-naming error, in both managed staging and the public embedding
-compile entry points (`compile_route_definition` and
-`compile_route_definition_with_generation`). A wrapped server route
-that declares no security SHALL compile a `Public` plan for the
-delegate transport. A wrapped route whose effective consumer is not a
-server transport SHALL compile no plan, matching an unwrapped non-server
-route. A route whose wrapper chain is still wrapped after the wrapper
-depth bound SHALL fail compilation with a route-naming error; a
-still-wrapped URI SHALL NOT be classified as a non-server delegate.
+applying the server-transport classifier. A single wrapper layer
+contributes no transport policy: when provider resolution succeeds and
+all declared credential sources are supported by the delegate transport,
+a wrapped route whose effective consumer is a server transport SHALL
+compile the same plan as its unwrapped delegate URI, with the plan's
+`transport` set to the delegate transport and credential-source
+capability checked against that transport; `Authenticated` and
+`Authorized` declarations SHALL compile, and the delegate transport
+mints the kernel carrier at its request boundary. A wrapped server route
+that declares no security SHALL compile a `Public` plan for the delegate
+transport. A wrapped route whose effective consumer is not a server
+transport SHALL compile no plan when it declares no security, matching an
+unwrapped non-server route, and SHALL fail compilation with a
+route-naming error when it declares any security (a security declaration
+cannot be forwarded to or enforced for a non-server delegate). A wrapper
+chain with more than one wrapper layer SHALL fail compilation with a
+route-naming error (nested wrapper chains are unsupported). A route whose
+wrapper chain is still wrapped after the wrapper depth bound SHALL fail
+compilation with a route-naming error; a still-wrapped URI SHALL NOT be
+classified as a non-server delegate or as a server delegate. These
+rejected wrapper shapes (nested chain, over-depth chain, secured
+non-server delegate) are exempt from the non-server no-plan rule and are
+never classified as non-server delegates. This classification applies
+identically in managed staging and the public embedding compile entry
+points (`compile_route_definition` and
+`compile_route_definition_with_generation`).
 
 Authorization-only policy forms (`ref`, `wasm`, `permission`) accept
 no `provider` field and classify as `Authorized`: compilation fails
@@ -50,11 +62,18 @@ points (`compile_route_definition` and
 plan through the same classifier the managed staging path uses, with
 the same empty-provider-view fallback, and SHALL fail with the same
 route-naming error when classification fails. Routes whose effective
-consumer is not a server transport compile no plan and gain no
-carrier requirement. The managed hot-reload swap constructors keep
+consumer is not a server transport and that pass classification compile
+no plan and gain no carrier requirement. The managed hot-reload swap constructors keep
 managed semantics: they do not attach a pipeline-carried gate, so a
 swapped pipeline stays consistent with the route's managed plan and
 the controller dispatch check.
+
+<!-- openspec-scenario-ops
+renamed: wrapped server route with Authenticated declaration fails staging -> wrapped server route with Authenticated declaration compiles delegate plan
+renamed: wrapped server route with provider-only declaration fails staging -> wrapped server route with provider-only declaration compiles delegate plan
+renamed: wrapped server route with authorization policy fails compilation -> wrapped server route with authorization policy compiles Authorized plan
+renamed: embedding compile rejects wrapped server route declaring security -> embedding compile accepts wrapped server route declaring security
+-->
 
 #### Scenario: every server route has a compiled plan
 
@@ -64,29 +83,29 @@ the controller dispatch check.
 - **THEN** each server route carries a compiled `RouteSecurityPlan`
   and listener construction begins only after compilation succeeds
 
-#### Scenario: wrapped server route with Authenticated declaration fails staging
+#### Scenario: wrapped server route with Authenticated declaration compiles delegate plan
 
 - **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring an authenticator and a provider registry, with no security policy
 - **WHEN** managed staging runs
-- **THEN** staging fails with an error naming the route, and no listener is bound
+- **THEN** staging succeeds and the route carries an `Authenticated` plan with transport `Http`, the resolved provider in `provider_ref`, and the default `AuthorizationHeader` credential source
 
-#### Scenario: wrapped server route with provider-only declaration fails staging
+#### Scenario: wrapped server route with provider-only declaration compiles delegate plan
 
 - **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring only a security provider that resolves in the attached registry
 - **WHEN** managed staging runs
-- **THEN** staging fails with an error naming the route, and no listener is bound
+- **THEN** staging succeeds and the route carries an `Authenticated` plan with transport `Http` and that provider in `provider_ref`
 
-#### Scenario: wrapped server route with authorization policy fails compilation
+#### Scenario: wrapped server route with authorization policy compiles Authorized plan
 
-- **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring a security policy
+- **GIVEN** a route with `from: "master:lock:http://127.0.0.1:0/x"` declaring a security policy and a resolvable provider
 - **WHEN** the route is staged
-- **THEN** staging fails with an error naming the route, and no listener is bound
+- **THEN** staging succeeds and the route carries an `Authorized` plan with transport `Http`
 
-#### Scenario: embedding compile rejects wrapped server route declaring security
+#### Scenario: embedding compile accepts wrapped server route declaring security
 
-- **GIVEN** a route definition with `from: "master:lock:http://127.0.0.1:0/x"` declaring security
+- **GIVEN** a route definition with `from: "master:lock:http://127.0.0.1:0/x"` declaring authentication and a resolvable provider
 - **WHEN** the definition is compiled through `compile_route_definition` or `compile_route_definition_with_generation`
-- **THEN** compilation fails with an error naming the route
+- **THEN** compilation succeeds and the gating plan is classified by the delegate `Http` transport
 
 #### Scenario: wrapped server route without security compiles Public delegate plan
 
@@ -96,9 +115,21 @@ the controller dispatch check.
 
 #### Scenario: wrapped non-server consumer compiles no plan
 
-- **GIVEN** a route with `from: "master:lock:timer:tick?period=1000"`
+- **GIVEN** a route with `from: "master:lock:timer:tick?period=1000"` declaring no security
 - **WHEN** plan compilation runs
 - **THEN** compilation returns no plan, matching an unwrapped `timer:` route
+
+#### Scenario: wrapped non-server route with security declaration is rejected
+
+- **GIVEN** a route with `from: "master:lock:timer:tick?period=1000"` declaring a security policy or authenticator
+- **WHEN** plan compilation runs
+- **THEN** compilation fails with an error naming the route
+
+#### Scenario: nested wrapper chain is rejected
+
+- **GIVEN** a route with `from: "master:outer:master:inner:http://127.0.0.1:0/x"`
+- **WHEN** plan compilation runs
+- **THEN** compilation fails with an error naming the route
 
 #### Scenario: over-depth wrapper chain is rejected
 
@@ -681,4 +712,87 @@ without principal claims.
   returns `CamelError::AuthProviderUnavailable`
 - **WHEN** a valid token is presented at the upgrade
 - **THEN** the upgrade is rejected with HTTP 503 Service Unavailable
+
+### Requirement: Wrapped consumer security context forwarding
+
+`MasterConsumer` SHALL store the `SecurityContext` delivered through
+`Consumer::set_security_context` and SHALL apply it to every delegate
+consumer it creates on an observed leadership gain, before the delegate
+starts; the same SHALL hold on every actual creation while leading,
+including retry and epoch replacement. No delegate consumer SHALL be
+created before leadership is observed. The wrapper preserves the
+existing post-leadership-loss drain of accepted work. Each delegate
+creation SHALL receive its own `SecurityContext` value cloned from the
+stored context; shared dependencies (`Arc` policy, provider registry) are
+shared by design. The stored context SHALL NOT be moved, consumed, or
+mutated by delegate creation, so a failover stop and recreate yields a
+new delegate with a fresh context value and no duplicated state. A
+stopped or released delegate SHALL drop its context value when its task
+exits and SHALL NOT retain it. When no security context is stored, the
+delegate's `set_security_context` SHALL NOT be called and the delegate
+starts with no context, unchanged from today. For HTTP(S), WS(S), and
+gRPC delegate listeners the per-bind exposure gate SHALL continue to key
+the wrapped route on its effective delegate listener authority and
+aggregate wrapped and unwrapped siblings on that bind; `mcp:` and `wasm:`
+keep their component-owned gates.
+
+#### Scenario: wrapped Authenticated http route rejects a missing credential
+
+- **GIVEN** a `master:lock:http://127.0.0.1:<port>/x` route declaring an authenticator and a provider registry, with no security policy
+- **WHEN** the node acquires leadership and a request arrives without a credential
+- **THEN** the delegate replies 401 and the route body does not run
+
+#### Scenario: wrapped Authenticated http route serves a valid credential
+
+- **GIVEN** the same wrapped Authenticated route after leadership acquisition
+- **WHEN** a request carries a valid provider credential
+- **THEN** the delegate replies 200 and the route body runs
+
+#### Scenario: wrapped Authorized route denies a denied principal
+
+- **GIVEN** a `master:lock:http://127.0.0.1:<port>/x` route declaring a security policy whose evaluation returns `Denied`
+- **WHEN** an authenticated request reaches the route after leadership acquisition
+- **THEN** the request is denied (403) and the route body does not run
+
+#### Scenario: wrapped Authorized route serves a granted principal
+
+- **GIVEN** a `master:lock:http://127.0.0.1:<port>/x` route declaring a security policy whose evaluation returns `Granted`
+- **WHEN** an authenticated request reaches the route after leadership acquisition
+- **THEN** the request is served (200) and the route body runs
+
+#### Scenario: wrapped public delegate without security still serves
+
+- **GIVEN** a `master:lock:http://127.0.0.1:<port>/x` route declaring no security
+- **WHEN** the node acquires leadership
+- **THEN** the delegate serves requests without a credential, unchanged from before forwarding
+
+#### Scenario: delegate receives the security context on leadership gain
+
+- **GIVEN** a `MasterConsumer` whose route delivered a `SecurityContext` through `set_security_context`
+- **WHEN** leadership is gained and the delegate consumer is created
+- **THEN** the delegate's `set_security_context` is invoked with the context before its `start`
+
+#### Scenario: delegate receives a fresh context value after failover
+
+- **GIVEN** a leading `MasterConsumer` with a stored security context and an active delegate
+- **WHEN** leadership is lost and gained again
+- **THEN** the first delegate is stopped and released (after the existing drain), a new delegate is created, and the new delegate receives its own context value equivalent to the stored context
+
+#### Scenario: retry or epoch replacement receives the context
+
+- **GIVEN** a leading `MasterConsumer` with a stored security context whose delegate creation is retried or replaced for a new epoch
+- **WHEN** a new delegate consumer is created
+- **THEN** that delegate's `set_security_context` receives the stored context before its `start`
+
+#### Scenario: no delegate is created before leadership is observed
+
+- **GIVEN** a started `MasterConsumer` that has not observed a leadership gain
+- **WHEN** the consumer runs without a leadership event
+- **THEN** no delegate consumer is created and no `set_security_context` is applied to a delegate
+
+#### Scenario: stopped delegate drops the forwarded context value
+
+- **GIVEN** a leading `MasterConsumer` whose delegate received the forwarded context
+- **WHEN** leadership is lost, accepted work drains, and the delegate task exits
+- **THEN** the delegate's context value is dropped and not retained after release, while shared dependencies held by the stored context remain valid
 

@@ -62,6 +62,13 @@ managed semantics: they do not attach a pipeline-carried gate, so a
 swapped pipeline stays consistent with the route's managed plan and
 the controller dispatch check.
 
+<!-- openspec-scenario-ops
+renamed: wrapped server route with Authenticated declaration fails staging -> wrapped server route with Authenticated declaration compiles delegate plan
+renamed: wrapped server route with provider-only declaration fails staging -> wrapped server route with provider-only declaration compiles delegate plan
+renamed: wrapped server route with authorization policy fails compilation -> wrapped server route with authorization policy compiles Authorized plan
+renamed: embedding compile rejects wrapped server route declaring security -> embedding compile accepts wrapped server route declaring security
+-->
+
 #### Scenario: every server route has a compiled plan
 
 - **GIVEN** a route document with a server consumer (`http:`, `ws:`,
