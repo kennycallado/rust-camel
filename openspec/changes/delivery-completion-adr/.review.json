@@ -1,0 +1,56 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "experts/e_opus",
+  "fallback_for": "reviewers/r_gpt",
+  "fallback_reason": "reviewers/r_gpt returned usage limit (mission 861, 2026-12-31) on the holistic review dispatch",
+  "kind": "holistic",
+  "date": "2026-12-31",
+  "mission": 861,
+  "change": "delivery-completion-adr",
+  "bd": "rc-4v76j",
+  "impl_commit": "5854735f3",
+  "impl_hash": "sha256:673dbbdb8f295199d5688de5d2d21a773f7ccb599af183f2acee34a1a729e702",
+  "impl_hash_scope": "git diff 6d135eb38 5854735f3 (docs/adr/0110-delivery-completion-semantics.md + openspec/changes/delivery-completion-adr/**)",
+  "spec_hash": "sha256:b6b0d50ac11b649c66b3198e8f6e102106f3769ee414e7805a6572f26d921df8",
+  "plan_hash": "sha256:6529237ee7f9766c62be263d6a3279b62ac502878467d0cfaf2e3b47222a5dc5",
+  "task_review": "Task 1.1 APPROVE (number selection: base 6d135eb38, maxp 0109, num 0110, cross-ref files exist); Task 1.2 APPROVE (ADR structure, matrix byte-identical to spec, 13 requirement names, prose rules; 3 optional nits left in place as non-blocking); Task 1.3 APPROVE (changed-path allowlist, scope); Task 1.4 APPROVE-WITH-FINDINGS (two LOW record findings: persisted wrapper exit lines, lane N/A statement) — both resolved: wrapper log saved at /home/shared/tmp/delivery-task14-gates.log and lane N/A recorded in the park.",
+  "review_rounds": {
+    "holistic": "round 1 APPROVE-WITH-FINDINGS (1 minor commit-subject ambiguity, 3 minor wording nits); fixes applied to ADR (ADR-0027 body citation, retry caveat, not-sent maps to not-delivered, dedup wording, runtime sentence); round 2 APPROVE with one optional ordering nit left as is",
+    "deltas": "ADR edits after round 1: docs/adr/0110-delivery-completion-semantics.md only; checks re-run after edit all exit 0"
+  },
+  "findings": [
+    "critical: none",
+    "important: none",
+    "minor: commit subject ambiguity (mission order vs ruling) resolved by using ruling subject for commit 5854735f3; not-sent/not-delivered terminology bridged in ADR section 3; transport retry caveat added; ADR-0027 cited in section 2; two wording nits fixed; all resolved and re-reviewed APPROVE"
+  ],
+  "verification": {
+    "openspec_validate_strict_exit": 0,
+    "openspec_validate_note": "valid true, skip_specs INFO (decision record only, zero deltas)",
+    "lint_doc_links_exit": 0,
+    "lint_ignore_exit": 0,
+    "mdbook_test_exit": 0,
+    "context_citations_standalone": "N/A — CONTEXT-MAP.md untouched; registry lint-context-citations step runs inside gates-local and exits 0",
+    "gates_local_exit": 0,
+    "gates_local_summary": "passed 31, failed 0, skipped 4 (lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit), ran 31 of 35",
+    "gates_local_lanes": "no crate touched; lanes passed 0, failed 0, skipped 0; required infra: no docker lane for touched crates",
+    "wrapper_exit_lines_log": "/home/shared/tmp/delivery-task14-gates.log",
+    "sweep_log": "/home/shared/tmp/delivery-gates-local.log"
+  },
+  "cross_references": {
+    "adr_number": "0110 free on main@adefcec76 and merge-base 6d135eb38 (highest existing 0109); no ADR index file, scripts/mdbook-adrs.py generates the index at build time",
+    "cross_refs": ["ADR-0024", "ADR-0027", "ADR-0066", "ADR-0090", "openspec/specs/delivery-completion-semantics/spec.md"],
+    "spec_link": "inline code path `openspec/specs/delivery-completion-semantics/spec.md` per ruling section 3 fallback, recorded in tasks.md Phase 1 preamble (mdBook preprocessor publishes ADR pages at adr/<file> under docs/book; lint-doc-links scans docs/src only and no ADR uses a relative openspec link)",
+    "mapping_lines": "none — number is 0110; no Governance mapping line"
+  },
+  "commit": {
+    "subject": "docs(adr): add ADR-0110 delivery completion semantics",
+    "trailer": "Bd: rc-4v76j",
+    "sha": "5854735f3",
+    "body": "none (ruling section 3)",
+    "subject_choice": "ruling section 3 subject used; mission order subject 'docs(adr): record delivery completion semantics' differs and is recorded in the park"
+  },
+  "scope_verified": [
+    "docs/adr/0110-delivery-completion-semantics.md (new)",
+    "openspec/changes/delivery-completion-adr/** (proposal, design, tasks, .openspec.yaml, .bless.json, .review.json)"
+  ]
+}

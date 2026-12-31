@@ -1,0 +1,109 @@
+{
+  "kind": "plan",
+  "change": "delivery-completion-adr",
+  "mission": 861,
+  "bd": "rc-4v76j",
+  "verdict": "BLESSED",
+  "blessed": true,
+  "hash": "sha256:6529237ee7f9766c62be263d6a3279b62ac502878467d0cfaf2e3b47222a5dc5",
+  "expert": "experts/e_opus",
+  "fallback_for": "experts/e_gpt",
+  "fallback_reason": "OpenAI gpt usage limit reached (mission 861 model policy: e_gpt -> experts/e_opus)",
+  "date": "2026-12-31",
+  "session": "ses_d32a9f96cffe1DD6uN4iigznXZ",
+  "rationale": "Plan blessed after 4 r_gpt review rounds (REJECT, fixed) and e_opus review round 5 (r_gpt quota fallback; APPROVE-WITH-FINDINGS with one minor collision-check fix, re-review APPROVE). e_gpt plan bless dispatch hit a usage limit; e_opus closed the gate at hash sha256:6529237e... and confirmed: 13 canonical requirement names match spec headings; spec link uses inline code per ruling section 3 fallback (lint-doc-links scans docs/src only; mdbook-adrs.py publishes ADR pages at adr/<file> under docs/book where ../../openspec resolves under docs/openspec); matrix sed range and blank-line anchor match; copied matrix has no prose-rule hits; gates-local default skip behavior preserved when GATES_SKIP is unset; recorded ADR number reuse never renumbers downstream; ruling section 3 items 1-4 map to Tasks 1.1-1.4; Status/Source lines match ruling text; ADR-0110 free on main@adefcec76 (highest 0109); the four cross-ref ADR files exist. Non-blocking notes: mission order commit subject differs from ruling subject (use ruling subject 'docs(adr): add ADR-0110 delivery completion semantics', no body, trailer Bd: rc-4v76j); the plan additions (RabbitMQ confirmTimeout lane admission, Kafka commitTimeoutMs drain, RabbitMQ Nack/basic.return explicit negative) are all backed by the normative spec; spec link rationale in park should also note lint-doc-links never scans docs/adr.",
+  "plan_review": {
+    "reviewer": "reviewers/r_gpt -> fallback experts/e_opus",
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "REJECT",
+        "findings": "4 important, 1 minor"
+      },
+      {
+        "round": 2,
+        "verdict": "REJECT",
+        "findings": "3 important, 1 minor"
+      },
+      {
+        "round": 3,
+        "verdict": "REJECT",
+        "findings": "1 important, 1 minor"
+      },
+      {
+        "round": 4,
+        "verdict": "REJECT",
+        "findings": "2 important"
+      },
+      {
+        "round": 5,
+        "verdict": "APPROVE-WITH-FINDINGS",
+        "expert": "experts/e_opus",
+        "fallback_for": "reviewers/r_gpt",
+        "findings": "1 minor (main-list capture)"
+      },
+      {
+        "round": 6,
+        "verdict": "APPROVE",
+        "expert": "experts/e_opus",
+        "fallback_for": "reviewers/r_gpt"
+      }
+    ]
+  },
+  "spec": {
+    "kind": "spec",
+    "change": "delivery-completion-adr",
+    "mission": 861,
+    "bd": "rc-4v76j",
+    "verdict": "BLESSED",
+    "blessed": true,
+    "hash": "sha256:b6b0d50ac11b649c66b3198e8f6e102106f3769ee414e7805a6572f26d921df8",
+    "expert": "experts/e_opus",
+    "date": "2026-12-31",
+    "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-4v76j-spec-loop-2026-12-31.md",
+    "rationale": "e_opus escalation close-out after the spec blessing-loop park (first pass + 3 re-blesses, all BLESS-WITH-FIXES). Hash re-verified with the prebuilt xtask hash-artifacts. Round-4 Kafka override wording verified: RESERVED_RDKAFKA_KEYS (broker_config.rs:8-19) excludes acks, message.timeout.ms, enable.auto.commit, enable.idempotence, so the named-broker rdkafka_config override is not an allowlist; auto-commit caveat matches the Kafka consumer settlement requirement. Stage vocabulary, commit_async semantics (manual_commit.rs:75-85), observable signals, timeouts, and the 12-row matrix match the canonical delivery-completion-semantics spec. ADR-0110 free on main@adefcec76. Docs-only, skip_specs true. No edits required; no semantic finding open.",
+    "history": [
+      {
+        "kind": "spec",
+        "round": "first pass",
+        "hash": "sha256:f138ee2656e6e5ebd5b54b3584e7fe801c5b5480774259a5fd9fe01dc5529b35",
+        "verdict": "BLESS-WITH-FIXES",
+        "expert": "experts/e_gpt",
+        "session": "ses_d32c77bfeffemifFWwVuKdeH70"
+      },
+      {
+        "kind": "spec",
+        "round": "re-bless 1",
+        "hash": "sha256:098457afb23415ecbcd8a64235bd92f1484a63fb4eba940ccff93441d734e550",
+        "verdict": "BLESS-WITH-FIXES",
+        "expert": "experts/e_gpt",
+        "session": "ses_d32c57a5affeFPuruL2XU041GT"
+      },
+      {
+        "kind": "spec",
+        "round": "re-bless 2",
+        "hash": "sha256:83cbeb6bcddca092330e1fe8afa94e4de59545230fa64802d8eb6b60ef1a2f9c",
+        "verdict": "BLESS-WITH-FIXES",
+        "expert": "experts/e_gpt",
+        "session": "ses_d32c23e56ffeZnuPgvHyQcUsCJ"
+      },
+      {
+        "kind": "spec",
+        "round": "re-bless 3 (cap)",
+        "hash": "sha256:b5399798c25771f7754827541d91d5d3ab9e830eeca3e69fc690a9f603294e69",
+        "verdict": "BLESS-WITH-FIXES",
+        "expert": "experts/e_gpt",
+        "session": "ses_d32c01ac7ffeGNRaF8nyKW55re",
+        "note": "1 wording finding (Kafka rdkafka_config not an allowlist); fix applied after verdict; parked blocked: blessing-loop"
+      },
+      {
+        "kind": "spec",
+        "round": "escalation close-out",
+        "hash": "sha256:b6b0d50ac11b649c66b3198e8f6e102106f3769ee414e7805a6572f26d921df8",
+        "verdict": "BLESSED",
+        "expert": "experts/e_opus",
+        "note": "round-4 fix verified against code and spec; no further edits; 5th e_gpt dispatch not authorized"
+      }
+    ]
+  }
+}

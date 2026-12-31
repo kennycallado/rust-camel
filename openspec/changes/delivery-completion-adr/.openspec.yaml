@@ -1,0 +1,6 @@
+schema: expert-gated
+created: 2026-12-31
+# skip_specs: ADR-only decision change (bd rc-4v76j). The decision record cites
+# the normative capability spec openspec/specs/delivery-completion-semantics/spec.md
+# and adds no behavioral requirement. No capability spec changes.
+skip_specs: true
