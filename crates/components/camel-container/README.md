@@ -15,7 +15,7 @@ The Container component provides Docker container lifecycle management for rust-
 - **Network Management**: Create, connect, disconnect, list, and remove Docker networks
 - **Event Streaming**: Subscribe to Docker daemon events (formatted for readability)
 - **Container Tracking**: Track created containers for cleanup on shutdown (hot-reload safe)
-- **Header-based Control**: Override operations and parameters via exchange headers
+- **Header-based Control**: Override operations and parameters via exchange headers (opt-in via `allowHeaderOverrides=true`)
 - **Automatic Cleanup**: Orphaned containers are removed if start fails after create
 - **Reconnection**: Consumer automatically reconnects on connection failures
 - **Health Check**: Async Docker daemon ping probe
@@ -56,31 +56,40 @@ container:<operation>[?options]
 
 ## URI Options
 
-| Option        | Default                       | Description                                                                                                   |
-| ------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `image`       | -                             | Container image for `run` operation                                                                           |
-| `name`        | -                             | Container name for `run` operation                                                                            |
-| `cmd`         | -                             | Command to run in container (e.g., `sleep 30`)                                                                |
-| `ports`       | -                             | Port mappings in format `hostPort:containerPort` (e.g., `8080:80,8443:443`)                                   |
-| `env`         | -                             | Environment variables in format `KEY=value` (e.g., `FOO=bar,BAZ=qux`)                                         |
-| `network`     | -                             | Network mode (`bridge`, `host`, `none`, or custom network name). When unset, Docker uses `bridge` by default. |
-| `volumes`     | -                             | Volume mounts in format `source:target[:ro\|rw]` separated by `,`                                             |
-| `user`        | -                             | User for exec operation                                                                                       |
-| `workdir`     | -                             | Working directory for exec operation                                                                          |
-| `detach`      | `false`                       | Run exec in background                                                                                        |
-| `driver`      | `bridge`                      | Network driver for `network-create`                                                                           |
-| `force`       | `false`                       | Force network-disconnect                                                                                      |
-| `containerId` | -                             | Container ID or name for `logs` consumer                                                                      |
-| `follow`      | `true`                        | Follow log output (logs consumer only)                                                                        |
-| `timestamps`  | `false`                       | Include timestamps in logs (logs consumer only)                                                               |
-| `tail`        | `all`                         | Number of lines to show from end of logs (e.g., `100`)                                                        |
-| `autoPull`    | `true`                        | Automatically pull image if not present locally                                                               |
-| `autoRemove`  | `true`                        | Automatically remove container when it exits                                                                  |
-| `host`        | `unix:///var/run/docker.sock` | Docker host (Unix socket only)                                                                                |
+| Option                 | Default                       | Description                                                                                                                                                                  |
+| ---------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image`                | -                             | Container image for `run` operation                                                                                                                                          |
+| `name`                 | -                             | Container name for `run` operation                                                                                                                                           |
+| `cmd`                  | -                             | Command to run in container (e.g., `sleep 30`)                                                                                                                               |
+| `ports`                | -                             | Port mappings in format `hostPort:containerPort` (e.g., `8080:80,8443:443`)                                                                                                  |
+| `env`                  | -                             | Environment variables in format `KEY=value` (e.g., `FOO=bar,BAZ=qux`)                                                                                                        |
+| `network`              | -                             | Network mode (`bridge`, `host`, `none`, or custom network name). When unset, Docker uses `bridge` by default.                                                                |
+| `volumes`              | -                             | Volume mounts in format `source:target[:ro\|rw]` separated by `,`                                                                                                            |
+| `user`                 | -                             | User for exec operation                                                                                                                                                      |
+| `workdir`              | -                             | Working directory for exec operation                                                                                                                                         |
+| `detach`               | `false`                       | Run exec in background                                                                                                                                                       |
+| `driver`               | `bridge`                      | Network driver for `network-create`                                                                                                                                          |
+| `force`                | `false`                       | Force network-disconnect                                                                                                                                                     |
+| `containerId`          | -                             | Container ID or name for `exec`, lifecycle (`start`/`stop`/`remove`), network-connect/disconnect operations, and the `logs` consumer; config fallback for those operations          |
+| `follow`               | `true`                        | Follow log output (logs consumer only)                                                                                                                                       |
+| `timestamps`           | `false`                       | Include timestamps in logs (logs consumer only)                                                                                                                              |
+| `tail`                 | `all`                         | Number of lines to show from end of logs (e.g., `100`)                                                                                                                       |
+| `autoPull`             | `true`                        | Automatically pull image if not present locally                                                                                                                              |
+| `autoRemove`           | `true`                        | Automatically remove container when it exits                                                                                                                                 |
+| `host`                 | `unix:///var/run/docker.sock` | Docker host (Unix socket only)                                                                                                                                               |
+| `allowHeaderOverrides` | `false`                       | Accept the gated input headers listed under Input Headers (ADR-0032 security opt-in)                                                                                         |
+| `allowedBindSources`   | empty                         | Comma-separated absolute host paths permitted as header-sourced bind sources; each entry is normalized lexically, and `/`, `..`, and relative entries fail endpoint creation |
 
 ## Headers
 
 ### Input Headers (for operations)
+
+All seven input headers below are honored **only** when the endpoint sets
+`allowHeaderOverrides=true` (default `false`). When `allowHeaderOverrides` is
+`false`, the producer fails closed: if any one of the seven headers is present
+on the exchange, the producer returns `ProcessorError` naming that header
+before resolving the operation and before any Docker call. Endpoint
+configuration is the only source when the option is off.
 
 | Header                   | Description                                                                       |
 | ------------------------ | --------------------------------------------------------------------------------- |
@@ -91,6 +100,36 @@ container:<operation>[?options]
 | `CamelContainerCmd`      | Override exec command                                                             |
 | `CamelContainerNetwork`  | Network name/ID (network operations)                                              |
 | `CamelContainerVolumes`  | Override volume mounts (`run` operation)                                          |
+
+> **Warning — breaking change**: With `allowHeaderOverrides=true`,
+> `CamelContainerAction` can change the operation of any endpoint (for example
+> a `stop` endpoint can become `run` or `exec`), and the other six headers
+> supply the image, volumes, command, container id, network, and name. Treat
+> every untrusted exchange source (HTTP, Kafka/JMS/RabbitMQ, file) as able to
+> select the container operation and parameters.
+>
+> Result headers are gated headers on the input side. A `run` producer writes
+> `CamelContainerId`, a `network-create` producer writes
+> `CamelContainerNetwork`, and the `logs` consumer stamps `CamelContainerId`.
+> A sequential container route therefore needs `allowHeaderOverrides=true` on
+> every downstream producer (for example `container:run` into
+> `container:start` or `container:network-create` into
+> `container:network-connect`) that reads a prior producer's or consumer's
+> result header. Without the opt-in, the downstream producer fails naming that
+> header.
+>
+> Header-sourced volume mounts (`CamelContainerVolumes`) allow named volumes
+> without `allowedBindSources`. Host bind mounts from headers require the
+> source to equal or lie under an `allowedBindSources` entry; `/`, any `..`
+> component, and relative sources are rejected. A named volume stays allowed
+> even though an operator-created `local` volume with `o=bind` can itself be a
+> host bind.
+> Endpoint-URI `volumes` mounts keep their existing semantics and are not
+> gated by `allowedBindSources`.
+>
+> Previously, these headers were always honored. Routes that set any of the
+> seven headers without `allowHeaderOverrides=true` now fail closed and must be
+> updated.
 
 ### Output Headers (from responses)
 
@@ -144,7 +183,7 @@ let route = RouteBuilder::from("timer:tick?period=60000")
 let route = RouteBuilder::from("direct:run-container")
     .set_header("CamelContainerImage", Value::String("alpine:latest".into()))
     .set_header("CamelContainerName", Value::String("my-alpine".into()))
-    .to("container:run")
+    .to("container:run?allowHeaderOverrides=true")
     .to("log:info?showHeaders=true")
     .build()?;
 ```
@@ -181,8 +220,8 @@ let route = RouteBuilder::from("timer:start?delay=5000&repeatCount=1")
 ```rust
 let route = RouteBuilder::from("direct:cleanup")
     .set_header("CamelContainerId", Value::String("container-123".into()))
-    .to("container:stop")
-    .to("container:remove")
+    .to("container:stop?allowHeaderOverrides=true")
+    .to("container:remove?allowHeaderOverrides=true")
     .build()?;
 ```
 
@@ -209,7 +248,7 @@ let route = RouteBuilder::from("container:events")
 // Override operation at runtime
 let route = RouteBuilder::from("direct:container-op")
     .set_header("CamelContainerAction", Value::String("list".into()))
-    .to("container:run")  // Base URI, overridden by header
+    .to("container:run?allowHeaderOverrides=true")  // Base URI, overridden by header
     .build()?;
 ```
 
@@ -262,6 +301,24 @@ Multiple volumes are comma-separated:
 .to("container:run?image=postgres:15&volumes=/data/pg:/var/lib/postgresql/data,/data/backup:/backup&autoRemove=false")
 ```
 
+Header-sourced volumes (`CamelContainerVolumes`) require
+`allowHeaderOverrides=true`. Host bind sources must be listed in
+`allowedBindSources` (comma-separated absolute paths); named volumes stay
+allowed without it. `/`, `..` components, and relative sources are rejected:
+
+```rust
+let route = RouteBuilder::from("direct:run-with-volumes")
+    .set_header(
+        "CamelContainerVolumes",
+        Value::String("/srv/app/data:/data:ro,named-cache:/cache".into()),
+    )
+    .to("container:run?image=alpine:latest&allowHeaderOverrides=true&allowedBindSources=/srv/app")
+    .build()?;
+```
+
+Endpoint-URI `volumes` mounts (above) are not gated by `allowedBindSources`
+and keep their existing semantics.
+
 ### Executing Commands in Containers
 
 Attached (waits for output):
@@ -270,7 +327,7 @@ Attached (waits for output):
 let route = RouteBuilder::from("direct:exec")
     .set_header("CamelContainerId", Value::String("my-container".into()))
     .set_header("CamelContainerCmd", Value::String("uname -a".into()))
-    .to("container:exec")
+    .to("container:exec?allowHeaderOverrides=true")
     .to("log:info?showBody=true")
     .build()?;
 ```
@@ -280,7 +337,7 @@ Detached (runs in background):
 ```rust
 let route = RouteBuilder::from("direct:exec-bg")
     .set_header("CamelContainerId", Value::String("my-container".into()))
-    .to("container:exec?cmd=sleep 60&detach=true")
+    .to("container:exec?cmd=sleep 60&detach=true&allowHeaderOverrides=true")
     .to("log:info?showHeaders=true")
     .build()?;
 ```
@@ -290,7 +347,7 @@ With user and working directory:
 ```rust
 let route = RouteBuilder::from("direct:exec-user")
     .set_header("CamelContainerId", Value::String("my-container".into()))
-    .to("container:exec?cmd=ls -la&user=root&workdir=/app")
+    .to("container:exec?cmd=ls -la&user=root&workdir=/app&allowHeaderOverrides=true")
     .to("log:info?showBody=true")
     .build()?;
 ```
@@ -311,7 +368,7 @@ let route = RouteBuilder::new()
     .from("direct:net-connect")
     .set_header("CamelContainerId", Value::String("my-container".into()))
     .set_header("CamelContainerNetwork", Value::String("my-net".into()))
-    .to("container:network-connect")
+    .to("container:network-connect?allowHeaderOverrides=true")
     .build()?;
 
 let route = RouteBuilder::new()
@@ -326,14 +383,14 @@ let route = RouteBuilder::new()
     .from("direct:net-disconnect")
     .set_header("CamelContainerId", Value::String("my-container".into()))
     .set_header("CamelContainerNetwork", Value::String("my-net".into()))
-    .to("container:network-disconnect?force=true")
+    .to("container:network-disconnect?force=true&allowHeaderOverrides=true")
     .build()?;
 
 let route = RouteBuilder::new()
     .route_id("network-remove")
     .from("direct:net-remove")
     .set_header("CamelContainerNetwork", Value::String("my-net".into()))
-    .to("container:network-remove")
+    .to("container:network-remove?allowHeaderOverrides=true")
     .build()?;
 ```
 
@@ -386,7 +443,7 @@ async fn main() -> Result<(), CamelError> {
             exchange.input.set_header(HEADER_CONTAINER_NAME, Value::String(name));
             Ok(exchange)
         })
-        .to("container:run?image=alpine:latest&cmd=sleep 15&autoRemove=true")
+        .to("container:run?image=alpine:latest&cmd=sleep 15&autoRemove=true&allowHeaderOverrides=true")
         .to("log:info?showHeaders=true")
         .build()?;
 

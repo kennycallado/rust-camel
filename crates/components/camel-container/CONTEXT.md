@@ -25,6 +25,18 @@ _Avoid_: container registry, container state
 When a `run` operation references an image not present locally, the producer pulls it before creating the container.
 _Avoid_: image fetch, automatic pull
 
+**allowHeaderOverrides**:
+Endpoint boolean parameter (default `false`) that opts a container producer into reading the seven gated input headers (`CamelContainerAction`, `CamelContainerImage`, `CamelContainerVolumes`, `CamelContainerCmd`, `CamelContainerId`, `CamelContainerNetwork`, `CamelContainerName`). This is the ADR-0032 trust boundary: exchange data is untrusted and must not choose the operation, image, binds, or command unless the endpoint explicitly opts in.
+_Avoid_: header runtime enable, dynamic headers flag
+
+**allowedBindSources**:
+Endpoint parameter listing comma-separated absolute host paths that header-sourced volume mounts may use as bind sources (default empty). Entries are normalized lexically; `/`, `..` components, and relative sources fail endpoint creation with `InvalidUri`. A header-sourced bind source is accepted only when it equals or lies under an allowed entry (path-component prefix). Named volumes stay allowed; endpoint-URI `volumes` mounts are not affected.
+_Avoid_: bind allowlist, host path filter
+
+**Header-override gate**:
+The fail-closed check at producer entry that rejects any present gated header with `ProcessorError` naming it when `allowHeaderOverrides` is `false`. It runs before operation resolution and any Docker call, and it treats result headers on the input side as gated too: `CamelContainerId` from `run`, `CamelContainerNetwork` from `network-create`, and consumer stamps such as the logs consumer's `CamelContainerId` fail a downstream default producer. Endpoint configuration wins when the option is off.
+_Avoid_: header check, override filter
+
 ## Log-level policy
 
 Per ADR-0012.
@@ -45,3 +57,9 @@ All 4 sites are category (e) outside-contract: the Docker daemon operation faile
 > "Yes — the ContainerTracker records every container created by a `run` operation. On shutdown, it removes orphaned containers. The tracker is safe for hot-reload: stopping and restarting a route does not lose tracked containers."
 > "Is ContainerTracker isolated per CamelContext?"
 > "No. `CONTAINER_TRACKER` is process-global, so cleanup state is shared across contexts and tests in the same process. This is an accepted trade-off for retaining cleanup state across route hot-reload."
+
+> "A route sets `CamelContainerImage` on an exchange and calls `container:run`. It used to work. Why does it fail now?"
+> "Container header overrides are opt-in. With `allowHeaderOverrides` unset (default `false`), the producer's entry gate sees the gated header and fails with `ProcessorError` naming `CamelContainerImage` before any Docker call. Set `allowHeaderOverrides=true` on that endpoint if the exchange source is trusted, or move the value into the endpoint URI and stop setting the header."
+
+> "We chained `container:run` into `container:start` and only opted in on the first endpoint. Why does the second fail?"
+> "Result headers are gated headers on the input side. `run` writes `CamelContainerId` into the exchange; the downstream `container:start` still sees it as input. Without `allowHeaderOverrides=true` its gate rejects `CamelContainerId`. The same applies to `CamelContainerNetwork` after `network-create` and to the logs consumer's `CamelContainerId` stamp. A sequential container route needs the opt-in on every downstream producer that reads a prior result header."

@@ -1,0 +1,22 @@
+{
+  "kind": "plan",
+  "verdict": "BLESSED",
+  "expert": "@experts/e_opus",
+  "fallback_for": "@experts/e_gpt",
+  "fallback_reason": "e_gpt usage limit reached (429/quota), per mission 863 model policy",
+  "hash": "sha256:4aa9b482601492a1f7f2f3a0ae9e6a85cfb7db020d2d9f5b895773c45bbc044f",
+  "date": "2026-12-31",
+  "change": "container-header-overrides",
+  "mission": 863,
+  "bd": "rc-20kax",
+  "session": "ses_d3278fb58ffeyVa2ZZDBew4k0n",
+  "rounds": "round 1 BLESS-WITH-FIXES (2 coverage tests), round 2 BLESSED",
+  "history": [
+    {"kind": "spec", "verdict": "BLESS-WITH-FIXES", "expert": "@experts/e_opus", "hash": "sha256:90c08480579bef35c047b5d9d6d76666f37df6492cd20f117768c250dcf84827", "findings": 4},
+    {"kind": "spec", "verdict": "BLESS-WITH-FIXES", "expert": "@experts/e_opus", "hash": "sha256:939cf515d64177b257eb8369b6117fc1d69de0f8001cf3045f231119cb525091", "findings": 1},
+    {"kind": "spec", "verdict": "BLESSED", "expert": "@experts/e_opus", "hash": "sha256:17eae7e55b4eb9bd985557e7c0e5999aea8340d38fc491a2980113660c04623d"},
+    {"kind": "plan", "verdict": "BLESS-WITH-FIXES", "expert": "@experts/e_opus", "hash": "sha256:bbac7fe374886db14fb16b6903ad058c8ebc7df85da665e3a9d4cfa4c77f5f1b", "findings": 2},
+    {"kind": "plan", "verdict": "BLESSED", "expert": "@experts/e_opus", "hash": "sha256:4aa9b482601492a1f7f2f3a0ae9e6a85cfb7db020d2d9f5b895773c45bbc044f"}
+  ],
+  "reviewer": "@experts/e_opus (fallback_for @reviewers/r_gpt): plan review round 1 REJECT (1 critical, 4 important, 6 minor; all fixed), round 2 APPROVE-WITH-FINDINGS (minor inline fixes applied)"
+}

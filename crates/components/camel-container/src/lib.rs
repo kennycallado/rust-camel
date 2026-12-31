@@ -187,6 +187,16 @@ pub const HEADER_VOLUMES: &str = "CamelContainerVolumes";
 /// Header key for the exec instance ID.
 pub const HEADER_EXEC_ID: &str = "CamelContainerExecId";
 
+const GATED_HEADER_OVERRIDES: [&str; 7] = [
+    HEADER_ACTION,
+    HEADER_IMAGE,
+    HEADER_VOLUMES,
+    HEADER_CMD,
+    HEADER_CONTAINER_ID,
+    HEADER_NETWORK,
+    HEADER_CONTAINER_NAME,
+];
+
 // ---------------------------------------------------------------------------
 // ContainerGlobalConfig
 // ---------------------------------------------------------------------------
@@ -289,6 +299,11 @@ pub struct ContainerConfig {
     pub driver: Option<String>,
     /// Whether to force the operation (default: false).
     pub force: bool,
+    /// Allow exchange headers to override endpoint configuration (default: false).
+    pub allow_header_overrides: bool,
+    /// Normalized absolute host paths allowed as header-sourced bind sources,
+    /// parsed from the `allowedBindSources` URI parameter.
+    pub allowed_bind_sources: Vec<String>,
     /// Reconnection policy for events/logs consumers (applied from global config).
     pub reconnect: NetworkRetryPolicy,
 }
@@ -379,6 +394,19 @@ struct ContainerUriConfig {
     /// Whether to force the operation (default: false).
     #[uri_param(default = "false", desc = "Whether to force the operation")]
     pub force: bool,
+    /// Allow exchange headers to override endpoint configuration (default: false).
+    #[uri_param(
+        name = "allowHeaderOverrides",
+        default = "false",
+        desc = "Allow exchange headers to override endpoint configuration"
+    )]
+    pub allow_header_overrides: bool,
+    /// Comma-separated absolute host paths allowed as header-sourced bind sources.
+    #[uri_param(
+        name = "allowedBindSources",
+        desc = "Comma-separated absolute host paths allowed as header-sourced bind sources"
+    )]
+    pub allowed_bind_sources: Option<String>,
 }
 
 impl ContainerConfig {
@@ -442,6 +470,12 @@ impl ContainerConfig {
             .get("force")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let allow_header_overrides = match parts.params.get("allowHeaderOverrides") {
+            Some(value) => parse_strict_bool_param("allowHeaderOverrides", value)?,
+            None => false,
+        };
+        let allowed_bind_sources =
+            parse_allowed_bind_sources(parts.params.get("allowedBindSources").map(String::as_str))?;
 
         Ok(Self {
             operation: parts.path,
@@ -464,6 +498,8 @@ impl ContainerConfig {
             detach,
             driver,
             force,
+            allow_header_overrides,
+            allowed_bind_sources,
             reconnect: NetworkRetryPolicy::default(),
         })
     }
@@ -591,6 +627,78 @@ impl ContainerConfig {
     }
 }
 
+/// Parses a strict boolean URL parameter (`true`/`false`, case-insensitive).
+fn parse_strict_bool_param(name: &str, value: &str) -> Result<bool, CamelError> {
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(CamelError::InvalidUri(format!(
+            "{name} must be 'true' or 'false', got '{value}'"
+        )))
+    }
+}
+
+/// Validates an absolute Unix path and normalizes it lexically.
+///
+/// Rejects relative paths, the root path `/`, and any `..` component.
+/// Collapses repeated `/`, drops `.` components, and strips any trailing `/`.
+fn normalize_absolute_path(path: &str) -> Result<String, CamelError> {
+    if !path.starts_with('/') {
+        return Err(CamelError::InvalidUri(format!(
+            "invalid bind source '{path}': must be an absolute path"
+        )));
+    }
+
+    let mut components: Vec<&str> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                return Err(CamelError::InvalidUri(format!(
+                    "invalid bind source '{path}': contains '..' component"
+                )));
+            }
+            c => components.push(c),
+        }
+    }
+
+    if components.is_empty() {
+        return Err(CamelError::InvalidUri(format!(
+            "invalid bind source '{path}': root path '/' is not allowed"
+        )));
+    }
+
+    Ok(format!("/{}", components.join("/")))
+}
+
+/// Parses the comma-separated `allowedBindSources` parameter into normalized
+/// absolute paths. Empty entries are skipped.
+fn parse_allowed_bind_sources(raw: Option<&str>) -> Result<Vec<String>, CamelError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+
+    let mut sources = Vec::new();
+    for entry in raw.split(',').map(str::trim) {
+        if entry.is_empty() {
+            continue;
+        }
+        match normalize_absolute_path(entry) {
+            Ok(normalized) => sources.push(normalized),
+            Err(CamelError::InvalidUri(reason)) => {
+                return Err(CamelError::InvalidUri(format!(
+                    "allowedBindSources entry '{entry}': {reason}"
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(sources)
+}
+
 /// Parses a volume specification string into bind mounts and anonymous volumes.
 ///
 /// Format: `host:container:ro|rw` for bind mounts, `path` for anonymous volumes,
@@ -641,6 +749,129 @@ fn parse_volume_str(volumes_str: &str) -> Option<(Vec<String>, Vec<String>)> {
     }
 }
 
+/// Returns true when `source` matches Docker's volume-name rule: at least two
+/// characters, first byte ASCII alphanumeric, remaining bytes ASCII
+/// alphanumeric or `_`, `.`, `-`, and not exactly `..`.
+fn is_valid_volume_name(source: &str) -> bool {
+    if source.len() < 2 || source == ".." {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Derives the header-volume rejection reason directly from the bind source,
+/// returning `None` when the source is eligible for normalization.
+fn bind_source_rejection_reason(source: &str) -> Option<&'static str> {
+    if source == "/" {
+        return Some("root source / is not allowed");
+    }
+    if source.split('/').any(|component| component == "..") {
+        return Some("source contains '..'");
+    }
+    if source.starts_with('/')
+        && source
+            .split('/')
+            .all(|component| component.is_empty() || component == ".")
+    {
+        return Some("root source / is not allowed");
+    }
+    if !source.starts_with('/') {
+        return Some("relative or invalid bind source");
+    }
+    None
+}
+
+/// Validates a header-sourced bind mount source against the named-volume rule
+/// and the configured `allowedBindSources` prefixes.
+fn validate_header_bind_source(
+    entry: &str,
+    source: &str,
+    allowed_bind_sources: &[String],
+) -> Result<(), CamelError> {
+    if is_valid_volume_name(source) {
+        return Ok(());
+    }
+    if let Some(reason) = bind_source_rejection_reason(source) {
+        return Err(CamelError::ProcessorError(format!(
+            "CamelContainerVolumes entry '{entry}': {reason}"
+        )));
+    }
+    let normalized = normalize_absolute_path(source).map_err(|_| {
+        CamelError::ProcessorError(format!(
+            "CamelContainerVolumes entry '{entry}': relative or invalid bind source"
+        ))
+    })?;
+    let allowed = allowed_bind_sources.iter().any(|allowed_entry| {
+        normalized == *allowed_entry || normalized.starts_with(&format!("{allowed_entry}/"))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(CamelError::ProcessorError(format!(
+            "CamelContainerVolumes entry '{entry}': host bind source is outside allowedBindSources"
+        )))
+    }
+}
+
+/// Parses header-sourced volume entries, enforcing the host-bind allowlist.
+///
+/// Unlike `parse_volume_str`, malformed entries and invalid modes fail with
+/// `ProcessorError`. Returns `(binds, anonymous_volumes)`.
+fn parse_header_volumes(
+    volumes_str: &str,
+    allowed_bind_sources: &[String],
+) -> Result<(Vec<String>, Vec<String>), CamelError> {
+    let mut binds: Vec<String> = Vec::new();
+    let mut anonymous_volumes: Vec<String> = Vec::new();
+
+    for raw_entry in volumes_str.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+
+        let segments: Vec<&str> = entry.split(':').collect();
+        match segments.len() {
+            3 => {
+                let source = segments[0];
+                let target = segments[1];
+                let mode = segments[2];
+                if mode != "ro" && mode != "rw" {
+                    return Err(CamelError::ProcessorError(format!(
+                        "CamelContainerVolumes entry '{entry}': invalid mode '{mode}'"
+                    )));
+                }
+                validate_header_bind_source(entry, source, allowed_bind_sources)?;
+                binds.push(format!("{source}:{target}:{mode}"));
+            }
+            2 => {
+                let first = segments[0];
+                let second = segments[1];
+                if second == "ro" || second == "rw" {
+                    anonymous_volumes.push(first.to_string());
+                } else {
+                    validate_header_bind_source(entry, first, allowed_bind_sources)?;
+                    binds.push(format!("{first}:{second}"));
+                }
+            }
+            1 => anonymous_volumes.push(segments[0].to_string()),
+            _ => {
+                return Err(CamelError::ProcessorError(format!(
+                    "CamelContainerVolumes entry '{entry}': malformed volume specification"
+                )));
+            }
+        }
+    }
+
+    Ok((binds, anonymous_volumes))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProducerOperation {
     List,
@@ -676,12 +907,251 @@ fn parse_producer_operation(operation: &str) -> Result<ProducerOperation, CamelE
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DispatchOutcome {
+    Handled,
+    Deferred(ProducerOperation),
+}
+
+async fn dispatch_producer<D: ContainerDockerClient + ?Sized>(
+    docker: &D,
+    config: &ContainerConfig,
+    exchange: &mut Exchange,
+) -> Result<DispatchOutcome, CamelError> {
+    enforce_header_override_gate(exchange, config)?;
+
+    let operation_name = exchange
+        .input
+        .header(HEADER_ACTION)
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| config.operation.clone());
+
+    let operation = parse_producer_operation(&operation_name)?;
+
+    match operation {
+        ProducerOperation::Run => {
+            handle_run(docker, config, exchange).await?;
+        }
+        ProducerOperation::Start | ProducerOperation::Stop | ProducerOperation::Remove => {
+            handle_lifecycle(docker, config, exchange, operation, &operation_name).await?;
+        }
+        ProducerOperation::Exec => {
+            handle_exec(docker, config, exchange).await?;
+        }
+        ProducerOperation::List
+        | ProducerOperation::NetworkCreate
+        | ProducerOperation::NetworkConnect
+        | ProducerOperation::NetworkDisconnect
+        | ProducerOperation::NetworkRemove
+        | ProducerOperation::NetworkList => {
+            return Ok(DispatchOutcome::Deferred(operation));
+        }
+    }
+
+    Ok(DispatchOutcome::Handled)
+}
+
 fn resolve_container_name(exchange: &Exchange, config: &ContainerConfig) -> Option<String> {
     exchange
         .input
         .header(HEADER_CONTAINER_NAME)
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .or_else(|| config.name.clone())
+}
+
+fn enforce_header_override_gate(
+    exchange: &Exchange,
+    config: &ContainerConfig,
+) -> Result<(), CamelError> {
+    if config.allow_header_overrides {
+        return Ok(());
+    }
+    for name in GATED_HEADER_OVERRIDES {
+        if exchange.input.header(name).is_some() {
+            return Err(CamelError::ProcessorError(format!(
+                "{} header override is disabled; set allowHeaderOverrides=true on the endpoint to accept it",
+                name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_lifecycle_container_id(
+    exchange: &Exchange,
+    config: &ContainerConfig,
+    operation_name: &str,
+) -> Result<String, CamelError> {
+    exchange
+        .input
+        .header(HEADER_CONTAINER_ID)
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .or_else(|| config.container_id.clone())
+        .ok_or_else(|| {
+            CamelError::ProcessorError(format!(
+                "{} header or containerId param is required for {} operation",
+                HEADER_CONTAINER_ID, operation_name
+            ))
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExecRunOutcome {
+    Detached,
+    Completed { output: String, exit_code: i64 },
+}
+
+#[async_trait]
+trait ContainerDockerClient: Send + Sync {
+    async fn image_exists(&self, image: &str) -> Result<bool, CamelError>;
+    async fn pull_image(&self, image: &str, timeout_secs: u64) -> Result<(), CamelError>;
+    async fn create_container(
+        &self,
+        name: &str,
+        body: ContainerCreateBody,
+    ) -> Result<String, CamelError>;
+    async fn start_container(&self, id: &str) -> Result<(), CamelError>;
+    async fn stop_container(&self, id: &str) -> Result<(), CamelError>;
+    async fn remove_container(&self, id: &str) -> Result<(), CamelError>;
+    async fn create_exec(
+        &self,
+        container_id: &str,
+        config: bollard::exec::CreateExecOptions<String>,
+    ) -> Result<String, CamelError>;
+    async fn run_exec(&self, exec_id: &str, detach: bool) -> Result<ExecRunOutcome, CamelError>;
+}
+
+#[async_trait]
+impl ContainerDockerClient for Docker {
+    async fn image_exists(&self, image: &str) -> Result<bool, CamelError> {
+        image_exists_locally(self, image).await
+    }
+
+    async fn pull_image(&self, image: &str, timeout_secs: u64) -> Result<(), CamelError> {
+        pull_image_with_progress(self, image, timeout_secs).await
+    }
+
+    async fn create_container(
+        &self,
+        name: &str,
+        body: ContainerCreateBody,
+    ) -> Result<String, CamelError> {
+        let create_options = CreateContainerOptions {
+            name: Some(name.to_string()),
+            ..Default::default()
+        };
+        let create_response = self
+            .create_container(Some(create_options), body)
+            .await
+            .map_err(|e| {
+                let err_str = e.to_string().to_lowercase();
+                if err_str.contains("409") || err_str.contains("conflict") {
+                    CamelError::ProcessorError(format!(
+                        "Container name '{}' already exists. Use a unique name or remove the existing container first",
+                        name
+                    ))
+                } else {
+                    CamelError::ProcessorError(format!("Failed to create container: {}", e))
+                }
+            })?;
+        Ok(create_response.id)
+    }
+
+    async fn start_container(&self, id: &str) -> Result<(), CamelError> {
+        self.start_container(id, None::<StartContainerOptions>)
+            .await
+            .map_err(|e| CamelError::ProcessorError(format!("Failed to start container: {}", e)))
+    }
+
+    async fn stop_container(&self, id: &str) -> Result<(), CamelError> {
+        self.stop_container(id, None)
+            .await
+            .map_err(|e| CamelError::ProcessorError(format!("Failed to stop container: {}", e)))
+    }
+
+    async fn remove_container(&self, id: &str) -> Result<(), CamelError> {
+        self.remove_container(id, None)
+            .await
+            .map_err(|e| CamelError::ProcessorError(format!("Failed to remove container: {}", e)))
+    }
+
+    async fn create_exec(
+        &self,
+        container_id: &str,
+        config: bollard::exec::CreateExecOptions<String>,
+    ) -> Result<String, CamelError> {
+        let create_result = self.create_exec(container_id, config).await.map_err(|e| {
+            let err_str = e.to_string().to_lowercase();
+            if err_str.contains("404") || err_str.contains("no such") {
+                CamelError::ProcessorError(format!(
+                    "Container '{}' not found for exec",
+                    container_id
+                ))
+            } else {
+                CamelError::ProcessorError(format!("Failed to create exec: {}", e))
+            }
+        })?;
+        Ok(create_result.id)
+    }
+
+    async fn run_exec(&self, exec_id: &str, detach: bool) -> Result<ExecRunOutcome, CamelError> {
+        if detach {
+            self.start_exec(
+                exec_id,
+                Some(bollard::exec::StartExecOptions {
+                    detach: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|e| {
+                CamelError::ProcessorError(format!("Failed to start exec (detached): {}", e))
+            })?;
+            return Ok(ExecRunOutcome::Detached);
+        }
+
+        let start_result = self
+            .start_exec(exec_id, None)
+            .await
+            .map_err(|e| CamelError::ProcessorError(format!("Failed to start exec: {}", e)))?;
+
+        let mut output = String::new();
+        match start_result {
+            bollard::exec::StartExecResults::Attached {
+                output: mut stream, ..
+            } => {
+                use futures::StreamExt;
+                while let Some(msg) = stream.next().await {
+                    match msg {
+                        Ok(bollard::container::LogOutput::StdOut { message }) => {
+                            output.push_str(&String::from_utf8_lossy(&message));
+                        }
+                        Ok(bollard::container::LogOutput::StdErr { message }) => {
+                            output.push_str(&String::from_utf8_lossy(&message));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            output.push_str(&format!("[error reading stream: {}]", e));
+                        }
+                    }
+                }
+            }
+            bollard::exec::StartExecResults::Detached => {}
+        }
+
+        let inspect = self
+            .inspect_exec(exec_id)
+            .await
+            .map_err(|e| CamelError::ProcessorError(format!("Failed to inspect exec: {}", e)))?;
+        let exit_code: i64 = inspect.exit_code.ok_or_else(|| {
+            CamelError::ProcessorError("container exec returned no exit code".into())
+        })?;
+
+        Ok(ExecRunOutcome::Completed {
+            output: output.trim_end().to_string(),
+            exit_code,
+        })
+    }
 }
 
 async fn image_exists_locally(docker: &Docker, image: &str) -> Result<bool, CamelError> {
@@ -762,13 +1232,13 @@ async fn pull_image_with_progress(
     Ok(())
 }
 
-async fn ensure_image_available(
-    docker: &Docker,
+async fn ensure_image_available<D: ContainerDockerClient + ?Sized>(
+    docker: &D,
     image: &str,
     auto_pull: bool,
     timeout_secs: u64,
 ) -> Result<(), CamelError> {
-    if image_exists_locally(docker, image).await? {
+    if docker.image_exists(image).await? {
         tracing::debug!("Image '{}' already available locally", image);
         return Ok(());
     }
@@ -780,7 +1250,7 @@ async fn ensure_image_available(
         )));
     }
 
-    pull_image_with_progress(docker, image, timeout_secs).await
+    docker.pull_image(image, timeout_secs).await
 }
 
 fn format_docker_event(event: &bollard::models::EventMessage) -> String {
@@ -878,9 +1348,9 @@ async fn handle_list(
     Ok(())
 }
 
-async fn handle_run(
-    docker: Docker,
-    config: ContainerConfig,
+async fn handle_run<D: ContainerDockerClient + ?Sized>(
+    docker: &D,
+    config: &ContainerConfig,
     exchange: &mut Exchange,
 ) -> Result<(), CamelError> {
     let image = exchange
@@ -901,13 +1371,13 @@ async fn handle_run(
     };
 
     let pull_timeout = 300;
-    ensure_image_available(&docker, &image, config.auto_pull, pull_timeout)
+    ensure_image_available(docker, &image, config.auto_pull, pull_timeout)
         .await
         .map_err(|e| {
             CamelError::ProcessorError(format!("Image '{}' not available: {}", image, e))
         })?;
 
-    let container_name = resolve_container_name(exchange, &config);
+    let container_name = resolve_container_name(exchange, config);
     let container_name_ref = container_name.as_deref().unwrap_or("");
     let cmd_parts: Option<Vec<String>> = config
         .cmd
@@ -918,83 +1388,63 @@ async fn handle_run(
     let env_vars = config.parse_env();
     let network_mode = config.network.clone();
 
-    let volumes_str = exchange
+    let (binds, anon_volumes) = if let Some(raw) = exchange
         .input
         .header(HEADER_VOLUMES)
         .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .or(config.volumes.clone());
-    let (binds, anon_volumes) = volumes_str
-        .as_deref()
-        .and_then(parse_volume_str)
-        .unwrap_or_default();
-
-    let docker_create = docker.clone();
-    let docker_start = docker.clone();
-    let docker_remove = docker.clone();
+    {
+        parse_header_volumes(&raw, &config.allowed_bind_sources)?
+    } else {
+        config
+            .volumes
+            .as_deref()
+            .and_then(parse_volume_str)
+            .unwrap_or_default()
+    };
 
     let container_id = run_container_with_cleanup(
-        move || async move {
-            let create_options = CreateContainerOptions {
-                name: Some(container_name_ref.to_string()),
-                ..Default::default()
-            };
+        move || {
             let container_config = ContainerCreateBody {
-                image: Some(image.clone()),
+                image: Some(image),
                 cmd: cmd_parts,
                 env: env_vars,
-                exposed_ports: if exposed_ports.is_empty() { None } else { Some(exposed_ports) },
-                volumes: if anon_volumes.is_empty() { None } else { Some(anon_volumes) },
+                exposed_ports: if exposed_ports.is_empty() {
+                    None
+                } else {
+                    Some(exposed_ports)
+                },
+                volumes: if anon_volumes.is_empty() {
+                    None
+                } else {
+                    Some(anon_volumes)
+                },
                 host_config: Some(HostConfig {
                     auto_remove: Some(auto_remove),
-                    port_bindings: if port_bindings.is_empty() { None } else { Some(port_bindings) },
+                    port_bindings: if port_bindings.is_empty() {
+                        None
+                    } else {
+                        Some(port_bindings)
+                    },
                     network_mode,
                     binds: if binds.is_empty() { None } else { Some(binds) },
                     ..Default::default()
                 }),
                 ..Default::default()
             };
-
-            let create_response = docker_create
-                .create_container(Some(create_options), container_config)
-                .await
-                .map_err(|e| {
-                    let err_str = e.to_string().to_lowercase();
-                    if err_str.contains("409") || err_str.contains("conflict") {
-                        CamelError::ProcessorError(format!(
-                            "Container name '{}' already exists. Use a unique name or remove the existing container first",
-                            container_name_ref
-                        ))
-                    } else {
-                        CamelError::ProcessorError(format!(
-                            "Failed to create container: {}",
-                            e
-                        ))
-                    }
-                })?;
-
-            Ok(create_response.id)
+            async move {
+                docker
+                    .create_container(container_name_ref, container_config)
+                    .await
+            }
         },
+        move |container_id| async move { docker.start_container(&container_id).await },
         move |container_id| async move {
-            docker_start
-                .start_container(&container_id, None::<StartContainerOptions>)
-                .await
-                .map_err(|e| {
-                    CamelError::ProcessorError(format!(
-                        "Failed to start container: {}",
-                        e
-                    ))
-                })
-        },
-        move |container_id| async move {
-            docker_remove
-                .remove_container(&container_id, None)
-                .await
-                .map_err(|e| {
-                    CamelError::ProcessorError(format!(
-                        "Failed to remove container after start failure: {}",
-                        e
-                    ))
-                })
+            docker.remove_container(&container_id).await.map_err(|e| {
+                CamelError::ProcessorError(format!(
+                    "Failed to remove container after start failure: {}",
+                    e
+                ))
+            })
         },
     )
     .await?;
@@ -1011,48 +1461,24 @@ async fn handle_run(
     Ok(())
 }
 
-async fn handle_lifecycle(
-    docker: Docker,
-    _config: ContainerConfig,
+async fn handle_lifecycle<D: ContainerDockerClient + ?Sized>(
+    docker: &D,
+    config: &ContainerConfig,
     exchange: &mut Exchange,
     operation: ProducerOperation,
     operation_name: &str,
 ) -> Result<(), CamelError> {
-    let container_id = exchange
-        .input
-        .header(HEADER_CONTAINER_ID)
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .ok_or_else(|| {
-            CamelError::ProcessorError(format!(
-                "{} header is required for {} operation",
-                HEADER_CONTAINER_ID, operation_name
-            ))
-        })?;
+    let container_id = resolve_lifecycle_container_id(exchange, config, operation_name)?;
 
     match operation {
         ProducerOperation::Start => {
-            docker
-                .start_container(&container_id, None::<StartContainerOptions>)
-                .await
-                .map_err(|e| {
-                    CamelError::ProcessorError(format!("Failed to start container: {}", e))
-                })?;
+            docker.start_container(&container_id).await?;
         }
         ProducerOperation::Stop => {
-            docker
-                .stop_container(&container_id, None)
-                .await
-                .map_err(|e| {
-                    CamelError::ProcessorError(format!("Failed to stop container: {}", e))
-                })?;
+            docker.stop_container(&container_id).await?;
         }
         ProducerOperation::Remove => {
-            docker
-                .remove_container(&container_id, None)
-                .await
-                .map_err(|e| {
-                    CamelError::ProcessorError(format!("Failed to remove container: {}", e))
-                })?;
+            docker.remove_container(&container_id).await?;
             untrack_container(&container_id);
         }
         _ => {}
@@ -1065,9 +1491,9 @@ async fn handle_lifecycle(
     Ok(())
 }
 
-async fn handle_exec(
-    docker: Docker,
-    config: ContainerConfig,
+async fn handle_exec<D: ContainerDockerClient + ?Sized>(
+    docker: &D,
+    config: &ContainerConfig,
     exchange: &mut Exchange,
 ) -> Result<(), CamelError> {
     let container_id = exchange
@@ -1106,92 +1532,27 @@ async fn handle_exec(
         ..Default::default()
     };
 
-    let create_result = docker
-        .create_exec(&container_id, exec_config)
-        .await
-        .map_err(|e| {
-            let err_str = e.to_string().to_lowercase();
-            if err_str.contains("404") || err_str.contains("no such") {
-                CamelError::ProcessorError(format!(
-                    "Container '{}' not found for exec",
-                    container_id
-                ))
-            } else {
-                CamelError::ProcessorError(format!("Failed to create exec: {}", e))
-            }
-        })?;
+    let exec_id = docker.create_exec(&container_id, exec_config).await?;
 
-    let exec_id = create_result.id;
-
-    if config.detach {
-        docker
-            .start_exec(
-                &exec_id,
-                Some(bollard::exec::StartExecOptions {
-                    detach: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(|e| {
-                CamelError::ProcessorError(format!("Failed to start exec (detached): {}", e))
-            })?;
-
-        exchange
-            .input
-            .set_header(HEADER_EXEC_ID, serde_json::Value::String(exec_id));
-        exchange
-            .input
-            .set_header(HEADER_CONTAINER_ID, serde_json::Value::String(container_id));
-    } else {
-        let start_result = docker
-            .start_exec(&exec_id, None)
-            .await
-            .map_err(|e| CamelError::ProcessorError(format!("Failed to start exec: {}", e)))?;
-
-        let mut output = String::new();
-
-        match start_result {
-            bollard::exec::StartExecResults::Attached {
-                output: mut stream, ..
-            } => {
-                use futures::StreamExt;
-                while let Some(msg) = stream.next().await {
-                    match msg {
-                        Ok(bollard::container::LogOutput::StdOut { message }) => {
-                            output.push_str(&String::from_utf8_lossy(&message));
-                        }
-                        Ok(bollard::container::LogOutput::StdErr { message }) => {
-                            output.push_str(&String::from_utf8_lossy(&message));
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            output.push_str(&format!("[error reading stream: {}]", e));
-                        }
-                    }
-                }
-            }
-            bollard::exec::StartExecResults::Detached => {}
+    match docker.run_exec(&exec_id, config.detach).await? {
+        ExecRunOutcome::Detached => {
+            exchange
+                .input
+                .set_header(HEADER_EXEC_ID, serde_json::Value::String(exec_id));
+            exchange
+                .input
+                .set_header(HEADER_CONTAINER_ID, serde_json::Value::String(container_id));
         }
-
-        let inspect = docker
-            .inspect_exec(&exec_id)
-            .await
-            .map_err(|e| CamelError::ProcessorError(format!("Failed to inspect exec: {}", e)))?;
-
-        let exit_code: i64 = inspect.exit_code.ok_or_else(|| {
-            CamelError::ProcessorError("container exec returned no exit code".into())
-        })?;
-
-        let output = output.trim_end().to_string();
-        exchange.input.body = Body::Text(output);
-        exchange.input.set_header(
-            HEADER_EXIT_CODE,
-            serde_json::Value::Number(exit_code.into()),
-        );
-        exchange
-            .input
-            .set_header(HEADER_CONTAINER_ID, serde_json::Value::String(container_id));
+        ExecRunOutcome::Completed { output, exit_code } => {
+            exchange.input.body = Body::Text(output);
+            exchange.input.set_header(
+                HEADER_EXIT_CODE,
+                serde_json::Value::Number(exit_code.into()),
+            );
+            exchange
+                .input
+                .set_header(HEADER_CONTAINER_ID, serde_json::Value::String(container_id));
+        }
     }
 
     exchange.input.set_header(
@@ -1441,51 +1802,33 @@ impl Service<Exchange> for ContainerProducer {
         let config = self.config.clone();
         let docker = self.docker.clone();
         Box::pin(async move {
-            let operation_name = exchange
-                .input
-                .header(HEADER_ACTION)
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| config.operation.clone());
-
-            let operation = parse_producer_operation(&operation_name)?;
-
-            match operation {
-                ProducerOperation::List => {
-                    handle_list(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::Run => {
-                    handle_run(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::Start => {
-                    handle_lifecycle(docker, config, &mut exchange, operation, &operation_name)
-                        .await?;
-                }
-                ProducerOperation::Stop => {
-                    handle_lifecycle(docker, config, &mut exchange, operation, &operation_name)
-                        .await?;
-                }
-                ProducerOperation::Remove => {
-                    handle_lifecycle(docker, config, &mut exchange, operation, &operation_name)
-                        .await?;
-                }
-                ProducerOperation::Exec => {
-                    handle_exec(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::NetworkCreate => {
-                    handle_network_create(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::NetworkConnect => {
-                    handle_network_connect(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::NetworkDisconnect => {
-                    handle_network_disconnect(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::NetworkRemove => {
-                    handle_network_remove(docker, config, &mut exchange).await?;
-                }
-                ProducerOperation::NetworkList => {
-                    handle_network_list(docker, config, &mut exchange).await?;
-                }
+            match dispatch_producer(&docker, &config, &mut exchange).await? {
+                DispatchOutcome::Handled => {}
+                DispatchOutcome::Deferred(operation) => match operation {
+                    ProducerOperation::List => {
+                        handle_list(docker, config, &mut exchange).await?;
+                    }
+                    ProducerOperation::NetworkCreate => {
+                        handle_network_create(docker, config, &mut exchange).await?;
+                    }
+                    ProducerOperation::NetworkConnect => {
+                        handle_network_connect(docker, config, &mut exchange).await?;
+                    }
+                    ProducerOperation::NetworkDisconnect => {
+                        handle_network_disconnect(docker, config, &mut exchange).await?;
+                    }
+                    ProducerOperation::NetworkRemove => {
+                        handle_network_remove(docker, config, &mut exchange).await?;
+                    }
+                    ProducerOperation::NetworkList => {
+                        handle_network_list(docker, config, &mut exchange).await?;
+                    }
+                    ProducerOperation::Run
+                    | ProducerOperation::Start
+                    | ProducerOperation::Stop
+                    | ProducerOperation::Remove
+                    | ProducerOperation::Exec => {}
+                },
             }
 
             Ok(exchange)
@@ -2846,11 +3189,760 @@ mod tests {
     }
 
     #[test]
+    fn test_container_config_header_override_defaults() {
+        let config = ContainerConfig::from_uri("container:run?image=alpine").unwrap();
+        assert!(!config.allow_header_overrides);
+        assert!(config.allowed_bind_sources.is_empty());
+    }
+
+    #[test]
+    fn test_container_config_parses_allow_header_overrides() {
+        let config = ContainerConfig::from_uri("container:run?allowHeaderOverrides=true").unwrap();
+        assert!(config.allow_header_overrides);
+
+        let config = ContainerConfig::from_uri("container:run?allowHeaderOverrides=FALSE").unwrap();
+        assert!(!config.allow_header_overrides);
+
+        let err =
+            ContainerConfig::from_uri("container:run?allowHeaderOverrides=maybe").unwrap_err();
+        match err {
+            CamelError::InvalidUri(msg) => {
+                assert!(
+                    msg.contains("allowHeaderOverrides"),
+                    "Unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected InvalidUri, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_container_config_parses_allowed_bind_sources() {
+        let config = ContainerConfig::from_uri(
+            "container:run?allowedBindSources=/srv/app,/data/list/,//srv/app/./x",
+        )
+        .unwrap();
+        assert_eq!(
+            config.allowed_bind_sources,
+            vec!["/srv/app", "/data/list", "/srv/app/x"]
+        );
+    }
+
+    #[test]
+    fn test_container_config_rejects_invalid_allowed_bind_sources() {
+        for entry in ["/", "/srv/../etc", "relative/path", "./x", "../x"] {
+            let uri = format!("container:run?allowedBindSources={}", entry);
+            let err = ContainerConfig::from_uri(&uri).unwrap_err();
+            match err {
+                CamelError::InvalidUri(msg) => {
+                    assert!(
+                        msg.contains("allowedBindSources"),
+                        "entry '{}': unexpected error message: {}",
+                        entry,
+                        msg
+                    );
+                }
+                other => panic!("entry '{}': expected InvalidUri, got: {:?}", entry, other),
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_absolute_path_rejects_root_parent_and_relative() {
+        assert!(normalize_absolute_path("/").is_err());
+        assert!(normalize_absolute_path("/a/../b").is_err());
+        assert!(normalize_absolute_path("a/b").is_err());
+        assert_eq!(normalize_absolute_path("/a//b/./c/").unwrap(), "/a/b/c");
+    }
+
+    #[test]
+    fn parse_header_volumes_allows_named_volume_with_empty_allowlist() {
+        let (binds, anon) = parse_header_volumes("data:/var/lib/data", &[]).unwrap();
+        assert_eq!(binds, vec!["data:/var/lib/data".to_string()]);
+        assert!(anon.is_empty());
+    }
+
+    #[test]
+    fn parse_header_volumes_rejects_host_bind_with_empty_allowlist() {
+        for entry in ["/:/host:rw", "/etc:/etc:ro"] {
+            let err = parse_header_volumes(entry, &[]).unwrap_err();
+            match err {
+                CamelError::ProcessorError(msg) => {
+                    assert!(
+                        msg.contains(&format!("CamelContainerVolumes entry '{entry}'")),
+                        "entry '{}': unexpected error message: {}",
+                        entry,
+                        msg
+                    );
+                    assert!(
+                        msg.contains(entry),
+                        "entry '{}': unexpected error message: {}",
+                        entry,
+                        msg
+                    );
+                }
+                other => panic!(
+                    "entry '{}': expected ProcessorError, got: {:?}",
+                    entry, other
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_header_volumes_rejects_root_parent_relative() {
+        for entry in [
+            "/:/h:rw",
+            "/srv/../etc:/h",
+            "./x:/y",
+            "../x:/y",
+            "x/y:/z",
+            "~/x:/y",
+            "~:/y",
+        ] {
+            let err = parse_header_volumes(entry, &[]).unwrap_err();
+            match err {
+                CamelError::ProcessorError(msg) => {
+                    assert!(
+                        msg.contains(entry),
+                        "entry '{}': unexpected error message: {}",
+                        entry,
+                        msg
+                    );
+                    if entry == "/:/h:rw" {
+                        assert!(
+                            msg.contains("root source / is not allowed"),
+                            "entry '{}': unexpected error message: {}",
+                            entry,
+                            msg
+                        );
+                    }
+                    if entry == "/srv/../etc:/h" {
+                        assert!(
+                            msg.contains("source contains '..'"),
+                            "entry '{}': unexpected error message: {}",
+                            entry,
+                            msg
+                        );
+                    }
+                }
+                other => panic!(
+                    "entry '{}': expected ProcessorError, got: {:?}",
+                    entry, other
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_header_volumes_allows_only_listed_component_prefix() {
+        let allowed = vec!["/srv/app".to_string()];
+        let (binds, anon) = parse_header_volumes("/srv/app/data:/ctr", &allowed).unwrap();
+        assert_eq!(binds, vec!["/srv/app/data:/ctr".to_string()]);
+        assert!(anon.is_empty());
+
+        for entry in ["/srv/application:/ctr", "/etc:/ctr"] {
+            let err = parse_header_volumes(entry, &allowed).unwrap_err();
+            match err {
+                CamelError::ProcessorError(msg) => {
+                    assert!(
+                        msg.contains(entry),
+                        "entry '{}': unexpected error message: {}",
+                        entry,
+                        msg
+                    );
+                }
+                other => panic!(
+                    "entry '{}': expected ProcessorError, got: {:?}",
+                    entry, other
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_header_volumes_normalizes_before_match() {
+        let allowed = vec!["/srv/app".to_string()];
+        let (binds, anon) = parse_header_volumes("//srv/app/./x:/ctr", &allowed).unwrap();
+        assert_eq!(binds, vec!["//srv/app/./x:/ctr".to_string()]);
+        assert!(anon.is_empty());
+    }
+
+    #[test]
+    fn parse_header_volumes_rejects_one_char_volume_name() {
+        let err = parse_header_volumes("a:/x", &[]).unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(msg.contains("a:/x"), "unexpected error message: {}", msg);
+            }
+            other => panic!("expected ProcessorError, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_header_volumes_accepts_anonymous_paths() {
+        let (binds, anon) = parse_header_volumes("/tmp/cache,/tmp/logs:ro", &[]).unwrap();
+        assert!(binds.is_empty());
+        assert!(anon.contains(&"/tmp/cache".to_string()));
+        assert!(anon.contains(&"/tmp/logs".to_string()));
+    }
+
+    #[test]
+    fn parse_header_volumes_rejects_malformed_entry() {
+        for entry in ["/a:/b:badmode", "/a:/b:rw:extra"] {
+            let err = parse_header_volumes(entry, &[]).unwrap_err();
+            match err {
+                CamelError::ProcessorError(msg) => {
+                    assert!(
+                        msg.contains(entry),
+                        "entry '{}': unexpected error message: {}",
+                        entry,
+                        msg
+                    );
+                }
+                other => panic!(
+                    "entry '{}': expected ProcessorError, got: {:?}",
+                    entry, other
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_header_volumes_accepts_named_bind_with_mode() {
+        let (binds, anon) = parse_header_volumes("data:/x:ro", &[]).unwrap();
+        assert_eq!(binds, vec!["data:/x:ro".to_string()]);
+        assert!(anon.is_empty());
+    }
+
+    #[test]
     fn uri_options_count_parity() {
         assert_eq!(
             ContainerConfig::uri_options().len(),
-            19,
+            21,
             "ContainerUriConfig #[uri_param] count drifted from parser"
+        );
+    }
+
+    #[test]
+    fn enforce_header_override_gate_rejects_each_gated_header() {
+        let config = ContainerConfig::from_uri("container:run?image=alpine").unwrap();
+        for name in GATED_HEADER_OVERRIDES {
+            let mut exchange = Exchange::new(Message::new(""));
+            exchange
+                .input
+                .set_header(name, serde_json::Value::String("x".to_string()));
+            let err = enforce_header_override_gate(&exchange, &config).unwrap_err();
+            match err {
+                CamelError::ProcessorError(msg) => {
+                    assert!(
+                        msg.contains(name),
+                        "header '{}': unexpected error message: {}",
+                        name,
+                        msg
+                    );
+                }
+                other => panic!(
+                    "header '{}': expected ProcessorError, got: {:?}",
+                    name, other
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn enforce_header_override_gate_allows_when_enabled() {
+        let config = ContainerConfig::from_uri("container:run?allowHeaderOverrides=true").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        for name in GATED_HEADER_OVERRIDES {
+            exchange
+                .input
+                .set_header(name, serde_json::Value::String("x".to_string()));
+        }
+        assert!(enforce_header_override_gate(&exchange, &config).is_ok());
+    }
+
+    #[test]
+    fn enforce_header_override_gate_ignores_case_variant() {
+        let config = ContainerConfig::from_uri("container:run?image=alpine").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            "camelcontainervolumes",
+            serde_json::Value::String("x".to_string()),
+        );
+        assert!(enforce_header_override_gate(&exchange, &config).is_ok());
+    }
+
+    #[test]
+    fn enforce_header_override_gate_rejects_result_container_id() {
+        let default_config = ContainerConfig::from_uri("container:run?image=alpine").unwrap();
+        let opt_in_config =
+            ContainerConfig::from_uri("container:run?allowHeaderOverrides=true").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_CONTAINER_ID,
+            serde_json::Value::String("prior-run-id".to_string()),
+        );
+        let err = enforce_header_override_gate(&exchange, &default_config).unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_CONTAINER_ID),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(enforce_header_override_gate(&exchange, &opt_in_config).is_ok());
+    }
+
+    #[test]
+    fn resolve_lifecycle_container_id_falls_back_to_config() {
+        let config = ContainerConfig::from_uri("container:stop?containerId=x").unwrap();
+        let exchange = Exchange::new(Message::new(""));
+        assert_eq!(
+            resolve_lifecycle_container_id(&exchange, &config, "stop").unwrap(),
+            "x"
+        );
+
+        let mut exchange_with_header = Exchange::new(Message::new(""));
+        exchange_with_header.input.set_header(
+            HEADER_CONTAINER_ID,
+            serde_json::Value::String("h".to_string()),
+        );
+        assert_eq!(
+            resolve_lifecycle_container_id(&exchange_with_header, &config, "stop").unwrap(),
+            "h"
+        );
+
+        let config_without_id = ContainerConfig::from_uri("container:stop").unwrap();
+        let err =
+            resolve_lifecycle_container_id(&exchange, &config_without_id, "stop").unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_CONTAINER_ID),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+    }
+
+    struct RecordingDocker {
+        image_present: bool,
+        calls: Mutex<Vec<String>>,
+        create_binds: Mutex<Vec<String>>,
+    }
+
+    impl RecordingDocker {
+        fn new(image_present: bool) -> Self {
+            Self {
+                image_present,
+                calls: Mutex::new(Vec::new()),
+                create_binds: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    fn mock_calls(mock: &RecordingDocker) -> Vec<String> {
+        mock.calls.lock().unwrap().clone()
+    }
+
+    #[async_trait]
+    impl ContainerDockerClient for RecordingDocker {
+        async fn image_exists(&self, image: &str) -> Result<bool, CamelError> {
+            self.record(format!("image_exists:{image}"));
+            Ok(self.image_present)
+        }
+
+        async fn pull_image(&self, image: &str, _timeout_secs: u64) -> Result<(), CamelError> {
+            self.record(format!("pull:{image}"));
+            Ok(())
+        }
+
+        async fn create_container(
+            &self,
+            name: &str,
+            body: ContainerCreateBody,
+        ) -> Result<String, CamelError> {
+            self.record(format!("create:{name}"));
+            if let Some(host_config) = body.host_config
+                && let Some(binds) = host_config.binds
+            {
+                self.create_binds.lock().unwrap().extend(binds);
+            }
+            Ok("mock-id".to_string())
+        }
+
+        async fn start_container(&self, id: &str) -> Result<(), CamelError> {
+            self.record(format!("start:{id}"));
+            Ok(())
+        }
+
+        async fn stop_container(&self, id: &str) -> Result<(), CamelError> {
+            self.record(format!("stop:{id}"));
+            Ok(())
+        }
+
+        async fn remove_container(&self, id: &str) -> Result<(), CamelError> {
+            self.record(format!("remove:{id}"));
+            Ok(())
+        }
+
+        async fn create_exec(
+            &self,
+            container_id: &str,
+            _config: bollard::exec::CreateExecOptions<String>,
+        ) -> Result<String, CamelError> {
+            self.record(format!("create_exec:{container_id}"));
+            Ok("mock-exec-id".to_string())
+        }
+
+        async fn run_exec(
+            &self,
+            exec_id: &str,
+            _detach: bool,
+        ) -> Result<ExecRunOutcome, CamelError> {
+            self.record(format!("run_exec:{exec_id}"));
+            Ok(ExecRunOutcome::Completed {
+                output: "ok".to_string(),
+                exit_code: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn handler_run_default_rejects_volumes_header_without_docker_call() {
+        let config = ContainerConfig::from_uri("container:run?image=nginx").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_VOLUMES,
+            serde_json::Value::String("/:/host:rw".to_string()),
+        );
+        let mock = RecordingDocker::new(true);
+
+        let err = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_VOLUMES),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(mock_calls(&mock).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handler_run_default_rejects_image_header_without_docker_call() {
+        let config = ContainerConfig::from_uri("container:run").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_IMAGE,
+            serde_json::Value::String("alpine".to_string()),
+        );
+        let mock = RecordingDocker::new(true);
+
+        let err = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_IMAGE),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(mock_calls(&mock).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handler_exec_default_rejects_cmd_header_without_docker_call() {
+        let config = ContainerConfig::from_uri("container:exec?containerId=c1").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange
+            .input
+            .set_header(HEADER_CMD, serde_json::Value::String("sh".to_string()));
+        let mock = RecordingDocker::new(true);
+
+        let err = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_CMD),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(mock_calls(&mock).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handler_run_opt_in_empty_allowlist_rejects_host_bind_accepts_named_volume() {
+        let config =
+            ContainerConfig::from_uri("container:run?image=nginx&allowHeaderOverrides=true")
+                .unwrap();
+        let mock = RecordingDocker::new(true);
+
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_VOLUMES,
+            serde_json::Value::String("/:/host:rw".to_string()),
+        );
+        let err = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_VOLUMES),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(
+            !mock_calls(&mock)
+                .iter()
+                .any(|call| call.starts_with("create:")),
+            "no create call expected on rejected host bind"
+        );
+
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_VOLUMES,
+            serde_json::Value::String("data:/var/lib/data".to_string()),
+        );
+        let outcome = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        {
+            let binds = mock.create_binds.lock().unwrap();
+            assert!(
+                binds.contains(&"data:/var/lib/data".to_string()),
+                "expected named volume bind, got: {:?}",
+                *binds
+            );
+        }
+        assert_eq!(
+            exchange
+                .input
+                .header(HEADER_CONTAINER_ID)
+                .and_then(|v| v.as_str()),
+            Some("mock-id")
+        );
+        untrack_container("mock-id");
+    }
+
+    #[tokio::test]
+    async fn handler_run_uri_volumes_unchanged_under_default() {
+        let config = ContainerConfig::from_uri(
+            "container:run?image=nginx&volumes=/host/html:/usr/share/nginx/html:ro",
+        )
+        .unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        let mock = RecordingDocker::new(true);
+
+        let outcome = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        {
+            let binds = mock.create_binds.lock().unwrap();
+            assert!(
+                binds.contains(&"/host/html:/usr/share/nginx/html:ro".to_string()),
+                "expected URI bind, got: {:?}",
+                *binds
+            );
+        }
+        untrack_container("mock-id");
+    }
+
+    #[tokio::test]
+    async fn handler_run_opt_in_allowed_bind_source_accepts() {
+        let config = ContainerConfig::from_uri(
+            "container:run?image=nginx&allowHeaderOverrides=true&allowedBindSources=/srv/app",
+        )
+        .unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_VOLUMES,
+            serde_json::Value::String("/srv/app/data:/ctr".to_string()),
+        );
+        let mock = RecordingDocker::new(true);
+
+        let outcome = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        {
+            let binds = mock.create_binds.lock().unwrap();
+            assert!(
+                binds.contains(&"/srv/app/data:/ctr".to_string()),
+                "expected allowed host bind, got: {:?}",
+                *binds
+            );
+        }
+        untrack_container("mock-id");
+    }
+
+    #[tokio::test]
+    async fn handler_sequential_result_header_gated_then_opt_in_proceeds() {
+        let run_config = ContainerConfig::from_uri("container:run?image=nginx").unwrap();
+        let stop_default_config =
+            ContainerConfig::from_uri("container:stop?containerId=mock-id").unwrap();
+        let stop_opt_in_config = ContainerConfig::from_uri(
+            "container:stop?containerId=mock-id&allowHeaderOverrides=true",
+        )
+        .unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        let mock = RecordingDocker::new(true);
+
+        let outcome = dispatch_producer(&mock, &run_config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        assert_eq!(
+            exchange
+                .input
+                .header(HEADER_CONTAINER_ID)
+                .and_then(|v| v.as_str()),
+            Some("mock-id")
+        );
+
+        let err = dispatch_producer(&mock, &stop_default_config, &mut exchange)
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_CONTAINER_ID),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(
+            !mock_calls(&mock)
+                .iter()
+                .any(|call| call.starts_with("stop:")),
+            "no stop call expected when result header is gated"
+        );
+
+        let outcome = dispatch_producer(&mock, &stop_opt_in_config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        assert!(
+            mock_calls(&mock).contains(&"stop:mock-id".to_string()),
+            "expected stop:mock-id call, got: {:?}",
+            mock_calls(&mock)
+        );
+        untrack_container("mock-id");
+    }
+
+    #[tokio::test]
+    async fn handler_exec_uri_only_default_succeeds() {
+        let config =
+            ContainerConfig::from_uri("container:exec?containerId=c1&cmd=echo hi").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        let mock = RecordingDocker::new(false);
+
+        let outcome = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        let calls = mock_calls(&mock);
+        assert!(
+            calls.contains(&"create_exec:c1".to_string()),
+            "expected create_exec:c1 call, got: {:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|call| call.starts_with("run_exec:")),
+            "expected a run_exec call, got: {:?}",
+            calls
+        );
+        match &exchange.input.body {
+            Body::Text(text) => assert_eq!(text, "ok"),
+            other => panic!("expected Body::Text(\"ok\"), got: {:?}", other),
+        }
+        assert_eq!(
+            exchange
+                .input
+                .header(HEADER_EXIT_CODE)
+                .and_then(|v| v.as_i64()),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn handler_gate_fires_before_operation_resolution() {
+        let config = ContainerConfig::from_uri("container:run?image=nginx").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        exchange.input.set_header(
+            HEADER_ACTION,
+            serde_json::Value::String("bogus".to_string()),
+        );
+        let mock = RecordingDocker::new(false);
+
+        let err = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::ProcessorError(msg) => {
+                assert!(
+                    msg.contains(HEADER_ACTION),
+                    "unexpected error message: {}",
+                    msg
+                );
+                assert!(
+                    !msg.contains("Unknown container operation"),
+                    "gate must fire before operation resolution, got: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected ProcessorError, got: {:?}", other),
+        }
+        assert!(mock_calls(&mock).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handler_lifecycle_stop_uses_config_container_id_without_header() {
+        let config = ContainerConfig::from_uri("container:stop?containerId=x").unwrap();
+        let mut exchange = Exchange::new(Message::new(""));
+        let mock = RecordingDocker::new(false);
+
+        let outcome = dispatch_producer(&mock, &config, &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Handled);
+        assert!(
+            mock_calls(&mock).contains(&"stop:x".to_string()),
+            "expected stop:x call, got: {:?}",
+            mock_calls(&mock)
         );
     }
 }

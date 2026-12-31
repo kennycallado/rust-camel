@@ -1,0 +1,18 @@
+{
+  "kind": "holistic",
+  "verdict": "APPROVE",
+  "reviewer": "@experts/e_opus",
+  "fallback_for": "@reviewers/r_gpt",
+  "fallback_reason": "r_gpt usage limit reached (429/quota), per mission 863 model policy",
+  "impl_hash": "sha256:7920042f57db0b406dcb96961e724bf5cc0c039a",
+  "head": "7920042f57db0b406dcb96961e724bf5cc0c039a",
+  "date": "2026-12-31",
+  "change": "container-header-overrides",
+  "mission": 863,
+  "bd": "rc-20kax",
+  "rounds": "round 1 APPROVE-WITH-FINDINGS (1 important commit-subject, 8 minor); round 2 APPROVE after fix commit 7920042f5",
+  "findings": {
+    "round1_important": ["breaking change not marked in commits (fixed by 7920042f5 fix(container)!: ... Bd: rc-20kax)"],
+    "round1_minor": ["double cleanup error prefix (accepted)", "redundant allowlist re-normalization (fixed)", "Deferred unused operation name (fixed)", "README containerId description (fixed)", "mock-id tracker test isolation (harmless)", "network-create README example pre-existing order"]
+  }
+}
