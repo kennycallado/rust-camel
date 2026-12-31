@@ -695,6 +695,14 @@ impl DefaultRouteController {
     ) -> Result<ManagedRoute, CamelError> {
         let route_id = definition.route_id().to_string();
 
+        // Trace attributes are validated before host admission and before any
+        // destructure or installation, so a rejected declaration installs
+        // nothing and surfaces the typed grammar error.
+        if let Some(ref map) = definition.trace_attributes {
+            camel_api::validate_trace_attributes(&route_id, map)
+                .map_err(CamelError::TraceAttribute)?;
+        }
+
         let definition_info = definition.to_info();
 
         // Host admission: the ONE managed-build hook. `add_route`,

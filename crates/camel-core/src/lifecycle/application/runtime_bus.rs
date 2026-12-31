@@ -361,6 +361,7 @@ impl RouteRegistrationPort for RuntimeBus {
             Ok(_) => Ok(()),
             Err(CamelError::Transaction(err)) => Err(CamelError::Transaction(err)),
             Err(CamelError::HostCapability(err)) => Err(CamelError::HostCapability(err)),
+            Err(CamelError::TraceAttribute(err)) => Err(CamelError::TraceAttribute(err)),
             Err(CamelError::RouteError(msg)) => {
                 Err(CamelError::RouteError(format!("invalid state: {msg}")))
             }

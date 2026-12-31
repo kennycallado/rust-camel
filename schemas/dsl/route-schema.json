@@ -2800,6 +2800,10 @@
             "$ref": "#/$defs/RouteDslStep"
           },
           "type": "array"
+        },
+        "trace": {
+          "$ref": "#/$defs/RouteDslTrace",
+          "description": "Route-level trace metadata (`trace.attributes`) validated at route\nload and stored on the route definition; not attached to spans by this\nchange (Follow-up B owns root-span attachment). Raw capture preserves\nmalformed and duplicate map entries for route-and-path diagnostics; an\nexplicit `null` is preserved (`deserialize_present_trace`) and rejected\nby the loader as a non-map shape."
         }
       },
       "required": [
@@ -3044,6 +3048,19 @@
           "$ref": "#/$defs/MetricStep"
         }
       ]
+    },
+    "RouteDslTrace": {
+      "additionalProperties": false,
+      "description": "Schema-only shape of the route `trace` block: a single optional\n`attributes` map of scalar values. Read by `schemars` schema generation\nonly; the loader validates the raw [`RouteDslRoute::trace`] value itself so\nerrors name the route id and document path.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TraceAttributeValue"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
     },
     "RoutingSlipData": {
       "additionalProperties": false,
@@ -3990,6 +4007,23 @@
         "to"
       ],
       "type": "object"
+    },
+    "TraceAttributeValue": {
+      "anyOf": [
+        {
+          "description": "A string value.",
+          "type": "string"
+        },
+        {
+          "description": "A boolean value.",
+          "type": "boolean"
+        },
+        {
+          "description": "A numeric value.",
+          "type": "number"
+        }
+      ],
+      "description": "A literal scalar value attached to the root span as a trace attribute."
     },
     "TransactedData": {
       "additionalProperties": false,

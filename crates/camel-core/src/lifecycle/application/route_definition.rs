@@ -1,6 +1,7 @@
 // lifecycle/application/route_definition.rs
 // Route definition and builder-step types. Route (compiled artifact) lives in adapters.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use camel_api::HostRequirements;
@@ -860,6 +861,13 @@ pub struct RouteDefinition {
     /// author states their requirements here instead. [`HostRequirements::Unknown`]
     /// is the safe default: a restricted host rejects it.
     pub(crate) extension_requirements: HostRequirements,
+    /// Declared route metadata validated at route load and stored on the
+    /// route definition; inert until consumed by the tracing layer.
+    ///
+    /// `None` means the route declares no trace attributes. Staging validates
+    /// the map through [`camel_api::validate_trace_attributes`] and rejects
+    /// invalid keys or values with [`camel_api::CamelError::TraceAttribute`].
+    pub(crate) trace_attributes: Option<BTreeMap<String, camel_api::TraceAttributeValue>>,
 }
 
 impl RouteDefinition {
@@ -884,6 +892,7 @@ impl RouteDefinition {
             startup_order: 1000,
             source_hash: None,
             extension_requirements: HostRequirements::Unknown,
+            trace_attributes: None,
         }
     }
 
@@ -1127,6 +1136,25 @@ impl RouteDefinition {
 
     pub fn source_hash(&self) -> Option<u64> {
         self.source_hash
+    }
+
+    /// Set the route's literal trace attributes.
+    ///
+    /// Staging validates the map through
+    /// [`camel_api::validate_trace_attributes`] before any route is installed;
+    /// an invalid key or value rejects registration with
+    /// `CamelError::TraceAttribute`.
+    pub fn with_trace_attributes(
+        mut self,
+        attributes: BTreeMap<String, camel_api::TraceAttributeValue>,
+    ) -> Self {
+        self.trace_attributes = Some(attributes);
+        self
+    }
+
+    /// The route's declared trace attributes, if any.
+    pub fn trace_attributes(&self) -> Option<&BTreeMap<String, camel_api::TraceAttributeValue>> {
+        self.trace_attributes.as_ref()
     }
 
     /// Extract the metadata fields needed for introspection.

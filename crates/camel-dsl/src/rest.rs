@@ -647,6 +647,7 @@ fn lower_operation(
         // is a seam route — `Some(_)` even when the block declares no table —
         // while `error_handler` stays `None` exactly as before.
         http_error_mapping: Some(seam_error_mapping(rest.error_mapping.as_ref())),
+        trace: None,
     })
 }
 

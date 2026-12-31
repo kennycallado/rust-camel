@@ -21,6 +21,7 @@ impl RuntimeExecutionAdapter {
 fn to_domain(e: CamelError) -> DomainError {
     match e {
         CamelError::HostCapability(err) => DomainError::HostCapability(err),
+        CamelError::TraceAttribute(err) => DomainError::TraceAttribute(err),
         other => DomainError::InvalidState(other.to_string()),
     }
 }

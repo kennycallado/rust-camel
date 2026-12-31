@@ -787,6 +787,11 @@ impl RouteCompilerExt<'_> {
         )
         .map_err(CamelError::HostCapability)?;
 
+        if let Some(map) = def.trace_attributes.as_ref() {
+            camel_api::validate_trace_attributes(def.route_id(), map)
+                .map_err(CamelError::TraceAttribute)?;
+        }
+
         let route_id = def.route_id().to_string();
         let transport = transport_from_uri(def.from_uri());
         // Reply ownership (bd rc-c3vds) is keyed on the consumer SCHEME, not

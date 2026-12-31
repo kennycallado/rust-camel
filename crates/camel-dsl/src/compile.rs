@@ -349,6 +349,10 @@ fn compile_declarative_route_body(
         .with_auto_startup(route.auto_startup)
         .with_startup_order(route.startup_order);
 
+    if let Some(attrs) = route.trace_attributes {
+        definition = definition.with_trace_attributes(attrs);
+    }
+
     if let Some(concurrency) = route.concurrency {
         definition = match concurrency {
             DeclarativeConcurrency::Sequential => {
@@ -485,6 +489,20 @@ pub fn compile_declarative_route_to_canonical(
             ));
         }
     }
+    if route
+        .trace_attributes
+        .as_ref()
+        .is_some_and(|m| !m.is_empty())
+    {
+        // Route trace metadata is not part of CanonicalRouteSpec v2: never
+        // dropped silently on the canonical/hot-reload path.
+        if !allow_loss {
+            return Err(CamelError::RouteError(
+                "routes with trace cannot use the canonical/hot-reload path (not yet supported)"
+                    .into(),
+            ));
+        }
+    }
     if !allow_loss {
         if route.error_handler.is_some() {
             return Err(CamelError::RouteError(
@@ -517,6 +535,17 @@ pub fn compile_declarative_route_to_canonical(
         if route.http_error_mapping.is_some() {
             report.dropped_fields.push(CanonicalFieldLoss {
                 field: "http_error_mapping",
+                reason: "not supported by CanonicalRouteSpec v2".to_string(),
+                target_version: camel_api::CANONICAL_CONTRACT_VERSION,
+            });
+        }
+        if route
+            .trace_attributes
+            .as_ref()
+            .is_some_and(|m| !m.is_empty())
+        {
+            report.dropped_fields.push(CanonicalFieldLoss {
+                field: "trace",
                 reason: "not supported by CanonicalRouteSpec v2".to_string(),
                 target_version: camel_api::CANONICAL_CONTRACT_VERSION,
             });
@@ -2755,6 +2784,10 @@ fn validate_route(route: &DeclarativeRoute) -> Result<(), CamelError> {
     if let Some(ref eh) = route.error_handler {
         validate_error_handler(eh)?;
     }
+    if let Some(ref attrs) = route.trace_attributes {
+        camel_api::validate_trace_attributes(&route.route_id, attrs)
+            .map_err(CamelError::TraceAttribute)?;
+    }
     Ok(())
 }
 
@@ -3570,6 +3603,7 @@ mod tests {
         "RouteError",
         "StreamLimitExceeded",
         "TemplateReload",
+        "TraceAttribute",
         "TypeConversionFailed",
         "Unauthenticated",
         "Unauthorized",
@@ -3595,6 +3629,7 @@ mod tests {
         "EndpointUri",
         "HostCapability",
         "TemplateReload",
+        "TraceAttribute",
         "UserMetric",
     ];
 
@@ -3615,7 +3650,7 @@ mod tests {
     fn test_exception_kind_vocabulary_classification_guard() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            33,
+            34,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert_eq!(
@@ -3623,8 +3658,8 @@ mod tests {
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            33
-        ); // dupe+omission swap would keep len==33
+            34
+        ); // dupe+omission swap would keep len==34
 
         let vocab = supported_exception_kinds();
 
@@ -3737,7 +3772,7 @@ mod tests {
     fn all_camel_error_variants_includes_with_cleanup() {
         assert_eq!(
             ALL_CAMEL_ERROR_VARIANTS.len(),
-            33,
+            34,
             "ALL_CAMEL_ERROR_VARIANTS must enumerate every CamelError variant"
         );
         assert!(
@@ -7248,6 +7283,7 @@ routes:
             security_policy: None,
             unit_of_work: None,
             steps: vec![DeclarativeStep::Stop],
+            trace_attributes: None,
         };
         let result = compile_declarative_route(route);
         assert!(result.is_ok());
@@ -7272,6 +7308,7 @@ routes:
             security_policy: None,
             unit_of_work: None,
             steps: vec![],
+            trace_attributes: None,
         };
         let result = compile_declarative_route(route);
         assert!(result.is_ok());
@@ -7295,6 +7332,7 @@ routes:
             security_policy: None,
             unit_of_work: None,
             steps: vec![DeclarativeStep::To(ToStepDef::new("log:out"))],
+            trace_attributes: None,
         };
         let result = compile_declarative_route(route);
         assert!(result.is_ok());
@@ -7649,6 +7687,7 @@ routes:
             security_policy: None,
             unit_of_work: None,
             steps,
+            trace_attributes: None,
         }
     }
 
@@ -8206,6 +8245,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let msg = match compile_declarative_route(route) {
             Err(e) => e.to_string(),
@@ -8401,6 +8441,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let def = compile_declarative_route_with_stream_cache_threshold(route, 1024, ctx).unwrap();
         assert!(def.security_policy_config().is_some());
@@ -8429,6 +8470,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let result = compile_declarative_route_to_canonical(route, false);
         assert!(result.is_err());
@@ -8469,6 +8511,7 @@ routes:
                     stop_on_exception: false,
                     steps: vec![],
                 })],
+                trace_attributes: None,
             };
             let (spec, _) = compile_declarative_route_to_canonical(route, false).unwrap();
             let CanonicalStepSpec::Split { expression, .. } = &spec.steps[0] else {
@@ -8507,6 +8550,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let err = compile_declarative_route_to_canonical(route, false).expect_err("expected error");
         assert!(err.to_string().contains("error_handler"));
@@ -8531,6 +8575,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let err = compile_declarative_route_to_canonical(route, false).expect_err("expected error");
         assert!(err.to_string().contains("unit_of_work"));
@@ -8552,6 +8597,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let (spec, loss_report) =
             compile_declarative_route_to_canonical(route, false).expect("should succeed");
@@ -8585,6 +8631,7 @@ routes:
             steps: vec![DeclarativeStep::To(ToStepDef {
                 uri: "log:info".into(),
             })],
+            trace_attributes: None,
         };
         let (spec, loss_report) =
             compile_declarative_route_to_canonical(route, true).expect("should succeed");
@@ -8682,6 +8729,7 @@ routes:
                 on_failure: None,
             }),
             steps: vec![],
+            trace_attributes: None,
         };
         let (spec, report) = compile_declarative_route_to_canonical(route, true).unwrap();
         assert_eq!(spec.route_id, "r1");
@@ -8708,6 +8756,7 @@ routes:
             security_policy: None,
             unit_of_work: None,
             steps: vec![],
+            trace_attributes: None,
         };
         let err = compile_declarative_route_to_canonical(route, false)
             .unwrap_err()
@@ -8740,6 +8789,7 @@ routes:
                 on_failure: None,
             }),
             steps: vec![],
+            trace_attributes: None,
         };
         let (spec, report) = compile_declarative_route_to_canonical(route, true).unwrap();
         assert_eq!(spec.route_id, "r1");
@@ -8764,6 +8814,7 @@ routes:
             security_policy: None,
             unit_of_work: None,
             steps: vec![],
+            trace_attributes: None,
         };
         let (spec, report) = compile_declarative_route_to_canonical(route, true).unwrap();
         assert_eq!(spec.route_id, "r1");
@@ -9903,6 +9954,7 @@ routes:
                 ],
             })],
             http_error_mapping: None,
+            trace_attributes: None,
         };
         let Err(CamelError::Transaction(TransactionError::DynamicTargetUnprovable { step })) =
             compile_declarative_route(route)

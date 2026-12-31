@@ -126,6 +126,14 @@ pub enum DiscoveryError {
     /// surface as [`DiscoveryError::VirtualStore`] instead.
     #[error("Invalid virtual route source plan entry {path}: {reason}")]
     InvalidVirtualSourcePlan { path: String, reason: String },
+
+    /// Typed trace-attribute load error preserved from route parsing.
+    #[error("Trace attribute error in {path}: {source}")]
+    TraceAttribute {
+        path: String,
+        #[source]
+        source: camel_api::CamelError,
+    },
 }
 
 impl DiscoveryError {
@@ -153,6 +161,7 @@ impl DiscoveryError {
             Self::VirtualStore(_) => "virtual_store",
             Self::MalformedVirtualConfig { .. } => "malformed_virtual_config",
             Self::InvalidVirtualSourcePlan { .. } => "invalid_virtual_source_plan",
+            Self::TraceAttribute { .. } => "trace_attribute",
         }
     }
 
@@ -176,9 +185,26 @@ impl DiscoveryError {
             | Self::MaterializationFailed { path, .. }
             | Self::TemplateSpec { path, .. }
             | Self::MalformedVirtualConfig { path, .. }
-            | Self::InvalidVirtualSourcePlan { path, .. } => Some(path),
+            | Self::InvalidVirtualSourcePlan { path, .. }
+            | Self::TraceAttribute { path, .. } => Some(path),
             Self::MaterializationFailures { .. } | Self::VirtualStore(_) => None,
         }
+    }
+}
+
+/// Map a final route-parse error to its discovery variant while preserving
+/// typed trace-attribute rejections as [`DiscoveryError::TraceAttribute`].
+fn route_parse_error(
+    path: &str,
+    error: camel_api::CamelError,
+    wrap: impl FnOnce(String, String) -> DiscoveryError,
+) -> DiscoveryError {
+    match error {
+        e @ camel_api::CamelError::TraceAttribute(_) => DiscoveryError::TraceAttribute {
+            path: path.to_string(),
+            source: e,
+        },
+        other => wrap(path.to_string(), other.to_string()),
     }
 }
 
@@ -938,9 +964,11 @@ fn parse_document_routes(
                     KeyProvenance::Substituted,
                 )
             })
-            .map_err(|e| DiscoveryError::Yaml {
-                path: path_str.to_string(),
-                error: e.to_string(),
+            .map_err(|e| {
+                route_parse_error(path_str, e, |path, error| DiscoveryError::Yaml {
+                    path,
+                    error,
+                })
             })?;
             // Source hash finalization is post-parse: raw content plus every
             // referenced script's contents (the sink dedups the probe-then-
@@ -1038,10 +1066,9 @@ fn parse_document_routes(
                                 &content,
                                 KeyProvenance::Substituted,
                             );
-                            return Err(DiscoveryError::Json {
-                                path: path_str.to_string(),
-                                error: error.to_string(),
-                            });
+                            return Err(route_parse_error(path_str, error, |path, error| {
+                                DiscoveryError::Json { path, error }
+                            }));
                         }
                         // Same unresolved-variable mapping as today.
                         Err(var_name) => {
@@ -1191,6 +1218,9 @@ fn materialize_templated_routes(
                         }
                     }
                     camel_api::CamelError::Config(msg) => TemplateError::InvalidBody(msg.clone()),
+                    camel_api::CamelError::TraceAttribute(e) => {
+                        TemplateError::TraceAttribute(e.clone())
+                    }
                     other => TemplateError::InvalidBody(other.to_string()),
                 };
                 failures.push(MaterializationFailure {
@@ -1306,10 +1336,19 @@ mod tests {
                 path: p(),
                 reason: "x".into(),
             },
+            DiscoveryError::TraceAttribute {
+                path: p(),
+                source: camel_api::CamelError::TraceAttribute(
+                    camel_api::TraceAttributeError::InvalidKey {
+                        route_id: "r".into(),
+                        key: "tenant".into(),
+                    },
+                ),
+            },
         ];
-        assert_eq!(errors.len(), 16, "one instance per variant");
+        assert_eq!(errors.len(), 17, "one instance per variant");
         let classes: std::collections::HashSet<&str> = errors.iter().map(|e| e.class()).collect();
-        assert_eq!(classes.len(), 16, "class strings must be distinct");
+        assert_eq!(classes.len(), 17, "class strings must be distinct");
         for class in &classes {
             assert!(
                 !class.contains('{') && !class.contains(':') && !class.contains('}'),

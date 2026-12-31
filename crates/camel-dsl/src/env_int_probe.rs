@@ -26,14 +26,18 @@
 //! narrowing, and negatives are enforced by the real parse, not by
 //! heuristics.
 //!
-//! Stay-out subtrees (paths whose FIRST segment is `templates` or
-//! `templated_routes`): `templated_routes.parameters` is
+//! Stay-out subtrees: paths whose FIRST segment is `templates` or
+//! `templated_routes` (`templated_routes.parameters` is
 //! `BTreeMap<String, String>` by contract, so a coerced number there can only
 //! fail a subset — such candidates would be dead weight against the shared
 //! cap; template bodies (`templates[].routes[]`) are untyped at document
 //! parse, and their typing happens at MATERIALIZATION, which the
-//! document-parse probe never observes. Every other subtree (`routes:`,
-//! `rest:`, `mcp:`) joins the candidate set and shares ONE cap.
+//! document-parse probe never observes), plus route trace attributes
+//! (`routes[*].trace` — trace values are typed
+//! `TraceAttributeValue` and must remain strings; coercing a numeric-looking
+//! placeholder would both fail the typed parse and consume the shared cap).
+//! Every other subtree (`routes:` outside `trace`, `rest:`, `mcp:`) joins the
+//! candidate set and shares ONE cap.
 //!
 //! Compatibility classes: (a) `routes:`-only repairs are preserved — their
 //! candidate set and document order are identical under the widened filter —
@@ -293,14 +297,19 @@ fn candidates<T: ProbeDoc>(tree: &T, provenance: &[ProvenancePath]) -> Vec<Prove
 }
 
 /// Stay-out subtrees: `templates` bodies are untyped at document parse (their
-/// typing happens at materialization, which this probe never observes) and
-/// `templated_routes.parameters` is `BTreeMap<String, String>` by contract. A
-/// coerced number can never repair either position, so these numeric-looking
-/// leaves must not consume the shared cap.
+/// typing happens at materialization, which this probe never observes),
+/// `templated_routes.parameters` is `BTreeMap<String, String>` by contract,
+/// and `routes[*].trace` values are typed `TraceAttributeValue` strings. A
+/// coerced number can never repair any of these positions, so these
+/// numeric-looking leaves must not consume the shared cap.
 fn is_stay_out_subtree(path: &[ProvenanceSeg]) -> bool {
     matches!(
         path.first(),
         Some(ProvenanceSeg::Key(key)) if key == "templates" || key == "templated_routes"
+    ) || matches!(
+        path,
+        [ProvenanceSeg::Key(routes), ProvenanceSeg::Index(_), ProvenanceSeg::Key(trace), ..]
+            if routes == "routes" && trace == "trace"
     )
 }
 

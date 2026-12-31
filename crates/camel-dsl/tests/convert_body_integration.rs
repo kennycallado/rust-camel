@@ -175,6 +175,7 @@ fn declarative_step_convert_body_to_json_compiles_correctly() {
         security_policy: None,
         unit_of_work: None,
         steps: vec![DeclarativeStep::ConvertBodyTo(BodyTypeDef::Json)],
+        trace_attributes: None,
     };
 
     let def = compile_declarative_route(route).expect("compile should succeed");
@@ -209,6 +210,7 @@ fn declarative_step_convert_body_to_all_types_compile() {
             security_policy: None,
             unit_of_work: None,
             steps: vec![DeclarativeStep::ConvertBodyTo(body_type_def)],
+            trace_attributes: None,
         };
 
         let def = compile_declarative_route(route)

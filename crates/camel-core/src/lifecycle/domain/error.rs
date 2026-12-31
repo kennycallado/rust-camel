@@ -1,6 +1,6 @@
 use std::fmt;
 
-use camel_api::HostCapabilityError;
+use camel_api::{HostCapabilityError, TraceAttributeError};
 
 /// Error type for lifecycle commands handled by the domain layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,11 @@ pub enum DomainError {
     /// Carried typed so the rejection crosses the domain and the registration
     /// port without being flattened into text.
     HostCapability(HostCapabilityError),
+    /// A route declared invalid trace attributes.
+    ///
+    /// Carried typed so the grammar rejection crosses the domain and the
+    /// registration port without being flattened into text.
+    TraceAttribute(TraceAttributeError),
 }
 
 impl fmt::Display for DomainError {
@@ -35,6 +40,7 @@ impl fmt::Display for DomainError {
             DomainError::AlreadyExists(id) => write!(f, "already exists: {id}"),
             DomainError::InvalidState(msg) => write!(f, "invalid state: {msg}"),
             DomainError::HostCapability(err) => write!(f, "{err}"),
+            DomainError::TraceAttribute(err) => write!(f, "{err}"),
         }
     }
 }

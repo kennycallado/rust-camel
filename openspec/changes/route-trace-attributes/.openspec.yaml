@@ -1,0 +1,10 @@
+schema: expert-gated
+created: 2026-12-31
+# skip_specs: canonical openspec/specs/trace-model/spec.md already carries the
+# normative requirement "Route-level trace attributes enrich the root span"
+# (ADDED from archived 2026-12-27-user-telemetry-contract) and the MODIFIED
+# "No duration attribute on spans" root-span scenario. This change implements
+# that requirement (Follow-up A: DSL block + load-time validation) without
+# changing any canonical wording; Follow-up B owns span attachment at export.
+skip_specs: true
+skip_specs_reason: Canonical openspec/specs/trace-model/spec.md already carries the "Route-level trace attributes enrich the root span" requirement and every load-time clause/scenario implemented here; no canonical wording changes, so no delta is authored.

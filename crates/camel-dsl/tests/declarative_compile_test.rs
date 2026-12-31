@@ -23,6 +23,7 @@ fn declarative_route_compiles_literal_steps_and_route_metadata() {
             DeclarativeStep::Log(LogStepDef::info("hello")),
             DeclarativeStep::To(ToStepDef::new("mock:out")),
         ],
+        trace_attributes: None,
     };
 
     let def = compile_declarative_route(route).unwrap();
@@ -52,6 +53,7 @@ fn declarative_script_compiles_to_dedicated_runtime_step() {
                 source: "do something".into(),
             },
         })],
+        trace_attributes: None,
     };
 
     let def = compile_declarative_route(route).unwrap();
@@ -107,6 +109,7 @@ fn declarative_language_steps_are_deferred_to_runtime_registry() {
                 otherwise: Some(vec![DeclarativeStep::To(ToStepDef::new("mock:otherwise"))]),
             }),
         ],
+        trace_attributes: None,
     };
 
     let def = compile_declarative_route(route).unwrap();

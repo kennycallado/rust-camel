@@ -15,7 +15,7 @@ use tracing::{debug, error, info};
 use camel_api::error_handler::ExceptionDisposition;
 use camel_api::{
     CamelError, CanonicalLossReport, CanonicalRouteSpec, EndpointUri, EndpointUriError,
-    StreamSplitConfig, StreamSplitFormat,
+    StreamSplitConfig, StreamSplitFormat, TraceAttributeValue,
 };
 use camel_core::route::RouteDefinition;
 
@@ -642,6 +642,86 @@ pub(crate) fn valid_header_token(name: &str) -> bool {
         })
 }
 
+/// Parse and validate a route's raw `trace` block.
+///
+/// Shape failures name the route id and document path: non-map `trace`,
+/// non-string map keys, unknown top-level keys, non-map `attributes`,
+/// non-string attribute keys, and non-scalar attribute values. Duplicate raw
+/// keys follow the loader's last-wins semantics (top-level keys and attribute
+/// entries overwrite earlier values), and the resulting effective map is
+/// validated through [`camel_api::validate_trace_attributes`] (count cap,
+/// reserved keys before grammar, expression marker before length).
+/// An absent block, an empty block, or an empty `attributes` map normalizes
+/// to `None` ("no declaration").
+fn parse_trace_block(
+    route_id: &str,
+    raw: Option<crate::route_ast::RouteDslRawValue>,
+) -> Result<Option<BTreeMap<String, TraceAttributeValue>>, CamelError> {
+    use crate::route_ast::RouteDslRawValue;
+
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let RouteDslRawValue::Map(entries) = raw else {
+        return Err(CamelError::RouteError(format!(
+            "route `{route_id}`: `trace` must be a map at `trace`"
+        )));
+    };
+    let mut attributes_raw: Option<&RouteDslRawValue> = None;
+    for (key, value) in &entries {
+        let RouteDslRawValue::String(key) = key else {
+            return Err(CamelError::RouteError(format!(
+                "route `{route_id}`: `trace` map keys must be strings at `trace`"
+            )));
+        };
+        if key != "attributes" {
+            return Err(CamelError::RouteError(format!(
+                "route `{route_id}`: unknown field `{key}` at `trace.{key}` (only `attributes` is accepted)"
+            )));
+        }
+        attributes_raw = Some(value);
+    }
+    let Some(attributes_raw) = attributes_raw else {
+        return Ok(None);
+    };
+    let RouteDslRawValue::Map(attribute_entries) = attributes_raw else {
+        return Err(CamelError::RouteError(format!(
+            "route `{route_id}`: `trace.attributes` must be a map at `trace.attributes`"
+        )));
+    };
+    let mut effective: BTreeMap<String, &RouteDslRawValue> = BTreeMap::new();
+    for (key, value) in attribute_entries {
+        let RouteDslRawValue::String(key) = key else {
+            return Err(CamelError::RouteError(format!(
+                "route `{route_id}`: `trace.attributes` map keys must be strings at `trace.attributes`"
+            )));
+        };
+        effective.insert(key.clone(), value);
+    }
+    if effective.is_empty() {
+        return Ok(None);
+    }
+    let mut map = BTreeMap::new();
+    for (key, value) in effective {
+        let converted = match value {
+            RouteDslRawValue::String(s) => TraceAttributeValue::String(s.clone()),
+            RouteDslRawValue::Bool(b) => TraceAttributeValue::Bool(*b),
+            RouteDslRawValue::Number(n) => TraceAttributeValue::Number(n.clone()),
+            RouteDslRawValue::Null
+            | RouteDslRawValue::NonFiniteNumber(_)
+            | RouteDslRawValue::Seq(_)
+            | RouteDslRawValue::Map(_) => {
+                return Err(CamelError::RouteError(format!(
+                    "route `{route_id}`: `trace.attributes.{key}` must be a scalar string, bool, or number at `trace.attributes.{key}`"
+                )));
+            }
+        };
+        map.insert(key, converted);
+    }
+    camel_api::validate_trace_attributes(route_id, &map).map_err(CamelError::TraceAttribute)?;
+    Ok(Some(map))
+}
+
 pub(crate) fn route_dsl_to_declarative_route(
     route: RouteDslRoute,
     script_ctx: &ScriptLoadContext,
@@ -921,6 +1001,8 @@ pub(crate) fn route_dsl_to_declarative_route(
         None
     };
 
+    let trace_attributes = parse_trace_block(&route.id, route.trace)?;
+
     let steps = route
         .steps
         .into_iter()
@@ -944,6 +1026,7 @@ pub(crate) fn route_dsl_to_declarative_route(
         // lowering (plain-route YAML cannot author it — the
         // `#[serde(skip_deserializing)]` fence rejects the key).
         http_error_mapping: route.http_error_mapping,
+        trace_attributes,
     })
 }
 
@@ -7270,6 +7353,7 @@ routes:
             on_complete: None,
             on_failure: None,
             http_error_mapping: None,
+            trace: None,
         };
         let declarative =
             route_dsl_to_declarative_route(route, &ScriptLoadContext::new(None)).unwrap();
@@ -8683,5 +8767,39 @@ mod step_diagnostics_quiet_tests {
             Err(err) => err,
         };
         assert_eq!(err.to_string(), QUIET_YAML_MESSAGE);
+    }
+}
+
+#[cfg(test)]
+mod trace_attribute_shape_tests {
+    use super::*;
+    use crate::route_ast::RouteDslRawValue as Raw;
+
+    #[test]
+    fn non_string_trace_key_names_route_and_trace_path() {
+        let raw = Raw::Map(vec![(
+            Raw::Seq(vec![Raw::String("a".into())]),
+            Raw::String("x".into()),
+        )]);
+        let err = parse_trace_block("r", Some(raw))
+            .expect_err("non-string trace key must reject")
+            .to_string();
+        assert!(err.contains("r") && err.contains("trace"), "got: {err}");
+    }
+
+    #[test]
+    fn non_string_attribute_key_names_route_and_attributes_path() {
+        let attrs = Raw::Map(vec![(
+            Raw::Seq(vec![Raw::String("a".into())]),
+            Raw::String("x".into()),
+        )]);
+        let raw = Raw::Map(vec![(Raw::String("attributes".into()), attrs)]);
+        let err = parse_trace_block("r", Some(raw))
+            .expect_err("non-string attribute key must reject")
+            .to_string();
+        assert!(
+            err.contains("r") && err.contains("trace.attributes"),
+            "got: {err}"
+        );
     }
 }

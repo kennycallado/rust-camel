@@ -517,6 +517,41 @@ async fn staging_attaches_plan_before_consumer_start_all_schemes() {
 }
 
 #[tokio::test]
+async fn compile_route_definition_rejects_invalid_trace_attributes() {
+    use crate::lifecycle::adapters::route_controller::DefaultRouteController;
+    use crate::shared::components::domain::Registry;
+    use camel_api::{TraceAttributeError, TraceAttributeValue};
+    use std::collections::BTreeMap;
+
+    let component_registry = Arc::new(std::sync::Mutex::new(Registry::new()));
+    let controller = DefaultRouteController::new(
+        component_registry,
+        Arc::new(camel_api::NoopPlatformService::default()),
+    );
+
+    let attr_map: BTreeMap<String, TraceAttributeValue> =
+        [("route_id".to_string(), TraceAttributeValue::Bool(true))]
+            .into_iter()
+            .collect();
+    let route_id = "bad-trace-route".to_string();
+    let def = RouteDefinition::new("direct:x", vec![])
+        .with_route_id(route_id.clone())
+        .with_trace_attributes(attr_map);
+
+    let result = controller.compile_route_definition(def);
+    let Err(CamelError::TraceAttribute(e)) = result else {
+        panic!("expected TraceAttribute, got {result:?}");
+    };
+    assert_eq!(
+        e,
+        TraceAttributeError::ReservedKey {
+            route_id,
+            key: "route_id".into(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn gate_ack_does_not_excuse_failed_sibling() {
     use std::collections::HashMap;
 

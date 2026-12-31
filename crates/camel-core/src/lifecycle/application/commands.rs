@@ -253,6 +253,7 @@ async fn handle_register(
             // `RegisterRoute` must be able to match the error.
             return Err(match runtime_err {
                 DomainError::HostCapability(err) => CamelError::HostCapability(err),
+                DomainError::TraceAttribute(err) => CamelError::TraceAttribute(err),
                 _ => CamelError::RouteError(format!(
                     "runtime registration failed for route '{route_id}': {failure_text}"
                 )),
@@ -317,6 +318,7 @@ pub(crate) async fn handle_register_internal(
         return Err(match domain_err {
             DomainError::InvalidState(msg) => CamelError::RouteError(msg),
             DomainError::HostCapability(err) => CamelError::HostCapability(err),
+            DomainError::TraceAttribute(err) => CamelError::TraceAttribute(err),
             other => other.into(),
         });
     }

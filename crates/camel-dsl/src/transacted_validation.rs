@@ -506,6 +506,7 @@ mod tests {
             unit_of_work: None,
             steps,
             http_error_mapping: None,
+            trace_attributes: None,
         }
     }
 

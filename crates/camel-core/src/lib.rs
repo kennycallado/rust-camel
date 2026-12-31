@@ -204,6 +204,7 @@ impl From<lifecycle::domain::DomainError> for CamelError {
     fn from(e: lifecycle::domain::DomainError) -> Self {
         match e {
             lifecycle::domain::DomainError::HostCapability(err) => CamelError::HostCapability(err),
+            lifecycle::domain::DomainError::TraceAttribute(err) => CamelError::TraceAttribute(err),
             other => CamelError::RouteError(other.to_string()),
         }
     }

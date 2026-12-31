@@ -4,4 +4,13 @@ import type { RouteDslErrorHandler } from "./RouteDslErrorHandler";
 import type { RouteDslSecurityPolicy } from "./RouteDslSecurityPolicy";
 import type { RouteDslStep } from "./RouteDslStep";
 
-export type RouteDslRoute = { id: string, from: string, parameters: { [key in string]: string }, steps: Array<RouteDslStep>, auto_startup: boolean, startup_order: number, sequential: boolean, concurrent: number | null, error_handler: RouteDslErrorHandler | null, circuit_breaker: RouteDslCircuitBreaker | null, security_policy: RouteDslSecurityPolicy | null, on_complete: string | null, on_failure: string | null, };
+export type RouteDslRoute = { id: string, from: string, parameters: { [key in string]: string }, steps: Array<RouteDslStep>, auto_startup: boolean, startup_order: number, sequential: boolean, concurrent: number | null, error_handler: RouteDslErrorHandler | null, circuit_breaker: RouteDslCircuitBreaker | null, security_policy: RouteDslSecurityPolicy | null, on_complete: string | null, on_failure: string | null, 
+/**
+ * Route-level trace metadata (`trace.attributes`) validated at route
+ * load and stored on the route definition; not attached to spans by this
+ * change (Follow-up B owns root-span attachment). Raw capture preserves
+ * malformed and duplicate map entries for route-and-path diagnostics; an
+ * explicit `null` is preserved (`deserialize_present_trace`) and rejected
+ * by the loader as a non-map shape.
+ */
+trace?: { attributes?: { [key in string]: string | number | boolean } }, };

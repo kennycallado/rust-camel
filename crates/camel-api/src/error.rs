@@ -488,6 +488,12 @@ pub enum CamelError {
     #[error(transparent)]
     HostCapability(#[from] crate::host_capability::HostCapabilityError),
 
+    /// Typed load-time failure from the route-level `trace.attributes` grammar
+    /// (route-trace-attributes capability). Carries the route id and offending
+    /// key so operators can discriminate programmatically.
+    #[error(transparent)]
+    TraceAttribute(#[from] crate::trace_attributes::TraceAttributeError),
+
     /// Cleanup-context carry: a primary pipeline failure plus the typed
     /// finalization uncertainty observed after it.
     ///
@@ -609,6 +615,7 @@ impl Clone for CamelError {
             Self::UserMetric(e) => Self::UserMetric(e.clone()),
             Self::ConfigInstrument(e) => Self::ConfigInstrument(e.clone()),
             Self::HostCapability(e) => Self::HostCapability(e.clone()),
+            Self::TraceAttribute(e) => Self::TraceAttribute(e.clone()),
             Self::WithCleanup {
                 primary,
                 cleanup,
@@ -662,6 +669,7 @@ impl CamelError {
             Self::UserMetric(_) => "config",
             Self::ConfigInstrument(_) => "config",
             Self::HostCapability(_) => "host_capability",
+            Self::TraceAttribute(_) => "config",
             Self::WithCleanup { .. } => self.primary().classify(),
             _ => "unknown",
         }
@@ -712,6 +720,7 @@ impl CamelError {
             Self::UserMetric(_) => "UserMetric",
             Self::ConfigInstrument(_) => "ConfigInstrument",
             Self::HostCapability(_) => "HostCapability",
+            Self::TraceAttribute(_) => "TraceAttribute",
             Self::WithCleanup { .. } => self.primary().variant_name(),
         }
     }
@@ -772,7 +781,10 @@ impl From<std::io::Error> for CamelError {
 
 impl From<crate::template::TemplateError> for CamelError {
     fn from(err: crate::template::TemplateError) -> Self {
-        CamelError::Config(err.to_string())
+        match err {
+            crate::template::TemplateError::TraceAttribute(e) => CamelError::TraceAttribute(e),
+            other => CamelError::Config(other.to_string()),
+        }
     }
 }
 
@@ -1452,6 +1464,7 @@ mod variant_name_tests {
         CamelError, ConfigValidationError, EndpointUriError, ExpressionErrorClass,
         OpaqueErrorSource, RedactedJson,
     };
+    use crate::trace_attributes::TraceAttributeError;
     use crate::transaction::{TransactionError, TransactionOutcome};
     use std::sync::Arc;
 
@@ -1608,11 +1621,18 @@ mod variant_name_tests {
                 }),
                 "HostCapability",
             ),
+            (
+                CamelError::TraceAttribute(TraceAttributeError::ReservedKey {
+                    route_id: "r".into(),
+                    key: "duration_ms".into(),
+                }),
+                "TraceAttribute",
+            ),
         ];
 
         assert_eq!(
             cases.len(),
-            33,
+            34,
             "variant_name_covers_all_variants must cover every CamelError variant; \
              extend this table and the camel-dsl classification guard"
         );

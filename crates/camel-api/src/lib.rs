@@ -70,6 +70,7 @@ pub mod template;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod throttler;
+pub mod trace_attributes;
 pub mod transaction;
 pub mod unit_of_work;
 pub mod user_metrics;
@@ -190,6 +191,11 @@ pub use ssrf::{SsrfPolicy, is_ssrf_blocked_ip};
 pub use step_lifecycle::{StepLifecycle, StepShutdownReason};
 pub use supervision::SupervisionConfig;
 pub use throttler::{ThrottleStrategy, ThrottlerConfig};
+pub use trace_attributes::{
+    MAX_TRACE_ATTRIBUTE_KEY_LEN, MAX_TRACE_ATTRIBUTE_VALUE_LEN, MAX_TRACE_ATTRIBUTES,
+    TraceAttributeError, TraceAttributeValue, is_reserved_trace_attribute_key,
+    is_valid_trace_attribute_key, validate_trace_attributes,
+};
 pub use transaction::{
     TransactionError, TransactionManager, TransactionOutcome, TransactionSession, TransactionState,
 };

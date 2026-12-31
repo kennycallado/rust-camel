@@ -122,6 +122,7 @@ fn canonical_route(mapping: Option<HttpErrorMapping>) -> DeclarativeRoute {
         unit_of_work: None,
         http_error_mapping: mapping,
         steps: vec![DeclarativeStep::Stop],
+        trace_attributes: None,
     }
 }
 

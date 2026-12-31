@@ -1,5 +1,7 @@
 pub use camel_api::{LanguageExpressionDef, StreamSplitConfig, ValueSourceDef};
 
+use std::collections::BTreeMap;
+
 use crate::route_ast::CredentialSourceDsl;
 
 #[derive(Default)]
@@ -286,6 +288,12 @@ pub struct DeclarativeRoute {
     /// authoring is deferred to the phase-3 errors catalog. The canonical
     /// compile path rejects/records it so it is never dropped silently.
     pub http_error_mapping: Option<camel_api::HttpErrorMapping>,
+    /// Route-level trace attributes: literal scalar metadata attached to the
+    /// route's root span. Produced ONLY by YAML/JSON `trace.attributes`
+    /// validation (normalized to `None` when the block is absent or empty);
+    /// the canonical compile path rejects/records it so it is never dropped
+    /// silently.
+    pub trace_attributes: Option<BTreeMap<String, camel_api::TraceAttributeValue>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

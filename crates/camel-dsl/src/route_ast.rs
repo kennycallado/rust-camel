@@ -248,6 +248,167 @@ pub struct RouteDslRoute {
     #[cfg_attr(feature = "schema", schemars(skip))]
     #[cfg_attr(feature = "schema", ts(skip))]
     pub http_error_mapping: Option<camel_api::HttpErrorMapping>,
+    /// Route-level trace metadata (`trace.attributes`) validated at route
+    /// load and stored on the route definition; not attached to spans by this
+    /// change (Follow-up B owns root-span attachment). Raw capture preserves
+    /// malformed and duplicate map entries for route-and-path diagnostics; an
+    /// explicit `null` is preserved (`deserialize_present_trace`) and rejected
+    /// by the loader as a non-map shape.
+    #[serde(default, deserialize_with = "deserialize_present_trace")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "RouteDslTrace", skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        ts(
+            type = "{ attributes?: { [key in string]: string | number | boolean } }",
+            optional
+        )
+    )]
+    pub trace: Option<RouteDslRawValue>,
+}
+
+/// Format-neutral raw value captured for route-level `trace` blocks.
+///
+/// Unlike [`serde_json::Value`], the map representation keeps entry order and
+/// duplicate keys, and map keys are raw values themselves. This lets
+/// `parse_trace_block` report malformed-key shape diagnostics naming the route
+/// id and document path, and apply the loader's last-wins semantics to
+/// duplicate entries before validation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RouteDslRawValue {
+    /// Explicit null.
+    Null,
+    /// Boolean scalar.
+    Bool(bool),
+    /// Numeric scalar.
+    Number(serde_json::Number),
+    /// Non-finite floating-point scalar (YAML `.inf`, `-.inf`, `.nan`).
+    ///
+    /// Kept as raw material so unrelated documents still deserialize;
+    /// `parse_trace_block` rejects it as a non-scalar trace attribute value.
+    NonFiniteNumber(f64),
+    /// String scalar.
+    String(String),
+    /// Sequence of raw values.
+    Seq(Vec<RouteDslRawValue>),
+    /// Ordered map entries; keys are raw values and duplicates are preserved.
+    Map(Vec<(RouteDslRawValue, RouteDslRawValue)>),
+}
+
+impl<'de> Deserialize<'de> for RouteDslRawValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RawValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawValueVisitor {
+            type Value = RouteDslRawValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any YAML or JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::Number(serde_json::Number::from(value)))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::Number(serde_json::Number::from(value)))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match serde_json::Number::from_f64(value) {
+                    Some(number) => RouteDslRawValue::Number(number),
+                    None => RouteDslRawValue::NonFiniteNumber(value),
+                })
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::String(value))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RouteDslRawValue::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<RouteDslRawValue>()? {
+                    values.push(value);
+                }
+                Ok(RouteDslRawValue::Seq(values))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some(key) = map.next_key::<RouteDslRawValue>()? {
+                    let value = map.next_value::<RouteDslRawValue>()?;
+                    entries.push((key, value));
+                }
+                Ok(RouteDslRawValue::Map(entries))
+            }
+        }
+
+        deserializer.deserialize_any(RawValueVisitor)
+    }
+}
+
+/// Schema-only shape of the route `trace` block: a single optional
+/// `attributes` map of scalar values. Read by `schemars` schema generation
+/// only; the loader validates the raw [`RouteDslRoute::trace`] value itself so
+/// errors name the route id and document path.
+#[cfg(feature = "schema")]
+#[allow(dead_code)] // read by schemars schema generation only
+#[derive(schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RouteDslTrace {
+    #[serde(default)]
+    attributes: BTreeMap<String, camel_api::TraceAttributeValue>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -765,6 +926,15 @@ where
     D: serde::Deserializer<'de>,
 {
     serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+/// Deserialize the raw route `trace` block, preserving an explicit `null` as
+/// `Some(RouteDslRawValue::Null)` distinct from an absent field (`None`).
+fn deserialize_present_trace<'de, D>(deserializer: D) -> Result<Option<RouteDslRawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    RouteDslRawValue::deserialize(deserializer).map(Some)
 }
 
 /// Deserialize an `Option<String>` value-source field, preserving an

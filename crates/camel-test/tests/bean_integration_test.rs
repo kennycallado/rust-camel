@@ -159,6 +159,7 @@ async fn test_simple_bean_route() {
             "orderService",
             "process",
         ))],
+        trace_attributes: None,
     };
 
     // Compile declarative route to route definition
@@ -224,6 +225,7 @@ async fn test_multi_step_bean_route() {
             DeclarativeStep::Bean(BeanStepDef::new("orderService", "process")),
             DeclarativeStep::Bean(BeanStepDef::new("auditService", "log")),
         ],
+        trace_attributes: None,
     };
 
     // Compile declarative route to route definition
@@ -286,6 +288,7 @@ async fn test_bean_with_validation() {
             "orderService",
             "validate",
         ))],
+        trace_attributes: None,
     };
 
     // Compile declarative route to route definition
@@ -375,6 +378,7 @@ async fn test_bean_route_with_other_steps() {
             DeclarativeStep::Bean(BeanStepDef::new("orderService", "process")),
             DeclarativeStep::To(ToStepDef::new("mock:result")),
         ],
+        trace_attributes: None,
     };
 
     // Compile declarative route to route definition
@@ -434,6 +438,7 @@ async fn test_unknown_bean_error() {
             "unknownService",
             "process",
         ))],
+        trace_attributes: None,
     };
 
     // Compile declarative route to route definition
@@ -490,6 +495,7 @@ async fn test_yaml_to_bean_execution() {
             "orderService",
             "process",
         ))],
+        trace_attributes: None,
     };
 
     // Compile declarative route (this is what happens after YAML parsing)

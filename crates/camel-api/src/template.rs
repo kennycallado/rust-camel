@@ -100,6 +100,10 @@ pub enum TemplateError {
     /// The referenced template id was never defined.
     #[error("template not found: {0}")]
     NotFound(String),
+
+    /// Route trace attributes failed validation while materializing a template.
+    #[error("trace attribute error: {0}")]
+    TraceAttribute(#[from] crate::trace_attributes::TraceAttributeError),
 }
 
 #[cfg(test)]
@@ -112,6 +116,25 @@ mod tests {
         let err = TemplateError::MissingParameter("host".into());
         let camel: CamelError = err.into();
         assert!(matches!(camel, CamelError::Config(_)));
+    }
+
+    #[test]
+    fn trace_attribute_template_error_preserves_typed_camel_error() {
+        use crate::error::CamelError;
+        let inner = crate::trace_attributes::TraceAttributeError::InvalidKey {
+            route_id: "r".into(),
+            key: "tenant".into(),
+        };
+        let template_err = TemplateError::from(inner.clone());
+        assert_eq!(
+            template_err.to_string(),
+            format!("trace attribute error: {inner}")
+        );
+        let camel: CamelError = template_err.into();
+        match camel {
+            CamelError::TraceAttribute(e) => assert_eq!(e, inner),
+            other => panic!("expected TraceAttribute, got {other:?}"),
+        }
     }
 
     #[test]

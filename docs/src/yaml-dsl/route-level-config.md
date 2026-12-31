@@ -94,3 +94,52 @@ once at the upgrade handshake against an empty-body admission Exchange; a
 `roles` or `scopes` denial returns `403` at the upgrade (`Authenticated`
 and `Public` plans do not evaluate policy at upgrade).
 
+## Trace config
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `trace.attributes` | map | no | Static operator config: literal key/value pairs validated at route load and stored on the route definition |
+
+`trace` accepts only the `attributes` key. Unknown keys (`name`, `scope`,
+`events`, and any other field) fail at load. The `attributes` map holds
+static operator config, not runtime data: entries are validated at route
+load and stored on the route definition. This change does not yet attach
+them to spans (root-span attachment is Follow-up B).
+
+Keys use a lowercase dotted grammar. Each dot-separated segment matches
+`[a-z][a-z0-9_-]*`, the key has at least two segments, and it is at most
+64 characters. Values are scalars: string, boolean, or number. String
+values are at most 256 characters. A route declares at most 16 entries.
+
+These keys are reserved for runtime and span-owned metadata and are
+rejected in `trace.attributes`: `messaging.system`, `route_id`,
+`correlation_id`, `step_index`, `duration_ms`,
+`camel.expression.class`, `camel.expression.position`, and any key under
+`exception.`.
+
+`${env:NAME}` placeholders expand before validation runs. A string value
+that still contains `${` or `#{` after expansion is rejected.
+
+Errors split by kind:
+
+- Shape errors return `CamelError::RouteError` and name the route and the
+  document path, e.g. `route \`r\`: unknown field \`name\` at
+  \`trace.name\` (only \`attributes\` is accepted)`. This covers a
+  non-map `trace`, an unknown `trace` key, a non-map `trace.attributes`, a
+  non-scalar attribute value (`trace.attributes.<key>`), and an explicit
+  `trace: null`.
+- Semantic errors return `CamelError::TraceAttribute` (`TraceAttributeError`)
+  and name the route and attribute path. Entry errors use
+  `trace.attributes.<key>`; the count error uses `trace.attributes`. This
+  covers reserved keys, invalid key grammar, expression markers in string
+  values, overlong strings, and more than 16 entries.
+
+Duplicate keys follow the loader's last-wins semantics; validation applies
+to the effective map. An omitted `trace` or an empty `trace.attributes` adds
+no attributes.
+
+Canonical/hot-reload path: a non-empty `trace.attributes` declaration is
+rejected on the strict canonical path with an error naming `trace`; a lossy
+conversion reports dropped field `"trace"`. Empty declarations (`trace: {}`
+or an empty `attributes` map, normalized to no declaration) do not trigger
+the restriction.
+

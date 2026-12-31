@@ -729,6 +729,7 @@ fn consumer_route(
         on_complete: None,
         on_failure: None,
         http_error_mapping: None,
+        trace: None,
     }
 }
 
@@ -926,6 +927,7 @@ mcp:
             on_complete: None,
             on_failure: None,
             http_error_mapping: None,
+            trace: None,
         }
     }
 

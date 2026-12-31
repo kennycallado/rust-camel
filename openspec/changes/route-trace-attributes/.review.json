@@ -1,0 +1,25 @@
+{
+  "change": "route-trace-attributes",
+  "bd": "rc-ru8w7",
+  "mission": 862,
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_gpt",
+  "reviewer_session": "ses_d31995aefffe70foteSx8JkUH5",
+  "base": "adefcec76",
+  "impl_head": "dcfe56e21",
+  "impl_hash": "sha256:dcfe56e21 (git commit); artifact blessing hash at review: sha256:f2982ec2138ebfe772dfef6b4c2fe5b267a1e468bd21e67f6b6135829d9d3255",
+  "rounds": 11,
+  "history_summary": "Holistic review rounds 1-8 produced findings fixed in commits ca3daa893, 4d6ec2dc0, f5facb260, 59e438965, 04dbefe42, 86dab0862, ed8960b2f, fe0c18e97, 62e89e496, dcfe56e21. Round 8 finding (discovery discarded typed trace errors) fixed with DiscoveryError::TraceAttribute; round 9 findings (template materialization typed errors + instance route id before trace validation) fixed with TemplateError::TraceAttribute and pre-parse id override; round 10 finding (override bypassed template body id validation) fixed with explicit body id validation before override. Round 11 APPROVE.",
+  "escalation_ruling": {
+    "expert": "@experts/e_opus",
+    "fallback_for": "@experts/e_gpt",
+    "escalation": "mission 862 esc 1/3",
+    "related_fallback": "e_gpt usage-limit on multiple blessing/review dispatches",
+    "ruling": "Findings on YAML duplicate keys, tag/escape/merge-key/env-collision interplay with a pre-interpolation prescan, and prescan scalar typing (rounds 2-7, incl. round-7 a/b) are OUT OF SCOPE / NON-BLOCKING per binding escalation ruling (mission 862, esc 1/3): the requirement mandates validation of the effective declaration only; loader duplicate semantics (last-wins) are pre-existing and documented. Round-7 (c) accepted and fixed (canonical path checks non-empty trace map; programmatic Some(empty) accepted).",
+    "approach": "C — pre-interpolation prescan removed; RouteDslRawValue + parse_trace_block validate effective map; duplicate keys last-wins per loader compat parser."
+  },
+  "advisory_a1": "Deferred to Follow-up B: after staging, RouteDefinition.trace_attributes is dropped by the existing .. destructure in route_controller.rs and a hot-reload swap replaces only the pipeline; Follow-up B must carry attributes into ManagedRoute and through the swap path and attach at root-span close.",
+  "scope_amendment_1": "Files outside original allowlist approved by mission Amendment 1: schemas/ts/RouteDslRoute.ts (generated) and ONLY six trace_attributes: None lines in crates/camel-test/tests/bean_integration_test.rs. All other changes within allowed scope.",
+  "follow_up_bd": "Escalation ruling requested a bd follow-up for document-level DuplicateKeyPolicy::Error (also covering mcp.rs ignored duplicate tests); mission order forbids bd create, so it is recorded here for the master: create bd issue (discovered-from rc-ru8w7) for document-level DuplicateKeyPolicy::Error / duplicate-key loader policy.",
+  "date": "2027-01-01"
+}

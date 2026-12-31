@@ -269,6 +269,42 @@ fn materialize_template_with_script_ctx(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    // Step 2b: validate the authored body id, then apply the instance
+    // route-id override BEFORE parsing so typed lowering (trace diagnostics,
+    // duplicate-id checks) sees the effective id.
+    let mut substituted_routes = substituted_routes;
+    if let Some(override_id) = &templated.route_id {
+        for route in &mut substituted_routes {
+            let Some(obj) = route.as_object_mut() else {
+                return Err(CamelError::RouteError(
+                    "materialized template route must be a JSON object with an `id`".to_string(),
+                ));
+            };
+            match obj.get("id") {
+                None => {
+                    return Err(CamelError::RouteError(
+                        "materialized template route is missing `id`".to_string(),
+                    ));
+                }
+                Some(serde_json::Value::String(id)) if id.is_empty() => {
+                    return Err(CamelError::RouteError(
+                        "route 'id' must not be empty".to_string(),
+                    ));
+                }
+                Some(serde_json::Value::String(_)) => {}
+                Some(_) => {
+                    return Err(CamelError::RouteError(
+                        "materialized template route `id` must be a string".to_string(),
+                    ));
+                }
+            }
+            obj.insert(
+                "id".to_string(),
+                serde_json::Value::String(override_id.clone()),
+            );
+        }
+    }
+
     // Step 3: wrap in `{ "routes": [substituted...] }`.
     let wrapped = serde_json::json!({
         "routes": substituted_routes
@@ -282,21 +318,13 @@ fn materialize_template_with_script_ctx(
     // Step 5: parse to declarative routes against the supplied file context.
     // Materialized bodies are machine-assembled: diagnostic suffixes render
     // the cause name-free (`Substituted`).
-    let mut routes =
-        parse_json_to_declarative_with_script_ctx(&json_str, script_ctx).map_err(|e| {
-            crate::route_ast::diagnostics::augment_json_parse_error(
-                e,
-                &json_str,
-                crate::route_ast::diagnostics::KeyProvenance::Substituted,
-            )
-        })?;
-
-    // Step 6: apply explicit route_id override from the instantiation.
-    if let Some(override_id) = &templated.route_id {
-        for route in &mut routes {
-            route.route_id = override_id.clone();
-        }
-    }
+    let routes = parse_json_to_declarative_with_script_ctx(&json_str, script_ctx).map_err(|e| {
+        crate::route_ast::diagnostics::augment_json_parse_error(
+            e,
+            &json_str,
+            crate::route_ast::diagnostics::KeyProvenance::Substituted,
+        )
+    })?;
 
     Ok((routes, resolved))
 }
@@ -1096,6 +1124,41 @@ mod tests {
         let templated = make_templated("test", params);
         let err = materialize_template(&template, &templated).unwrap_err();
         assert!(err.to_string().contains("unknown parameter"));
+    }
+
+    #[test]
+    fn override_rejects_invalid_body_ids() {
+        let cases = [
+            (
+                serde_json::json!({"from": "direct:start", "steps": []}),
+                "missing `id`",
+            ),
+            (
+                serde_json::json!({"id": 42, "from": "direct:start", "steps": []}),
+                "`id` must be a string",
+            ),
+            (
+                serde_json::json!({"id": "", "from": "direct:start", "steps": []}),
+                "route 'id' must not be empty",
+            ),
+        ];
+        for (body, expected) in cases {
+            let template = make_template("override-tpl", vec![], vec![body.clone()]);
+            let mut templated = make_templated("override-tpl", BTreeMap::new());
+            templated.route_id = Some("instance".into());
+            let err = match materialize_template(&template, &templated) {
+                Ok(_) => panic!("invalid body id must reject override: {body}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, CamelError::RouteError(_)),
+                "body {body}: expected RouteError, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "body {body}: message must contain `{expected}`, got: {err}"
+            );
+        }
     }
 
     // --- materialize_and_compile tests ---
