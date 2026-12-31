@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use camel_api::{CamelError, MetricsCollector, PlatformService};
+use camel_component_api::SecurityContext;
 use camel_component_api::{Component, NetworkRetryPolicy};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +19,10 @@ pub(crate) struct MasterConsumer {
     pub(crate) result_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     pub(crate) stop_token: Option<CancellationToken>,
     pub(crate) runtime: Arc<dyn camel_component_api::RuntimeObservability>,
+    /// Forwarded route security context (master-security-forwarding): stored
+    /// from `Consumer::set_security_context` and cloned into every delegate
+    /// consumer created on leadership gain.
+    pub(crate) security_context: Option<SecurityContext>,
     /// Per-fixture test observability (Task 1.3); cfg(test)-only.
     #[cfg(test)]
     pub(crate) observability: Arc<crate::tests::Observability>,
@@ -47,6 +52,7 @@ impl MasterConsumer {
             result_rx: None,
             stop_token: None,
             runtime,
+            security_context: None,
             #[cfg(test)]
             observability: Arc::new(crate::tests::Observability::default()),
         }

@@ -134,6 +134,20 @@ fn authed_def(provider: &str, calls: Arc<AtomicUsize>) -> RouteDefinition {
         .with_provider_registry(providers(&["idp-a", "idp-b"]))
 }
 
+/// A wrapped (`master:lock:`) `Authenticated` route with a recording step.
+///
+/// Built fresh per call because `RouteDefinition` is not `Clone`.
+fn wrapped_authed_def(calls: Arc<AtomicUsize>) -> RouteDefinition {
+    RouteDefinition::new(
+        "master:lock:http://127.0.0.1:18091/api",
+        vec![recording_step(&calls)],
+    )
+    .with_route_id("embed-wrapped-authed")
+    .with_security_authenticator(Arc::new(StubAuth))
+    .with_security_provider("idp-a")
+    .with_provider_registry(providers(&["idp-a"]))
+}
+
 /// A server-consumer route with NO security declarations (`Public`).
 fn public_def(calls: Arc<AtomicUsize>) -> RouteDefinition {
     RouteDefinition::new("http://127.0.0.1:18093/api", vec![recording_step(&calls)])
@@ -267,6 +281,36 @@ async fn embedding_compile_with_generation_denies_carrierless_exchange() {
 
     let result = pipeline.oneshot(Exchange::default()).await;
     assert_dispatch_denied(result, "compile_route_definition_with_generation");
+}
+
+#[tokio::test]
+async fn embedding_compile_wrapped_http_security_denies_carrierless() {
+    let controller = controller();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let pipeline = controller
+        .compile_route_definition(wrapped_authed_def(Arc::clone(&calls)))
+        .expect("compile_route_definition must accept a wrapped http authenticated route");
+    let result = pipeline.oneshot(Exchange::default()).await;
+    assert_dispatch_denied(result, "compile_route_definition/wrapped");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the recording step must not run on a denied dispatch"
+    );
+
+    let pipeline = controller
+        .compile_route_definition_with_generation(wrapped_authed_def(Arc::clone(&calls)), 1)
+        .expect(
+            "compile_route_definition_with_generation must accept a wrapped http authenticated route",
+        );
+    let result = pipeline.oneshot(Exchange::default()).await;
+    assert_dispatch_denied(result, "compile_route_definition_with_generation/wrapped");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the recording step must not run on a denied dispatch"
+    );
 }
 
 #[tokio::test]

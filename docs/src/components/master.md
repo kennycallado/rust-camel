@@ -44,9 +44,11 @@ Each ExchangeEnvelope the delegate emits carries an `x-camel-leader-epoch` Excha
 
 ### Wrapped server security
 
-A `master:` route whose delegate is a server transport (`http`, `https`, `ws`, `wss`, `grpc`, `mcp`, `wasm`) and that declares security (policy, provider, or authenticator) fails at route load. The error names the route. Security-context forwarding to delegates is not supported yet (`rc-c19md`).
+The Master forwards the route security context to the delegate Consumer on leadership gain ([ADR-0061](https://github.com/kennycallado/rust-camel/blob/main/docs/adr/0061-unified-transport-auth.md)). The delegate receives the context before it starts. The delegate transport authenticates requests and supplies the kernel security carrier at its boundary as that transport defines; for example, WebSocket can run authorization before upgrade. The route pipeline applies the route authorization policy. The `master:` wrapper adds no authorization step; it preserves each delegate transport's admission checks and pipeline behavior. The route plan classifies by the delegate transport. This behavior targets the next release.
 
-A wrapped delegate bind outside loopback that serves a Public route requires the `[binds."<addr>"] allow_public_exposure = true` acknowledgement for that delegate bind, as for an unwrapped listener. A loopback wrapped route with no security declaration is unchanged.
+A wrapped delegate bind outside loopback that serves a `Public` route still requires the `[binds."<addr>"] allow_public_exposure = true` acknowledgement for that delegate bind. This matches an unwrapped listener. The per-bind exposure gate keys on the delegate listener authority for `http`, `https`, `ws`, `wss`, and `grpc` delegates. `mcp:` and `wasm:` delegates keep their component-owned gates. A loopback wrapped route with no security declaration is unchanged.
+
+Nested wrapper chains, over-depth wrapper chains, and security declarations over non-server delegates fail route loading with an error that names the route. These shapes remain unsupported.
 
 ## Producer
 
@@ -81,4 +83,4 @@ The Master reads from `[components.master]` in `Camel.toml`:
 
 When both `reconnect` and `delegate_retry_max_attempts` are set, the explicit `reconnect` value wins. The `delegate_retry_max_attempts` field stays for backward compatibility with earlier configs.
 
-**Reference**: [Master component CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/CONTEXT.md). Example source: [`examples/master-leader`](https://github.com/kennycallado/rust-camel/tree/main/examples/master-leader) and [`examples/master-leader-yaml`](https://github.com/kennycallado/rust-camel/tree/main/examples/master-leader-yaml).
+**Reference**: [Master crate CONTEXT](https://github.com/kennycallado/rust-camel/blob/main/crates/components/camel-master/CONTEXT.md). Example source: [`examples/master-leader`](https://github.com/kennycallado/rust-camel/tree/main/examples/master-leader) and [`examples/master-leader-yaml`](https://github.com/kennycallado/rust-camel/tree/main/examples/master-leader-yaml).

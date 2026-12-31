@@ -1002,4 +1002,6 @@ mod producer_passthrough;
 #[cfg(test)]
 mod regressions;
 #[cfg(test)]
+mod security_forwarding;
+#[cfg(test)]
 mod stale_stamp;

@@ -1,0 +1,19 @@
+{
+  "kind": "holistic",
+  "change": "master-security-forwarding",
+  "verdict": "APPROVE",
+  "reviewer": "reviewers/r_gpt",
+  "session": "ses_d32d9dc5fffe4NBdmtXMqjXpID",
+  "impl_hash": "sha256:cb776f4c1b09163f291961e9760f420e58cb31ff0f38ba0f4ee45b3d7306dc79",
+  "base": "a3767a0af",
+  "head": "9a0f307d7",
+  "date": "2026-12-31",
+  "mission": 859,
+  "bd": "rc-c19md",
+  "rationale": "Holistic APPROVE after two rejection rounds: malformed outer and inner master: wrappers now reject with route-naming errors (with or without security declarations), parity tests cover classifier/embedding x2/managed add_route, docs preserve WebSocket upgrade authorization and pipeline-owned authorization, wrapped tests split into route_compiler_ext_wrapped_tests.rs. Gates rerun on final tree: fmt, build workspace, camel-master, camel-core lib (1369), embedding (13), master_wrapped_security_test (5), workspace lib, hexagonal (33), mission clippy, openspec validate, gates-local.sh (31 passed/0 failed/4 skipped; lanes 11/0, 2 docker skipped, no-lane 0) all exit 0.",
+  "history": [
+    {"round": "holistic 1", "verdict": "REJECT", "findings": "malformed outer master URI dropped security declaration; master.md overclaimed delegate authorization; test file >1k lines"},
+    {"round": "holistic 2", "verdict": "REJECT", "findings": "malformed inner master wrapper still passed classification"},
+    {"round": "holistic 3", "verdict": "APPROVE"}
+  ]
+}

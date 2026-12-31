@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use camel_api::{CamelError, InFlightGauge, MetricsCollector, PlatformService};
+use camel_component_api::SecurityContext;
 use camel_component_api::{
     Component, ConsumerContext, ExchangeEnvelope, InFlightClaim, NetworkRetryPolicy,
     is_retryable_camel_error,
@@ -276,6 +277,9 @@ pub(crate) struct ReconcileContext<'a> {
     /// `stamp_tx` entry) and consulted by the epoch bridge as a mint-if-none
     /// safety net for delegates that push raw envelopes.
     pub(crate) in_flight: Option<Arc<InFlightGauge>>,
+    /// Stored route security context (master-security-forwarding); cloned to
+    /// each delegate consumer created on leadership gain before its `start`.
+    pub(crate) security_context: Option<SecurityContext>,
     /// Per-fixture tick/consult/drain observability (Task 1.3);
     /// cfg(test)-only.
     #[cfg(test)]
@@ -454,6 +458,10 @@ pub(crate) async fn reconcile_event(
                     return Err(err); // permanent — propagate to retry loop for fail-fast
                 }
             };
+
+            if let Some(sec) = ctx.security_context.as_ref() {
+                consumer.set_security_context(sec.clone());
+            }
 
             // Snapshot the epoch ONCE — stale bridges carry stale terms
             // (downstream sinks reject envelopes with an older epoch).

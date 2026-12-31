@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use camel_api::CamelError;
+use camel_component_api::SecurityContext;
 use camel_component_api::{Consumer, ConsumerContext, is_retryable_camel_error};
 use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
@@ -73,6 +74,7 @@ impl Consumer for MasterConsumer {
         let drain_timeout = self.drain_timeout;
         let reconnect = self.reconnect.clone();
         let runtime = Arc::clone(&self.runtime);
+        let security_context = self.security_context.clone();
         let mut events = handle.events.clone();
 
         let stop_token = CancellationToken::new();
@@ -117,6 +119,7 @@ impl Consumer for MasterConsumer {
                 attempts: AtomicU32::new(0),
                 reconnect,
                 in_flight,
+                security_context,
                 #[cfg(test)]
                 observability,
             };
@@ -467,6 +470,10 @@ impl Consumer for MasterConsumer {
         }
 
         Ok(())
+    }
+
+    fn set_security_context(&mut self, ctx: SecurityContext) {
+        self.security_context = Some(ctx);
     }
 
     fn background_task_handle(

@@ -58,6 +58,53 @@ subject to the per-bind exposure gate.
 The four-transport references below (Rule 8, Consequences)
 now read five. The wasm source is the fifth.
 
+## Amendment (rc-c19md, 2026-12-31): master wrapper classifies by delegate transport and forwards security context
+
+### Wrapper classification
+
+A single `master:` wrapper contributes no transport policy. Plan
+compilation unwraps the wrapper with the core helper and classifies the
+route by the effective delegate transport (`http`/`https`, `ws`/`wss`,
+`grpc`, `mcp`, `wasm`). `Authenticated` and `Authorized` wrapped server
+routes compile when provider resolution succeeds and the declared
+credential sources are supported by the delegate transport. The plan
+carries the delegate transport as its `transport`. `transport_from_uri`
+unwraps the same way, so the pipeline policy layer sees the delegate
+transport in `AuthContext.transport`.
+
+A wrapped non-server route with no security declaration compiles no
+plan, as its unwrapped form does. Nested wrapper chains, over-depth
+chains, and security declarations over non-server delegates stay
+route-naming load errors.
+
+### Security-context forwarding
+
+`MasterConsumer` stores the `SecurityContext` delivered through
+`Consumer::set_security_context`. It applies a clone of the stored
+context to every delegate consumer created while leading, including the
+initial leadership gain and retry or epoch replacement, before the
+delegate starts. Retry is not a leadership gain. No delegate consumer is
+created before leadership is observed.
+
+Each delegate owns its context value and drops it when its task exits.
+The stored context is never moved, consumed, or mutated by delegate
+creation, so failover produces a fresh value. Shared `Arc` policy and
+registry dependencies are shared by design.
+
+### Exposure gate
+
+The per-bind exposure gate stays keyed on the delegate listener
+authority for HTTP(S), WS(S), and gRPC delegates. Sibling aggregation
+includes wrapped and unwrapped routes on the same bind. `mcp:` and
+`wasm:` delegates keep their component-owned gates.
+
+### Supersession
+
+This amendment supersedes the 849 fail-closed note that rejected wrapped
+server security declarations at route load. Nested wrapper chains,
+over-depth wrapper chains, and security declarations over non-server
+delegates remain route-naming load errors.
+
 ## Context
 
 Server-component authentication lived in two wiring generations. Gen A

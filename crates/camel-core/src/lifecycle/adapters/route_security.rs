@@ -4,7 +4,12 @@
 //! provider, and builds the [`RouteSecurityPlan`] the security gate
 //! enforces. Classification is fail-closed: a route declaring any security
 //! never downgrades to `Public`; a route declaring nothing classifies
-//! `Public`.
+//! `Public`. Wrapper delegates (`master:<lock>:<delegate>`) classify by their
+//! effective consumer: the wrapper adds no transport policy, nested chains and
+//! over-depth chains are rejected with route-naming errors, and a secured
+//! non-server delegate is rejected (unsecured non-server delegates compile no
+//! plan). Rejected wrapper shapes are never classified as non-server
+//! delegates.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -44,12 +49,14 @@ fn scheme_transport(uri: &str) -> Option<TransportId> {
 
 /// Map a route's `from` URI scheme to a [`TransportId`].
 ///
-/// Server transports (`http`, `ws`, `grpc`, `mcp`, `wasm`) map to their
-/// canonical transport id. Non-server schemes (e.g. `timer`, `mock`) have no
-/// transport semantics and fall back to `Http`, matching the pre-kernel
-/// hardcoded default in `SecurityPolicyLayer`.
+/// Wrapper delegates (`master:<lock>:<delegate>`) classify by their effective
+/// consumer so the pipeline `SecurityPolicyLayer`'s `AuthContext.transport`
+/// matches the delegate transport. Server transports (`http`, `ws`, `grpc`,
+/// `mcp`, `wasm`) map to their canonical transport id. Non-server schemes
+/// (e.g. `timer`, `mock`) have no transport semantics and fall back to `Http`,
+/// matching the pre-kernel hardcoded default in `SecurityPolicyLayer`.
 pub(crate) fn transport_from_uri(uri: &str) -> TransportId {
-    scheme_transport(uri).unwrap_or(TransportId::Http)
+    scheme_transport(effective_consumer_uri(uri)).unwrap_or(TransportId::Http)
 }
 
 /// Wrapper (delegating) consumer schemes: the component's consumer forwards
@@ -70,9 +77,16 @@ const WRAPPER_SCHEMES: [&str; 1] = ["master"];
 /// remaining wrapper as non-HTTP / non-listener (fail-closed).
 const MAX_WRAPPER_DEPTH: usize = 8;
 
-/// Rejection message for a wrapped server route that declares security.
-pub(crate) const WRAPPED_SERVER_SECURITY_REJECTION: &str =
-    "security forwarding to a wrapped server delegate is not supported";
+/// Rejection message for a wrapper chain with more than one wrapper layer.
+pub(crate) const NESTED_WRAPPER_REJECTION: &str = "nested wrapper chains are not supported";
+
+/// Rejection message for a wrapped non-server route that declares security.
+pub(crate) const WRAPPED_NON_SERVER_SECURITY_REJECTION: &str =
+    "security declaration requires a server delegate transport";
+
+/// Rejection message for a `master:` raw URI whose wrapper shape is invalid.
+pub(crate) const MALFORMED_WRAPPER_REJECTION: &str =
+    "malformed wrapper URI; expected master:<lock>:<delegate>";
 
 /// Strip ONE wrapper layer, returning the delegate URI.
 ///
@@ -226,18 +240,23 @@ fn resolve_plan_provider(
 /// A route declaring nothing classifies `Public`.
 ///
 /// Wrapper routes (`master:<lock>:<delegate>`) are classified on the
-/// effective delegate URI. A wrapped server route that declares any security
-/// is rejected with a route-naming error
-/// ([`WRAPPED_SERVER_SECURITY_REJECTION`]); a wrapped non-server route keeps
-/// `Ok(None)`; a chain still wrapped after [`MAX_WRAPPER_DEPTH`] is rejected
-/// with a route-naming error.
+/// effective delegate URI; the wrapper contributes no transport policy, so a
+/// wrapped server route compiles the same plan as its unwrapped delegate (with
+/// the delegate transport and credential-source capability). A wrapped
+/// non-server route compiles no plan (`Ok(None)`) when it declares no
+/// security, and is rejected with a route-naming error
+/// ([`WRAPPED_NON_SERVER_SECURITY_REJECTION`]) when it declares any security.
+/// Rejected wrapper shapes are never classified as non-server delegates:
+/// chains with more than one wrapper layer ([`NESTED_WRAPPER_REJECTION`]),
+/// chains still wrapped after [`MAX_WRAPPER_DEPTH`], and malformed `master:`
+/// wrappers ([`MALFORMED_WRAPPER_REJECTION`]) are rejected with a route-naming
+/// error before the transport lookup.
 pub fn compile_route_security_plan(
     definition: &RouteDefinition,
     providers: &ProviderRegistry,
 ) -> Result<Option<RouteSecurityPlan>, CamelError> {
     let raw_uri = definition.from_uri();
     let effective = effective_consumer_uri(raw_uri);
-    let wrapped = effective != raw_uri;
     let route_id = definition.route_id();
 
     // A chain still wrapped after the depth bound is an unresolved delegate,
@@ -248,23 +267,52 @@ pub fn compile_route_security_plan(
         )));
     }
 
-    let Some(transport) = consumer_transport_from_uri(effective) else {
-        return Ok(None);
-    };
-    let policy = definition.security_policy_config();
-    let declared_provider = definition.security_provider();
-    let authenticator = definition.security_authenticator();
-
-    // Wrapped server delegates cannot receive forwarded security context yet
-    // (rc-c19md): fail closed when the route declares any security.
-    if wrapped && (policy.is_some() || declared_provider.is_some() || authenticator.is_some()) {
+    // More than one wrapper layer is an unsupported nested chain (the
+    // immediate delegate context cannot resolve an inner wrapper).
+    let first_delegate = unwrap_delegate_uri(raw_uri);
+    if let Some(first) = first_delegate
+        && unwrap_delegate_uri(first).is_some()
+    {
         return Err(CamelError::RouteError(format!(
-            "route '{route_id}': {WRAPPED_SERVER_SECURITY_REJECTION}"
+            "route '{route_id}': {NESTED_WRAPPER_REJECTION}"
         )));
     }
 
+    // A `master:` raw URI that does not unwrap is malformed (missing or
+    // empty lock/delegate), not a non-wrapper consumer: reject it before the
+    // transport lookup so a security declaration cannot be discarded
+    // fail-open. An outer wrapper whose delegate is itself a malformed
+    // `master:` URI (e.g. `master:outer:master:inner`) is also malformed: it
+    // escaped the nested-chain check because the inner layer does not unwrap.
+    // The scheme comparison is case-sensitive like `MasterUriConfig::parse`.
+    let wrapped = first_delegate.is_some();
+    let malformed_inner = first_delegate.is_some_and(|delegate| {
+        delegate.split(':').next() == Some("master") && unwrap_delegate_uri(delegate).is_none()
+    });
+    if (!wrapped && raw_uri.split(':').next() == Some("master")) || malformed_inner {
+        return Err(CamelError::RouteError(format!(
+            "route '{route_id}': {MALFORMED_WRAPPER_REJECTION}"
+        )));
+    }
+    let policy = definition.security_policy_config();
+    let declared_provider = definition.security_provider();
+    let authenticator = definition.security_authenticator();
+    let declared = policy.is_some() || declared_provider.is_some() || authenticator.is_some();
+
+    let Some(transport) = consumer_transport_from_uri(effective) else {
+        // A security declaration cannot be forwarded to or enforced for a
+        // non-server delegate: reject it before the non-server no-plan
+        // short-circuit so the shape is never classified as non-server.
+        if wrapped && declared {
+            return Err(CamelError::RouteError(format!(
+                "route '{route_id}': {WRAPPED_NON_SERVER_SECURITY_REJECTION}"
+            )));
+        }
+        return Ok(None);
+    };
+
     // No security declaration at all → Public (no provider, no extraction).
-    if policy.is_none() && declared_provider.is_none() && authenticator.is_none() {
+    if !declared {
         return Ok(Some(RouteSecurityPlan {
             access_mode: AccessMode::Public,
             provider_ref: None,
