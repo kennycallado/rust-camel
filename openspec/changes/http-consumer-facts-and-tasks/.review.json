@@ -1,0 +1,45 @@
+{
+  "kind": "holistic-review",
+  "change": "http-consumer-facts-and-tasks",
+  "verdict": "APPROVE-WITH-FINDINGS",
+  "reviewer": "@reviewers/r_gpt",
+  "date": "2027-01-01",
+  "impl_hash": "sha256:8e58551ecb4e15810cfd94736d878c7ce45474447d93a317c13918c15a84ee20",
+  "impl_hash_scope": "git diff d6358843baf5ea1889e4797d12f5701b614af811...HEAD -- ':!openspec/changes/**'",
+  "spec_hash": "sha256:ea2822e1619193f14f791b8e51e689926c108e2e6c943e288315c939da2d0848",
+  "plan_hash": "sha256:c77394a1b5cf1a190a21b7c4bc58bffe48da0a75a7038a1289f893ddd70d7e73",
+  "findings": [
+    {
+      "severity": "minor",
+      "file": "crates/components/camel-http/README.md:329",
+      "finding": "Backpressure description claimed a fixed mpsc(64) buffer and omitted the permit lifetime change.",
+      "resolution": "Fixed in commit 61e81c651 (per-route capacity = maxInflightRequests min 1; permit held by the per-request task after handler timeout/disconnect; closed-reply stop before admission)."
+    },
+    {
+      "severity": "minor",
+      "file": "docs/src/components/http.md:63",
+      "finding": "Public guide omits the inbound Camel* filter exception and raw-auth note.",
+      "resolution": "Deferred: file is outside the mission 866 allowed scope (crates/components/camel-http/**, crates/camel-integration-test/**, docs/adr/0057, openspec/changes/**). Recorded as a follow-up in the park report; bd create is prohibited by the order."
+    }
+  ],
+  "task_reviews": {
+    "1.1": "APPROVE-WITH-FINDINGS (@reviewers/r_glm; comment typo fixed; exchange-side Camel-namespace unification deferred as out-of-scope note)",
+    "1.2": "APPROVE-WITH-FINDINGS (@reviewers/r_glm; cosmetic no-op binding cleanup applied)"
+  },
+  "verification": {
+    "cargo_test_camel_component_http": 0,
+    "cargo_test_camel_component_http_features_otel": 0,
+    "cargo_test_camel_integration_test": 0,
+    "cargo_test_camel_integration_test_features_http": 0,
+    "cargo_build_workspace": 0,
+    "cargo_test_workspace_lib": 0,
+    "cargo_test_hexagonal_architecture_boundaries_test": 0,
+    "cargo_clippy_camel_component_http_all_targets": 0,
+    "cargo_fmt_check_all": 0,
+    "cargo_xtask_lint_doc_links": 0,
+    "openspec_validate_strict": 0,
+    "gates_local_exit": 0,
+    "gates_local_summary": "31 of 35 passed, 0 failed, 4 skipped: lint-commits, lint-bridge-releases, doc-guide-test, cargo-audit (network/docs/a11y class; CI-owned)",
+    "docker_lanes": "skipped by default (GATES_LANES=all would run); CI-owned"
+  }
+}

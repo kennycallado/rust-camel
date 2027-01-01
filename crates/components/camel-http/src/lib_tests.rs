@@ -6116,6 +6116,318 @@ fn test_title_case_header() {
 }
 
 #[test]
+fn client_camel_headers_never_displace_consumer_facts() {
+    use std::collections::HashMap;
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert("camelhttppath", http::HeaderValue::from_static("/evil"));
+    headers.insert("camelhttppath_id", http::HeaderValue::from_static("../x"));
+    headers.insert("CamelCustom", http::HeaderValue::from_static("y"));
+    headers.insert("CaMeLFoo", http::HeaderValue::from_static("z"));
+    headers.insert("X-Foo", http::HeaderValue::from_static("bar"));
+
+    let mut path_params = HashMap::new();
+    path_params.insert("id".to_string(), "42".to_string());
+
+    let mut msg = Message::default();
+    fill_request_message(&mut msg, &headers, "GET", "/users/42", "q=1", &path_params);
+
+    assert_eq!(
+        msg.header("CamelHttpPath").and_then(|v| v.as_str()),
+        Some("/users/42"),
+        "client CamelHttpPath must not displace the consumer fact"
+    );
+    assert_eq!(
+        msg.header("CamelHttpPath_id").and_then(|v| v.as_str()),
+        Some("42"),
+        "client CamelHttpPath_id must not displace the REST path param fact"
+    );
+    assert_eq!(
+        msg.header("CamelHttpMethod").and_then(|v| v.as_str()),
+        Some("GET"),
+        "client headers must not displace CamelHttpMethod"
+    );
+    assert_eq!(
+        msg.header("CamelHttpQuery").and_then(|v| v.as_str()),
+        Some("q=1"),
+        "client headers must not displace CamelHttpQuery"
+    );
+    assert_eq!(
+        msg.header("X-Foo").and_then(|v| v.as_str()),
+        Some("bar"),
+        "non-Camel client headers must still be forwarded"
+    );
+    assert!(
+        msg.header_ic("CamelCustom").is_none(),
+        "CamelCustom must be dropped from the exchange header map"
+    );
+    assert!(
+        msg.header_ic("CaMeLFoo").is_none(),
+        "case-folded Camel namespace headers must be dropped"
+    );
+    assert_eq!(
+        msg.header_ic("camelhttppath").and_then(|v| v.as_str()),
+        Some("/users/42"),
+        "case-insensitive lookup must resolve the generated consumer fact"
+    );
+}
+
+#[test]
+fn client_header_conversion_and_duplicates_unchanged() {
+    let mut headers = http::HeaderMap::new();
+    headers.append(
+        http::HeaderName::from_bytes(b"X-Foo").expect("valid header name"),
+        http::HeaderValue::from_static("first"),
+    );
+    headers.append(
+        http::HeaderName::from_bytes(b"x-foo").expect("valid header name"),
+        http::HeaderValue::from_static("second"),
+    );
+    headers.insert(
+        http::HeaderName::from_bytes(b"X-Bad").expect("valid header name"),
+        http::HeaderValue::from_bytes("café".as_bytes()).expect("valid header value"),
+    );
+    headers.insert(
+        http::HeaderName::from_bytes(b"X-Tab").expect("valid header name"),
+        http::HeaderValue::from_bytes(b"a\tb").expect("valid header value"),
+    );
+    headers.insert(
+        http::HeaderName::from_bytes(b"X-Good").expect("valid header name"),
+        http::HeaderValue::from_static("ok"),
+    );
+
+    let mut msg = Message::default();
+    fill_request_message(
+        &mut msg,
+        &headers,
+        "GET",
+        "/anything",
+        "",
+        &std::collections::HashMap::new(),
+    );
+
+    assert_eq!(
+        msg.header("X-Foo").and_then(|v| v.as_str()),
+        Some("second"),
+        "a repeated field's later value must replace the earlier one"
+    );
+    assert!(
+        msg.header("X-Bad").is_none(),
+        "non-ASCII values rejected by HeaderValue::to_str must be skipped"
+    );
+    assert_eq!(
+        msg.header("X-Tab").and_then(|v| v.as_str()),
+        Some("a\tb"),
+        "horizontal tabs survive HeaderValue::to_str and must copy"
+    );
+    assert_eq!(
+        msg.header("X-Good").and_then(|v| v.as_str()),
+        Some("ok"),
+        "ordinary headers must copy"
+    );
+}
+
+struct RecordingTokenAuthenticator {
+    seen: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl camel_auth::TokenAuthenticator for RecordingTokenAuthenticator {
+    async fn authenticate_bearer(
+        &self,
+        token: &str,
+    ) -> Result<camel_api::security_policy::Principal, CamelError> {
+        *self
+            .seen
+            .lock()
+            .expect("recording authenticator token lock") = Some(token.to_string());
+        if token == "secret" {
+            Ok(camel_api::security_policy::Principal {
+                subject: "test-user".to_string(),
+                issuer: "test".to_string(),
+                audience: vec![],
+                scopes: vec![],
+                roles: vec![],
+                claims: serde_json::json!({}),
+            })
+        } else {
+            Err(CamelError::Unauthenticated("invalid token".to_string()))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SpoofObservation {
+    camel_http_path: Option<String>,
+    x_foo: Option<String>,
+    camel_foo: Option<serde_json::Value>,
+    camel_api_key: Option<serde_json::Value>,
+    camel_httppath_ic: Option<String>,
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn wire_spoofed_camel_headers_do_not_change_facts() {
+    use camel_api::security_policy::{AccessMode, RouteSecurityPlan, TransportId};
+    use camel_auth::{ProviderEntry, ProviderRegistry};
+    use camel_component_api::{ConsumerContext, ExchangeEnvelope, SecurityContext, StartupSignal};
+    use tokio_util::sync::CancellationToken;
+
+    let _guard = lock_registry_test_mutex();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind staged listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    ServerRegistry::global()
+        .stage_listener(listener)
+        .await
+        .expect("stage consumer test listener");
+
+    let consumer_cfg = HttpServerConfig {
+        scheme: "http".to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        path: "/echo".to_string(),
+        max_request_body: 2 * 1024 * 1024,
+        max_response_body: 10 * 1024 * 1024,
+        max_inflight_requests: 16,
+        method: None,
+        tls_config: None,
+    };
+    let mut consumer = HttpConsumer::new(consumer_cfg, test_rt());
+
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let registry = ProviderRegistry::new();
+    registry.register(
+        "test",
+        ProviderEntry {
+            authenticator: Arc::new(RecordingTokenAuthenticator {
+                seen: Arc::clone(&seen),
+            }),
+            audience_binding: None,
+        },
+    );
+    let plan = RouteSecurityPlan {
+        access_mode: AccessMode::Authenticated,
+        provider_ref: Some("test".into()),
+        transport: TransportId::Http,
+        credential_sources: vec![CredentialSource::Header {
+            name: "CamelApiKey".into(),
+        }],
+        audience_binding: None,
+    };
+    consumer
+        .set_security_context(SecurityContext::from_plan(plan).with_providers(Arc::new(registry)));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ExchangeEnvelope>(16);
+    let token = CancellationToken::new();
+    let (signal, startup_rx) = StartupSignal::pair();
+    let ctx = ConsumerContext::new(tx, token.clone(), "wire-spoof-route".to_string())
+        .with_startup(signal);
+
+    let consumer_task = tokio::spawn(async move { consumer.start(ctx).await });
+
+    let ready = tokio::time::timeout(Duration::from_secs(2), startup_rx.await_ready())
+        .await
+        .expect("consumer must become ready within 2s");
+    assert!(ready.is_ok(), "mark_ready must resolve Ok after bind");
+
+    let client = plain_http_test_client();
+    let request_fut = async {
+        client
+            .get(format!("http://127.0.0.1:{port}/echo"))
+            .header("camelhttppath", "/evil")
+            .header("CaMeLFoo", "x")
+            .header("X-Foo", "bar")
+            .header("CamelApiKey", "secret")
+            .send()
+            .await
+    };
+    let pipeline_fut = async {
+        let mut envelope = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("pipeline must receive the request within 2s")
+            .expect("pipeline channel must deliver an envelope");
+        let observed = SpoofObservation {
+            camel_http_path: envelope
+                .exchange
+                .input
+                .header("CamelHttpPath")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            x_foo: envelope
+                .exchange
+                .input
+                .header("X-Foo")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            camel_foo: envelope.exchange.input.header_ic("CaMeLFoo").cloned(),
+            camel_api_key: envelope.exchange.input.header_ic("CamelApiKey").cloned(),
+            camel_httppath_ic: envelope
+                .exchange
+                .input
+                .header_ic("camelhttppath")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        };
+        let reply_tx = envelope.reply_tx.take().expect("pipeline reply sender");
+        reply_tx
+            .send(Ok(envelope.exchange))
+            .expect("consumer must await the pipeline reply");
+        observed
+    };
+
+    let (http_result, observed) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(request_fut, pipeline_fut)
+    })
+    .await
+    .expect("HTTP request and pipeline reply must complete within 5s");
+
+    let response = http_result.expect("HTTP request must succeed");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        seen.lock()
+            .expect("recording authenticator token lock")
+            .as_deref(),
+        Some("secret"),
+        "boundary authentication must read the raw inbound header map"
+    );
+    assert_eq!(
+        observed.camel_http_path.as_deref(),
+        Some("/echo"),
+        "spoofed camelhttppath must not change CamelHttpPath"
+    );
+    assert_eq!(
+        observed.x_foo.as_deref(),
+        Some("bar"),
+        "non-Camel client headers must still reach the exchange"
+    );
+    assert!(
+        observed.camel_foo.is_none(),
+        "CaMeLFoo must be dropped from the exchange header map: {:?}",
+        observed.camel_foo
+    );
+    assert!(
+        observed.camel_api_key.is_none(),
+        "CamelApiKey must be dropped from the exchange header map: {:?}",
+        observed.camel_api_key
+    );
+    assert_eq!(
+        observed.camel_httppath_ic.as_deref(),
+        Some("/echo"),
+        "case-insensitive lookup must resolve the generated consumer fact"
+    );
+
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(2), consumer_task)
+        .await
+        .expect("consumer task must stop within 2s")
+        .expect("consumer task must not panic")
+        .expect("consumer start must exit Ok on cancellation");
+}
+
+#[test]
 fn test_resolve_url_combines_path_and_query_sources() {
     let cfg = HttpEndpointConfig::from_uri("http://example.com/base?foo=bar").unwrap();
     let mut exchange = Exchange::new(Message::default());
@@ -11030,26 +11342,14 @@ const SENTINEL_BAD_1: &str = "SENTINEL_BAD_1"; // allow-secret
 /// standard Camel HTTP headers plus title-cased forwarded request headers.
 fn envelope_to_exchange(envelope: &RequestEnvelope) -> Exchange {
     let mut msg = Message::default();
-    msg.set_header(
-        "CamelHttpMethod",
-        serde_json::Value::String(envelope.method.clone()),
+    fill_request_message(
+        &mut msg,
+        &envelope.headers,
+        &envelope.method,
+        &envelope.path,
+        &envelope.query,
+        &envelope.path_params,
     );
-    msg.set_header(
-        "CamelHttpPath",
-        serde_json::Value::String(envelope.path.clone()),
-    );
-    msg.set_header(
-        "CamelHttpQuery",
-        serde_json::Value::String(envelope.query.clone()),
-    );
-    for (k, v) in &envelope.headers {
-        if let Ok(val_str) = v.to_str() {
-            msg.set_header(
-                title_case_header(k.as_str()),
-                serde_json::Value::String(val_str.to_string()),
-            );
-        }
-    }
     Exchange::new(msg)
 }
 
@@ -13259,5 +13559,360 @@ fn camel_http_path_headers_braces_are_values() {
     assert!(
         headers.contains(&("CamelHttpPath_id".to_string(), "{oops}".to_string())),
         "request braces are data and must be forwarded verbatim; got {headers:?}"
+    );
+}
+
+// -----------------------------------------------------------------------
+// http-consumer-facts-and-tasks Task 1.2: permit ownership + admission stop
+// -----------------------------------------------------------------------
+
+fn empty_stream_body() -> StreamBody {
+    let stream: futures::stream::BoxStream<'static, Result<bytes::Bytes, CamelError>> =
+        Box::pin(futures::stream::empty());
+    StreamBody {
+        stream: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+        metadata: StreamMetadata::default(),
+    }
+}
+
+fn poll_noop<F: std::future::Future + ?Sized>(
+    future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    let waker = futures::task::noop_waker_ref();
+    let mut cx = std::task::Context::from_waker(waker);
+    std::future::Future::poll(future, &mut cx)
+}
+
+fn direct_request_envelope(
+    method: &str,
+    path: &str,
+    headers: http::HeaderMap,
+    reply_tx: tokio::sync::oneshot::Sender<HttpReply>,
+) -> RequestEnvelope {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = semaphore
+        .try_acquire_owned()
+        .expect("direct fixture permit must be available");
+    RequestEnvelope {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: String::new(),
+        headers,
+        body: empty_stream_body(),
+        path_params: std::collections::HashMap::new(),
+        reply_tx,
+        permit,
+    }
+}
+
+struct BlockingTokenAuthenticator {
+    started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    seen: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl camel_auth::TokenAuthenticator for BlockingTokenAuthenticator {
+    async fn authenticate_bearer(
+        &self,
+        token: &str,
+    ) -> Result<camel_api::security_policy::Principal, CamelError> {
+        *self.seen.lock().expect("seen lock") = Some(token.to_string());
+        if let Some(started) = self.started.lock().expect("started lock").take() {
+            let _ = started.send(());
+        }
+        let release = self.release.lock().expect("release lock").take();
+        if let Some(release) = release {
+            let _ = release.await;
+        }
+        Ok(camel_api::security_policy::Principal {
+            subject: "slow-user".to_string(),
+            issuer: "test".to_string(),
+            audience: vec![],
+            scopes: vec![],
+            roles: vec![],
+            claims: serde_json::json!({}),
+        })
+    }
+}
+
+#[tokio::test]
+async fn inflight_permit_held_after_handler_drop_until_task_ends() {
+    let registry = HttpRouteRegistry::new();
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel::<RequestEnvelope>(4);
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel::<RequestEnvelope>(4);
+    registry
+        .register_api_route("/permit-drop".to_string(), tx1, test_component_metrics())
+        .await
+        .expect("register /permit-drop");
+    registry
+        .register_api_route("/sibling".to_string(), tx2, test_component_metrics())
+        .await
+        .expect("register /sibling");
+    let state = AppState {
+        registry,
+        max_request_body: 2 * 1024 * 1024,
+        max_response_body: 10 * 1024 * 1024,
+        inflight: Arc::new(tokio::sync::Semaphore::new(1)),
+    };
+    let token = tokio_util::sync::CancellationToken::new();
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<camel_component_api::ExchangeEnvelope>(4);
+
+    let mut dispatch = Box::pin(dispatch_handler(
+        State(state.clone()),
+        consume_request("GET", "/permit-drop"),
+    ));
+    match poll_noop(dispatch.as_mut()) {
+        std::task::Poll::Pending => {}
+        std::task::Poll::Ready(_) => panic!("dispatch must park awaiting the route reply"),
+    }
+    let envelope = rx1
+        .try_recv()
+        .expect("first dispatch must enqueue an envelope");
+
+    let mut task = process_request(
+        envelope,
+        ptx.clone(),
+        None,
+        token.clone(),
+        "/permit-drop".into(),
+        None,
+        None,
+    );
+    match poll_noop(task.as_mut()) {
+        std::task::Poll::Pending => {}
+        std::task::Poll::Ready(()) => panic!("request task must park awaiting the pipeline reply"),
+    }
+    let mut pipeline_envelope = tokio::time::timeout(Duration::from_secs(2), prx.recv())
+        .await
+        .expect("pipeline envelope within 2s")
+        .expect("pipeline channel delivers an envelope");
+    let pipeline_reply_tx = pipeline_envelope
+        .reply_tx
+        .take()
+        .expect("pipeline envelope must carry a reply sender");
+
+    // Simulates the timeout layer dropping the handler future.
+    drop(dispatch);
+    match poll_noop(task.as_mut()) {
+        std::task::Poll::Pending => {}
+        std::task::Poll::Ready(()) => panic!("request task must stay parked while pipeline runs"),
+    }
+
+    let mut sibling = Box::pin(dispatch_consume_request(
+        state.clone(),
+        consume_request("GET", "/sibling"),
+    ));
+    let first = poll_noop(sibling.as_mut());
+    assert!(
+        matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "sibling route must not receive an envelope while the permit is held"
+    );
+    let sibling_response = match first {
+        std::task::Poll::Ready(response) => response,
+        std::task::Poll::Pending => tokio::time::timeout(Duration::from_secs(2), sibling.as_mut())
+            .await
+            .expect("sibling dispatch must complete within 2s"),
+    };
+    assert_eq!(sibling_response.status().as_u16(), 503);
+
+    pipeline_reply_tx
+        .send(Ok(pipeline_envelope.exchange))
+        .expect("pipeline reply receiver must be live");
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("request task completes within 2s");
+
+    let third = tokio::spawn(dispatch_consume_request(
+        state.clone(),
+        consume_request("GET", "/permit-drop"),
+    ));
+    let third_envelope = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+        .await
+        .expect("third dispatch envelope within 2s")
+        .expect("third dispatch must enqueue an envelope");
+    assert!(
+        third_envelope
+            .reply_tx
+            .send(HttpReply {
+                status: 200,
+                headers: Vec::new(),
+                body: HttpReplyBody::Bytes(bytes::Bytes::from_static(b"ok")),
+                failed: false,
+            })
+            .is_ok(),
+        "third reply must be delivered"
+    );
+    let third_response = tokio::time::timeout(Duration::from_secs(2), third)
+        .await
+        .expect("third dispatch completes within 2s")
+        .expect("third dispatch task must not panic");
+    assert_eq!(third_response.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn closed_reply_during_authn_sends_no_envelope() {
+    use camel_api::security_policy::{
+        AccessMode, CredentialSource, RouteSecurityPlan, TransportId,
+    };
+    use camel_auth::{ProviderEntry, ProviderRegistry};
+
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let providers = ProviderRegistry::new();
+    providers.register(
+        "slow",
+        ProviderEntry {
+            authenticator: Arc::new(BlockingTokenAuthenticator {
+                started: std::sync::Mutex::new(Some(started_tx)),
+                release: std::sync::Mutex::new(Some(release_rx)),
+                seen: Arc::clone(&seen),
+            }),
+            audience_binding: None,
+        },
+    );
+    let plan = RouteSecurityPlan {
+        access_mode: AccessMode::Authenticated,
+        provider_ref: Some("slow".into()),
+        transport: TransportId::Http,
+        credential_sources: vec![CredentialSource::AuthorizationHeader],
+        audience_binding: None,
+    };
+    let kernel = Arc::new(HttpKernelAuth {
+        plan,
+        providers: Arc::new(providers),
+    });
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer tokn"),
+    );
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<HttpReply>();
+    let envelope = direct_request_envelope("GET", "/auth", headers, reply_tx);
+    // keep ptx alive so try_recv() sees Empty, not closed
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<camel_component_api::ExchangeEnvelope>(1);
+    let task = tokio::spawn(process_request(
+        envelope,
+        ptx.clone(),
+        Some(kernel),
+        tokio_util::sync::CancellationToken::new(),
+        "/auth".into(),
+        None,
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("authenticator must start within 2s")
+        .expect("started signal");
+    drop(reply_rx);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("request task must complete within 2s")
+        .expect("request task must not panic");
+    assert!(
+        release_tx.send(()).is_err(),
+        "cancelled authn must drop the authenticator release receiver"
+    );
+    assert!(
+        matches!(
+            prx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "no pipeline envelope must be sent when the reply closes during authn"
+    );
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        Some("tokn".to_string())
+    );
+}
+
+#[tokio::test]
+async fn closed_reply_while_channel_full_sends_no_envelope() {
+    // keep ptx alive so try_recv() sees Empty, not closed
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<camel_component_api::ExchangeEnvelope>(1);
+    let mut sentinel_exchange = camel_component_api::Exchange::new(Message::default());
+    sentinel_exchange
+        .input
+        .set_header("X-Sentinel-Subject", "sentinel");
+    let sentinel_envelope = camel_component_api::ExchangeEnvelope {
+        exchange: sentinel_exchange,
+        reply_tx: None,
+        in_flight_claim: None,
+    };
+    ptx.send(sentinel_envelope)
+        .await
+        .expect("pre-fill pipeline channel");
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<HttpReply>();
+    let envelope = direct_request_envelope("GET", "/full", http::HeaderMap::new(), reply_tx);
+    let mut task = process_request(
+        envelope,
+        ptx.clone(),
+        None,
+        tokio_util::sync::CancellationToken::new(),
+        "/full".into(),
+        None,
+        None,
+    );
+    match poll_noop(task.as_mut()) {
+        std::task::Poll::Pending => {}
+        std::task::Poll::Ready(()) => panic!("task must park at admission while reply is open"),
+    }
+    drop(reply_rx);
+    tokio::time::timeout(Duration::from_secs(2), task.as_mut())
+        .await
+        .expect("task must complete once the reply closes");
+
+    let first = prx
+        .try_recv()
+        .expect("pre-filled sentinel envelope must remain first");
+    assert_eq!(
+        first
+            .exchange
+            .input
+            .header("X-Sentinel-Subject")
+            .and_then(|v| v.as_str()),
+        Some("sentinel")
+    );
+    assert!(
+        matches!(
+            prx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "closed reply must not enqueue an envelope"
+    );
+}
+
+#[tokio::test]
+async fn closed_reply_before_admission_sends_no_envelope() {
+    // keep ptx alive so try_recv() sees Empty, not closed
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<camel_component_api::ExchangeEnvelope>(1);
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<HttpReply>();
+    let envelope = direct_request_envelope("GET", "/closed", http::HeaderMap::new(), reply_tx);
+    drop(reply_rx);
+    let mut task = process_request(
+        envelope,
+        ptx.clone(),
+        None,
+        tokio_util::sync::CancellationToken::new(),
+        "/closed".into(),
+        None,
+        None,
+    );
+    let first = poll_noop(task.as_mut());
+    assert!(
+        matches!(
+            prx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "closed reply before admission must not enqueue an envelope"
+    );
+    assert!(
+        matches!(first, std::task::Poll::Ready(())),
+        "request task must complete immediately when the reply is already closed"
     );
 }

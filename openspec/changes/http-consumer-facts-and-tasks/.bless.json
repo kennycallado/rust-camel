@@ -1,0 +1,137 @@
+{
+  "kind": "plan",
+  "change": "http-consumer-facts-and-tasks",
+  "verdict": "APPROVED",
+  "hash": "sha256:c77394a1b5cf1a190a21b7c4bc58bffe48da0a75a7038a1289f893ddd70d7e73",
+  "spec_hash": "sha256:ea2822e1619193f14f791b8e51e689926c108e2e6c943e288315c939da2d0848",
+  "expert": "@experts/e_gpt",
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_verdict": "APPROVE-WITH-FINDINGS (round 5; one minor annotation finding applied before plan bless)",
+  "rounds": 4,
+  "plan_bless_rounds": 2,
+  "history": [
+    {
+      "kind": "spec",
+      "round": 1,
+      "hash": "sha256:fdc4d4b617846391177225570741cab7c64c516e6f04975390aa64f43e818bc0",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: define admission as a successful pipeline-channel send; biased select gives closure priority but is not atomic",
+        "important: named deterministic tests; dispatcher harness 503 proof, authn-pending closure, full-channel closure",
+        "important: mixed-case scenario must assert client-supplied entries absent while generated facts remain; preserve conversion/duplicates; raw auth map untouched",
+        "important: permit belongs to shared listener, distinct from InFlightClaim",
+        "important: restore both T3 lanes"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 2,
+      "hash": "sha256:1ee3aba3e756db40ea57b1ad3bcfc6270ecb7d5716436ddfa89772275f254282",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: permit test must start task with handler alive, receive pipeline envelope before dropping handler, then assert 503 and 200 after reply",
+        "important: full-channel test must poll to Pending with reply open, then close and require bounded completion without draining",
+        "important: use header_ic for absence; wire test must require CamelApiKey credential and assert auth success",
+        "important: 503 guarantee limited to matched API/REST routes reaching the permit check; static mounts bypass",
+        "important: list both cargo test -p camel-component-http and cargo test -p camel-integration-test --features http",
+        "minor: proposal uses race rule",
+        "minor: HeaderValue::to_str() acceptance rule; non-ASCII UTF-8 rejection and repeated-field tests"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 3,
+      "hash": "sha256:47aedf47179e95c2f78f2d793477b23e20fc3257aff53938f74f29e58a080ccb",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: mixed-case absence applies only to non-fact names; colliding camelhttppath lookup returns real path",
+        "important: REST path_param_headers projection unchanged; case-collision handling separate",
+        "important: 503 qualified as reaches the permit check; oversized body 413 before check; static mounts bypass check",
+        "minor: HeaderValue::to_str().is_ok() rule; add tab-containing value test"
+      ]
+    },
+    {
+      "kind": "spec",
+      "round": 4,
+      "hash": "sha256:ea2822e1619193f14f791b8e51e689926c108e2e6c943e288315c939da2d0848",
+      "verdict": "APPROVED",
+      "findings": [
+        "minor non-blocking: proposal 503 criterion should say reaches permit check on same listener",
+        "minor non-blocking: state test authenticator accepts 'secret'",
+        "minor non-blocking: replace 'within the bound' with 'without waiting for channel capacity'",
+        "minor non-blocking: ADR-0057 scope statement update when adding inbound rule"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 1,
+      "verdict": "REJECT",
+      "findings": [
+        "important: red-first sequence not executable; extract and wire process_request without behavior change, record behavioral failures",
+        "important: permit proof depends on task scheduling; pin/poll with sibling route",
+        "important: closure tests Disconnected vs Empty; keep sender clone; full-channel identity; auth release Err",
+        "important: wire test driving and deadlines unspecified",
+        "important: spawn wiring references local sender; ctx.sender() and mut reply_tx",
+        "minor: fixtures and gate instructions incomplete"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 2,
+      "verdict": "REJECT",
+      "findings": [
+        "important: permit regression red result needs direct sibling poll and Empty check; third dispatch answers HttpReply",
+        "important: already-closed test must check queue on red baseline before Ready",
+        "important: red-first fixtures unwrap HeaderName/HeaderValue, Some(...into()) Option<String>, wire reply sender take, await_holding_lock allowance",
+        "minor: timeout comment ownership update, keep 30 s"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 3,
+      "verdict": "REJECT",
+      "findings": [
+        "important: provider_ref fixtures use Some(\"...\".into())",
+        "important: extraction must move exchange construction, content-type, OTel, raw auth prep",
+        "important: wire test capture before moving exchange into reply",
+        "minor: CONTEXT.md filter/raw-auth documentation step"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 4,
+      "verdict": "REJECT",
+      "findings": [
+        "important: permit test can poll completed sibling future; save first poll result",
+        "minor: tests 3/4 permit annotations must match red-first steps"
+      ]
+    },
+    {
+      "kind": "plan-review",
+      "round": 5,
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": [
+        "minor: test 2 setup lacks green-phase permit annotation (applied before plan bless)"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 1,
+      "hash": "sha256:719b269a1fac9fb021dfb72334c56e0f88e9f20275f172b7c9ad52d8eb8d4768",
+      "verdict": "BLESS-WITH-FIXES",
+      "findings": [
+        "important: moving OTel extraction into the spawned future can lose caller active context; keep preparation before tokio::spawn (sync process_request returning pinned future) and add otel-enabled regression check"
+      ]
+    },
+    {
+      "kind": "plan-bless",
+      "round": 2,
+      "hash": "sha256:c77394a1b5cf1a190a21b7c4bc58bffe48da0a75a7038a1289f893ddd70d7e73",
+      "verdict": "APPROVED",
+      "findings": [
+        "minor non-blocking: existing OTel tests verify wire traceparent, not caller active-context preservation; add feature-gated marker test polling after detach"
+      ]
+    }
+  ],
+  "date": "2027-01-01"
+}

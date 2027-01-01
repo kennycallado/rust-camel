@@ -915,6 +915,9 @@ pub struct RequestEnvelope {
     /// `CamelHttpPath_<param>` headers on the Exchange (expert guidance E2).
     pub path_params: std::collections::HashMap<String, String>,
     pub reply_tx: tokio::sync::oneshot::Sender<HttpReply>,
+    /// Shared-listener inflight permit. Held by the per-request task until
+    /// the task ends, so a stalled pipeline still bounds concurrency.
+    pub permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// Translate matched REST path parameters into `CamelHttpPath_<name>`
@@ -931,6 +934,53 @@ pub(crate) fn path_param_headers(path_params: &HashMap<String, String>) -> Vec<(
         .iter()
         .map(|(name, value)| (format!("CamelHttpPath_{name}"), value.clone()))
         .collect()
+}
+
+/// Populate the exchange message with the consumer's HTTP request facts and
+/// the inbound client headers.
+///
+/// ADR-0057 Decision 6: client headers in the `Camel*` namespace are dropped
+/// from the exchange header map, and the consumer request facts
+/// (`CamelHttpMethod`, `CamelHttpPath`, `CamelHttpQuery`, and the REST
+/// `CamelHttpPath_<param>` projection) always win over every client header.
+pub(crate) fn fill_request_message(
+    msg: &mut Message,
+    headers: &http::HeaderMap,
+    method: &str,
+    path: &str,
+    query: &str,
+    path_params: &std::collections::HashMap<String, String>,
+) {
+    // 1. Copy client headers first, dropping the Camel namespace. Non-Camel
+    //    headers keep the existing Title-Case + `to_str()` + replacement
+    //    conversion.
+    for (k, v) in headers {
+        if header_policy::is_camel_namespace(k.as_str()) {
+            continue;
+        }
+        if let Ok(val_str) = v.to_str() {
+            msg.set_header(
+                title_case_header(k.as_str()),
+                serde_json::Value::String(val_str.to_string()),
+            );
+        }
+    }
+
+    // 2. Consumer request facts win over every client header.
+    msg.set_header(
+        "CamelHttpMethod",
+        serde_json::Value::String(method.to_string()),
+    );
+    msg.set_header("CamelHttpPath", serde_json::Value::String(path.to_string()));
+    msg.set_header(
+        "CamelHttpQuery",
+        serde_json::Value::String(query.to_string()),
+    );
+
+    // 3. REST path-parameter projection, unchanged.
+    for (header_name, header_value) in path_param_headers(path_params) {
+        msg.set_header(header_name, serde_json::Value::String(header_value));
+    }
 }
 
 /// The HTTP response that `HttpConsumer` sends back to the Axum handler.
@@ -1528,11 +1578,13 @@ pub(crate) struct AppState {
     inflight: Arc<tokio::sync::Semaphore>,
 }
 
-/// Hard wall-clock limit for one inbound request on the consumer side
-/// (audit 2026-08-31, F2-1). A slow-drip client otherwise holds an
-/// `inflight` semaphore permit (and its connection) indefinitely, starving
-/// the consumer into 503s. 30s matches the documented component default
-/// timeouts. Applies to the whole dispatch; streaming bodies are additionally
+/// Hard wall-clock limit for one inbound request on the Axum handler side
+/// (audit 2026-08-31, F2-1). A slow-drip client otherwise holds its
+/// connection indefinitely, starving the consumer into 503s. 30s matches the
+/// documented component default timeouts. Bounds the `dispatch_handler`
+/// future and its reply side, not the lifetime of an already-admitted
+/// per-request task: the `inflight` permit carried by `RequestEnvelope` now
+/// bounds that task until it ends. Streaming bodies are additionally
 /// protected by the byte cap in `dispatch_handler`.
 const CONSUMER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1797,7 +1849,7 @@ async fn dispatch_handler(State(state): State<AppState>, req: Request) -> impl I
                 .expect("infallible"); // allow-unwrap
         }
 
-        let _permit = match Arc::clone(&state.inflight).try_acquire_owned() {
+        let permit = match Arc::clone(&state.inflight).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 outcome.record_failure_before_delegation(&metrics);
@@ -1857,6 +1909,7 @@ async fn dispatch_handler(State(state): State<AppState>, req: Request) -> impl I
             body: stream_body,
             path_params,
             reply_tx,
+            permit,
         };
 
         if sender.send(envelope).await.is_err() {
@@ -2020,6 +2073,288 @@ impl HttpKernelAuth {
     }
 }
 
+fn process_request(
+    envelope: RequestEnvelope,
+    sender: tokio::sync::mpsc::Sender<camel_component_api::ExchangeEnvelope>,
+    kernel: Option<Arc<HttpKernelAuth>>,
+    cancel: tokio_util::sync::CancellationToken,
+    route_path: String,
+    error_mapping: Option<HttpErrorMapping>,
+    claim: Option<camel_component_api::InFlightClaim>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    let RequestEnvelope {
+        method,
+        path,
+        query,
+        headers,
+        body,
+        path_params,
+        mut reply_tx,
+        permit: _permit,
+    } = envelope;
+
+    // Build Exchange from HTTP request. Expert guidance
+    // E2: the consumer translates the dispatcher's
+    // matched path params into `CamelHttpPath_<param>`
+    // headers via `path_param_headers` inside
+    // `fill_request_message` (testable without a running
+    // server).
+    let mut msg = Message::default();
+    fill_request_message(&mut msg, &headers, &method, &path, &query, &path_params);
+
+    // Body: always arrives as Body::Stream (native streaming)
+    // Routes can call into_bytes() if they need to materialize
+    msg.body = Body::Stream(body);
+
+    #[allow(unused_mut)]
+    let mut exchange = Exchange::new(msg);
+    record_request_content_type(&mut exchange, &headers);
+
+    // Extract W3C TraceContext headers for distributed tracing (opt-in via "otel" feature)
+    #[cfg(feature = "otel")]
+    {
+        let trace_headers: HashMap<String, String> = headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_lowercase(), v.to_str().ok()?.to_string())))
+            .collect();
+        camel_otel::extract_into_exchange(&mut exchange, &trace_headers);
+    }
+
+    let path_clone = route_path;
+    // Task 2.9 boundary-auth inputs: the raw header map and
+    // the request URI (path + query) feed kernel credential
+    // extraction inside the per-request task.
+    let auth_headers = headers.clone();
+    let auth_uri: http::Uri = {
+        let full = if query.is_empty() {
+            path.clone()
+        } else {
+            format!("{path}?{query}")
+        };
+        // A malformed path cannot become a valid `Uri`; the
+        // empty default then carries no credentials, so
+        // extraction finds nothing and authn fails closed.
+        full.parse().unwrap_or_default()
+    };
+
+    Box::pin(async move {
+        let _permit = _permit;
+        // Check for cancellation before sending to pipeline.
+        // Returns 503 (Service Unavailable) instead of letting the request
+        // enter a shutting-down pipeline. This is a behavioral change from
+        // the pre-concurrency implementation where cancellation during
+        // processing would result in a 500 (Internal Server Error).
+        // 503 is more semantically correct: the server is temporarily
+        // unable to handle the request due to shutdown.
+        if cancel.is_cancelled() {
+            let _ = reply_tx.send(HttpReply {
+                status: 503,
+                headers: vec![],
+                body: HttpReplyBody::Bytes(bytes::Bytes::from("Service Unavailable")),
+                failed: true,
+            });
+            return;
+        }
+
+        // ADR-0061 Task 2.9: kernel authentication at the
+        // request boundary. A `Public` plan passes through
+        // with no extraction; any other mode extracts per
+        // the plan's sources, authenticates through the
+        // kernel, and installs the typed carrier BEFORE the
+        // pipeline runs. A denial renders in the HTTP idiom
+        // (401 via `pipeline_error_to_reply`) and the route
+        // body never sees the request.
+        if let Some(kernel) = kernel.as_ref()
+            && !matches!(
+                kernel.plan.access_mode,
+                camel_api::security_policy::AccessMode::Public
+            )
+        {
+            let principal = match camel_auth::extract_token_multi(
+                &auth_headers,
+                &auth_uri,
+                &kernel.plan.credential_sources,
+            ) {
+                Some(extracted) => {
+                    let auth_result = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => return,
+                        outcome = camel_auth::kernel_authenticate(
+                            &kernel.plan,
+                            &kernel.providers,
+                            &extracted,
+                        ) => outcome,
+                    };
+                    match auth_result {
+                        Ok(principal) => principal,
+                        Err(e) => {
+                            // log-policy: handler-owned
+                            tracing::warn!(
+                                path = %path_clone,
+                                error = %e,
+                                "HTTP request authentication failed"
+                            );
+                            let _ = reply_tx.send(pipeline_error_to_reply(e, &path_clone, None));
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    // log-policy: handler-owned
+                    tracing::warn!(
+                        path = %path_clone,
+                        "HTTP request rejected: no credential found in any source"
+                    );
+                    let _ = reply_tx.send(pipeline_error_to_reply(
+                        CamelError::Unauthenticated(
+                            "no credential found in any source".to_string(),
+                        ),
+                        &path_clone,
+                        None,
+                    ));
+                    return;
+                }
+            };
+            camel_auth::install_carrier(&mut exchange, &principal);
+        }
+
+        // Send through pipeline and await result
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let envelope = camel_component_api::consumer::ExchangeEnvelope {
+            exchange,
+            reply_tx: Some(tx),
+            // rc-nftni: the acceptance-minted claim rides the
+            // envelope; the pipeline drain sites take it and
+            // hold it across the pipeline (release at
+            // completion; rejection paths above already
+            // dropped it).
+            in_flight_claim: claim,
+        };
+
+        let send_result = tokio::select! {
+            biased;
+            _ = reply_tx.closed() => return,
+            result = sender.send(envelope) => result,
+        };
+
+        let result = match send_result {
+            Ok(()) => rx
+                .await
+                .map_err(|_| camel_component_api::CamelError::ChannelClosed),
+            Err(_) => Err(camel_component_api::CamelError::ChannelClosed),
+        }
+        .and_then(|r| r);
+
+        let reply = match result {
+            Ok(mut out) => {
+                // rc-7lkp2: a completed pipeline result that
+                // still carries an error must never answer
+                // 2xx. Map it exactly like any other pipeline
+                // error (route mapping for business errors,
+                // existing variant mappings otherwise).
+                if let Some(reply) =
+                    carried_error_reply(&mut out, &path_clone, error_mapping.as_ref())
+                {
+                    let _ = reply_tx.send(reply);
+                    return;
+                }
+                let status = out
+                    .input
+                    .header("CamelHttpResponseCode")
+                    .and_then(|v| {
+                        let raw = v
+                            .as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))?;
+                        let code = raw as u16;
+                        (100..1000).contains(&code).then_some(code)
+                    })
+                    .unwrap_or(200);
+
+                // Ingress recorded value, used only by the
+                // marker-independent stream-metadata filter.
+                let recorded_ct = out
+                    .property(PROPERTY_REQUEST_CONTENT_TYPE)
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // Provenance marker: set at ingress, cleared by
+                // every route writer that touches Content-Type
+                // (bd rc-tf0k4).
+                let inherited = out.property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED).is_some();
+
+                let user_content_type = response_content_type(&out.input, inherited);
+
+                // Computed before the match consumes the body;
+                // the gate lives in the production helper.
+                let inferred_body = inferred_content_type(&out.input.body, inherited);
+
+                let (reply_body, inferred_content_type): (HttpReplyBody, Option<String>) = match out
+                    .input
+                    .body
+                {
+                    Body::Bytes(b) => (HttpReplyBody::Bytes(b), None),
+                    Body::Text(s) => (
+                        HttpReplyBody::Bytes(bytes::Bytes::from(s.into_bytes())),
+                        inferred_body,
+                    ),
+                    Body::Xml(s) => (
+                        HttpReplyBody::Bytes(bytes::Bytes::from(s.into_bytes())),
+                        inferred_body,
+                    ),
+                    Body::Json(v) => (
+                        HttpReplyBody::Bytes(bytes::Bytes::from(v.to_string().into_bytes())),
+                        inferred_body,
+                    ),
+                    Body::Stream(s) => {
+                        let ct = stream_metadata_content_type(
+                            s.metadata.content_type.clone(),
+                            inherited,
+                            recorded_ct.as_deref(),
+                        );
+                        match s.stream.lock().await.take() {
+                            Some(stream) => (HttpReplyBody::Stream(stream), ct),
+                            None => {
+                                // log-policy: system-broken
+                                tracing::error!(
+                                    "Body::Stream already consumed before HTTP reply — returning 500"
+                                );
+                                let error_reply = HttpReply {
+                                    status: 500,
+                                    headers: vec![],
+                                    body: HttpReplyBody::Bytes(bytes::Bytes::new()),
+                                    failed: true,
+                                };
+                                if reply_tx.send(error_reply).is_err() {
+                                    debug!("reply_tx dropped before error reply could be sent");
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    // Empty and future variants produce an empty reply body.
+                    _ => (HttpReplyBody::Bytes(bytes::Bytes::new()), None),
+                };
+
+                let resp_headers = select_response_headers(
+                    &out.input.headers,
+                    user_content_type,
+                    inferred_content_type,
+                );
+
+                HttpReply {
+                    status,
+                    headers: resp_headers,
+                    body: reply_body,
+                    failed: false,
+                }
+            }
+            Err(e) => pipeline_error_to_reply(e, &path_clone, error_mapping.as_ref()),
+        };
+
+        // Reply to Axum handler (ignore error if client disconnected)
+        let _ = reply_tx.send(reply);
+    })
+}
+
 /// Capacity for the per-route RequestEnvelope channel.
 ///
 /// Each in-flight request holds exactly one `maxInflightRequests` semaphore
@@ -2084,8 +2419,6 @@ impl HttpConsumer {
 #[async_trait::async_trait]
 impl Consumer for HttpConsumer {
     async fn start(&mut self, ctx: camel_component_api::ConsumerContext) -> Result<(), CamelError> {
-        use camel_component_api::{Body, Exchange, Message};
-
         // bd rc-ns3yc: fail-closed BEFORE shared-server registry
         // interaction, listener binding, envelope-channel construction, or
         // inflight-semaphore construction — an oversized value must never
@@ -2211,309 +2544,18 @@ impl Consumer for HttpConsumer {
                     let claim =
                         in_flight.as_ref().map(camel_component_api::InFlightClaim::attach);
 
-                    // Build Exchange from HTTP request
-                    let mut msg = Message::default();
-
-                    // Set standard Camel HTTP headers
-                    msg.set_header("CamelHttpMethod",
-                        serde_json::Value::String(envelope.method.clone()));
-                    msg.set_header("CamelHttpPath",
-                        serde_json::Value::String(envelope.path.clone()));
-                    msg.set_header("CamelHttpQuery",
-                        serde_json::Value::String(envelope.query.clone()));
-
-                    // Set path-parameter headers from REST template
-                    // match. Expert guidance E2: the consumer is
-                    // responsible for translating the dispatcher's
-                    // matched params into `CamelHttpPath_<param>`
-                    // headers on the Exchange, matching the convention
-                    // used by Camel HTTP for templated routes. The
-                    // translation lives in `path_param_headers` so it is
-                    // testable without a running server.
-                    for (header_name, header_value) in path_param_headers(&envelope.path_params) {
-                        msg.set_header(header_name, serde_json::Value::String(header_value));
-                    }
-
-                    // Forward HTTP headers with Title-Case names (hyper lowercases them)
-                    for (k, v) in &envelope.headers {
-                        if let Ok(val_str) = v.to_str() {
-                            msg.set_header(
-                                title_case_header(k.as_str()),
-                                serde_json::Value::String(val_str.to_string()),
-                            );
-                        }
-                    }
-
-                    // Body: always arrives as Body::Stream (native streaming)
-                    // Routes can call into_bytes() if they need to materialize
-                    msg.body = Body::Stream(envelope.body);
-
-                    #[allow(unused_mut)]
-                    let mut exchange = Exchange::new(msg);
-                    record_request_content_type(&mut exchange, &envelope.headers);
-
-                    // Extract W3C TraceContext headers for distributed tracing (opt-in via "otel" feature)
-                    #[cfg(feature = "otel")]
-                    {
-                        let headers: HashMap<String, String> = envelope
-                            .headers
-                            .iter()
-                            .filter_map(|(k, v)| {
-                                Some((k.as_str().to_lowercase(), v.to_str().ok()?.to_string()))
-                            })
-                            .collect();
-                        camel_otel::extract_into_exchange(&mut exchange, &headers);
-                    }
-
-                    let reply_tx = envelope.reply_tx;
-                    let sender = ctx.sender().clone();
-                    let path_clone = path.clone();
-                    let cancel = cancel_token.clone();
-                    // Task 2.9 boundary-auth inputs: the raw header map and
-                    // the request URI (path + query) feed kernel credential
-                    // extraction inside the per-request task.
-                    let auth_headers = envelope.headers.clone();
-                    let auth_uri: http::Uri = {
-                        let full = if envelope.query.is_empty() {
-                            envelope.path.clone()
-                        } else {
-                            format!("{}?{}", envelope.path, envelope.query)
-                        };
-                        // A malformed path cannot become a valid `Uri`; the
-                        // empty default then carries no credentials, so
-                        // extraction finds nothing and authn fails closed.
-                        full.parse().unwrap_or_default()
-                    };
-                    let kernel = kernel.clone();
-                    // Per-registration mapping snapshot (Task 2.2): cloned
-                    // into the per-request task so the reply finalizer maps
-                    // business errors with THIS route's table.
-                    let error_mapping = error_mapping.clone();
-
-                    // Spawn a task to handle this request concurrently
-                    //
-                    // NOTE: This spawns a separate tokio task for each incoming HTTP request to enable
-                    // true concurrent request processing. This change was introduced as part of the
-                    // pipeline concurrency feature and was NOT part of the original HttpConsumer design.
-                    //
-                    // Rationale:
-                    // 1. Without spawning per-request tasks, the send_and_wait() operation would block
-                    //    the consumer's main loop until the pipeline processing completes
-                    // 2. This blocking would prevent multiple HTTP requests from being processed
-                    //    concurrently, even when ConcurrencyModel::Concurrent is enabled on the pipeline
-                    // 3. The channel would never have multiple exchanges buffered simultaneously,
-                    //    defeating the purpose of pipeline-side concurrency
-                    // 4. By spawning a task per request, we allow the consumer loop to continue
-                    //    accepting new requests while existing ones are processed in the pipeline
-                    //
-                    // This approach effectively decouples request acceptance from pipeline processing,
-                    // allowing the channel to buffer multiple exchanges that can be processed concurrently
-                    // by the pipeline when ConcurrencyModel::Concurrent is active.
-                    tokio::spawn(async move {
-                        // Check for cancellation before sending to pipeline.
-                        // Returns 503 (Service Unavailable) instead of letting the request
-                        // enter a shutting-down pipeline. This is a behavioral change from
-                        // the pre-concurrency implementation where cancellation during
-                        // processing would result in a 500 (Internal Server Error).
-                        // 503 is more semantically correct: the server is temporarily
-                        // unable to handle the request due to shutdown.
-                        if cancel.is_cancelled() {
-                            let _ = reply_tx.send(HttpReply {
-                                status: 503,
-                                headers: vec![],
-                                body: HttpReplyBody::Bytes(bytes::Bytes::from("Service Unavailable")),
-                                failed: true,
-                            });
-                            return;
-                        }
-
-                        // ADR-0061 Task 2.9: kernel authentication at the
-                        // request boundary. A `Public` plan passes through
-                        // with no extraction; any other mode extracts per
-                        // the plan's sources, authenticates through the
-                        // kernel, and installs the typed carrier BEFORE the
-                        // pipeline runs. A denial renders in the HTTP idiom
-                        // (401 via `pipeline_error_to_reply`) and the route
-                        // body never sees the request.
-                        if let Some(kernel) = kernel.as_ref()
-                            && !matches!(
-                                kernel.plan.access_mode,
-                                camel_api::security_policy::AccessMode::Public
-                            )
-                        {
-                            let principal = match camel_auth::extract_token_multi(
-                                &auth_headers,
-                                &auth_uri,
-                                &kernel.plan.credential_sources,
-                            ) {
-                                Some(extracted) => {
-                                    match camel_auth::kernel_authenticate(
-                                        &kernel.plan,
-                                        &kernel.providers,
-                                        &extracted,
-                                    )
-                                    .await
-                                    {
-                                        Ok(principal) => principal,
-                                        Err(e) => {
-                                            // log-policy: handler-owned
-                                            tracing::warn!(
-                                                path = %path_clone,
-                                                error = %e,
-                                                "HTTP request authentication failed"
-                                            );
-                                            let _ = reply_tx.send(pipeline_error_to_reply(
-                                                e,
-                                                &path_clone,
-                                                None,
-                                            ));
-                                            return;
-                                        }
-                                    }
-                                }
-                                None => {
-                                    // log-policy: handler-owned
-                                    tracing::warn!(
-                                        path = %path_clone,
-                                        "HTTP request rejected: no credential found in any source"
-                                    );
-                                    let _ = reply_tx.send(pipeline_error_to_reply(
-                                        CamelError::Unauthenticated(
-                                            "no credential found in any source".to_string(),
-                                        ),
-                                        &path_clone,
-                                        None,
-                                    ));
-                                    return;
-                                }
-                            };
-                            camel_auth::install_carrier(&mut exchange, &principal);
-                        }
-
-                        // Send through pipeline and await result
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        let envelope = camel_component_api::consumer::ExchangeEnvelope {
-                            exchange,
-                            reply_tx: Some(tx),
-                            // rc-nftni: the acceptance-minted claim rides the
-                            // envelope; the pipeline drain sites take it and
-                            // hold it across the pipeline (release at
-                            // completion; rejection paths above already
-                            // dropped it).
-                            in_flight_claim: claim,
-                        };
-
-                        let result = match sender.send(envelope).await {
-                            Ok(()) => rx.await.map_err(|_| camel_component_api::CamelError::ChannelClosed),
-                            Err(_) => Err(camel_component_api::CamelError::ChannelClosed),
-                        }
-                        .and_then(|r| r);
-
-                        let reply = match result {
-                            Ok(mut out) => {
-                                // rc-7lkp2: a completed pipeline result that
-                                // still carries an error must never answer
-                                // 2xx. Map it exactly like any other pipeline
-                                // error (route mapping for business errors,
-                                // existing variant mappings otherwise).
-                                if let Some(reply) =
-                                    carried_error_reply(&mut out, &path_clone, error_mapping.as_ref())
-                                {
-                                    let _ = reply_tx.send(reply);
-                                    return;
-                                }
-                                let status = out
-                                    .input
-                                    .header("CamelHttpResponseCode")
-                                    .and_then(|v| {
-                                        let raw = v.as_u64()
-                                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))?;
-                                        let code = raw as u16;
-                                        (100..1000).contains(&code).then_some(code)
-                                    })
-                                    .unwrap_or(200);
-
-                                // Ingress recorded value, used only by the
-                                // marker-independent stream-metadata filter.
-                                let recorded_ct = out
-                                    .property(PROPERTY_REQUEST_CONTENT_TYPE)
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string);
-                                // Provenance marker: set at ingress, cleared by
-                                // every route writer that touches Content-Type
-                                // (bd rc-tf0k4).
-                                let inherited = out
-                                    .property(PROPERTY_HTTP_CONTENT_TYPE_INHERITED)
-                                    .is_some();
-
-                                let user_content_type =
-                                    response_content_type(&out.input, inherited);
-
-                                // Computed before the match consumes the body;
-                                // the gate lives in the production helper.
-                                let inferred_body = inferred_content_type(&out.input.body, inherited);
-
-                                let (reply_body, inferred_content_type): (HttpReplyBody, Option<String>) = match out.input.body {
-                                    Body::Bytes(b) => (HttpReplyBody::Bytes(b), None),
-                                    Body::Text(s) => (HttpReplyBody::Bytes(bytes::Bytes::from(s.into_bytes())), inferred_body),
-                                    Body::Xml(s) => (HttpReplyBody::Bytes(bytes::Bytes::from(s.into_bytes())), inferred_body),
-                                    Body::Json(v) => (HttpReplyBody::Bytes(bytes::Bytes::from(
-                                        v.to_string().into_bytes(),
-                                    )), inferred_body),
-                                    Body::Stream(s) => {
-                                        let ct = stream_metadata_content_type(
-                                            s.metadata.content_type.clone(),
-                                            inherited,
-                                            recorded_ct.as_deref(),
-                                        );
-                                        match s.stream.lock().await.take() {
-                                            Some(stream) => (
-                                                HttpReplyBody::Stream(stream),
-                                                ct,
-                                            ),
-                                            None => {
-                                                // log-policy: system-broken
-                                                tracing::error!(
-                                                    "Body::Stream already consumed before HTTP reply — returning 500"
-                                                );
-                                                let error_reply = HttpReply {
-                                                    status: 500,
-                                                    headers: vec![],
-                                                    body: HttpReplyBody::Bytes(bytes::Bytes::new()),
-                                                    failed: true,
-                                                };
-                                                if reply_tx.send(error_reply).is_err() {
-                                                    debug!("reply_tx dropped before error reply could be sent");
-                                                }
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    // Empty and future variants produce an empty reply body.
-                                    _ => (HttpReplyBody::Bytes(bytes::Bytes::new()), None),
-                                };
-
-                                let resp_headers = select_response_headers(
-                                    &out.input.headers,
-                                    user_content_type,
-                                    inferred_content_type,
-                                );
-
-                                HttpReply {
-                                    status,
-                                    headers: resp_headers,
-                                    body: reply_body,
-                                    failed: false,
-                                }
-                            }
-                            Err(e) => {
-                                pipeline_error_to_reply(e, &path_clone, error_mapping.as_ref())
-                            }
-                        };
-
-                        // Reply to Axum handler (ignore error if client disconnected)
-                        let _ = reply_tx.send(reply);
-                    });
+                    // Spawn a task to handle this request concurrently.
+                    // Argument evaluation runs the synchronous preparation in
+                    // the consumer loop task before the spawn.
+                    tokio::spawn(process_request(
+                        envelope,
+                        ctx.sender(),
+                        kernel.clone(),
+                        cancel_token.clone(),
+                        path.clone(),
+                        error_mapping.clone(),
+                        claim,
+                    ));
                 }
             }
         }

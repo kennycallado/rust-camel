@@ -106,8 +106,24 @@ through.
 ADR-0024 defines the `PipelineOutcome` contract. It covers HTTP status,
 body, and the `Stop` signal. This ADR does not change that scope.
 
-ADR-0057 governs header emission only. The two ADRs are complementary
-and do not overlap.
+ADR-0057 governs header emission and the consumer request direction rule.
+The two ADRs are complementary and do not overlap.
+
+### Decision 6: Consumer request direction rule
+
+The consumer builds exchange headers from the inbound wire request. It first
+copies each client header whose name does not start with `camel` in any letter
+case. An inbound `Camel*` header is dropped and never reaches the exchange
+header map (Apache Camel default inbound filter). Non-Camel client headers
+keep the existing conversion: the name is Title-Cased, a value copies only
+when `HeaderValue::to_str()` returns `Ok`, and a repeated field's later value
+replaces an earlier case-insensitive equivalent. The consumer then sets its
+request facts: `CamelHttpMethod`, `CamelHttpPath`, `CamelHttpQuery`, and each
+`CamelHttpPath_<param>` header from the existing REST parameter projection.
+The consumer facts and projected headers win over every client header.
+
+Boundary authentication reads the raw inbound header map, not the exchange
+header map. This filter does not change credential extraction.
 
 ## Rejected alternatives
 

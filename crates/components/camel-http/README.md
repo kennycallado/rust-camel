@@ -326,7 +326,7 @@ Memory limits apply when materialization is required (default: 10MB).
 
 **413 Protection:** If the `Content-Length` header exceeds `maxRequestBody`, the server responds with HTTP 413 before opening the stream. Chunked uploads without a `Content-Length` header are not limited at the consumer level.
 
-**In-flight backpressure (`503`):** The consumer channel has a fixed buffer (`mpsc(64)`) that can absorb short bursts. Saturation protection is enforced at the HTTP handler via a semaphore (`maxInflightRequests`), so HTTP 503 is returned early before queue growth. This avoids consumer-side-only throttling behavior where requests can sit in the channel and fail late.
+**In-flight backpressure (`503`):** The per-route `RequestEnvelope` channel capacity equals `maxInflightRequests` with a minimum of 1. The channel is not a second backpressure point. Saturation is enforced at the HTTP handler through the listener's shared semaphore (`maxInflightRequests`). When the permit check fails, the handler returns HTTP 503 before any task starts. The dispatcher acquires the permit and moves it into the `RequestEnvelope`. The per-request consumer task holds the permit until the task ends. A 30 s HTTP handler timeout or a client disconnect releases the handler future, not the permit. The per-request task stops on reply closure before pipeline admission. An already-admitted task keeps the permit until it ends.
 
 **Response Bodies:** 
 - `Body::Stream` responses use `Transfer-Encoding: chunked` automatically (no buffering)

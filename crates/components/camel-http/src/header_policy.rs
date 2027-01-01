@@ -132,9 +132,35 @@ pub(crate) fn excluded_response(name: &str, connection_tokens: &[String]) -> boo
         || connection_tokens.contains(&lower)
 }
 
+/// Returns true when `name` starts with `camel` in any ASCII letter case.
+///
+/// This is the Apache Camel default inbound filter (ADR-0057 Decision 6):
+/// inbound request headers in the `Camel*` namespace are dropped from the
+/// exchange header map and never displace consumer-supplied request facts.
+pub(crate) fn is_camel_namespace(name: &str) -> bool {
+    name.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("camel"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camel_namespace_prefix_matches_case_insensitively() {
+        for name in ["camelhttppath", "CamelHttpPath_id", "CaMeLFoo"] {
+            assert!(
+                is_camel_namespace(name),
+                "{name} must match the Camel namespace"
+            );
+        }
+        for name in ["x-camel", "came", ""] {
+            assert!(
+                !is_camel_namespace(name),
+                "{name} must not match the Camel namespace"
+            );
+        }
+    }
 
     #[test]
     fn excluded_outbound_strips_hop_by_hop() {

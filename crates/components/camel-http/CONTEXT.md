@@ -8,6 +8,13 @@ parameters as untrusted exchange data. The HTTP Consumer copies this data into
 data where it crosses into a control action, resource decision, or
 executable/interpretable sink.
 
+The Consumer drops inbound request headers whose name starts with `camel` in
+any letter case from the exchange header map (ADR-0057 Decision 6). Consumer
+request facts (`CamelHttpMethod`, `CamelHttpPath`, `CamelHttpQuery`, and the
+REST `CamelHttpPath_<param>` projection) win over every client header.
+Boundary authentication still reads the raw inbound header map, so a `Camel*`
+header named as a credential source still authenticates.
+
 The Consumer bounds resource use with a 2 MiB default request-body limit, a
 read timeout, and an in-flight request semaphore. The Producer has a 10 MiB
 default response-body limit.
