@@ -220,7 +220,7 @@ rumqttc = { version = "0.34", package = "rumqttc-v4-next", default-features = fa
 # selects rustls' default provider independently of this workspace pin. The
 # workspace is single-provider aws-lc-rs (ADR-0106); ring is not reachable.
 lapin = { version = "4.12", default-features = false, features = ["tokio", "rustls--aws_lc_rs", "rustls-native-certs"] }
-# SMTP client. Feature list verified against lettre 0.11.24's feature table:
+# SMTP client. Feature list verified against lettre 0.11.26's feature table:
 # `smtp-transport` = SMTP, `pool` = connection pool, `builder` = message
 # builder, `hostname` = local HELO name, `tokio1-rustls` = tokio executor +
 # rustls (no provider), `aws-lc-rs` = aws-lc-rs provider (the workspace's
