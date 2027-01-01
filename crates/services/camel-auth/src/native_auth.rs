@@ -5,6 +5,8 @@ use std::fmt;
 use tracing::warn;
 use zeroize::Zeroizing;
 
+use crate::token_authenticator::AuthnRequest;
+
 pub struct NativeCredential {
     pub secret: NativeCredentialSecret,
     pub principal: Principal,
@@ -162,6 +164,34 @@ impl crate::TokenAuthenticator for StaticTokenAuthenticator {
             .lookup(token)
             .cloned()
             .ok_or_else(|| CamelError::Unauthenticated("invalid credential".into()))
+    }
+
+    async fn authenticate(&self, req: AuthnRequest<'_>) -> Result<Principal, CamelError> {
+        if req.audiences.is_empty() && req.accepted_issuers.is_empty() {
+            return self.authenticate_bearer(req.token).await;
+        }
+
+        let principal = self.authenticate_bearer(req.token).await?;
+
+        if !req.accepted_issuers.is_empty()
+            && !req.accepted_issuers.iter().any(|i| i == &principal.issuer)
+        {
+            return Err(CamelError::Unauthenticated(format!(
+                "token issuer {:?} not in accepted set", // allow-secret
+                principal.issuer
+            )));
+        }
+
+        if !req.audiences.is_empty()
+            && !principal.audience.iter().any(|a| req.audiences.contains(a))
+        {
+            return Err(CamelError::Unauthenticated(format!(
+                "token audience {:?} not in accepted set", // allow-secret
+                principal.audience
+            )));
+        }
+
+        Ok(principal)
     }
 }
 
@@ -461,6 +491,92 @@ mod tests {
             decision,
             camel_api::security_policy::AuthorizationDecision::Granted { .. }
         ));
+    }
+
+    fn req<'a>(token: &'a str, audiences: &'a [String], issuers: &'a [String]) -> AuthnRequest<'a> {
+        AuthnRequest {
+            token,
+            audiences,
+            accepted_issuers: issuers,
+            transport: TransportId::Http,
+        }
+    }
+
+    fn static_authenticator_with(principal: Principal) -> StaticTokenAuthenticator {
+        let store = NativeCredentialStore::try_new(vec![NativeCredential {
+            secret: NativeCredentialSecret::Plaintext {
+                value: Zeroizing::new("native-token".to_string()),
+            },
+            principal,
+        }])
+        .expect("fixture store with a plaintext static credential must build");
+        StaticTokenAuthenticator::new(store)
+    }
+
+    #[tokio::test]
+    async fn static_authenticator_rejects_empty_principal_audience() {
+        let auth = static_authenticator_with(test_principal("svc-account", vec![], vec![]));
+        let err = auth
+            .authenticate(req("native-token", &["x".to_string()], &[]))
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::Unauthenticated(msg) => assert!(
+                msg.contains("audience"),
+                "error must name the audience mismatch: {msg}"
+            ),
+            other => panic!("expected Unauthenticated, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn static_authenticator_accepts_matching_principal_audience() {
+        let mut principal = test_principal("svc-account", vec![], vec![]);
+        principal.audience = vec!["x".to_string()];
+        let auth = static_authenticator_with(principal);
+
+        let ok = auth
+            .authenticate(req("native-token", &["x".to_string()], &[]))
+            .await;
+        assert!(ok.is_ok());
+
+        let err = auth
+            .authenticate(req("native-token", &["y".to_string()], &[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CamelError::Unauthenticated(_)));
+    }
+
+    #[tokio::test]
+    async fn static_authenticator_enforces_accepted_issuers() {
+        let auth = static_authenticator_with(test_principal("svc-account", vec![], vec![]));
+
+        let ok = auth
+            .authenticate(req("native-token", &[], &["native".to_string()]))
+            .await;
+        assert!(ok.is_ok());
+
+        let err = auth
+            .authenticate(req("native-token", &[], &["other".to_string()]))
+            .await
+            .unwrap_err();
+        match err {
+            CamelError::Unauthenticated(msg) => assert!(
+                msg.contains("issuer"),
+                "error must name the issuer mismatch: {msg}"
+            ),
+            other => panic!("expected Unauthenticated, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn static_authenticator_empty_constraints_delegate_to_bearer() {
+        let auth = static_authenticator_with(test_principal("svc-account", vec![], vec![]));
+        let principal = auth
+            .authenticate(req("native-token", &[], &[]))
+            .await
+            .expect("empty request constraints must delegate to bearer authentication");
+        assert_eq!(principal.subject, "svc-account");
     }
 
     #[tokio::test]

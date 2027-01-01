@@ -870,3 +870,7 @@ async fn managed_pipeline_compile_skips_classification() {
         .compile_route_definition_pipeline(unresolvable_def, 1)
         .expect("Managed mode must not classify, so an unresolvable provider must not fail it");
 }
+
+#[cfg(test)]
+#[path = "route_security_cross_binding_tests.rs"]
+mod cross_binding_dispatch;

@@ -15,7 +15,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use camel_api::clock;
-use camel_api::security_policy::{AuthPrincipal, TransportId};
+use camel_api::security_policy::{AudienceBinding, AuthPrincipal, TransportId};
 
 use crate::kernel::AuthenticatedPrincipal;
 
@@ -44,17 +44,30 @@ impl Default for AuthnCacheOptions {
 ///
 /// The token is stored only as a SHA-256 hash — the raw token never appears in
 /// the key. `Debug` redacts the hash to `[hash]` (ExtractedToken precedent).
+///
+/// `provider_generation` identifies the registered provider entry that minted
+/// the cached result. It is part of the key so replacing a provider under the
+/// same name never hits a principal minted by the replaced entry.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AuthnCacheKey {
     provider: String,
+    provider_generation: u64,
     audiences: Vec<String>,
     issuers: Vec<String>,
+    binding_present: bool,
     transport: TransportId,
     token_hash: String,
 }
 
 impl AuthnCacheKey {
     /// Build a key from the request-scoped authn inputs, hashing the token.
+    ///
+    /// The key carries provider generation `0`, which no registered provider
+    /// entry ever has (see
+    /// [`ProviderRegistry::resolve_with_generation`](crate::registry::ProviderRegistry::resolve_with_generation));
+    /// it is a standalone request key and never collides with a key
+    /// [`kernel_authenticate`](crate::kernel::kernel_authenticate) derives
+    /// for a registered entry.
     pub fn new(
         provider: &str,
         audiences: &[String],
@@ -64,8 +77,44 @@ impl AuthnCacheKey {
     ) -> Self {
         Self {
             provider: provider.to_string(),
+            provider_generation: 0,
             audiences: audiences.to_vec(),
             issuers: issuers.to_vec(),
+            binding_present: true,
+            transport,
+            token_hash: token_hash(token),
+        }
+    }
+
+    /// Build a key from the plan's audience binding and the resolved provider
+    /// entry's generation.
+    ///
+    /// An absent binding (`None`) and an explicit binding with empty
+    /// audiences/issuers (`Some`) are distinct identities: `binding_present`
+    /// is part of the key so the two never collide. `provider_generation` is
+    /// the generation returned by
+    /// [`ProviderRegistry::resolve_with_generation`](crate::registry::ProviderRegistry::resolve_with_generation)
+    /// for this request: a provider replaced under the same name resolves to a
+    /// new generation, so entries cached under the earlier generation — warm
+    /// hits as well as inserts by in-flight authentication — are never read
+    /// for the replacement.
+    pub fn for_binding(
+        provider: &str,
+        binding: Option<&AudienceBinding>,
+        provider_generation: u64,
+        transport: TransportId,
+        token: &str,
+    ) -> Self {
+        let (audiences, issuers) = match binding {
+            Some(b) => (b.audiences.clone(), b.issuers.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        Self {
+            provider: provider.to_string(),
+            provider_generation,
+            audiences,
+            issuers,
+            binding_present: binding.is_some(),
             transport,
             token_hash: token_hash(token),
         }
@@ -76,8 +125,10 @@ impl fmt::Debug for AuthnCacheKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthnCacheKey")
             .field("provider", &self.provider)
+            .field("provider_generation", &self.provider_generation)
             .field("audiences", &self.audiences)
             .field("issuers", &self.issuers)
+            .field("binding_present", &self.binding_present)
             .field("transport", &self.transport)
             .field("token_hash", &"[hash]")
             .finish()
@@ -227,453 +278,5 @@ fn token_remaining(principal: &AuthenticatedPrincipal) -> Option<Duration> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use crate::claims::{ClaimPaths, JsonPointerClaimsMapper};
-    use crate::credential_source::{CredentialSource, ExtractedToken};
-    use crate::jwks::{Jwk, JwksProvider};
-    use crate::jwt::LocalJwtValidator;
-    use crate::kernel::kernel_authenticate;
-    use crate::registry::{ProviderEntry, ProviderRegistry};
-    use crate::token_authenticator::AuthnRequest;
-    use crate::types::AuthError;
-    use camel_api::CamelError;
-    use camel_api::security_policy::{AccessMode, AudienceBinding, Principal, RouteSecurityPlan};
-    use serde_json::json;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static TEST_RSA_PRIVATE_PEM: &[u8] = include_bytes!("../tests/fixtures/test_rsa_private.pem");
-    static TEST_RSA_PUBLIC_PEM: &[u8] = include_bytes!("../tests/fixtures/test_rsa_public.pem");
-
-    fn test_principal() -> Principal {
-        Principal {
-            subject: "svc-user".into(),
-            issuer: "test".into(),
-            audience: vec![],
-            scopes: vec![],
-            roles: vec![],
-            claims: serde_json::Value::Null,
-        }
-    }
-
-    /// Authenticator that counts calls and accepts or rejects every token.
-    struct CountingAuthenticator {
-        count: AtomicUsize,
-        accept: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::token_authenticator::TokenAuthenticator for CountingAuthenticator {
-        async fn authenticate_bearer(&self, _token: &str) -> Result<Principal, CamelError> {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            if self.accept {
-                Ok(test_principal())
-            } else {
-                Err(CamelError::Unauthenticated("bad token".into()))
-            }
-        }
-    }
-
-    /// Counting wrapper around a real [`LocalJwtValidator`] that ALSO enforces
-    /// `exp` itself: jsonwebtoken's default 60 s leeway would otherwise accept
-    /// the token past its `exp`, which would mask the cache's expiry behavior.
-    struct CountingValidator {
-        inner: LocalJwtValidator,
-        count: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::token_authenticator::TokenAuthenticator for CountingValidator {
-        async fn authenticate_bearer(&self, token: &str) -> Result<Principal, CamelError> {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            self.inner.authenticate_bearer(token).await
-        }
-
-        async fn authenticate(&self, req: AuthnRequest<'_>) -> Result<Principal, CamelError> {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            let now_wall = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if let Some(exp) = token_exp(req.token)
-                && exp <= now_wall
-            {
-                return Err(CamelError::Unauthenticated("token expired".into()));
-            }
-            self.inner.authenticate(req).await
-        }
-    }
-
-    /// Decode the `exp` claim (unix seconds) from a JWT payload without
-    /// signature verification (test-only helper).
-    fn token_exp(token: &str) -> Option<u64> {
-        use base64::Engine;
-        let payload = token.split('.').nth(1)?;
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload)
-            .ok()?;
-        let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-        claims.get("exp")?.as_u64()
-    }
-
-    struct MockJwks {
-        kid: String,
-        public_pem: &'static [u8],
-    }
-
-    #[async_trait::async_trait]
-    impl JwksProvider for MockJwks {
-        async fn get_signing_keys(&self) -> Result<Vec<Jwk>, AuthError> {
-            Ok(vec![Jwk {
-                kid: self.kid.clone(),
-                kty: "RSA".into(),
-                alg: Some("RS256".into()),
-                r#use: None,
-                n: String::from_utf8_lossy(self.public_pem).into_owned(),
-                e: "AQAB".into(),
-            }])
-        }
-
-        async fn refresh(&self) -> Result<(), AuthError> {
-            Ok(())
-        }
-    }
-
-    fn jwt_validator(audience: Vec<&str>, issuer: &str) -> LocalJwtValidator {
-        let mapper = Arc::new(JsonPointerClaimsMapper::new(ClaimPaths {
-            subject: "/sub".into(),
-            roles: vec!["/groups".into()],
-            scopes: Some("/scope".into()),
-        }));
-        LocalJwtValidator::new(
-            audience.iter().map(|s| s.to_string()).collect(),
-            issuer.to_string(),
-            Arc::new(MockJwks {
-                kid: "test-key".into(),
-                public_pem: TEST_RSA_PUBLIC_PEM,
-            }),
-            mapper,
-        )
-    }
-
-    fn make_token(kid: &str, claims: &serde_json::Value) -> String {
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-        header.kid = Some(kid.to_string());
-        let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM).unwrap();
-        jsonwebtoken::encode(&header, claims, &encoding_key).unwrap()
-    }
-
-    fn plan(
-        provider_ref: &str,
-        transport: TransportId,
-        binding: Option<AudienceBinding>,
-    ) -> RouteSecurityPlan {
-        RouteSecurityPlan {
-            access_mode: AccessMode::Authenticated,
-            provider_ref: Some(provider_ref.to_string()),
-            transport,
-            credential_sources: vec![CredentialSource::AuthorizationHeader],
-            audience_binding: binding,
-        }
-    }
-
-    fn credentials(token: &str) -> ExtractedToken {
-        ExtractedToken {
-            token: token.to_string(),
-            source: CredentialSource::AuthorizationHeader,
-        }
-    }
-
-    fn cached_registry(
-        accept: bool,
-    ) -> (
-        Arc<AuthnCache>,
-        Arc<CountingAuthenticator>,
-        ProviderRegistry,
-    ) {
-        let cache = Arc::new(AuthnCache::new(AuthnCacheOptions::default()));
-        let auth = Arc::new(CountingAuthenticator {
-            count: AtomicUsize::new(0),
-            accept,
-        });
-        let registry = ProviderRegistry::new().with_authn_cache(cache.clone());
-        registry.register(
-            "idp-a",
-            ProviderEntry {
-                authenticator: auth.clone(),
-                audience_binding: None,
-            },
-        );
-        (cache, auth, registry)
-    }
-
-    #[tokio::test]
-    async fn cache_separates_providers() {
-        let cache = Arc::new(AuthnCache::new(AuthnCacheOptions::default()));
-        let binding = AudienceBinding {
-            issuers: vec!["https://a".into()],
-            audiences: vec!["api".into()],
-        };
-        let auth_a = Arc::new(CountingAuthenticator {
-            count: AtomicUsize::new(0),
-            accept: true,
-        });
-        let auth_b = Arc::new(CountingAuthenticator {
-            count: AtomicUsize::new(0),
-            accept: true,
-        });
-        let registry = ProviderRegistry::new().with_authn_cache(cache.clone());
-        registry.register(
-            "idp-a",
-            ProviderEntry {
-                authenticator: auth_a.clone(),
-                audience_binding: Some(binding.clone()),
-            },
-        );
-        registry.register(
-            "idp-b",
-            ProviderEntry {
-                authenticator: auth_b.clone(),
-                audience_binding: Some(binding.clone()),
-            },
-        );
-
-        let token = "same-token";
-        let plan_a = plan("idp-a", TransportId::Http, Some(binding.clone()));
-        let plan_b = plan("idp-b", TransportId::Http, Some(binding.clone()));
-
-        kernel_authenticate(&plan_a, &registry, &credentials(token))
-            .await
-            .unwrap();
-        kernel_authenticate(&plan_b, &registry, &credentials(token))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            cache.len(),
-            2,
-            "provider is part of the key — identical binding+token must yield two entries"
-        );
-        assert_eq!(auth_a.count.load(Ordering::SeqCst), 1);
-        assert_eq!(auth_b.count.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn cache_separates_bindings() {
-        // Same provider+transport+token, different audience bindings —
-        // the binding is part of the key, so the 3.1 fail-closed
-        // enforcement cannot regress via a cache collision.
-        let cache = Arc::new(AuthnCache::new(AuthnCacheOptions::default()));
-        let binding_a = AudienceBinding {
-            issuers: vec!["https://a".into()],
-            audiences: vec!["api-a".into()],
-        };
-        let binding_b = AudienceBinding {
-            issuers: vec!["https://a".into()],
-            audiences: vec!["api-b".into()],
-        };
-        let auth = Arc::new(CountingAuthenticator {
-            count: AtomicUsize::new(0),
-            accept: true,
-        });
-        let registry = ProviderRegistry::new().with_authn_cache(cache.clone());
-        registry.register(
-            "idp-a",
-            ProviderEntry {
-                authenticator: auth.clone(),
-                audience_binding: Some(binding_a.clone()),
-            },
-        );
-
-        let token = "same-token";
-        let plan_a = plan("idp-a", TransportId::Http, Some(binding_a));
-        let plan_b = plan("idp-a", TransportId::Http, Some(binding_b));
-
-        kernel_authenticate(&plan_a, &registry, &credentials(token))
-            .await
-            .unwrap();
-        kernel_authenticate(&plan_b, &registry, &credentials(token))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            cache.len(),
-            2,
-            "audiences/issuers are part of the key — different bindings must not collide"
-        );
-        assert_eq!(auth.count.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn cache_separates_transports() {
-        let (cache, auth, registry) = cached_registry(true);
-        let token = "same-token";
-
-        let plan_http = plan("idp-a", TransportId::Http, None);
-        let plan_ws = plan("idp-a", TransportId::Ws, None);
-
-        kernel_authenticate(&plan_http, &registry, &credentials(token))
-            .await
-            .unwrap();
-        kernel_authenticate(&plan_ws, &registry, &credentials(token))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            cache.len(),
-            2,
-            "transport is part of the key — same provider+token on Http and Ws must yield two entries"
-        );
-        assert_eq!(auth.count.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn cache_key_debug_redacts_token() {
-        let key = AuthnCacheKey::new(
-            "idp-a",
-            &["api".to_string()],
-            &["https://a".to_string()],
-            TransportId::Http,
-            "super-secret-token-value",
-        );
-        let debug = format!("{key:?}");
-        assert!(
-            !debug.contains("super-secret-token-value"),
-            "Debug must not leak the token: {debug}"
-        );
-        assert!(
-            debug.contains("[hash]"),
-            "Debug must show the redaction marker: {debug}"
-        );
-    }
-
-    #[tokio::test]
-    async fn denials_not_cached() {
-        let (cache, auth, registry) = cached_registry(false);
-        let plan = plan("idp-a", TransportId::Http, None);
-        let token = "wrong-token";
-
-        let r1 = kernel_authenticate(&plan, &registry, &credentials(token)).await;
-        let r2 = kernel_authenticate(&plan, &registry, &credentials(token)).await;
-
-        assert!(matches!(r1, Err(CamelError::Unauthenticated(_))));
-        assert!(matches!(r2, Err(CamelError::Unauthenticated(_))));
-        assert_eq!(
-            auth.count.load(Ordering::SeqCst),
-            2,
-            "denials must not be cached — the provider is called every time"
-        );
-        assert_eq!(cache.len(), 0, "denials are never inserted");
-    }
-
-    /// Cache lifetime is capped by the token's `exp`: paused time advancing
-    /// past `exp - now` expires the entry with no wall-clock sleep.
-    #[tokio::test(start_paused = true)]
-    async fn token_exp_caps_cache_lifetime_under_paused_time() {
-        // JWT with exp 5s ahead: the cache entry lifetime is min(ttl, exp - now).
-        let now = chrono::Utc::now().timestamp() as u64;
-        let claims = json!({
-            "sub": "user-1",
-            "iss": "https://a",
-            "aud": "api",
-            "exp": now + 5,
-            "iat": now,
-        });
-        let token = make_token("test-key", &claims);
-
-        let mut cache = AuthnCache::new(AuthnCacheOptions::default());
-        cache.clock = Arc::new(|| tokio::time::Instant::now().into_std());
-        let cache = Arc::new(cache);
-        let counting = Arc::new(CountingValidator {
-            inner: jwt_validator(vec!["api"], "https://a"),
-            count: AtomicUsize::new(0),
-        });
-        let binding = AudienceBinding {
-            issuers: vec!["https://a".into()],
-            audiences: vec!["api".into()],
-        };
-        let registry = ProviderRegistry::new().with_authn_cache(cache.clone());
-        registry.register(
-            "idp-a",
-            ProviderEntry {
-                authenticator: counting.clone(),
-                audience_binding: Some(binding.clone()),
-            },
-        );
-        let plan = plan("idp-a", TransportId::Http, Some(binding));
-
-        // First call: authenticates and is cached with lifetime min(30s, ~5s).
-        let p1 = kernel_authenticate(&plan, &registry, &credentials(&token))
-            .await
-            .unwrap();
-        assert_eq!(p1.provider_id(), "idp-a");
-        assert_eq!(counting.count.load(Ordering::SeqCst), 1);
-
-        // Advance paused time past exp - now: the hit re-check must miss and
-        // the provider must be called again.
-        tokio::time::advance(Duration::from_secs(6)).await;
-
-        kernel_authenticate(&plan, &registry, &credentials(&token))
-            .await
-            .unwrap();
-        assert_eq!(
-            counting.count.load(Ordering::SeqCst),
-            2,
-            "cache entry capped by token exp must expire under paused time"
-        );
-    }
-
-    /// Configured TTL expiry is driven by the injected monotonic clock:
-    /// paused time advances past the TTL with no wall-clock sleep.
-    #[tokio::test(start_paused = true)]
-    async fn configured_ttl_expires_under_paused_time() {
-        let mut cache = AuthnCache::new(AuthnCacheOptions {
-            ttl: Duration::from_secs(30),
-            ..AuthnCacheOptions::default()
-        });
-        cache.clock = Arc::new(|| tokio::time::Instant::now().into_std());
-        let cache = Arc::new(cache);
-        let auth = Arc::new(CountingAuthenticator {
-            count: AtomicUsize::new(0),
-            accept: true,
-        });
-        let registry = ProviderRegistry::new().with_authn_cache(cache);
-        registry.register(
-            "idp-a",
-            ProviderEntry {
-                authenticator: auth.clone(),
-                audience_binding: None,
-            },
-        );
-        let plan = plan("idp-a", TransportId::Http, None);
-        let token = "cache-ttl-token";
-
-        kernel_authenticate(&plan, &registry, &credentials(token))
-            .await
-            .unwrap();
-        assert_eq!(auth.count.load(Ordering::SeqCst), 1);
-
-        tokio::time::advance(Duration::from_secs(29)).await;
-        kernel_authenticate(&plan, &registry, &credentials(token))
-            .await
-            .unwrap();
-        assert_eq!(
-            auth.count.load(Ordering::SeqCst),
-            1,
-            "entry within the configured TTL must be served from cache"
-        );
-
-        tokio::time::advance(Duration::from_secs(2)).await;
-        kernel_authenticate(&plan, &registry, &credentials(token))
-            .await
-            .unwrap();
-        assert_eq!(
-            auth.count.load(Ordering::SeqCst),
-            2,
-            "entry past the configured TTL must be re-authenticated"
-        );
-    }
-}
+#[path = "authn_cache_tests.rs"]
+mod tests;

@@ -23,6 +23,7 @@ use camel_api::security_policy::{
     SecurityPolicy, TransportId,
 };
 use camel_auth::native_auth::{NativeCredential, NativeCredentialSecret, NativeCredentialStore};
+use camel_auth::token_authenticator::AuthnRequest;
 use camel_auth::{
     CredentialSource, ProviderEntry, ProviderRegistry, RolePolicy, StaticTokenAuthenticator,
     TokenAuthenticator,
@@ -62,8 +63,8 @@ const ROUTE_ID: &str = "ws-lifetime-test-route";
 fn principal_with_claims(claims: serde_json::Value) -> Principal {
     Principal {
         subject: SUBJECT.into(),
-        issuer: "ws-lifetime-test".into(),
-        audience: vec![],
+        issuer: "iss".into(),
+        audience: vec!["api".into(), "web".into()],
         scopes: vec![],
         roles: vec![],
         claims,
@@ -77,8 +78,8 @@ fn token_with_exp(exp: u64) -> Principal {
 fn principal_with_role(role: &str) -> Principal {
     Principal {
         subject: SUBJECT.into(),
-        issuer: "ws-lifetime-test".into(),
-        audience: vec![],
+        issuer: "iss".into(),
+        audience: vec!["api".into(), "web".into()],
         scopes: vec![],
         roles: vec![role.to_string()],
         claims: serde_json::Value::Null,
@@ -562,6 +563,33 @@ impl TokenAuthenticator for GatedTokenAuthenticator {
             .await
             .expect("release semaphore open");
         Ok(self.principal.clone())
+    }
+
+    async fn authenticate(&self, req: AuthnRequest<'_>) -> Result<Principal, CamelError> {
+        let principal = self.authenticate_bearer(req.token).await?;
+        if !req.accepted_issuers.is_empty()
+            && !req
+                .accepted_issuers
+                .iter()
+                .any(|issuer| issuer == &principal.issuer)
+        {
+            return Err(CamelError::Unauthenticated(format!(
+                "token issuer {:?} not in accepted set",
+                principal.issuer
+            )));
+        }
+        if !req.audiences.is_empty()
+            && !principal
+                .audience
+                .iter()
+                .any(|audience| req.audiences.contains(audience))
+        {
+            return Err(CamelError::Unauthenticated(format!(
+                "token audience {:?} not in accepted set",
+                principal.audience
+            )));
+        }
+        Ok(principal)
     }
 }
 
@@ -1475,12 +1503,13 @@ async fn ws_policy_binding_change_closes_1008() {
         assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
         h.consumer.stop().await.unwrap();
 
-        // Case 3: order-only audience/issuer reordering stays open.
+        // Case 3: order-only audience/issuer reordering closes with 1008
+        // because dispatch compares the raw binding exactly.
         let providers = provider_registry_with_tokens();
         let mut initial_plan = authenticated_plan();
         initial_plan.audience_binding = Some(AudienceBinding {
             audiences: vec!["api".into(), "web".into()],
-            issuers: vec!["iss-a".into(), "iss-b".into()],
+            issuers: vec!["iss-a".into(), "iss".into()],
         });
         let mut h = start_harness(
             "",
@@ -1500,7 +1529,7 @@ async fn ws_policy_binding_change_closes_1008() {
         let mut reordered_plan = authenticated_plan();
         reordered_plan.audience_binding = Some(AudienceBinding {
             audiences: vec!["web".into(), "api".into()],
-            issuers: vec!["iss-b".into(), "iss-a".into()],
+            issuers: vec!["iss".into(), "iss-a".into()],
         });
         tokio::time::pause();
         assert!(
@@ -1517,17 +1546,16 @@ async fn ws_policy_binding_change_closes_1008() {
             "reordered audience plan must publish"
         );
         advance_paused(Duration::from_millis(1200)).await;
-        wait_registry_len_paused(&h.path_registry, 1).await;
+        wait_registry_len_paused(&h.path_registry, 0).await;
         tokio::time::resume();
 
         assert_eq!(
-            h.path_registry.len(),
-            1,
-            "order-only audience reordering must keep the connection registered"
+            recv_close(&mut client).await,
+            1008,
+            "order-only audience/issuer reordering must close with 1008"
         );
-        send_broadcast(&h.uri, "reordered-open").await;
-        assert_eq!(recv_text(&mut client).await, "reordered-open");
-        h.consumer.stop().await.unwrap();
+        assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
+        h.consumer.stop().await.expect("consumer stop succeeds");
     })
     .await;
 }
@@ -1538,20 +1566,12 @@ async fn ws_effective_audience_binding_tightening_closes_1008() {
         let providers = provider_registry_with_audience(
             TOKEN_ROLE,
             principal_with_role("otro"),
-            Some(AudienceBinding {
-                audiences: vec!["api".into()],
-                issuers: vec!["iss".into()],
-            }),
+            Some(audience(&["api", "web"], &["iss"])),
         );
-        let mut initial_plan = authenticated_plan();
-        initial_plan.audience_binding = Some(AudienceBinding {
-            audiences: vec![],
-            issuers: vec![],
-        });
         let mut h = start_harness(
             "",
             sec_ctx(
-                initial_plan,
+                plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"]))),
                 Arc::clone(&providers),
                 Arc::new(authorized_role_policy(&["otro"])),
             ),
@@ -1564,15 +1584,13 @@ async fn ws_effective_audience_binding_tightening_closes_1008() {
         assert_eq!(status, 101, "expected 101 upgrade");
         wait_registry_len(&h.path_registry, 1).await;
 
-        let mut tightening_plan = authenticated_plan();
-        tightening_plan.audience_binding = None;
         tokio::time::pause();
         assert!(
             swap_policy(
                 &h.state,
                 PATH,
                 sec_ctx(
-                    tightening_plan,
+                    plan_with_provider(PROVIDER, Some(audience(&["api"], &["iss"]))),
                     Arc::clone(&providers),
                     Arc::new(authorized_role_policy(&["otro"])),
                 ),
@@ -1590,30 +1608,20 @@ async fn ws_effective_audience_binding_tightening_closes_1008() {
             "effective audience binding tightening must close with policy violation 1008"
         );
         assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
-        h.consumer.stop().await.unwrap();
+        h.consumer.stop().await.expect("consumer stop succeeds");
 
-        // Paired case: the provider fallback audience is EMPTY. A plan with
-        // Some(empty) and a plan with None both resolve to the same empty
-        // effective binding through the provider fallback, so the swap must
-        // keep the connection open and registered. This proves the recheck
-        // compares the effective fallback, not raw plan-field inequality.
+        // Paired keep-open case: the replacement plan has byte-identical raw
+        // binding fields and resolves to the same provider entry, so both the
+        // plan fingerprint and authentication snapshot remain unchanged.
         let providers = provider_registry_with_audience(
             TOKEN_ROLE,
             principal_with_role("otro"),
-            Some(AudienceBinding {
-                audiences: vec![],
-                issuers: vec![],
-            }),
+            Some(audience(&["api", "web"], &["iss"])),
         );
-        let mut empty_plan = authenticated_plan();
-        empty_plan.audience_binding = Some(AudienceBinding {
-            audiences: vec![],
-            issuers: vec![],
-        });
         let mut h = start_harness(
             "",
             sec_ctx(
-                empty_plan,
+                plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"]))),
                 Arc::clone(&providers),
                 Arc::new(authorized_role_policy(&["otro"])),
             ),
@@ -1625,21 +1633,19 @@ async fn ws_effective_audience_binding_tightening_closes_1008() {
         assert_eq!(status, 101, "expected 101 upgrade");
         wait_registry_len(&h.path_registry, 1).await;
 
-        let mut inherited_empty_plan = authenticated_plan();
-        inherited_empty_plan.audience_binding = None;
         tokio::time::pause();
         assert!(
             swap_policy(
                 &h.state,
                 PATH,
                 sec_ctx(
-                    inherited_empty_plan,
+                    plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"]))),
                     Arc::clone(&providers),
                     Arc::new(authorized_role_policy(&["otro"])),
                 ),
             )
             .await,
-            "empty effective audience binding swap must publish"
+            "identical audience binding replacement must publish"
         );
         advance_paused(Duration::from_millis(1200)).await;
         wait_registry_len_paused(&h.path_registry, 1).await;
@@ -1648,14 +1654,197 @@ async fn ws_effective_audience_binding_tightening_closes_1008() {
         assert_eq!(
             h.path_registry.len(),
             1,
-            "empty effective audience binding swap must keep the connection registered"
+            "identical raw audience binding must keep the connection registered"
         );
-        send_broadcast(&h.uri, "empty-effective-audience-open").await;
+        send_broadcast(&h.uri, "identical-audience-open").await;
+        assert_eq!(recv_text(&mut client).await, "identical-audience-open");
+        h.consumer.stop().await.expect("consumer stop succeeds");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ws_inconsistent_plan_absent_with_bound_provider_fails_closed() {
+    run_bounded(async {
+        let providers = provider_registry_with_audience(
+            TOKEN,
+            principal_with_claims(serde_json::Value::Null),
+            Some(audience(&["api", "web"], &["iss"])),
+        );
+        let mut h = start_harness(
+            "",
+            sec_ctx(
+                plan_with_provider(PROVIDER, None),
+                providers,
+                Arc::new(authorized_role_policy(&["otro"])),
+            ),
+        )
+        .await;
+        let cookie = cookie_header(TOKEN);
+        match connect_with(&h.uri, &[("Cookie", &cookie)]).await {
+            Err(status) => assert_eq!(
+                status, 401,
+                "inconsistent security context must reject the upgrade with 401"
+            ),
+            Ok((_, status)) => {
+                panic!("inconsistent security context must not upgrade, got status {status}")
+            }
+        }
         assert_eq!(
-            recv_text(&mut client).await,
-            "empty-effective-audience-open"
+            h.path_registry.len(),
+            0,
+            "rejected inconsistent admission must not register a connection"
         );
-        h.consumer.stop().await.unwrap();
+        h.consumer.stop().await.expect("consumer stop succeeds");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ws_inconsistent_snapshot_with_disallowed_origin_returns_403() {
+    run_bounded(async {
+        let providers = provider_registry_with_audience(
+            TOKEN,
+            principal_with_claims(serde_json::Value::Null),
+            Some(audience(&["api", "web"], &["iss"])),
+        );
+        let mut h = start_harness_with(
+            "",
+            |cfg| cfg.allow_origin = "https://allowed.example".into(),
+            sec_ctx(
+                plan_with_provider(PROVIDER, None),
+                providers,
+                Arc::new(authorized_role_policy(&["otro"])),
+            ),
+        )
+        .await;
+        let cookie = cookie_header(TOKEN);
+        match connect_with(
+            &h.uri,
+            &[("Origin", "http://evil.example"), ("Cookie", &cookie)],
+        )
+        .await
+        {
+            Err(status) => assert_eq!(
+                status, 403,
+                "disallowed origin must be rejected before inconsistent snapshot authentication"
+            ),
+            Ok((_, status)) => {
+                panic!("expected 403 origin rejection, got upgrade status {status}")
+            }
+        }
+        assert_eq!(
+            h.path_registry.len(),
+            0,
+            "origin-rejected inconsistent admission must not register a connection"
+        );
+        h.consumer.stop().await.expect("consumer stop succeeds");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ws_in_place_audience_reorder_closes_1008() {
+    run_bounded(async {
+        let providers = provider_registry_with_audience(
+            TOKEN,
+            principal_with_claims(serde_json::Value::Null),
+            Some(audience(&["api", "web"], &["iss"])),
+        );
+        let mut h = start_harness(
+            "",
+            sec_ctx(
+                plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"]))),
+                Arc::clone(&providers),
+                Arc::new(authorized_role_policy(&["otro"])),
+            ),
+        )
+        .await;
+        let cookie = cookie_header(TOKEN);
+        let (mut client, status) = connect_with(&h.uri, &[("Cookie", &cookie)])
+            .await
+            .expect("consistent authenticated principal must upgrade");
+        assert_eq!(status, 101, "expected 101 upgrade");
+        wait_registry_len(&h.path_registry, 1).await;
+
+        tokio::time::pause();
+        assert!(
+            swap_policy(
+                &h.state,
+                PATH,
+                sec_ctx(
+                    plan_with_provider(PROVIDER, Some(audience(&["web", "api"], &["iss"]))),
+                    Arc::clone(&providers),
+                    Arc::new(authorized_role_policy(&["otro"])),
+                ),
+            )
+            .await,
+            "reordered audience plan must publish"
+        );
+        advance_paused(Duration::from_millis(1200)).await;
+        wait_registry_len_paused(&h.path_registry, 0).await;
+        tokio::time::resume();
+
+        assert_eq!(
+            recv_close(&mut client).await,
+            1008,
+            "raw audience reordering must close with policy violation 1008"
+        );
+        assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
+        h.consumer.stop().await.expect("consumer stop succeeds");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ws_reload_to_inconsistent_context_closes_1008() {
+    run_bounded(async {
+        let providers = provider_registry_with_audience(
+            TOKEN,
+            principal_with_claims(serde_json::Value::Null),
+            Some(audience(&["api", "web"], &["iss"])),
+        );
+        let mut h = start_harness(
+            "",
+            sec_ctx(
+                plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"]))),
+                Arc::clone(&providers),
+                Arc::new(authorized_role_policy(&["otro"])),
+            ),
+        )
+        .await;
+        let cookie = cookie_header(TOKEN);
+        let (mut client, status) = connect_with(&h.uri, &[("Cookie", &cookie)])
+            .await
+            .expect("consistent authenticated principal must upgrade");
+        assert_eq!(status, 101, "expected 101 upgrade");
+        wait_registry_len(&h.path_registry, 1).await;
+
+        tokio::time::pause();
+        assert!(
+            swap_policy(
+                &h.state,
+                PATH,
+                sec_ctx(
+                    plan_with_provider(PROVIDER, None),
+                    Arc::clone(&providers),
+                    Arc::new(authorized_role_policy(&["otro"])),
+                ),
+            )
+            .await,
+            "inconsistent context replacement must publish"
+        );
+        advance_paused(Duration::from_millis(1200)).await;
+        wait_registry_len_paused(&h.path_registry, 0).await;
+        tokio::time::resume();
+
+        assert_eq!(
+            recv_close(&mut client).await,
+            1008,
+            "reloading into an inconsistent security context must close with 1008"
+        );
+        assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
+        h.consumer.stop().await.expect("consumer stop succeeds");
     })
     .await;
 }
@@ -1868,6 +2057,7 @@ async fn ws_provider_only_change_identical_plan_closes_1008() {
         // Case (a): a fresh registry with byte-identical plan fields and a
         // tighter provider audience binding closes with 1008.
         let principal = principal_with_claims(serde_json::Value::Null);
+        let plan = plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"])));
         let r1 = provider_registry_with_audience(
             TOKEN,
             principal.clone(),
@@ -1876,7 +2066,7 @@ async fn ws_provider_only_change_identical_plan_closes_1008() {
         let mut h = start_harness(
             "",
             sec_ctx(
-                plan_with_provider(PROVIDER, None),
+                plan.clone(),
                 Arc::clone(&r1),
                 Arc::new(authorized_role_policy(&["otro"])),
             ),
@@ -1900,7 +2090,7 @@ async fn ws_provider_only_change_identical_plan_closes_1008() {
                 &h.state,
                 PATH,
                 sec_ctx(
-                    plan_with_provider(PROVIDER, None),
+                    plan.clone(),
                     Arc::clone(&r2),
                     Arc::new(authorized_role_policy(&["otro"])),
                 ),
@@ -1917,7 +2107,7 @@ async fn ws_provider_only_change_identical_plan_closes_1008() {
             "provider-only change behind identical plan fields must close with policy violation 1008"
         );
         assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
-        h.consumer.stop().await.unwrap();
+        h.consumer.stop().await.expect("consumer stop succeeds");
 
         // Case (b): in-place ProviderRegistry::register on the same registry
         // Arc, with no publication at all, closes with 1008.
@@ -1929,7 +2119,7 @@ async fn ws_provider_only_change_identical_plan_closes_1008() {
         let mut h = start_harness(
             "",
             sec_ctx(
-                plan_with_provider(PROVIDER, None),
+                plan,
                 Arc::clone(&r1),
                 Arc::new(authorized_role_policy(&["otro"])),
             ),
@@ -1960,7 +2150,7 @@ async fn ws_provider_only_change_identical_plan_closes_1008() {
             "in-place provider entry replacement must close with policy violation 1008"
         );
         assert_eq!(h.path_registry.len(), 0, "registry entry must be removed");
-        h.consumer.stop().await.unwrap();
+        h.consumer.stop().await.expect("consumer stop succeeds");
     })
     .await;
 }
@@ -1983,7 +2173,7 @@ async fn ws_provider_change_during_auth_refuses_registration() {
         let mut h = start_harness(
             "",
             sec_ctx(
-                plan_with_provider(PROVIDER, None),
+                plan_with_provider(PROVIDER, Some(audience(&["api", "web"], &["iss"]))),
                 Arc::clone(&providers),
                 Arc::new(authorized_role_policy(&["otro"])),
             ),
@@ -2552,7 +2742,7 @@ async fn ws_provider_change_while_eval_pending_closes_1008() {
                     TOKEN_ROLE,
                     principal_with_role("otro"),
                 ))),
-                audience_binding: Some(audience(&["api"], &["iss"])),
+                audience_binding: None,
             },
         );
         release.add_permits(1);

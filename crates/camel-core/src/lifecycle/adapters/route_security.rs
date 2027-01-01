@@ -241,7 +241,16 @@ pub fn compile_route_security_plan(
     let policy = definition.security_policy_config();
     let declared_provider = definition.security_provider();
     let authenticator = definition.security_authenticator();
-    let declared = policy.is_some() || declared_provider.is_some() || authenticator.is_some();
+    let route_audiences = definition.security_audiences();
+    if route_audiences.is_some_and(<[String]>::is_empty) {
+        return Err(CamelError::RouteError(format!(
+            "route '{route_id}': security audiences override must not be empty"
+        )));
+    }
+    let declared = policy.is_some()
+        || declared_provider.is_some()
+        || authenticator.is_some()
+        || route_audiences.is_some();
 
     let Some(transport) = consumer_transport_from_uri(effective) else {
         // A security declaration cannot be forwarded to or enforced for a
@@ -271,16 +280,20 @@ pub fn compile_route_security_plan(
     let (provider_ref, entry) = resolve_plan_provider(route_id, declared_provider, providers)?;
 
     // Route-level audiences override the provider's audiences; issuers always
-    // come from the provider. Absent override → provider binding verbatim.
-    let audience_binding = match definition.security_audiences() {
-        Some(audiences) => Some(AudienceBinding {
-            issuers: entry
-                .audience_binding
-                .as_ref()
-                .map(|b| b.issuers.clone())
-                .unwrap_or_default(),
-            audiences: audiences.to_vec(),
-        }),
+    // come from the provider binding, which must be present for an override.
+    // Absent override → provider binding verbatim.
+    let audience_binding = match route_audiences {
+        Some(audiences) => match entry.audience_binding.as_ref() {
+            None => {
+                return Err(CamelError::RouteError(format!(
+                    "route '{route_id}': audience override requires a provider audience binding"
+                )));
+            }
+            Some(provider_binding) => Some(AudienceBinding {
+                issuers: provider_binding.issuers.clone(),
+                audiences: audiences.to_vec(),
+            }),
+        },
         None => entry.audience_binding.clone(),
     };
 

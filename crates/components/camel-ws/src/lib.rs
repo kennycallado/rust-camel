@@ -1126,17 +1126,36 @@ impl WsKernelAuth {
     }
 }
 
+fn require_admission_snapshot(
+    ctx: Option<&camel_component_api::SecurityContext>,
+    snapshot: Option<&AuthSnapshot>,
+) -> Result<(), CamelError> {
+    let protected_plan = ctx.and_then(|ctx| ctx.plan.as_ref()).is_some_and(|plan| {
+        matches!(
+            plan.access_mode,
+            AccessMode::Authenticated | AccessMode::Authorized(_)
+        )
+    });
+    if protected_plan && snapshot.is_none() {
+        return Err(CamelError::Unauthenticated(
+            "security binding inconsistent".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolved authentication binding captured from the admission-time security
 /// context: the provider reference, the resolved provider entry identity,
-/// and the effective audience/issuer sets. `equivalent` requires pointer
-/// identity for the provider entry so an in-place provider replacement is
-/// detected even when the new entry has identical content.
+/// and the plan's audience/issuer sets. `equivalent` requires pointer identity
+/// for the provider entry so an in-place provider replacement is detected even
+/// when the new entry has identical content.
 #[derive(Clone)]
 struct AuthSnapshot {
     provider_ref: String,
     entry: Arc<camel_auth::ProviderEntry>,
     audiences: BTreeSet<String>,
     issuers: BTreeSet<String>,
+    binding_present: bool,
 }
 
 impl AuthSnapshot {
@@ -1149,10 +1168,10 @@ impl AuthSnapshot {
         let provider_ref = plan.provider_ref.as_ref()?.clone();
         let providers = ctx.providers.as_ref()?;
         let entry = providers.resolve(&provider_ref)?;
-        let binding = plan
-            .audience_binding
-            .as_ref()
-            .or(entry.audience_binding.as_ref());
+        let binding = plan.audience_binding.as_ref();
+        if binding.is_none() && entry.audience_binding.is_some() {
+            return None;
+        }
         let (audiences, issuers) = match binding {
             Some(binding) => (
                 binding.audiences.iter().cloned().collect(),
@@ -1165,12 +1184,14 @@ impl AuthSnapshot {
             entry,
             audiences,
             issuers,
+            binding_present: binding.is_some(),
         })
     }
 
     fn equivalent(&self, other: &Self) -> bool {
         self.provider_ref == other.provider_ref
             && Arc::ptr_eq(&self.entry, &other.entry)
+            && self.binding_present == other.binding_present
             && self.audiences == other.audiences
             && self.issuers == other.issuers
     }
@@ -1799,6 +1820,7 @@ pub async fn dispatch_handler(
         policy_gate,
         policy_fingerprint,
         auth_snapshot,
+        admission_context,
         route_id,
         env_tx,
     ) = {
@@ -1856,6 +1878,7 @@ pub async fn dispatch_handler(
             policy_gate,
             policy_fingerprint,
             auth_snapshot,
+            sec_ctx_opt,
             route_id,
             env_tx,
         )
@@ -1884,6 +1907,21 @@ pub async fn dispatch_handler(
         WsPolicyGate::Kernel(kernel) => Some(kernel),
     };
     if let Some(kernel) = kernel {
+        if let Err(error) =
+            require_admission_snapshot(admission_context.as_ref(), auth_snapshot.as_ref())
+        {
+            state
+                .runtime
+                .metrics()
+                .increment_errors(&route_id, "e:ws:authn");
+            tracing::warn!(
+                path = %path,
+                error = %error,
+                "WS upgrade rejected: security binding inconsistent"
+            );
+            return ws_upgrade_auth_error(&error);
+        }
+
         // Kernel path (Task 2.8): `Public` skips credential extraction
         // entirely (pass-through); `Authenticated` extracts per the plan's
         // sources and mints the sealed principal through the kernel, with
@@ -10816,54 +10854,55 @@ mod tests {
 
     #[test]
     fn auth_snapshot_normalizes_audience_and_issuer_sets() {
-        let provider_binding = Some(AudienceBinding {
+        let plan_binding = Some(AudienceBinding {
             audiences: vec!["web".into(), "api".into(), "web".into()],
             issuers: vec!["iss2".into(), "iss1".into(), "iss2".into()],
         });
-        let providers = snapshot_providers("idp-norm", provider_binding);
-        let fallback_ctx = snapshot_ctx("idp-norm", Arc::clone(&providers), None);
-        let fallback = AuthSnapshot::from_context(Some(&fallback_ctx)).expect("snapshot");
+        let providers = snapshot_providers("idp-norm", plan_binding.clone());
+        let plan_ctx = snapshot_ctx("idp-norm", Arc::clone(&providers), plan_binding);
+        let plan_snap = AuthSnapshot::from_context(Some(&plan_ctx)).expect("consistent snapshot");
         assert_eq!(
-            fallback.audiences,
+            plan_snap.audiences,
             BTreeSet::from(["api".to_string(), "web".to_string()])
         );
         assert_eq!(
-            fallback.issuers,
+            plan_snap.issuers,
             BTreeSet::from(["iss1".to_string(), "iss2".to_string()])
         );
 
-        let plan_ctx = snapshot_ctx(
-            "idp-norm",
-            Arc::clone(&providers),
-            Some(AudienceBinding {
-                audiences: vec!["api".into(), "web".into(), "api".into()],
-                issuers: vec!["iss1".into(), "iss2".into(), "iss1".into()],
-            }),
-        );
-        let plan_snap = AuthSnapshot::from_context(Some(&plan_ctx)).expect("snapshot");
+        let inconsistent_binding = Some(AudienceBinding {
+            issuers: vec!["iss".into()],
+            audiences: vec!["api".into()],
+        });
+        let inconsistent_providers = snapshot_providers("idp-inconsistent", inconsistent_binding);
+        let inconsistent_ctx = snapshot_ctx("idp-inconsistent", inconsistent_providers, None);
         assert!(
-            fallback.equivalent(&plan_snap),
-            "order and duplicate differences must normalize to equal sets"
+            AuthSnapshot::from_context(Some(&inconsistent_ctx)).is_none(),
+            "an absent plan binding against a bound provider must fail closed"
         );
-        assert!(plan_snap.equivalent(&fallback));
 
-        let empty_override_ctx = snapshot_ctx(
-            "idp-norm",
-            Arc::clone(&providers),
+        let unbound_providers = snapshot_providers("idp-unbound", None);
+        let absent_binding_ctx = snapshot_ctx("idp-unbound", Arc::clone(&unbound_providers), None);
+        let absent_binding =
+            AuthSnapshot::from_context(Some(&absent_binding_ctx)).expect("unbound snapshot");
+        let empty_binding_ctx = snapshot_ctx(
+            "idp-unbound",
+            Arc::clone(&unbound_providers),
             Some(AudienceBinding {
                 audiences: Vec::new(),
                 issuers: Vec::new(),
             }),
         );
-        let empty_override =
-            AuthSnapshot::from_context(Some(&empty_override_ctx)).expect("snapshot");
-        assert!(empty_override.audiences.is_empty());
-        assert!(empty_override.issuers.is_empty());
+        let empty_binding =
+            AuthSnapshot::from_context(Some(&empty_binding_ctx)).expect("empty-bound snapshot");
         assert!(
-            !empty_override.equivalent(&fallback),
-            "explicit empty plan binding must not fall back to a non-empty provider binding"
+            !absent_binding.equivalent(&empty_binding),
+            "absent and present-empty plan bindings must not be equivalent"
         );
-        assert!(!fallback.equivalent(&empty_override));
+        assert!(
+            !empty_binding.equivalent(&absent_binding),
+            "binding-presence comparison must be symmetric"
+        );
 
         assert!(AuthSnapshot::from_context(None).is_none());
         let plan_less = SecurityContext::new(camel_auth::RolePolicy::new(Vec::new(), true));
@@ -10882,8 +10921,8 @@ mod tests {
         };
         let providers_a = snapshot_providers("idp-id", binding());
         let providers_b = snapshot_providers("idp-id", binding());
-        let ctx_a = snapshot_ctx("idp-id", providers_a, None);
-        let ctx_b = snapshot_ctx("idp-id", providers_b, None);
+        let ctx_a = snapshot_ctx("idp-id", providers_a, binding());
+        let ctx_b = snapshot_ctx("idp-id", providers_b, binding());
         let snap_a = AuthSnapshot::from_context(Some(&ctx_a)).expect("snapshot a");
         let snap_b = AuthSnapshot::from_context(Some(&ctx_b)).expect("snapshot b");
         assert!(
@@ -10894,6 +10933,34 @@ mod tests {
         let snap_a_clone = AuthSnapshot::from_context(Some(&ctx_a_clone)).expect("snapshot clone");
         assert!(snap_a.equivalent(&snap_a_clone));
         assert!(snap_a_clone.equivalent(&snap_a));
+    }
+
+    #[test]
+    fn require_admission_snapshot_rejects_protected_plan_without_snapshot() {
+        let protected_ctx = snapshot_ctx("idp-gate", snapshot_providers("idp-gate", None), None);
+        match require_admission_snapshot(Some(&protected_ctx), None) {
+            Err(CamelError::Unauthenticated(msg)) => assert!(
+                msg.contains("security binding inconsistent"),
+                "unexpected admission denial: {msg}"
+            ),
+            other => panic!("protected plan without snapshot must be rejected, got {other:?}"),
+        }
+
+        let public_ctx = SecurityContext::from_plan(publication_test_plan());
+        assert!(
+            require_admission_snapshot(Some(&public_ctx), None).is_ok(),
+            "Public plan without snapshot must pass through"
+        );
+        assert!(
+            require_admission_snapshot(None, None).is_ok(),
+            "plan-less context without snapshot must pass through"
+        );
+        let snapshot = AuthSnapshot::from_context(Some(&protected_ctx))
+            .expect("consistent snapshot for protected plan");
+        assert!(
+            require_admission_snapshot(Some(&protected_ctx), Some(&snapshot)).is_ok(),
+            "protected plan with a consistent snapshot must be admitted"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,36 @@
+{
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_gpt",
+  "kind": "holistic",
+  "impl_hash": "12b21e75a7102cc499310bc0407b555de9ce3ae7",
+  "diff_sha256": "e9c3235ac657f4da710be0342023d3f9a37fa35d8c91499ce10ef2927483238f",
+  "date": "2026-01-01",
+  "iterations": [
+    {
+      "verdict": "REJECT",
+      "findings": "1 Important (authn cache key lacked resolved provider entry identity -> cache hits outlived provider replacement); 2 Minors (ws spec wording vs pre-auth snapshot refusal; docs/src/services/auth.md + YAML field reference out of scope)"
+    },
+    {
+      "verdict": "REJECT",
+      "findings": "1 Important (provider generations collided across registries sharing one AuthnCache)"
+    },
+    {
+      "verdict": "APPROVE-WITH-FINDINGS",
+      "findings": "2 Minors (generation docs/checked increment; authn_cache.rs test module 1107 lines -> sibling file); prior Important resolved"
+    },
+    {
+      "verdict": "APPROVE",
+      "findings": "No findings; both minors resolved at 12b21e75a"
+    }
+  ],
+  "resolved_by": [
+    "be739317a fix(auth): scope authn cache to the resolved provider generation",
+    "9dec15f55 fix(auth): make provider generations unique across registries",
+    "12b21e75a refactor(auth): checked provider generations and split cache tests",
+    "ce241fe21 test(cli): align native auth fixtures to binding identity; docs(ws): plan-only binding"
+  ],
+  "acknowledged_for_master": [
+    "openspec/changes/auth-route-audience-issuer/specs/ws-component/spec.md:48 wording says the inconsistent upgrade reaches kernel_authenticate while the implementation refuses earlier in require_admission_snapshot (401). Fix needs a blessed-delta amendment + spec re-bless, which AMENDMENT 3 forbade (no spec/plan reopen).",
+    "docs/src/services/auth.md (line ~40 native-auth compatibility note, line ~154 effective audience binding wording) and the YAML field reference: outside allowed scope (AMENDMENT 3 path list)."
+  ]
+}

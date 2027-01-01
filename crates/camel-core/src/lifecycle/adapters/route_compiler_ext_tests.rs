@@ -147,6 +147,91 @@ fn compilation_route_audiences_override_provider() {
 }
 
 #[test]
+fn compilation_empty_route_audiences_override_fails() {
+    let def = http_def("empty-aud-override")
+        .with_security_policy(allow_policy_config())
+        .with_security_provider("idp-a")
+        .with_security_audiences(vec![]);
+    let registry = providers(
+        1,
+        Some(AudienceBinding {
+            issuers: vec!["https://a".into()],
+            audiences: vec!["api".into()],
+        }),
+    );
+    let err = compile_route_security_plan(&def, &registry).expect_err("empty override must fail");
+    assert!(matches!(err, CamelError::RouteError(_)), "got: {err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("empty-aud-override"), "got: {msg}");
+    assert!(msg.contains("audiences"), "got: {msg}");
+}
+
+#[test]
+fn compilation_route_audiences_override_without_provider_binding_fails() {
+    let def = http_def("no-binding-override")
+        .with_security_policy(allow_policy_config())
+        .with_security_provider("idp-a")
+        .with_security_audiences(vec!["x".into()]);
+    let err = compile_route_security_plan(&def, &providers(1, None))
+        .expect_err("override without provider binding must fail");
+    assert!(matches!(err, CamelError::RouteError(_)), "got: {err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("no-binding-override"), "got: {msg}");
+    assert!(msg.contains("audience binding"), "got: {msg}");
+}
+
+#[test]
+fn compilation_audience_override_alone_is_not_public() {
+    let binding = AudienceBinding {
+        issuers: vec!["https://a".into()],
+        audiences: vec!["api".into()],
+    };
+    let def = http_def("aud-only").with_security_audiences(vec!["x".into()]);
+    let plan = compile_route_security_plan(&def, &providers(1, Some(binding)))
+        .expect("compilation must succeed")
+        .expect("plan expected");
+    assert!(matches!(plan.access_mode, AccessMode::Authenticated));
+    assert_eq!(plan.provider_ref.as_deref(), Some("idp-a"));
+    assert_eq!(
+        plan.audience_binding,
+        Some(AudienceBinding {
+            issuers: vec!["https://a".into()],
+            audiences: vec!["x".into()],
+        })
+    );
+
+    let err = compile_route_security_plan(&def, &providers(0, None))
+        .expect_err("no provider must fail, never downgrade to Public");
+    assert!(matches!(err, CamelError::RouteError(_)), "got: {err:?}");
+    assert!(err.to_string().contains("aud-only"), "got: {err}");
+}
+
+#[test]
+fn compilation_route_audiences_override_preserves_native_empty_issuers() {
+    let def = http_def("native-override")
+        .with_security_policy(allow_policy_config())
+        .with_security_provider("idp-a")
+        .with_security_audiences(vec!["x".into()]);
+    let registry = providers(
+        1,
+        Some(AudienceBinding {
+            issuers: vec![],
+            audiences: vec![],
+        }),
+    );
+    let plan = compile_route_security_plan(&def, &registry)
+        .expect("compilation must succeed")
+        .expect("plan expected");
+    assert_eq!(
+        plan.audience_binding,
+        Some(AudienceBinding {
+            issuers: vec![],
+            audiences: vec!["x".into()],
+        })
+    );
+}
+
+#[test]
 fn compilation_named_provider_missing_fails() {
     let def = http_def("miss-route")
         .with_security_policy(allow_policy_config())

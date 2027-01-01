@@ -1,0 +1,36 @@
+{
+  "verdict": "APPROVED",
+  "hash": "sha256:42a907665dab8883d336bf2d3823a017133bb63e51c732df700f754216b39608",
+  "expert": "@experts/e_gpt",
+  "agent": "experts/e_gpt",
+  "kind": "plan",
+  "change": "auth-route-audience-issuer",
+  "date": "2026-01-01",
+  "spec_bless": {
+    "verdict": "APPROVED",
+    "hash": "sha256:3463d23721dd43e1652d9bfc3778857fce0eb921d025924e67f84a388cf50ab1",
+    "note": "amended scope (ws-component delta added; security-kernel delta unchanged)",
+    "agent_session": "ses_d2fa24c7bffeqtv1UlqA7Zf9EJ"
+  },
+  "rounds": {
+    "plan_first_pass": "BLESS-WITH-FIXES",
+    "plan_re_bless_1": "BLESS-WITH-FIXES",
+    "plan_re_bless_2": "BLESS-WITH-FIXES",
+    "plan_re_bless_3": "APPROVED"
+  },
+  "amendments": [
+    {
+      "id": "e_opus-ws-admission-wording-2027-01-01",
+      "verdict": "APPROVED",
+      "kind": "spec-wording",
+      "expert": "@experts/e_opus",
+      "agent": "experts/e_opus",
+      "date": "2027-01-01",
+      "artifact": "specs/ws-component/spec.md",
+      "old_hash": "sha256:3bab5e8c19066b61818683a80e1b771de6d7861185aa0b45de2e498747953971",
+      "new_hash": "sha256:42a907665dab8883d336bf2d3823a017133bb63e51c732df700f754216b39608",
+      "note": "wording-only: inconsistent plan-absent/bound-provider upgrade is refused 401 by require_admission_snapshot before credential extraction and kernel_authenticate (matches blessed Task 3.1 step 5 and impl 12b21e75a); no behavior/plan change",
+      "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-sit5f-merge-spec-amend-2027-01-01.md"
+    }
+  ]
+}

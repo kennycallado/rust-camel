@@ -10,7 +10,9 @@
 
 use std::sync::Arc;
 
-use camel_api::security_policy::{AccessMode, AuthPrincipal, Principal, RouteSecurityPlan};
+use camel_api::security_policy::{
+    AccessMode, AudienceBinding, AuthPrincipal, Principal, RouteSecurityPlan,
+};
 use camel_api::{CamelError, Exchange};
 
 use crate::authn_cache::AuthnCacheKey;
@@ -37,16 +39,31 @@ use crate::token_authenticator::AuthnRequest;
 pub struct AuthenticatedPrincipal {
     principal: Principal,
     provider_id: String,
+    audience_binding: Option<AudienceBinding>,
 }
 
 impl AuthenticatedPrincipal {
     /// Private mint path. The only caller is [`kernel_authenticate`], after a
     /// credential has passed a provider's authenticator.
-    fn mint(principal: Principal, provider_id: String) -> Self {
+    fn mint(
+        principal: Principal,
+        provider_id: String,
+        audience_binding: Option<AudienceBinding>,
+    ) -> Self {
         Self {
             principal,
             provider_id,
+            audience_binding,
         }
+    }
+
+    /// The audience binding under which this principal was authenticated.
+    ///
+    /// [`enforce_dispatch`] requires this to equal the route plan's binding, so
+    /// a principal minted under one binding cannot satisfy a route with another
+    /// (or no) binding.
+    pub fn audience_binding(&self) -> Option<&AudienceBinding> {
+        self.audience_binding.as_ref()
     }
 }
 
@@ -83,27 +100,50 @@ pub async fn kernel_authenticate(
         CamelError::Unauthenticated("route has no provider_ref; cannot authenticate".to_string())
     })?;
 
-    let entry = providers.resolve(provider_ref).ok_or_else(|| {
-        CamelError::Unauthenticated(format!("unknown auth provider: {provider_ref}"))
-    })?;
+    // Resolve the provider entry together with its generation. The generation is
+    // part of the cache key, so a cached principal minted by an earlier entry
+    // registered under the same name can never satisfy the replacement.
+    let (provider_generation, entry) =
+        providers
+            .resolve_with_generation(provider_ref)
+            .ok_or_else(|| {
+                CamelError::Unauthenticated(format!("unknown auth provider: {provider_ref}"))
+            })?;
 
-    // Build the per-request authn context from the plan's audience binding
-    // (route-level precedence already merged in Task 1.8), falling back to the
-    // resolved provider's binding when the plan carries none.
-    let binding = plan
+    // Single binding identity: a plan without a binding cannot authenticate
+    // against a provider that declares one. Reject before the cache lookup so
+    // no warm entry minted under another identity can satisfy the plan.
+    if matches!(
+        (&plan.audience_binding, &entry.audience_binding),
+        (None, Some(_))
+    ) {
+        return Err(CamelError::Unauthenticated(format!(
+            "plan for provider '{provider_ref}' has no audience binding but the provider declares one"
+        )));
+    }
+
+    // Build the per-request authn context solely from the plan's audience
+    // binding. The provider entry is never a fallback: the plan's binding is
+    // the principal's identity.
+    let audiences: &[String] = plan
         .audience_binding
         .as_ref()
-        .or(entry.audience_binding.as_ref());
-    let audiences: &[String] = binding.map(|b| b.audiences.as_slice()).unwrap_or(&[]);
-    let issuers: &[String] = binding.map(|b| b.issuers.as_slice()).unwrap_or(&[]);
+        .map(|b| b.audiences.as_slice())
+        .unwrap_or(&[]);
+    let issuers: &[String] = plan
+        .audience_binding
+        .as_ref()
+        .map(|b| b.issuers.as_slice())
+        .unwrap_or(&[]);
 
     // Task 3.2: consult the authn result cache before hitting the provider. A
-    // hit returns the cached minted principal; denials are never cached.
+    // hit returns the cached minted principal; denials are never cached. The key
+    // binds the result to the resolved entry's generation.
     if let Some(cache) = providers.authn_cache() {
-        let key = AuthnCacheKey::new(
+        let key = AuthnCacheKey::for_binding(
             provider_ref,
-            audiences,
-            issuers,
+            plan.audience_binding.as_ref(),
+            provider_generation,
             plan.transport,
             &credentials.token,
         );
@@ -122,15 +162,22 @@ pub async fn kernel_authenticate(
 
     let principal = entry.authenticator.authenticate(req).await?;
 
-    let minted = AuthenticatedPrincipal::mint(principal, provider_ref.to_string());
+    let minted = AuthenticatedPrincipal::mint(
+        principal,
+        provider_ref.to_string(),
+        plan.audience_binding.clone(),
+    );
 
     // Cache the minted principal (denials returned Err above and are never
-    // inserted). The entry never outlives the token's exp.
+    // inserted). The entry never outlives the token's exp. The key carries the
+    // generation resolved before authentication, so an authentication that was
+    // in flight while the provider was replaced inserts under the old
+    // generation, which later requests never look up.
     if let Some(cache) = providers.authn_cache() {
-        let key = AuthnCacheKey::new(
+        let key = AuthnCacheKey::for_binding(
             provider_ref,
-            audiences,
-            issuers,
+            plan.audience_binding.as_ref(),
+            provider_generation,
             plan.transport,
             &credentials.token,
         );
@@ -144,10 +191,14 @@ pub async fn kernel_authenticate(
 ///
 /// A [`AccessMode::Public`] route passes through with no extraction and no
 /// carrier requirement. Any non-Public route requires the carrier to be present
-/// AND the carrier's `provider_id()` to equal `plan.provider_ref` — a principal
-/// minted for provider A does not satisfy provider B's route (route-bound,
-/// cross-provider replay denied). Otherwise the guard fails closed with
-/// [`CamelError::Unauthenticated`].
+/// AND the carrier's `provider_id()` to equal `plan.provider_ref` AND the
+/// carrier's `audience_binding()` to equal `plan.audience_binding` exactly —
+/// absent (`None`) and explicitly empty (`Some` with empty issuer/audience
+/// sets) bindings differ. A principal minted for provider A does not satisfy
+/// provider B's route (route-bound, cross-provider replay denied), and a
+/// carrier minted for a pipeline with the same provider but a different
+/// audience binding is denied (cross-binding replay denied). Otherwise the
+/// guard fails closed with [`CamelError::Unauthenticated`].
 pub fn enforce_dispatch(plan: &RouteSecurityPlan, exchange: &Exchange) -> Result<(), CamelError> {
     if matches!(&plan.access_mode, AccessMode::Public) {
         return Ok(());
@@ -157,15 +208,23 @@ pub fn enforce_dispatch(plan: &RouteSecurityPlan, exchange: &Exchange) -> Result
         CamelError::Unauthenticated("no authenticated principal present".to_string())
     })?;
 
-    if plan.provider_ref.as_deref() == Some(carrier.provider_id()) {
-        Ok(())
-    } else {
-        Err(CamelError::Unauthenticated(format!(
+    if plan.provider_ref.as_deref() != Some(carrier.provider_id()) {
+        return Err(CamelError::Unauthenticated(format!(
             "principal from provider {:?} does not satisfy route provider {:?}",
             carrier.provider_id(),
             plan.provider_ref
-        )))
+        )));
     }
+
+    if carrier.audience_binding() != plan.audience_binding.as_ref() {
+        return Err(CamelError::Unauthenticated(format!(
+            "principal audience binding {:?} does not satisfy route audience binding {:?}",
+            carrier.audience_binding(),
+            plan.audience_binding
+        )));
+    }
+
+    Ok(())
 }
 
 /// Install the authenticated principal as the exchange's typed carrier.
@@ -376,5 +435,120 @@ mod tests {
             enforce_dispatch(&plan, &exchange),
             Err(CamelError::Unauthenticated(_))
         ));
+    }
+
+    /// Authenticator that signals entry and then blocks until released,
+    /// counting calls and accepting every token.
+    struct GatedAuthenticator {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Semaphore>,
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::token_authenticator::TokenAuthenticator for GatedAuthenticator {
+        async fn authenticate_bearer(&self, _token: &str) -> Result<Principal, CamelError> {
+            Ok(test_principal())
+        }
+
+        async fn authenticate(&self, _req: AuthnRequest<'_>) -> Result<Principal, CamelError> {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.entered.send(());
+            let permit = tokio::time::timeout(AUTH_WAIT_BOUND, self.release.acquire())
+                .await
+                .expect("the test releases the gated authentication in time");
+            let _permit = permit.expect("the release semaphore is never closed");
+            Ok(test_principal())
+        }
+    }
+
+    /// Upper bound on every wait in this test module's synchronization points.
+    const AUTH_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// An authentication that resolved the old entry and completes after the
+    /// provider was replaced must not leave a cache entry that the replacement
+    /// can hit.
+    #[tokio::test]
+    async fn in_flight_authentication_under_replaced_entry_is_not_served_to_replacement() {
+        let cache = Arc::new(crate::authn_cache::AuthnCache::new(
+            crate::authn_cache::AuthnCacheOptions::default(),
+        ));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let old = Arc::new(GatedAuthenticator {
+            entered: entered_tx,
+            release: Arc::clone(&release),
+            count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let providers = ProviderRegistry::new().with_authn_cache(cache.clone());
+        providers.register(
+            "idp-a",
+            ProviderEntry {
+                authenticator: old.clone(),
+                audience_binding: None,
+            },
+        );
+        let plan = authenticated_plan("idp-a");
+        let inflight_credentials = credentials("tok");
+        let inflight = kernel_authenticate(&plan, &providers, &inflight_credentials);
+
+        // Drive the authentication until it is inside the old entry, then
+        // replace the provider and let the in-flight authentication finish.
+        let replace = async {
+            tokio::time::timeout(AUTH_WAIT_BOUND, entered_rx.recv())
+                .await
+                .expect("in-flight authentication reaches the old entry in time")
+                .expect("the old entry signalled entry before it was dropped");
+            let replacement = Arc::new(DenyingAuthenticator {
+                count: std::sync::atomic::AtomicUsize::new(0),
+            });
+            providers.register(
+                "idp-a",
+                ProviderEntry {
+                    authenticator: replacement.clone(),
+                    audience_binding: None,
+                },
+            );
+            release.add_permits(1);
+            replacement
+        };
+        let (inflight_result, replacement) = tokio::join!(inflight, replace);
+        inflight_result.expect("the in-flight authentication completes against the old entry");
+        assert_eq!(
+            cache.len(),
+            1,
+            "the in-flight result is stored under the old entry's generation"
+        );
+
+        match kernel_authenticate(&plan, &providers, &credentials("tok")).await {
+            Err(CamelError::Unauthenticated(_)) => {}
+            Ok(_) => panic!(
+                "a principal minted in flight under the replaced entry must not satisfy the replacement"
+            ),
+            Err(other) => panic!("expected Unauthenticated, got: {other}"),
+        }
+        assert_eq!(
+            replacement.count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the replacement must be consulted once: the old-generation insert is a miss"
+        );
+        assert_eq!(
+            old.count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the replaced entry must not be consulted again"
+        );
+    }
+
+    /// Authenticator that counts calls and denies every request.
+    struct DenyingAuthenticator {
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::token_authenticator::TokenAuthenticator for DenyingAuthenticator {
+        async fn authenticate_bearer(&self, _token: &str) -> Result<Principal, CamelError> {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(CamelError::Unauthenticated("provider denies token".into()))
+        }
     }
 }

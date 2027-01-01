@@ -501,7 +501,7 @@ async fn run_shared_wiring_native_credentials_gate() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     use camel_api::security_policy::{
-        AccessMode, CredentialSource, RouteSecurityPlan, TransportId,
+        AccessMode, AudienceBinding, CredentialSource, RouteSecurityPlan, TransportId,
     };
     use camel_api::{Body, CamelError, Exchange, Message};
     use camel_auth::credential_source::ExtractedToken;
@@ -550,7 +550,10 @@ routes:
         provider_ref: Some("native".to_string()),
         transport: TransportId::Http,
         credential_sources: vec![CredentialSource::AuthorizationHeader],
-        audience_binding: None,
+        audience_binding: Some(AudienceBinding {
+            issuers: vec![],
+            audiences: vec![],
+        }),
     };
     let credentials = ExtractedToken {
         token: "dev-token".to_string(),

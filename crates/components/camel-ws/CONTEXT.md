@@ -173,8 +173,14 @@ deterministic trust.
   writes nothing when the path has no dispatch entry or no registry, marks the path managed,
   and writes the plan. Each established connection checks the path policy on a 1 s tick. The
   admitted authentication snapshot holds the plan `provider_ref`, the retained `ProviderEntry`
-  identity (compared with `Arc::ptr_eq`), and the effective audience binding (the plan binding
-  when present, else the provider entry binding; compared as normalized sets). An equal-content provider rebuild is a different
+  identity (compared with `Arc::ptr_eq`), and the plan's `audience_binding` as the single
+  binding identity — there is no fallback to the provider entry's binding. Present audience
+  bindings compare as normalized order- and duplicate-insensitive sets within the snapshot
+  only; absent and present-empty bindings differ. A plan with an absent binding against a
+  provider declaring one is inconsistent and fails closed: the admission snapshot is absent
+  (the upgrade refuses with 401) and an established connection reloaded into it closes with
+  `1008`. The plan fingerprint and `enforce_dispatch` compare the raw binding exactly, so an
+  in-place audience reorder changes the fingerprint and closes with `1008`. An equal-content provider rebuild is a different
   `ProviderEntry` instance and closes protected sockets (fail-closed). A missing carrier, missing provider, or non-equivalent snapshot closes with
   `1008`. An equivalent snapshot under a different plan fingerprint runs `enforce_dispatch` and
   the `Authorized` policy evaluation within one shared 2 s episode budget. Replacements share

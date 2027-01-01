@@ -30,10 +30,18 @@ pub trait TokenAuthenticator: Send + Sync {
 
     /// Authenticate a token against per-request audience/issuer constraints.
     ///
-    /// The default delegates to [`authenticate_bearer`](Self::authenticate_bearer),
-    /// preserving constructor-fixed behavior for implementors that do not
-    /// distinguish request-scoped constraints.
+    /// The default fails closed when the request carries non-empty
+    /// `audiences` or `accepted_issuers`: implementors that do not distinguish
+    /// request-scoped constraints cannot enforce them. When both sets are
+    /// empty it delegates to [`authenticate_bearer`](Self::authenticate_bearer),
+    /// preserving constructor-fixed behavior.
     async fn authenticate(&self, req: AuthnRequest<'_>) -> Result<Principal, CamelError> {
+        if !req.audiences.is_empty() || !req.accepted_issuers.is_empty() {
+            return Err(CamelError::Unauthenticated(
+                "authenticator does not support request-scoped audience/issuer constraints"
+                    .to_string(),
+            ));
+        }
         self.authenticate_bearer(req.token).await
     }
 }
@@ -48,6 +56,15 @@ impl<T: JwtValidator> TokenAuthenticator for T {
         // No request-scoped constraints → constructor-fixed behavior via delegation.
         if req.audiences.is_empty() && req.accepted_issuers.is_empty() {
             return self.authenticate_bearer(req.token).await;
+        }
+
+        // Both dimensions must be present before signature validation: one empty
+        // dimension would widen the request scope to any value.
+        if req.audiences.is_empty() || req.accepted_issuers.is_empty() {
+            return Err(CamelError::Unauthenticated(
+                "JWT request-scoped authentication requires both audiences and accepted issuers"
+                    .to_string(),
+            ));
         }
 
         // REPLACEMENT semantics: signature-only verification, then enforce the
@@ -219,6 +236,7 @@ mod tests {
     use crate::jwks::{Jwk, JwksProvider};
     use crate::jwt::LocalJwtValidator;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     static TEST_RSA_PRIVATE_PEM: &[u8] = include_bytes!("../tests/fixtures/test_rsa_private.pem");
     static TEST_RSA_PUBLIC_PEM: &[u8] = include_bytes!("../tests/fixtures/test_rsa_public.pem");
@@ -343,31 +361,144 @@ mod tests {
         assert!(matches!(err, CamelError::Unauthenticated(_)));
     }
 
-    #[tokio::test]
-    async fn default_delegation_backcompat() {
-        struct OnlyBearer;
-        #[async_trait]
-        impl TokenAuthenticator for OnlyBearer {
-            async fn authenticate_bearer(&self, _token: &str) -> Result<Principal, CamelError> {
-                Ok(test_principal())
-            }
+    struct OnlyBearer;
+
+    #[async_trait]
+    impl TokenAuthenticator for OnlyBearer {
+        async fn authenticate_bearer(&self, _token: &str) -> Result<Principal, CamelError> {
+            Ok(test_principal())
         }
-        let principal = OnlyBearer
-            .authenticate(req("tok", &["api".to_string()], &["https://a".to_string()]))
-            .await
-            .unwrap();
-        assert_eq!(principal.subject, "user1");
     }
 
     #[tokio::test]
-    async fn empty_issuers_accepts_any() {
-        let v = jwt_validator(vec!["api"], "https://a");
-        let token = make_token("test-key", &valid_claims("https://anything", "api"));
-        let principal = v
-            .authenticate(req(&token, &["api".to_string()], &[]))
+    async fn trait_default_rejects_request_scoped_constraints() {
+        for request in [
+            req("tok", &["api".to_string()], &[]),
+            req("tok", &[], &["https://a".to_string()]),
+        ] {
+            let err = OnlyBearer.authenticate(request).await.unwrap_err();
+            match err {
+                CamelError::Unauthenticated(msg) => assert_eq!(
+                    msg,
+                    "authenticator does not support request-scoped audience/issuer constraints"
+                ),
+                other => panic!("expected Unauthenticated, got: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn trait_default_delegates_when_sets_empty() {
+        let principal = OnlyBearer
+            .authenticate(req("tok", &[], &[]))
             .await
-            .unwrap();
-        assert_eq!(principal.subject, "user-1");
+            .expect("empty request constraints must delegate to authenticate_bearer");
+        assert_eq!(principal.subject, "user1");
+    }
+
+    fn counting_principal() -> Principal {
+        Principal {
+            subject: "svc-user".into(),
+            issuer: "https://a".into(),
+            audience: vec!["api".into()],
+            scopes: Vec::new(),
+            roles: Vec::new(),
+            claims: json!({}),
+        }
+    }
+
+    struct CountingValidator {
+        signature_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl JwtValidator for CountingValidator {
+        async fn validate(&self, _token: &str) -> Result<Principal, AuthError> {
+            Ok(counting_principal())
+        }
+
+        async fn validate_signature(&self, _token: &str) -> Result<Principal, AuthError> {
+            self.signature_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(counting_principal())
+        }
+    }
+
+    #[tokio::test]
+    async fn jwt_replacement_one_empty_dimension_fails_closed_without_signature_validation() {
+        let validator = CountingValidator {
+            signature_calls: AtomicUsize::new(0),
+        };
+        let cases = [
+            (
+                vec!["api".to_string()],
+                Vec::<String>::new(),
+                "empty accepted issuers",
+            ),
+            (
+                Vec::<String>::new(),
+                vec!["https://a".to_string()],
+                "empty audiences",
+            ),
+        ];
+
+        for (audiences, issuers, case) in cases {
+            let err = validator
+                .authenticate(req("tok", &audiences, &issuers))
+                .await
+                .expect_err("one empty dimension must fail closed");
+            match err {
+                CamelError::Unauthenticated(msg) => assert!(
+                    msg.contains("both audiences and accepted issuers"),
+                    "{case}: unexpected message: {msg}"
+                ),
+                other => panic!("{case}: expected Unauthenticated, got: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            validator
+                .signature_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "signature validation must not run when a dimension is empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_replacement_validates_when_both_dimensions_present() {
+        let validator = CountingValidator {
+            signature_calls: AtomicUsize::new(0),
+        };
+        let principal = validator
+            .authenticate(req("tok", &["api".to_string()], &["https://a".to_string()]))
+            .await
+            .expect("both dimensions present must authenticate");
+        assert_eq!(principal.subject, "svc-user");
+        assert_eq!(principal.issuer, "https://a");
+        assert_eq!(
+            validator
+                .signature_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_replacement_empty_sets_delegate_to_full_validation() {
+        let validator = MockValidator {
+            principal: Some(test_principal()),
+            should_fail: false,
+        };
+        let via_authenticate = validator
+            .authenticate(req("tok", &[], &[]))
+            .await
+            .expect("empty sets must delegate to full validation");
+        let via_bearer = validator
+            .authenticate_bearer("tok")
+            .await
+            .expect("authenticate_bearer must succeed");
+        assert_eq!(via_authenticate, via_bearer);
     }
 
     #[tokio::test]
