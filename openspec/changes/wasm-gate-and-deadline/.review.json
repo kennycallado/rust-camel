@@ -1,0 +1,26 @@
+{
+  "change": "wasm-gate-and-deadline",
+  "bd": "rc-jllq9",
+  "mission": 867,
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "date": "2027-01-01",
+  "impl_hash": "sha256:bb87388327077312ff9d40584e44eae78bb60a2bb01a5cb8b6c4257d4df90589",
+  "branch": "feature/wasm-gate-and-deadline",
+  "range": "53c17aa85..HEAD",
+  "findings": "none (no critical/important/minor findings requiring action)",
+  "proofs": {
+    "allow_master_rejects_wrapped_file": "capabilities.rs::outer_only_denies_wrapped_file + host_functions wiring tests (zero registry lookups)",
+    "allow_master_file_allows_wrapped_file": "capabilities.rs::both_granted_allows_wrapped_file",
+    "nested_wrapper_denied": "capabilities.rs::nested_wrapper_chain_denied",
+    "malformed_wrapper_denied_uri_free": "capabilities.rs::malformed_wrapper_denied",
+    "non_stream_pending_run_timeout_permit_released": "runtime.rs::spawn_return_drain_deadline_releases_permit_before_result + tests/invocation_deadline.rs::bean_invoke_deadline_drops_pending_host_call",
+    "poll_clamp_u32_max_25ms_and_zero": "deadline.rs helper tests + host_functions.rs::camel_poll_passes_remaining_deadline_clamped_to_receive / camel_poll_passes_zero_when_deadline_elapsed"
+  },
+  "gates": "scripts/gates-local.sh exit 0 (fmt, clippy, all cargo xtask lint-*, schema-check, doc-build, lanes); wasm docker lane skipped/CI-owned; wasm --ignored guest loop CI-owned; openspec validate --strict valid",
+  "residual_risks": [
+    "policy-path timeout surface (CamelError/AuthError embedding WasmError::Timeout payload) has no dedicated test; shared primitives are tested",
+    "streaming-input instantiation bounded by epoch + later stall watchdog (blessed-spec carve-out; alert #23 was non-stream)",
+    "poll denial text unified to the shared fixed string (plan-dictated)"
+  ]
+}

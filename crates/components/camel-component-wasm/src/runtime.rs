@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use crate::bindings::Plugin;
 use crate::bindings::camel::plugin::types::WasmExchange;
 use crate::error::WasmError;
-use crate::return_stream::{DrainReceiver, spawn_return_drain, take_stream_handoff_sender};
+use crate::return_stream::{
+    DrainReceiver, InvokeBound, spawn_return_drain, take_stream_handoff_sender,
+};
 
 pub struct WasmHostState {
     pub table: ResourceTable,
@@ -33,6 +36,7 @@ pub struct WasmHostState {
     pub limits: wasmtime::StoreLimits,
     pub state_store: crate::state_store::StateStore,
     pub capabilities: crate::capabilities::WasmCapabilities,
+    pub invocation_deadline: Option<tokio::time::Instant>,
 }
 
 impl wasmtime_wasi::WasiView for WasmHostState {
@@ -165,6 +169,7 @@ impl WasmRuntime {
             limits,
             state_store,
             capabilities,
+            invocation_deadline: None,
         }
     }
 
@@ -183,7 +188,12 @@ impl WasmRuntime {
         properties: HashMap<String, Value>,
         state_store: crate::state_store::StateStore,
     ) -> Result<(), WasmError> {
-        let host_state = Self::create_host_state(
+        let deadline = crate::deadline::invocation_deadline(self.config.timeout_secs);
+        let timeout_error = WasmError::Timeout {
+            plugin: self.module_path.display().to_string(),
+            timeout_secs: self.config.timeout_secs,
+        };
+        let mut host_state = Self::create_host_state(
             registry,
             observability,
             properties,
@@ -196,27 +206,36 @@ impl WasmRuntime {
                 &self.config.allow_call_schemes,
             ),
         );
+        host_state.invocation_deadline = Some(deadline);
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(self.config.epoch_deadline());
 
-        let plugin = Plugin::instantiate_async(&mut store, &self.component, &self.linker)
-            .await
-            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
+        let plugin =
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_error.clone(), async {
+                Plugin::instantiate_async(&mut store, &self.component, &self.linker)
+                    .await
+                    .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+            })
+            .await?;
 
         // The async-with-trappable WIT shape produces a 2-layer Result:
         //   run_concurrent Result<inner, wasmtime::Error>     (outer)
         //   trappable     Result<Result<(), String>, wasmtime::Error>  (inner)
         // Both layers carry wasmtime::Error — use peel_concurrent to map
         // each to WasmError uniformly.
-        let result: Result<(), String> = crate::error::peel_concurrent(
-            store
-                .as_context_mut()
-                .run_concurrent(async |accessor| plugin.call_init(accessor).await)
-                .await,
-            |e| self.classify_error(e),
-            |e| self.classify_error(e),
-        )?;
+        let result: Result<(), String> =
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_error, async move {
+                crate::error::peel_concurrent(
+                    store
+                        .as_context_mut()
+                        .run_concurrent(async |accessor| plugin.call_init(accessor).await)
+                        .await,
+                    |e| self.classify_error(e),
+                    |e| self.classify_error(e),
+                )
+            })
+            .await?;
 
         if let Err(e) = result {
             tracing::debug!(
@@ -236,7 +255,12 @@ impl WasmRuntime {
         state_store: crate::state_store::StateStore,
         exchange: WasmExchange,
     ) -> Result<WasmExchange, WasmError> {
-        let host_state = Self::create_host_state(
+        let deadline = crate::deadline::invocation_deadline(self.config.timeout_secs);
+        let timeout_error = WasmError::Timeout {
+            plugin: self.module_path.display().to_string(),
+            timeout_secs: self.config.timeout_secs,
+        };
+        let mut host_state = Self::create_host_state(
             registry,
             observability,
             properties,
@@ -249,27 +273,37 @@ impl WasmRuntime {
                 &self.config.allow_call_schemes,
             ),
         );
+        host_state.invocation_deadline = Some(deadline);
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(self.config.epoch_deadline());
 
-        let plugin = Plugin::instantiate_async(&mut store, &self.component, &self.linker)
-            .await
-            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
+        let plugin =
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_error.clone(), async {
+                Plugin::instantiate_async(&mut store, &self.component, &self.linker)
+                    .await
+                    .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+            })
+            .await?;
 
         // 2-layer peel — outer (run_concurrent) and middle (trappable) both
         // carry wasmtime::Error, mapped via the same classify_error closure.
         // The innermost plugin::WasmError is left as-is and remapped below
         // to the canonical WasmError variants.
         let result: Result<WasmExchange, crate::bindings::camel::plugin::types::WasmError> =
-            crate::error::peel_concurrent(
-                store
-                    .as_context_mut()
-                    .run_concurrent(async |accessor| plugin.call_process(accessor, exchange).await)
-                    .await,
-                |e| self.classify_error(e),
-                |e| self.classify_error(e),
-            )?;
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_error, async move {
+                crate::error::peel_concurrent(
+                    store
+                        .as_context_mut()
+                        .run_concurrent(async |accessor| {
+                            plugin.call_process(accessor, exchange).await
+                        })
+                        .await,
+                    |e| self.classify_error(e),
+                    |e| self.classify_error(e),
+                )
+            })
+            .await?;
 
         result.map_err(crate::error::map_plugin_error)
     }
@@ -317,31 +351,9 @@ impl WasmRuntime {
         max_bytes: u64,
         no_progress_timeout: Duration,
     ) -> Result<StreamingResult, WasmError> {
-        let host_state = Self::create_host_state(
-            registry,
-            observability,
-            properties,
-            state_store,
-            self.config.max_memory_bytes,
-            self.config.max_instances,
-            self.config.max_tables,
-            self.config.max_table_elements,
-            crate::capabilities::WasmCapabilities::from_scheme_list(
-                &self.config.allow_call_schemes,
-            ),
-        );
-        let mut store = Store::new(&self.engine, host_state);
-        store.limiter(|state| &mut state.limits);
-        store.set_epoch_deadline(self.config.epoch_deadline());
-
-        let plugin = Plugin::instantiate_async(&mut store, &self.component, &self.linker)
-            .await
-            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
-
-        // Take the body out of the exchange so any stream can be extracted
-        // before run_concurrent. Non-stream bodies are restored for the
-        // closure to route through exchange_to_wasm (→ body_to_wasm), exactly
-        // like call_process.
+        // Extract the stream (if any) BEFORE creating the host state: the
+        // streaming-vs-non-stream decision picks the invoke bound and the
+        // host-state deadline.
         let mut exchange = exchange;
         let taken_body = std::mem::replace(&mut exchange.input.body, Body::Empty);
         let mut stream_parts = match taken_body {
@@ -356,6 +368,53 @@ impl WasmRuntime {
             }
         };
 
+        // Absolute invocation deadline (non-stream path; Task 4). Streaming
+        // input keeps the live stall window instead.
+        let deadline = crate::deadline::invocation_deadline(self.config.timeout_secs);
+        let timeout_error = WasmError::Timeout {
+            plugin: self.module_path.display().to_string(),
+            timeout_secs: self.config.timeout_secs,
+        };
+
+        let mut host_state = Self::create_host_state(
+            registry,
+            observability,
+            properties,
+            state_store,
+            self.config.max_memory_bytes,
+            self.config.max_instances,
+            self.config.max_tables,
+            self.config.max_table_elements,
+            crate::capabilities::WasmCapabilities::from_scheme_list(
+                &self.config.allow_call_schemes,
+            ),
+        );
+        host_state.invocation_deadline = if stream_parts.is_some() {
+            None
+        } else {
+            Some(deadline)
+        };
+        let mut store = Store::new(&self.engine, host_state);
+        store.limiter(|state| &mut state.limits);
+        store.set_epoch_deadline(self.config.epoch_deadline());
+
+        let plugin = if stream_parts.is_some() {
+            // Streaming input: plain instantiation — the stall watchdog below
+            // bounds the invoke.
+            Plugin::instantiate_async(&mut store, &self.component, &self.linker)
+                .await
+                .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?
+        } else {
+            // Non-stream input: instantiation is bounded by the absolute
+            // invocation deadline.
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_error.clone(), async {
+                Plugin::instantiate_async(&mut store, &self.component, &self.linker)
+                    .await
+                    .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+            })
+            .await?
+        };
+
         // Rendezvous: fires (exchange, drain_rx) out of the spawned task as soon
         // as the guest returns; the task keeps draining afterward (F1).
         // Carries `Result` so errors can propagate through the handoff too (not just
@@ -365,15 +424,20 @@ impl WasmRuntime {
         let classify_config = self.config.clone(); // WasmConfig: Clone
         let classify_module_path = self.module_path.clone(); // PathBuf → Clone
 
-        let invoke_stall_timeout = stream_parts
-            .as_ref()
-            .map(|_| Duration::from_secs(self.config.timeout_secs));
+        let invoke_bound = if stream_parts.is_some() {
+            InvokeBound::Stall(Duration::from_secs(self.config.timeout_secs))
+        } else {
+            InvokeBound::Deadline {
+                deadline,
+                error: timeout_error,
+            }
+        };
 
         let (exchange_out, drain_rx, metadata) = spawn_return_drain(
             Some(pending_permit),
             cancel,
             no_progress_timeout,
-            invoke_stall_timeout,
+            invoke_bound,
             None, // drain_completion_notify: production plugin path doesn't install it
             // Plugin make_drive closure — mirrors bean.rs (keep in sync; the shared
             // spawn_return_drain scaffold is identical, only the binding differs).
@@ -479,16 +543,9 @@ impl WasmRuntime {
                 }
                 .await;
 
-                // If the inner async returned an error AND we haven't sent through handoff yet,
-                // send the error now.
-                match &result {
-                    Ok(()) => {}
-                    Err(e) => {
-                        if let Some(tx) = take_stream_handoff_sender(&handoff_drive) {
-                            let _ = tx.send(Err(e.clone()));
-                        }
-                    }
-                }
+                // Single error publication: `spawn_return_drain` publishes
+                // any error AFTER the store + permit are dropped. The
+                // success handoff above is the only send this closure does.
                 result
             },
         )
@@ -502,10 +559,17 @@ impl WasmRuntime {
     }
 
     /// Phase-aware watchdog:
-    /// - Phase 1 (invoke): waits for `drain_started` or completion. If
-    ///   `invoke_stall_timeout` is `Some`, arms a progress watchdog bound by
-    ///   that duration (used when the guest has streaming input — catches
-    ///   upstream stalls that epoch can't reach). `None` = unguarded.
+    /// - Phase 1 (invoke): waits for `drain_started` or completion. The
+    ///   bound is an [`InvokeBound`]:
+    ///   - `Unbounded` (test-only): no guard — wait for completion or
+    ///     handoff.
+    ///   - `Stall(t)`: arms a progress watchdog bound by that duration (used
+    ///     when the guest has streaming input — catches upstream stalls that
+    ///     epoch can't reach); a progress ping re-arms it.
+    ///   - `Deadline { deadline, error }`: bounds the invoke by an absolute
+    ///     clock deadline; on expiry fails with `error` (a committed handoff
+    ///     wins even at expiry; the drive is never re-polled after the
+    ///     deadline).
     /// - Phase 2 (drain): always arms the progress watchdog with
     ///   `drain_timeout`.
     pub(crate) async fn drive_with_drain_watchdog<F, T>(
@@ -513,19 +577,20 @@ impl WasmRuntime {
         progress_notify: &Notify,
         drain_started: &Notify,
         drain_timeout: Duration,
-        invoke_stall_timeout: Option<Duration>,
+        invoke_bound: InvokeBound,
     ) -> Result<T, WasmError>
     where
         F: Future<Output = Result<T, WasmError>>,
     {
         let mut run_fut = std::pin::pin!(run_fut);
         // ── Phase 1: invoke ──
-        match invoke_stall_timeout {
-            None => tokio::select! {
+        match invoke_bound {
+            #[cfg(test)]
+            InvokeBound::Unbounded => tokio::select! {
                 r = &mut run_fut => return r,
                 _ = drain_started.notified() => {}
             },
-            Some(t) => loop {
+            InvokeBound::Stall(t) => loop {
                 tokio::select! {
                     r = &mut run_fut => return r,
                     _ = drain_started.notified() => break,
@@ -538,6 +603,20 @@ impl WasmRuntime {
                     }
                 }
             },
+            InvokeBound::Deadline { deadline, error } => {
+                match deadline_phase_one(
+                    run_fut.as_mut(),
+                    drain_started,
+                    deadline,
+                    tokio::time::sleep_until(deadline),
+                    error,
+                )
+                .await
+                {
+                    PhaseOne::Finished(r) => return r,
+                    PhaseOne::HandedOff => {}
+                }
+            }
         }
         // ── Phase 2: drain ──
         loop {
@@ -558,6 +637,82 @@ impl WasmRuntime {
     }
 }
 
+/// Outcome of the phase-1 absolute-deadline window
+/// ([`deadline_phase_one`]).
+#[derive(Debug)]
+enum PhaseOne<T> {
+    /// The drive future finished (value or error) — return it to the caller.
+    Finished(Result<T, WasmError>),
+    /// The drain handoff was committed — fall through to phase 2.
+    HandedOff,
+}
+
+/// Phase 1 of the [`InvokeBound::Deadline`] window: polls `run_fut` under an
+/// absolute clock deadline. On EVERY poll, in order:
+///
+/// 1. poll the handoff notify — a committed handoff wins even at expiry;
+/// 2. clock check — expiry wins over re-polling the drive (the drive is
+///    never re-polled after the deadline);
+/// 3. poll the drive future;
+/// 4. poll the timer only to register its waker: when the timer reports
+///    ready, re-arm an early timer, self-wake and return `Pending` — NEVER
+///    return the timeout from this step. The clock may have crossed the
+///    deadline, or the handoff may have been committed, while step 3 polled
+///    the drive; the self-wake makes the next poll check the committed
+///    handoff first and otherwise return the timeout. A fired tokio `Sleep`
+///    holds no waker, so `Pending` without the self-wake strands the
+///    invocation.
+///
+/// The `timer` parameter is the test seam: tests inject a timer that fires
+/// before `deadline`.
+async fn deadline_phase_one<F, T>(
+    mut run_fut: std::pin::Pin<&mut F>,
+    drain_started: &Notify,
+    deadline: tokio::time::Instant,
+    timer: tokio::time::Sleep,
+    error: WasmError,
+) -> PhaseOne<T>
+where
+    F: Future<Output = Result<T, WasmError>>,
+{
+    let mut notified = std::pin::pin!(drain_started.notified());
+    let mut timer = std::pin::pin!(timer);
+    let mut error = Some(error);
+    std::future::poll_fn(move |cx| {
+        // 1. A committed handoff wins even at expiry.
+        if let Poll::Ready(()) = notified.as_mut().poll(cx) {
+            return Poll::Ready(PhaseOne::HandedOff);
+        }
+        // 2. Expiry wins over re-polling the drive.
+        if tokio::time::Instant::now() >= deadline {
+            return Poll::Ready(PhaseOne::Finished(Err(error
+                .take()
+                .expect("timeout error taken once")))); // allow-unwrap
+        }
+        // 3. Poll the drive future.
+        if let Poll::Ready(r) = run_fut.as_mut().poll(cx) {
+            return Poll::Ready(PhaseOne::Finished(r));
+        }
+        // 4. Poll the timer only to register its waker.
+        match timer.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                if tokio::time::Instant::now() < deadline {
+                    // Early readiness (tokio millisecond ticks): re-arm.
+                    timer.as_mut().reset(deadline);
+                }
+                // A fired tokio `Sleep` holds no waker: self-wake in BOTH
+                // cases so the next poll re-checks the committed handoff
+                // (step 1) first and otherwise returns the timeout (step 2).
+                // `Pending` without the self-wake strands the invocation.
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +731,7 @@ mod tests {
             limits: wasmtime::StoreLimits::default(),
             state_store: crate::state_store::StateStore::new(),
             capabilities: crate::capabilities::WasmCapabilities::default(),
+            invocation_deadline: None,
         };
         assert!(state.properties.is_empty());
         assert_eq!(
@@ -1006,7 +1162,7 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_millis(50),
-            None,
+            InvokeBound::Unbounded,
         )
         .await;
         assert!(matches!(result, Err(WasmError::GuestPanic(_))));
@@ -1034,7 +1190,7 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_millis(50),
-            None,
+            InvokeBound::Unbounded,
         )
         .await;
         assert!(result.is_ok());
@@ -1050,7 +1206,7 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_millis(50),
-            None,
+            InvokeBound::Unbounded,
         )
         .await;
         assert_eq!(result.unwrap(), 42);
@@ -1070,7 +1226,7 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_secs(60),
-            None,
+            InvokeBound::Unbounded,
         )
         .await;
         let err = result.expect_err("guest error must propagate");
@@ -1099,7 +1255,8 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::select! {
                 r = WasmRuntime::drive_with_drain_watchdog(
-                    drive, &progress, &drain_started, Duration::from_secs(60), None,
+                    drive, &progress, &drain_started, Duration::from_secs(60),
+                    InvokeBound::Unbounded,
                 ) => r,
                 _ = cancel.cancelled() => Err(WasmError::Cancelled("test cancel".into())),
             }
@@ -1125,7 +1282,7 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_secs(60),
-            Some(Duration::from_millis(50)),
+            InvokeBound::Stall(Duration::from_millis(50)),
         )
         .await;
         let err = result.expect_err("stalled invoke must time out");
@@ -1159,7 +1316,7 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_secs(60),
-            Some(Duration::from_millis(40)),
+            InvokeBound::Stall(Duration::from_millis(40)),
         )
         .await;
         assert!(
@@ -1179,9 +1336,527 @@ mod tests {
             &progress,
             &drain_started,
             Duration::from_millis(50),
-            Some(Duration::from_secs(60)),
+            InvokeBound::Stall(Duration::from_secs(60)),
         )
         .await;
         assert_eq!(result.unwrap(), 42);
+    }
+
+    // ── Probe P-23: dropping a pending `run_concurrent` is cancellation-safe ──
+
+    #[tokio::test]
+    async fn dropping_pending_run_concurrent_is_cancellation_safe() {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.concurrency_support(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config).expect("engine");
+
+        let make_state = || {
+            WasmRuntime::create_host_state(
+                Arc::new(camel_component_api::NoOpComponentContext),
+                Arc::new(camel_component_api::test_support::NoopRuntimeObservability),
+                HashMap::new(),
+                crate::state_store::StateStore::new(),
+                0,
+                10_000,
+                10_000,
+                None,
+                crate::capabilities::WasmCapabilities::default(),
+            )
+        };
+
+        let mut store = Store::new(&engine, make_state());
+        store.limiter(|state| &mut state.limits);
+
+        {
+            // Proxy for a guest suspended in a host call: the closure awaits a
+            // host future that never resolves.
+            let pending_host_call = store.as_context_mut().run_concurrent(async |_accessor| {
+                std::future::pending::<()>().await;
+                Ok::<(), wasmtime::Error>(())
+            });
+            // Poll once (the fiber goes live), then drop while pending.
+            let outcome = tokio::time::timeout(Duration::ZERO, pending_host_call).await;
+            assert!(
+                outcome.is_err(),
+                "pending host future must still be pending"
+            );
+        }
+        drop(store); // no panic when the store is dropped mid-invocation
+
+        // The engine stays usable after the dropped invocation.
+        let mut store = Store::new(&engine, make_state());
+        store.limiter(|state| &mut state.limits);
+        let result = store
+            .as_context_mut()
+            .run_concurrent(async |_accessor| Ok::<&'static str, wasmtime::Error>("ok"))
+            .await
+            .expect("second run_concurrent must complete");
+        assert_eq!(result.unwrap(), "ok");
+    }
+
+    // ── InvokeBound::Deadline (phase-1 absolute deadline) ─────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn invoke_deadline_trips_on_pending_future() {
+        let progress = Arc::new(Notify::new());
+        let drain_started = Arc::new(Notify::new());
+        let drive = std::future::pending::<Result<(), WasmError>>();
+        let result = WasmRuntime::drive_with_drain_watchdog(
+            drive,
+            &progress,
+            &drain_started,
+            Duration::from_secs(60),
+            InvokeBound::Deadline {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                error: WasmError::Timeout {
+                    plugin: "p".into(),
+                    timeout_secs: 5,
+                },
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(WasmError::Timeout { ref plugin, timeout_secs: 5 }) if plugin == "p"),
+            "expected Timeout(p, 5), got {result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invoke_deadline_expired_rejects_before_polling() {
+        let progress = Arc::new(Notify::new());
+        let drain_started = Arc::new(Notify::new());
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polled_inner = polled.clone();
+        let drive = async move {
+            polled_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<Result<(), WasmError>>().await
+        };
+        let result = WasmRuntime::drive_with_drain_watchdog(
+            drive,
+            &progress,
+            &drain_started,
+            Duration::from_secs(60),
+            InvokeBound::Deadline {
+                deadline: tokio::time::Instant::now() - Duration::from_secs(5),
+                error: WasmError::Timeout {
+                    plugin: "p".into(),
+                    timeout_secs: 5,
+                },
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(WasmError::Timeout { .. })),
+            "expired deadline must fail with Timeout, got {result:?}"
+        );
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "expired deadline must reject before polling the drive"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invoke_deadline_handoff_priority_over_expiry() {
+        let progress = Arc::new(Notify::new());
+        let drain_started = Arc::new(Notify::new());
+        // Committed handoff BEFORE the watchdog starts: it must win even at
+        // an already-expired deadline (phase 2 runs the drained future).
+        drain_started.notify_one();
+        let drive = async { Ok::<i32, WasmError>(42) };
+        let result = WasmRuntime::drive_with_drain_watchdog(
+            drive,
+            &progress,
+            &drain_started,
+            Duration::from_secs(60),
+            InvokeBound::Deadline {
+                deadline: tokio::time::Instant::now() - Duration::from_secs(5),
+                error: WasmError::Timeout {
+                    plugin: "p".into(),
+                    timeout_secs: 5,
+                },
+            },
+        )
+        .await;
+        assert_eq!(result.expect("committed handoff must win over expiry"), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invoke_deadline_no_second_poll_after_expiry() {
+        let progress = Arc::new(Notify::new());
+        let drain_started = Arc::new(Notify::new());
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stored_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let polls_inner = polls.clone();
+        let ready_inner = ready.clone();
+        let waker_slot = stored_waker.clone();
+        let drive = std::future::poll_fn(move |cx| {
+            polls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *waker_slot.lock().expect("waker slot lock") = Some(cx.waker().clone());
+            if ready_inner.load(std::sync::atomic::Ordering::SeqCst) {
+                Poll::Ready(Ok::<(), WasmError>(()))
+            } else {
+                Poll::Pending
+            }
+        });
+
+        let fut = WasmRuntime::drive_with_drain_watchdog(
+            drive,
+            &progress,
+            &drain_started,
+            Duration::from_secs(60),
+            InvokeBound::Deadline {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                error: WasmError::Timeout {
+                    plugin: "p".into(),
+                    timeout_secs: 5,
+                },
+            },
+        );
+        tokio::pin!(fut);
+
+        // One poll while the budget is live: the drive is polled exactly once.
+        let p = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+        assert!(p.is_pending(), "drive must stay pending before deadline");
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Cross the deadline WITHOUT polling the watchdog, then wake it via
+        // the waker the drive stored on its only poll.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        let waker = stored_waker
+            .lock()
+            .expect("waker slot lock")
+            .take()
+            .expect("drive stored its waker on the first poll");
+        waker.wake();
+
+        let p = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+        assert!(
+            matches!(p, Poll::Ready(Err(WasmError::Timeout { .. }))),
+            "expiry must win over the readied drive, got {p:?}"
+        );
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "phase 1 must NOT re-poll the drive after expiry"
+        );
+    }
+
+    /// Injected early timer (1 s) against a 5 s deadline at the phase-1
+    /// level: proves the early-readiness branch re-arms the timer and
+    /// self-wakes — the re-armed timer (not a strand) delivers the next wake.
+    #[tokio::test(start_paused = true)]
+    async fn invoke_deadline_early_timer_rearms_and_self_wakes() {
+        use crate::deadline::WakeCounter;
+
+        let start = tokio::time::Instant::now();
+        let drain_started = Notify::new();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_inner = polls.clone();
+        let drive = std::future::poll_fn(move |_cx| {
+            polls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Poll::<Result<(), WasmError>>::Pending
+        });
+        tokio::pin!(drive);
+
+        let fut = deadline_phase_one(
+            drive.as_mut(),
+            &drain_started,
+            start + Duration::from_secs(5),
+            tokio::time::sleep_until(start + Duration::from_secs(1)),
+            WasmError::Timeout {
+                plugin: "p".into(),
+                timeout_secs: 5,
+            },
+        );
+        tokio::pin!(fut);
+
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // Poll 1: handoff pending, clock live, drive pending, timer (1 s)
+        // pending → no wake.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(p.is_pending());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Advance past the injected timer, short of the deadline.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            counter.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the fired timer must deliver exactly one wake"
+        );
+
+        // Poll 2: drive polled again; timer ready EARLY → reset + self-wake.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(p.is_pending());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            counter.0.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "early readiness must self-wake exactly once"
+        );
+
+        // Poll 3: the reset timer registers the waker, not yet ready.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(p.is_pending());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Advance past the re-armed timer (5 s) and the deadline (now 6 s):
+        // the wake must come from the re-armed timer — no strand.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(
+            counter.0.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the re-armed timer must deliver the wake"
+        );
+
+        // Poll 4: the clock check wins (now >= deadline), drive NOT polled.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(
+            matches!(
+                p,
+                Poll::Ready(PhaseOne::Finished(Err(WasmError::Timeout { .. })))
+            ),
+            "expected Finished(Timeout), got {p:?}"
+        );
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// The fired timer is handled in step 4 AFTER the drive commits the
+    /// handoff in step 3: the next poll returns `HandedOff` (handoff checked
+    /// first; the drive is not re-polled).
+    #[tokio::test(start_paused = true)]
+    async fn invoke_deadline_timer_ready_rechecks_handoff_first() {
+        use crate::deadline::WakeCounter;
+
+        let start = tokio::time::Instant::now();
+        let drain_started = Arc::new(Notify::new());
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_inner = polls.clone();
+        let ds = drain_started.clone();
+        let drive = std::future::poll_fn(move |_cx| {
+            let n = polls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == 2 {
+                ds.notify_one();
+            }
+            Poll::<Result<(), WasmError>>::Pending
+        });
+        tokio::pin!(drive);
+
+        let fut = deadline_phase_one(
+            drive.as_mut(),
+            &drain_started,
+            start + Duration::from_secs(5),
+            tokio::time::sleep_until(start + Duration::from_secs(1)),
+            WasmError::Timeout {
+                plugin: "p".into(),
+                timeout_secs: 5,
+            },
+        );
+        tokio::pin!(fut);
+
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // Poll 1: handoff pending, drive pending (no notify yet), timer
+        // pending.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(p.is_pending());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // Poll 2: the drive commits the handoff in step 3; the fired timer
+        // is handled in step 4 (re-arm + self-wake) → Pending, NOT timeout.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(
+            p.is_pending(),
+            "timer ready after handoff commit must not finish phase one, got {p:?}"
+        );
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Poll 3: handoff (step 1) checked first — drive NOT re-polled.
+        let p = fut.as_mut().poll(&mut cx);
+        assert!(
+            matches!(p, Poll::Ready(PhaseOne::HandedOff)),
+            "committed handoff must win, got {p:?}"
+        );
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the drive must not be re-polled after committing the handoff"
+        );
+    }
+
+    // ── spawn_return_drain: permit-before-result cleanup ──────────────
+
+    /// Sets a flag when dropped — proves the drive future (and the `Store`
+    /// it owns) is dropped before the error is published.
+    struct DropProbe {
+        fired: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_return_drain_deadline_releases_permit_before_result() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem
+            .clone()
+            .try_acquire_owned()
+            .expect("test permit must be free");
+        let drop_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = drop_probe.clone();
+
+        let result = crate::return_stream::spawn_return_drain::<(), _, _>(
+            Some(permit),
+            CancellationToken::new(),
+            Duration::from_secs(60),
+            InvokeBound::Deadline {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                error: WasmError::Timeout {
+                    plugin: "probe.wasm".into(),
+                    timeout_secs: 5,
+                },
+            },
+            None,
+            move |_handoff, _dtx, _drx, _drain_started, _coord| async move {
+                let _guard = DropProbe { fired: probe };
+                std::future::pending::<()>().await;
+                Ok::<(), WasmError>(())
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(WasmError::Timeout { ref plugin, timeout_secs: 5 }) if plugin == "probe.wasm"),
+            "expected Err(Timeout(probe.wasm, 5)) from the deadline publication"
+        );
+        assert!(
+            drop_probe.load(std::sync::atomic::Ordering::SeqCst),
+            "the drive future (and its store) must be dropped at the deadline"
+        );
+        assert!(
+            sem.try_acquire_owned().is_ok(),
+            "the concurrency permit must be released before the error is published"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_return_drain_inner_error_releases_permit_before_result() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem
+            .clone()
+            .try_acquire_owned()
+            .expect("test permit must be free");
+
+        let result = crate::return_stream::spawn_return_drain::<(), _, _>(
+            Some(permit),
+            CancellationToken::new(),
+            Duration::from_secs(60),
+            InvokeBound::Deadline {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                error: WasmError::Timeout {
+                    plugin: "unused".into(),
+                    timeout_secs: 5,
+                },
+            },
+            None,
+            move |_handoff, _dtx, _drx, _drain_started, _coord| async move {
+                Err(WasmError::Timeout {
+                    plugin: "inner".into(),
+                    timeout_secs: 7,
+                })
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(WasmError::Timeout { ref plugin, timeout_secs: 7 }) if plugin == "inner"),
+            "expected Err(Timeout(inner, 7)) from the single publication point"
+        );
+        assert!(
+            sem.try_acquire_owned().is_ok(),
+            "permit released before the single publication point"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_return_drain_handoff_before_deadline_keeps_draining() {
+        use crate::return_stream::take_stream_handoff_sender;
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem
+            .clone()
+            .try_acquire_owned()
+            .expect("test permit must be free");
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_inner = completed.clone();
+        let completion = Arc::new(Notify::new());
+
+        let (_exchange, drain_rx, _metadata) =
+            crate::return_stream::spawn_return_drain::<(), _, _>(
+                Some(permit),
+                CancellationToken::new(),
+                Duration::from_secs(60),
+                InvokeBound::Deadline {
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                    error: WasmError::Timeout {
+                        plugin: "handoff".into(),
+                        timeout_secs: 5,
+                    },
+                },
+                Some(completion.clone()),
+                move |handoff_shared, _dtx, _drx, drain_started, _coord| async move {
+                    drain_started.notify_one();
+                    if let Some(tx) = take_stream_handoff_sender(&handoff_shared) {
+                        let _ = tx.send(Ok(((), None, camel_api::StreamMetadata::default())));
+                    }
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    completed_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<(), WasmError>(())
+                },
+            )
+            .await
+            .expect("handoff must succeed before the deadline");
+        assert!(drain_rx.is_none());
+
+        // Past the deadline but short of the 20 s drive: phase one handed
+        // off (no timeout), the drain keeps running, permit stays held.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !completed.load(std::sync::atomic::Ordering::SeqCst),
+            "the drive must still be running after the deadline"
+        );
+        assert!(
+            sem.clone().try_acquire_owned().is_err(),
+            "the permit must stay held while the handed-off drain runs"
+        );
+
+        // Advance to the drive's 20 s sleep: drain completes, permit
+        // released, completion notify fires.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        completion.notified().await;
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            sem.try_acquire_owned().is_ok(),
+            "the permit must be released only after the drain completed"
+        );
     }
 }

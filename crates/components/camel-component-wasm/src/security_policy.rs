@@ -56,15 +56,28 @@ impl SecurityPolicy for WasmSecurityPolicy {
         };
         exchange.set_property("camel.auth.transport", transport);
 
-        let mut store = self.ctx.create_store(exchange.properties.clone());
+        let deadline = crate::deadline::invocation_deadline(self.ctx.config.timeout_secs);
+        let timeout_wasm = WasmError::Timeout {
+            plugin: self.ctx.module_path.display().to_string(),
+            timeout_secs: self.ctx.config.timeout_secs,
+        };
+        let timeout_camel = CamelError::ProcessorError(format!(
+            "wasm authorization policy evaluate failed: {timeout_wasm:?}"
+        ));
+        let mut store = self
+            .ctx
+            .create_store_with_deadline(exchange.properties.clone(), Some(deadline));
 
-        let plugin = AuthorizationPolicyGuest::instantiate_async(
-            &mut store,
-            &self.ctx.component,
-            &self.ctx.linker,
-        )
-        .await
-        .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
+        let plugin = crate::deadline::with_invoke_deadline_at(deadline, timeout_wasm, async {
+            AuthorizationPolicyGuest::instantiate_async(
+                &mut store,
+                &self.ctx.component,
+                &self.ctx.linker,
+            )
+            .await
+            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+        })
+        .await?;
 
         let wasm_exchange = serde_bridge::exchange_to_wasm(exchange)?;
         let sp_exchange: crate::security_policy_bindings::camel::plugin::types::WasmExchange =
@@ -78,23 +91,28 @@ impl SecurityPolicy for WasmSecurityPolicy {
         let result: Result<
             Option<String>,
             crate::security_policy_bindings::camel::plugin::types::WasmError,
-        > = crate::error::peel_concurrent(
-            store
-                .as_context_mut()
-                .run_concurrent(async |accessor| plugin.call_evaluate(accessor, sp_exchange).await)
-                .await,
-            |e| {
-                let wasm_err = self.ctx.classify_error(e);
-                CamelError::ProcessorError(format!(
-                    "wasm authorization policy evaluate failed: {wasm_err:?}"
-                ))
-            },
-            |e| {
-                CamelError::ProcessorError(format!(
-                    "wasm authorization policy evaluate trapped: {e}"
-                ))
-            },
-        )?;
+        > = crate::deadline::with_invoke_deadline_at(deadline, timeout_camel, async move {
+            crate::error::peel_concurrent(
+                store
+                    .as_context_mut()
+                    .run_concurrent(async |accessor| {
+                        plugin.call_evaluate(accessor, sp_exchange).await
+                    })
+                    .await,
+                |e| {
+                    let wasm_err = self.ctx.classify_error(e);
+                    CamelError::ProcessorError(format!(
+                        "wasm authorization policy evaluate failed: {wasm_err:?}"
+                    ))
+                },
+                |e| {
+                    CamelError::ProcessorError(format!(
+                        "wasm authorization policy evaluate trapped: {e}"
+                    ))
+                },
+            )
+        })
+        .await?;
 
         match result {
             Ok(None) => Ok(AuthorizationDecision::Granted {

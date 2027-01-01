@@ -22,6 +22,7 @@ pub mod bundle;
 mod cancel_guard;
 pub mod capabilities;
 pub mod config;
+mod deadline;
 pub mod endpoint;
 pub mod epoch;
 pub mod error;

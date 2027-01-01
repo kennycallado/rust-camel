@@ -87,15 +87,6 @@ impl BeanProcessor for WasmBean {
             )));
         }
 
-        let mut store = self.ctx.create_store(exchange.properties.clone());
-
-        let plugin =
-            BeanGuest::instantiate_async(&mut store, &self.ctx.component, &self.ctx.linker)
-                .await
-                .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
-
-        let method_owned = method.to_string();
-
         // Route on body shape, exactly like WasmProducer: a `Body::Stream`
         // input must cross the WASM boundary via the streaming host bridge
         // (run_concurrent + BoxStreamProducer) because the guest reads bytes
@@ -107,6 +98,10 @@ impl BeanProcessor for WasmBean {
         // unreachable and SILENTLY DROPS it. So we must extract the output
         // stream from the bean `WasmExchange` BEFORE the `.into()` cross-binding
         // conversion. The drain runs via `spawn_return_drain` (shared helper).
+        //
+        // Extract the stream FIRST (before the store is built): the
+        // streaming-vs-non-stream decision picks the invoke bound and the
+        // host-state deadline (Task 4).
         let taken_body = std::mem::replace(&mut exchange.input.body, Body::Empty);
         let mut stream_parts = match taken_body {
             Body::Stream(stream_body) => {
@@ -118,6 +113,42 @@ impl BeanProcessor for WasmBean {
                 exchange.input.body = other;
                 None
             }
+        };
+
+        // Absolute invocation deadline (non-stream path; Task 4). Streaming
+        // input keeps the live stall window instead.
+        let deadline = crate::deadline::invocation_deadline(self.ctx.config.timeout_secs);
+        let timeout_error = WasmError::Timeout {
+            plugin: self.ctx.module_path.display().to_string(),
+            timeout_secs: self.ctx.config.timeout_secs,
+        };
+
+        let mut store = self.ctx.create_store_with_deadline(
+            exchange.properties.clone(),
+            if stream_parts.is_some() {
+                None
+            } else {
+                Some(deadline)
+            },
+        );
+
+        let method_owned = method.to_string();
+
+        let plugin = if stream_parts.is_some() {
+            // Streaming input: plain instantiation — the stall watchdog below
+            // bounds the invoke.
+            BeanGuest::instantiate_async(&mut store, &self.ctx.component, &self.ctx.linker)
+                .await
+                .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?
+        } else {
+            // Non-stream input: instantiation is bounded by the absolute
+            // invocation deadline.
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_error.clone(), async {
+                BeanGuest::instantiate_async(&mut store, &self.ctx.component, &self.ctx.linker)
+                    .await
+                    .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+            })
+            .await?
         };
 
         // Convert to bean WasmExchange (owned, can move into spawn).
@@ -141,15 +172,22 @@ impl BeanProcessor for WasmBean {
         // + output stream drain.
         let cancel = self.cancel_root().child_token();
         let mut guard = crate::cancel_guard::InvokeCancelGuard::new(cancel.clone());
-        let invoke_stall_timeout = stream_parts
-            .as_ref()
-            .map(|_| Duration::from_secs(self.ctx.config.timeout_secs));
+        let invoke_bound = if stream_parts.is_some() {
+            crate::return_stream::InvokeBound::Stall(Duration::from_secs(
+                self.ctx.config.timeout_secs,
+            ))
+        } else {
+            crate::return_stream::InvokeBound::Deadline {
+                deadline,
+                error: timeout_error,
+            }
+        };
 
         let (bean_exchange_out, drain_rx, metadata_from_drain) = crate::return_stream::spawn_return_drain(
             None,
             cancel,
             no_progress_timeout,
-            invoke_stall_timeout,
+            invoke_bound,
             drain_completion_notify,
             // Bean make_drive closure — mirrors runtime.rs process_streaming_exchange
             // (keep in sync; the shared spawn_return_drain scaffold is identical,
@@ -272,18 +310,9 @@ impl BeanProcessor for WasmBean {
                 }
                 .await;
 
-                // If the inner async returned an error AND we haven't sent through handoff yet,
-                // send the error now.
-                match &result {
-                    Ok(()) => {}
-                    Err(e) => {
-                        if let Some(tx) =
-                            crate::return_stream::take_stream_handoff_sender(&handoff_shared)
-                        {
-                            let _ = tx.send(Err(e.clone()));
-                        }
-                    }
-                }
+                // Single error publication: `spawn_return_drain` publishes
+                // any error AFTER the store + permit are dropped. The
+                // success handoff above is the only send this closure does.
                 result
             },
         )

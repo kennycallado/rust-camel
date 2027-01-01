@@ -170,6 +170,7 @@ async fn run_async_poll(
     _observability: std::sync::Arc<dyn camel_component_api::RuntimeObservability>,
     uri: String,
     timeout_ms: u32,
+    invocation_deadline: Option<tokio::time::Instant>,
 ) -> Result<String, crate::bindings::camel::plugin::types::WasmError> {
     let scheme = uri.split(':').next().unwrap_or("").to_string();
     if scheme.is_empty() {
@@ -202,8 +203,15 @@ async fn run_async_poll(
         ))
     })?;
 
+    let effective_timeout_ms = crate::deadline::clamp_poll_timeout_ms(
+        timeout_ms,
+        invocation_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())),
+    );
+
     let exchange = poller
-        .receive(std::time::Duration::from_millis(timeout_ms as u64))
+        .receive(std::time::Duration::from_millis(
+            effective_timeout_ms as u64,
+        ))
         .await
         .map_err(|e| {
             crate::bindings::camel::plugin::types::WasmError::ProcessorError(format!(
@@ -231,7 +239,7 @@ async fn run_async_poll(
             return Err(
                 crate::bindings::camel::plugin::types::WasmError::ProcessorError(format!(
                     "no message received within {}ms timeout",
-                    timeout_ms
+                    effective_timeout_ms
                 )),
             );
         }
@@ -449,17 +457,9 @@ impl WasmHostState {
         uri: String,
         payload: String,
     ) -> Result<String, crate::bindings::camel::plugin::types::WasmError> {
-        // Capability gate (H4): check scheme against per-world allowlist.
-        let scheme = uri.split(':').next().unwrap_or("").to_string();
-        let can_call = store.with(|mut view| view.get().capabilities.can_call(&scheme));
-        if !can_call {
-            return Err(
-                crate::bindings::camel::plugin::types::WasmError::ProcessorError(format!(
-                    "camel_call denied: scheme '{}' not in capability allowlist",
-                    scheme
-                )),
-            );
-        }
+        // Capability gate (H4): every wrapper layer's scheme must be allowed.
+        let caps = store.with(|mut view| view.get().capabilities.clone());
+        crate::capabilities::check_call_capability(&caps, &uri)?;
 
         // Snapshot the registry (cloned Arc — cheap) and the producer's
         // observability handle for the async work so we don't borrow
@@ -494,20 +494,13 @@ impl WasmHostState {
         uri: String,
         timeout_ms: u32,
     ) -> Result<String, crate::bindings::camel::plugin::types::WasmError> {
-        let scheme = uri.split(':').next().unwrap_or("").to_string();
-        let can_call = store.with(|mut view| view.get().capabilities.can_call(&scheme));
-        if !can_call {
-            return Err(
-                crate::bindings::camel::plugin::types::WasmError::ProcessorError(format!(
-                    "camel_poll denied: scheme '{}' not in capability allowlist",
-                    scheme
-                )),
-            );
-        }
+        let caps = store.with(|mut view| view.get().capabilities.clone());
+        crate::capabilities::check_call_capability(&caps, &uri)?;
 
         // Recursion guard (RAII — see camel_call_impl for rationale).
         let registry = store.with(|mut view| view.get().registry.clone());
         let observability = store.with(|mut view| view.get().observability.clone());
+        let invocation_deadline = store.with(|mut view| view.get().invocation_deadline);
         let call_depth = store.with(|mut view| view.get().call_depth.clone());
         let _depth_guard = match DepthGuard::new(call_depth.as_ref()) {
             Some(g) => g,
@@ -520,7 +513,14 @@ impl WasmHostState {
             }
         };
 
-        run_async_poll(registry, observability, uri, timeout_ms).await
+        run_async_poll(
+            registry,
+            observability,
+            uri,
+            timeout_ms,
+            invocation_deadline,
+        )
+        .await
     }
 
     pub(crate) fn get_property_impl(&self, key: String) -> Option<String> {
@@ -597,15 +597,7 @@ impl WasmHostState {
         &mut self,
         uri: String,
     ) -> Result<(), crate::bindings::camel::plugin::types::WasmError> {
-        let scheme = uri.split(':').next().unwrap_or("").to_string();
-        if !self.capabilities.can_call(&scheme) {
-            return Err(
-                crate::bindings::camel::plugin::types::WasmError::ProcessorError(format!(
-                    "camel_call denied: scheme '{}' not in capability allowlist",
-                    scheme
-                )),
-            );
-        }
+        crate::capabilities::check_call_capability(&self.capabilities, &uri)?;
         if self.call_depth.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             return Err(
                 crate::bindings::camel::plugin::types::WasmError::ProcessorError(
@@ -674,6 +666,7 @@ mod tests {
             limits: wasmtime::StoreLimits::default(),
             state_store: crate::state_store::StateStore::new(),
             capabilities: crate::capabilities::WasmCapabilities::default(),
+            invocation_deadline: None,
         }
     }
 
@@ -1239,7 +1232,7 @@ mod tests {
         let observability: Arc<dyn camel_component_api::RuntimeObservability> =
             Arc::clone(&ctx) as Arc<dyn camel_component_api::RuntimeObservability>;
 
-        let result = run_async_poll(registry, observability, "fake:dest".to_string(), 100)
+        let result = run_async_poll(registry, observability, "fake:dest".to_string(), 100, None)
             .await
             .expect("poll must succeed");
 
@@ -1247,6 +1240,322 @@ mod tests {
         assert!(
             metrics.contains("wasmguest:test:ctx", &[]),
             "poll-path create_endpoint must receive the live registry context"
+        );
+    }
+
+    // ── Wrapper-aware call gate wiring ───────────────────────────────────
+    //
+    // The pure-helper tests in `capabilities.rs` cannot catch an entry point
+    // that skips the gate. These tests invoke the real `camel_call_impl` /
+    // `camel_poll_impl` over a `run_concurrent` accessor with a recording
+    // `ComponentContext`: the wrapper delegate `file` is outside the
+    // allowlist, so the error must name `file` AND the registry must record
+    // zero lookups (denial before endpoint/producer creation).
+
+    struct RecordingRegistry {
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl camel_component_api::ComponentContext for RecordingRegistry {
+        fn resolve_component(
+            &self,
+            _scheme: &str,
+        ) -> Option<Arc<dyn camel_component_api::Component>> {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+
+        fn resolve_language(&self, _name: &str) -> Option<Arc<dyn camel_language_api::Language>> {
+            None
+        }
+
+        fn metrics(&self) -> Arc<dyn camel_api::MetricsCollector> {
+            Arc::new(camel_api::NoOpMetrics)
+        }
+
+        fn platform_service(&self) -> Arc<dyn camel_api::PlatformService> {
+            Arc::new(camel_api::NoopPlatformService::default())
+        }
+
+        fn register_route_health_check(
+            &self,
+            _route_id: &str,
+            _check: Arc<dyn camel_api::AsyncHealthCheck>,
+        ) {
+        }
+
+        fn unregister_route_health_check(&self, _route_id: &str) {}
+    }
+
+    fn gated_host_state(
+        schemes: &str,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> WasmHostState {
+        let registry: Arc<dyn camel_component_api::ComponentContext> =
+            Arc::new(RecordingRegistry { lookups });
+        WasmHostState {
+            table: wasmtime::component::ResourceTable::new(),
+            wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),
+            properties: HashMap::new(),
+            registry,
+            observability: Arc::new(camel_component_api::test_support::NoopRuntimeObservability),
+            call_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            limits: wasmtime::StoreLimits::default(),
+            state_store: crate::state_store::StateStore::new(),
+            capabilities: crate::capabilities::WasmCapabilities::from_scheme_list(schemes),
+            invocation_deadline: None,
+        }
+    }
+
+    fn component_store(state: WasmHostState) -> wasmtime::Store<WasmHostState> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.concurrency_support(true);
+        let engine = wasmtime::Engine::new(&config).expect("engine");
+        wasmtime::Store::new(&engine, state)
+    }
+
+    #[tokio::test]
+    async fn camel_call_denies_wrapper_before_registry_lookup() {
+        use wasmtime::AsContextMut;
+
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = component_store(gated_host_state("master", Arc::clone(&lookups)));
+
+        let inner = store
+            .as_context_mut()
+            .run_concurrent(async |accessor| {
+                WasmHostState::camel_call_impl(accessor, "master:l:file:/x".into(), "p".into())
+                    .await
+            })
+            .await
+            .expect("run_concurrent must complete");
+
+        let err = inner.expect_err("wrapper delegate outside allowlist must be denied");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("file"),
+            "error must name delegate scheme: {msg}"
+        );
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "denial must happen before registry lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn camel_poll_denies_wrapper_before_registry_lookup() {
+        use wasmtime::AsContextMut;
+
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = component_store(gated_host_state("master", Arc::clone(&lookups)));
+
+        let inner = store
+            .as_context_mut()
+            .run_concurrent(async |accessor| {
+                WasmHostState::camel_poll_impl(accessor, "master:l:file:/x".into(), 1000).await
+            })
+            .await
+            .expect("run_concurrent must complete");
+
+        let err = inner.expect_err("wrapper delegate outside allowlist must be denied");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("file"),
+            "error must name delegate scheme: {msg}"
+        );
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "denial must happen before registry lookup"
+        );
+    }
+
+    // ── invocation deadline poll clamp wiring ────────────────────────────
+
+    type RecordedTimeout = Arc<std::sync::Mutex<Option<std::time::Duration>>>;
+
+    struct RecordingPoller {
+        recorded_timeout: RecordedTimeout,
+    }
+
+    #[async_trait::async_trait]
+    impl camel_component_api::PollingConsumer for RecordingPoller {
+        async fn receive(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<Option<camel_api::Exchange>, camel_api::CamelError> {
+            *self.recorded_timeout.lock().expect("recorded_timeout lock") = Some(timeout);
+            Ok(Some(camel_api::Exchange::new(camel_api::Message::new(
+                camel_api::Body::Text("x".to_string()),
+            ))))
+        }
+    }
+
+    struct RecordingPollEndpoint {
+        recorded_timeout: RecordedTimeout,
+    }
+
+    impl camel_component_api::Endpoint for RecordingPollEndpoint {
+        fn uri(&self) -> &str {
+            "fake:dest"
+        }
+
+        fn create_consumer(
+            &self,
+            _rt: Arc<dyn camel_component_api::RuntimeObservability>,
+        ) -> Result<Box<dyn camel_component_api::Consumer>, camel_api::CamelError> {
+            Err(camel_api::CamelError::EndpointCreationFailed(
+                "recording endpoint exposes no consumer".into(),
+            ))
+        }
+
+        fn create_producer(
+            &self,
+            _rt: Arc<dyn camel_component_api::RuntimeObservability>,
+            _ctx: &camel_api::ProducerContext,
+        ) -> Result<camel_api::BoxProcessor, camel_api::CamelError> {
+            Err(camel_api::CamelError::EndpointCreationFailed(
+                "recording endpoint exposes no producer".into(),
+            ))
+        }
+
+        fn polling_consumer(&self) -> Option<Box<dyn camel_component_api::PollingConsumer>> {
+            Some(Box::new(RecordingPoller {
+                recorded_timeout: Arc::clone(&self.recorded_timeout),
+            }))
+        }
+    }
+
+    struct PollDeadlineComponent {
+        recorded_timeout: RecordedTimeout,
+    }
+
+    impl camel_component_api::Component for PollDeadlineComponent {
+        fn scheme(&self) -> &str {
+            "fake"
+        }
+
+        fn create_endpoint(
+            &self,
+            _uri: &str,
+            _ctx: &dyn camel_component_api::ComponentContext,
+        ) -> Result<Box<dyn camel_component_api::Endpoint>, camel_api::CamelError> {
+            Ok(Box::new(RecordingPollEndpoint {
+                recorded_timeout: Arc::clone(&self.recorded_timeout),
+            }))
+        }
+    }
+
+    struct PollDeadlineRegistry {
+        component: Arc<PollDeadlineComponent>,
+    }
+
+    impl camel_component_api::ComponentContext for PollDeadlineRegistry {
+        fn resolve_component(
+            &self,
+            scheme: &str,
+        ) -> Option<Arc<dyn camel_component_api::Component>> {
+            if scheme == "fake" {
+                Some(Arc::clone(&self.component) as Arc<dyn camel_component_api::Component>)
+            } else {
+                None
+            }
+        }
+
+        fn resolve_language(&self, _name: &str) -> Option<Arc<dyn camel_language_api::Language>> {
+            None
+        }
+
+        fn metrics(&self) -> Arc<dyn camel_api::MetricsCollector> {
+            Arc::new(camel_api::NoOpMetrics)
+        }
+
+        fn platform_service(&self) -> Arc<dyn camel_api::PlatformService> {
+            Arc::new(camel_api::NoopPlatformService::default())
+        }
+
+        fn register_route_health_check(
+            &self,
+            _route_id: &str,
+            _check: Arc<dyn camel_api::AsyncHealthCheck>,
+        ) {
+        }
+
+        fn unregister_route_health_check(&self, _route_id: &str) {}
+    }
+
+    fn deadline_host_state(
+        invocation_deadline: tokio::time::Instant,
+    ) -> (WasmHostState, RecordedTimeout) {
+        let recorded_timeout: RecordedTimeout = Arc::new(std::sync::Mutex::new(None));
+        let component = Arc::new(PollDeadlineComponent {
+            recorded_timeout: Arc::clone(&recorded_timeout),
+        });
+        let state = WasmHostState {
+            table: wasmtime::component::ResourceTable::new(),
+            wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),
+            properties: HashMap::new(),
+            registry: Arc::new(PollDeadlineRegistry { component }),
+            observability: Arc::new(camel_component_api::test_support::NoopRuntimeObservability),
+            call_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            limits: wasmtime::StoreLimits::default(),
+            state_store: crate::state_store::StateStore::new(),
+            capabilities: crate::capabilities::WasmCapabilities::from_scheme_list("fake"),
+            invocation_deadline: Some(invocation_deadline),
+        };
+        (state, recorded_timeout)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn camel_poll_passes_remaining_deadline_clamped_to_receive() {
+        use wasmtime::AsContextMut;
+
+        let (state, recorded) =
+            deadline_host_state(tokio::time::Instant::now() + std::time::Duration::from_millis(25));
+        let mut store = component_store(state);
+
+        let inner = store
+            .as_context_mut()
+            .run_concurrent(async |accessor| {
+                WasmHostState::camel_poll_impl(accessor, "fake:dest".into(), u32::MAX).await
+            })
+            .await
+            .expect("run_concurrent must complete");
+
+        let body = inner.expect("camel_poll must succeed");
+        assert_eq!(body, "x");
+        assert_eq!(
+            *recorded.lock().expect("recorded_timeout lock"),
+            Some(std::time::Duration::from_millis(25)),
+            "receive timeout must be clamped to remaining deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn camel_poll_passes_zero_when_deadline_elapsed() {
+        use wasmtime::AsContextMut;
+
+        let (state, recorded) = deadline_host_state(tokio::time::Instant::now());
+        let mut store = component_store(state);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+
+        let inner = store
+            .as_context_mut()
+            .run_concurrent(async |accessor| {
+                WasmHostState::camel_poll_impl(accessor, "fake:dest".into(), u32::MAX).await
+            })
+            .await
+            .expect("run_concurrent must complete");
+
+        let body = inner.expect("camel_poll must succeed");
+        assert_eq!(body, "x");
+        assert_eq!(
+            *recorded.lock().expect("recorded_timeout lock"),
+            Some(std::time::Duration::ZERO),
+            "elapsed deadline must clamp receive timeout to zero"
         );
     }
 }

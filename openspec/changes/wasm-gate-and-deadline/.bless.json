@@ -1,0 +1,93 @@
+{
+  "kind": "plan",
+  "change": "wasm-gate-and-deadline",
+  "mission": 867,
+  "bd": "rc-jllq9",
+  "verdict": "BLESSED",
+  "blessed": true,
+  "hash": "sha256:bb87388327077312ff9d40584e44eae78bb60a2bb01a5cb8b6c4257d4df90589",
+  "spec_hash": "sha256:bb87388327077312ff9d40584e44eae78bb60a2bb01a5cb8b6c4257d4df90589",
+  "expert": "experts/e_opus",
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_verdict": "APPROVED (plan review round 2)",
+  "date": "2027-01-01",
+  "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-jllq9-plan-loop-2027-01-01.md",
+  "probe": "P-23 dropping_pending_run_concurrent_is_cancellation_safe passes (09fc493dc)",
+  "rationale": "e_opus escalation close-out after the plan blessing-loop park (first pass + 3 re-blesses, all BLESS-WITH-FIXES). Round-3 blocker fixed by dictated edits: timer Ready in phase one re-arms an early timer, self-wakes and returns Pending (never Timeout from the timer step), so the committed handoff is checked first; with_invoke_deadline_at early-readiness branch self-wakes after reset; injected-timer seam (with_invoke_deadline_timer, deadline_phase_one) gives deterministic counting-waker tests. Spec drift accepted and confirmed at the same hash: the policy-path timeout-mapping sentence resolves the already-blessed WasmError::Timeout requirement for CamelError/AuthError signatures; within ruling \u00a7T4. 5th e_gpt dispatch not authorized.",
+  "history": [
+    {
+      "kind": "spec",
+      "round": "first pass",
+      "hash": "sha256:f5fd61287fa0c8a8c1cc9b4e6341da1427b9fdb51dfc5253770e1304c86211fb",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 1",
+      "hash": "sha256:2e4491e458752233d2d6e0d03817c68e521de1eee5b8fc698063656f6276e38a",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 2",
+      "hash": "sha256:0eeb2b1b6585f9221825c3800575d1e262e9b546a309cc4318f512275d30a880",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 3",
+      "hash": "sha256:684da9f6d9f03534406a0c59846cf7bc368bd9daa5ea022840b6fa5264581055",
+      "verdict": "APPROVED",
+      "expert": "experts/e_gpt",
+      "commit": "ce4f640ae"
+    },
+    {
+      "kind": "plan",
+      "round": "first pass",
+      "hash": "sha256:6e7af531866afa299a1a4a4f9e5d2903c3a4148e19cebd7314b8aff0e3ac9eec",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 1",
+      "hash": "sha256:f70ea3612b9459063327035187404faaff16b0482aa251ce8dbb70eeba93124c",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 2",
+      "hash": "sha256:3d4bebc1cd7a9e1a77a7da2bec74dfdbc739819614c9c1679f4531713f37a067",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 3 (cap)",
+      "hash": "sha256:313cfc17ddd45e51d0311806af0c1bae587d0f4f3e947acdee3f9864bd8b8fb0",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt",
+      "note": "1 blocker (phase-1 timer Ready strands task); parked blocked: blessing-loop"
+    },
+    {
+      "kind": "spec",
+      "round": "escalation drift confirmation",
+      "hash": "sha256:bb87388327077312ff9d40584e44eae78bb60a2bb01a5cb8b6c4257d4df90589",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "post-684da9f6 drift (design clarifications, proposal risk disclosure, one policy-path timeout-mapping spec sentence) verified within \u00a7T4 and consistent with the blessed requirement; no revert, no fresh spec dispatch"
+    },
+    {
+      "kind": "plan",
+      "round": "escalation close-out",
+      "hash": "sha256:bb87388327077312ff9d40584e44eae78bb60a2bb01a5cb8b6c4257d4df90589",
+      "verdict": "BLESSED",
+      "expert": "experts/e_opus",
+      "note": "ruling \u00a72 edits A-I applied; no other changes"
+    }
+  ]
+}

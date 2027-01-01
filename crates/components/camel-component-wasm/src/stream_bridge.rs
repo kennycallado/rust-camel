@@ -452,6 +452,7 @@ mod tests {
             limits: wasmtime::StoreLimits::default(),
             state_store: crate::state_store::StateStore::new(),
             capabilities: crate::capabilities::WasmCapabilities::default(),
+            invocation_deadline: None,
         };
         let mut store = Store::new(&engine, state);
 
@@ -570,6 +571,7 @@ mod tests {
             limits: wasmtime::StoreLimits::default(),
             state_store: crate::state_store::StateStore::new(),
             capabilities: crate::capabilities::WasmCapabilities::default(),
+            invocation_deadline: None,
         };
         let store = Store::new(&engine, state);
         let notify = Arc::new(Notify::new());

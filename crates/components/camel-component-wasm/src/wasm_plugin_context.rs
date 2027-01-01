@@ -166,7 +166,12 @@ impl WasmPluginContext {
         .await?;
 
         {
-            let host_state = WasmRuntime::create_host_state(
+            let deadline = crate::deadline::invocation_deadline(ctx.config.timeout_secs);
+            let timeout_error = WasmError::Timeout {
+                plugin: ctx.module_path.display().to_string(),
+                timeout_secs: ctx.config.timeout_secs,
+            };
+            let mut host_state = WasmRuntime::create_host_state(
                 registry,
                 ctx.observability.clone(),
                 HashMap::new(),
@@ -177,31 +182,42 @@ impl WasmPluginContext {
                 ctx.config.max_table_elements,
                 ctx.capabilities.clone(),
             );
+            host_state.invocation_deadline = Some(deadline);
             let mut store = Store::new(&ctx.engine, host_state);
             store.limiter(|state| &mut state.limits);
             store.set_epoch_deadline(ctx.config.epoch_deadline());
 
-            let plugin = crate::security_policy_bindings::AuthorizationPolicy::instantiate_async(
-                &mut store,
-                &ctx.component,
-                &ctx.linker,
-            )
-            .await
-            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
+            let plugin =
+                crate::deadline::with_invoke_deadline_at(deadline, timeout_error.clone(), async {
+                    crate::security_policy_bindings::AuthorizationPolicy::instantiate_async(
+                        &mut store,
+                        &ctx.component,
+                        &ctx.linker,
+                    )
+                    .await
+                    .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+                })
+                .await?;
 
             let mut config_pairs: Vec<(String, String)> = init_config.into_iter().collect();
             config_pairs.sort_by(|a, b| a.0.cmp(&b.0));
             // 2-layer peel (see error::peel_concurrent). Both wasmtime
             // layers are mapped to WasmError; the innermost String
             // (the WIT result error) is mapped to WasmError::GuestPanic.
-            let init_result: Result<(), String> = crate::error::peel_concurrent(
-                store
-                    .as_context_mut()
-                    .run_concurrent(async |accessor| plugin.call_init(accessor, config_pairs).await)
-                    .await,
-                |e| WasmError::GuestPanic(e.to_string()),
-                |_e| WasmError::GuestPanic("plugin init() trapped".to_string()),
-            )?;
+            let init_result: Result<(), String> =
+                crate::deadline::with_invoke_deadline_at(deadline, timeout_error, async move {
+                    crate::error::peel_concurrent(
+                        store
+                            .as_context_mut()
+                            .run_concurrent(async |accessor| {
+                                plugin.call_init(accessor, config_pairs).await
+                            })
+                            .await,
+                        |e| WasmError::GuestPanic(e.to_string()),
+                        |_e| WasmError::GuestPanic("plugin init() trapped".to_string()),
+                    )
+                })
+                .await?;
 
             if let Err(e) = init_result {
                 return Err(WasmError::GuestPanic(format!(
@@ -241,7 +257,12 @@ impl WasmPluginContext {
         .await?;
 
         let methods = {
-            let host_state = WasmRuntime::create_host_state(
+            let deadline = crate::deadline::invocation_deadline(ctx.config.timeout_secs);
+            let timeout_error = WasmError::Timeout {
+                plugin: ctx.module_path.display().to_string(),
+                timeout_secs: ctx.config.timeout_secs,
+            };
+            let mut host_state = WasmRuntime::create_host_state(
                 registry,
                 ctx.observability.clone(),
                 HashMap::new(),
@@ -252,31 +273,49 @@ impl WasmPluginContext {
                 ctx.config.max_table_elements,
                 ctx.capabilities.clone(),
             );
+            host_state.invocation_deadline = Some(deadline);
             let mut store = Store::new(&ctx.engine, host_state);
             store.limiter(|state| &mut state.limits);
             store.set_epoch_deadline(ctx.config.epoch_deadline());
 
-            let plugin = crate::bean_bindings::Bean::instantiate_async(
-                &mut store,
-                &ctx.component,
-                &ctx.linker,
-            )
-            .await
-            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
+            let plugin =
+                crate::deadline::with_invoke_deadline_at(deadline, timeout_error.clone(), async {
+                    crate::bean_bindings::Bean::instantiate_async(
+                        &mut store,
+                        &ctx.component,
+                        &ctx.linker,
+                    )
+                    .await
+                    .map_err(|e| WasmError::InstantiationFailed(e.to_string()))
+                })
+                .await?;
 
             let mut config_pairs: Vec<(String, String)> = bean_config.into_iter().collect();
             config_pairs.sort_by(|a, b| a.0.cmp(&b.0));
             // 2-layer peel (see error::peel_concurrent). Both wasmtime
             // layers are mapped to WasmError; the innermost String
             // (the WIT result error) is mapped to WasmError::GuestPanic.
-            let init_result: Result<(), String> = crate::error::peel_concurrent(
-                store
-                    .as_context_mut()
-                    .run_concurrent(async |accessor| plugin.call_init(accessor, config_pairs).await)
-                    .await,
-                |e| WasmError::GuestPanic(e.to_string()),
-                |_e| WasmError::GuestPanic("bean init() trapped".to_string()),
-            )?;
+            let init_result: Result<(), String> = {
+                let plugin = &plugin;
+                let store = &mut store;
+                crate::deadline::with_invoke_deadline_at(
+                    deadline,
+                    timeout_error.clone(),
+                    async move {
+                        crate::error::peel_concurrent(
+                            store
+                                .as_context_mut()
+                                .run_concurrent(async |accessor| {
+                                    plugin.call_init(accessor, config_pairs).await
+                                })
+                                .await,
+                            |e| WasmError::GuestPanic(e.to_string()),
+                            |_e| WasmError::GuestPanic("bean init() trapped".to_string()),
+                        )
+                    },
+                )
+                .await?
+            };
 
             if let Err(e) = init_result {
                 return Err(WasmError::GuestPanic(format!(
@@ -289,21 +328,44 @@ impl WasmPluginContext {
             // call_methods returns Vec<String> directly. The 2-layer shape
             // has wasmtime::Error as both layers (no inner WIT result),
             // so peel_concurrent collapses to a single Result.
-            crate::error::peel_concurrent(
-                store
-                    .as_context_mut()
-                    .run_concurrent(async |accessor| plugin.call_methods(accessor).await)
-                    .await,
-                |e| WasmError::GuestPanic(e.to_string()),
-                |e| WasmError::GuestPanic(format!("call_methods trapped: {e}")),
-            )?
+            {
+                let plugin = &plugin;
+                let store = &mut store;
+                crate::deadline::with_invoke_deadline_at(deadline, timeout_error, async move {
+                    crate::error::peel_concurrent(
+                        store
+                            .as_context_mut()
+                            .run_concurrent(async |accessor| plugin.call_methods(accessor).await)
+                            .await,
+                        |e| WasmError::GuestPanic(e.to_string()),
+                        |e| WasmError::GuestPanic(format!("call_methods trapped: {e}")),
+                    )
+                })
+                .await?
+            }
         };
 
         Ok((ctx, methods))
     }
 
+    /// Build a `Store` for one guest invocation, without an invocation
+    /// deadline (kept for signature stability; see
+    /// [`WasmPluginContext::create_store_with_deadline`]).
     pub fn create_store(&self, properties: HashMap<String, Value>) -> Store<WasmHostState> {
-        let host_state = WasmRuntime::create_host_state(
+        self.create_store_with_deadline(properties, None)
+    }
+
+    /// [`WasmPluginContext::create_store`] with an optional absolute
+    /// invocation deadline threaded into the host state. `None` (streaming
+    /// input, Task 4) leaves the host-state deadline unset so the guest's
+    /// `camel_poll` clamp sees an unbounded budget; `Some(deadline)` feeds
+    /// both the clamp and guest deadline visibility.
+    pub(crate) fn create_store_with_deadline(
+        &self,
+        properties: HashMap<String, Value>,
+        invocation_deadline: Option<tokio::time::Instant>,
+    ) -> Store<WasmHostState> {
+        let mut host_state = WasmRuntime::create_host_state(
             self.registry.clone(),
             self.observability.clone(),
             properties,
@@ -314,6 +376,7 @@ impl WasmPluginContext {
             self.config.max_table_elements,
             self.capabilities.clone(),
         );
+        host_state.invocation_deadline = invocation_deadline;
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(self.config.epoch_deadline());

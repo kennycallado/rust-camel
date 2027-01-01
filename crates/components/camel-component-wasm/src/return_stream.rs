@@ -433,6 +433,22 @@ pub(crate) fn take_stream_handoff_sender<W>(
         .take()
 }
 
+/// How the invoke phase (phase 1) of the drain watchdog is bounded.
+pub(crate) enum InvokeBound {
+    /// Test-only: no guard (the pre-change unguarded select arms).
+    #[cfg(test)]
+    Unbounded,
+    /// Streaming input: a live, progress-reset stall window (`timeout_secs`
+    /// since the last shipped chunk or invoke start).
+    Stall(Duration),
+    /// Non-stream: an absolute clock deadline; on expiry the invocation
+    /// fails with `error`.
+    Deadline {
+        deadline: tokio::time::Instant,
+        error: WasmError,
+    },
+}
+
 /// Shared spawn + rendezvous + watchdog scaffold for the return-path
 /// streaming drain. Both the plugin path (`process_streaming_exchange`)
 /// and the bean path (`WasmBean::call`) run identical scaffolding; this
@@ -449,19 +465,28 @@ pub(crate) fn take_stream_handoff_sender<W>(
 /// the semaphore bounds in-flight drains. The bean path passes `None`
 /// (no concurrency limiter on bean invocations).
 ///
+/// `invoke_bound` bounds phase 1 (invoke) of the watchdog:
+/// [`InvokeBound::Unbounded`] (test-only, no guard), [`InvokeBound::Stall`]
+/// (streaming input: progress-reset stall window), or
+/// [`InvokeBound::Deadline`] (non-stream: absolute clock deadline, fails
+/// with `error` on expiry).
+///
 /// The helper:
 /// 1. Creates the drain channel and handoff oneshot.
 /// 2. Spawns a task that runs `make_drive(...)` wrapped in
-///    `drive_with_drain_watchdog`.
-/// 3. On watchdog error, sends the error through the handoff and the
-///    drain channel (best-effort).
+///    `drive_with_drain_watchdog`, inside an inner scope that owns the
+///    permit and the drive future (whose `Store` drops with it).
+/// 3. Publishes errors only AFTER that scope ends: the `Store` and the
+///    permit are dropped first, then a watchdog/inner error goes through
+///    the handoff sender and the drain terminal (single publication
+///    point — `make_drive` closures never publish errors themselves).
 /// 4. Awaits the handoff and returns the exchange + optional drain
 ///    receiver.
 pub(crate) async fn spawn_return_drain<W, F, Fut>(
     pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     cancel: CancellationToken,
     no_progress_timeout: Duration,
-    invoke_stall_timeout: Option<Duration>,
+    invoke_bound: InvokeBound,
     completion_notify: Option<Arc<Notify>>,
     make_drive: F,
 ) -> Result<(W, Option<DrainReceiver>, camel_api::StreamMetadata), WasmError>
@@ -487,7 +512,6 @@ where
     let terminal: TerminalSlot = Arc::new(std::sync::Mutex::new(None));
 
     tokio::spawn(async move {
-        let _permit = pending_permit; // held for drain lifetime
         let (dtx, drx) = mpsc::channel::<DrainEvent>(DEFAULT_DRAIN_CHANNEL_BOUND);
         let handoff_drive = handoff_shared.clone();
 
@@ -498,22 +522,30 @@ where
             terminal_slot: terminal.clone(),
         };
 
-        let drive = make_drive(handoff_drive, dtx, drx, drain_started.clone(), coord);
         let span = tracing::info_span!("wasm return-stream drain");
 
-        let drain_result = async {
-            tokio::select! {
-                r = crate::runtime::WasmRuntime::drive_with_drain_watchdog(
-                    drive, &progress_notify, &drain_started, no_progress_timeout,
-                    invoke_stall_timeout,
-                ) => r,
-                _ = cancel_child.cancelled() => Err(WasmError::Cancelled(
-                    "invoke cancelled by caller drop".into(),
-                )),
+        let drain_result = {
+            // Inner scope OWNS the concurrency permit and the drive future
+            // (whose `Store` drops with it). The permit is released and the
+            // `Store` freed at scope end — BEFORE any error is published
+            // below (single publication point).
+            let _permit = pending_permit; // held for drain lifetime
+            let drive = make_drive(handoff_drive, dtx, drx, drain_started.clone(), coord);
+            async {
+                tokio::select! {
+                    r = crate::runtime::WasmRuntime::drive_with_drain_watchdog(
+                        drive, &progress_notify, &drain_started, no_progress_timeout,
+                        invoke_bound,
+                    ) => r,
+                    _ = cancel_child.cancelled() => Err(WasmError::Cancelled(
+                        "invoke cancelled by caller drop".into(),
+                    )),
+                }
             }
-        }
-        .instrument(span.clone())
-        .await;
+            .instrument(span.clone())
+            .await
+            // `_permit` and `drive` drop here.
+        };
 
         let outcome = match &drain_result {
             Ok(()) => {
@@ -527,20 +559,21 @@ where
         };
         tracing::debug!(outcome, "wasm return-stream drain ended");
 
-        match drain_result {
-            Ok(_) => {}
+        // Single error publication point: store + plugin + permit already
+        // dropped above.
+        match &drain_result {
+            Ok(()) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "wasm return-stream drain failed");
                 if let Some(tx) = take_stream_handoff_sender(&handoff_shared) {
                     let _ = tx.send(Err(e.clone()));
                 }
-                write_terminal(&terminal, Err(e.into()));
+                write_terminal(&terminal, Err(e.clone().into()));
                 // late_error_tx equivalent: terminal slot is written, drop the
                 // channel sender so the receiver observes EOF after buffered
                 // chunks drain.
             }
         }
-        // store + plugin + permit drop here → Store freed
         // Fire drain-completion lifecycle hook if installed (metrics /
         // readiness probes / integration-test timing assertions).
         if let Some(notify) = completion_notify {

@@ -39,7 +39,7 @@ wasm:path/to/module.wasm[?timeout=<secs>&max-memory=<bytes>]
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `timeout` | `u64` (seconds) | `30` | Max wall-clock time per guest call. Enforced via epoch interruption. |
+| `timeout` | `u64` (seconds) | `30` | Max wall-clock time per guest call. Bounds every non-streaming invocation by an absolute deadline (instantiation through guest, including host awaits); the streaming-input path uses a progress-reset stall window, `camel_poll` is clamped to the remaining deadline, and the source world keeps its own cancel/epoch tripwire. |
 | `max-memory` | `u64` (bytes) | `52428800` (50 MB) | Max linear memory the guest can allocate. |
 
 Zero or invalid values are silently ignored and the default is used.
@@ -213,11 +213,11 @@ RouteBuilder::from("direct:chain")
 
 ## Production Configuration
 
-Phase 4 hardening adds epoch-based timeouts, memory limits, and structured trap classification to every plugin call.
+Phase 4 hardening adds bounded execution time, memory limits, and structured trap classification to every plugin call.
 
 ### Timeout enforcement
 
-Every guest call (`init` and `process`) sets an epoch deadline before invocation. A background thread (`EpochTicker`) increments the wasmtime engine epoch every 10 ms. If the deadline is exceeded, the call is interrupted and returns `WasmError::Timeout`.
+`timeout_secs` bounds every non-streaming invocation with a wall-clock deadline computed once at invocation start: it covers instantiation through guest execution, including awaits on host futures. A background thread (`EpochTicker`) still increments the wasmtime engine epoch every 10 ms, and the deadline timer drops a pending invocation when the budget expires, returning `WasmError::Timeout` (the policy `evaluate` paths embed the same payload in their `CamelError`/`AuthError` message). The streaming-input path keeps the progress-reset stall window (`timeout_secs` of no progress, reset on each shipped chunk), `camel_poll`'s guest timeout is clamped to the remaining deadline, and the long-lived source world keeps its own cancel/epoch tripwire.
 
 ```rust
 // 5-second timeout

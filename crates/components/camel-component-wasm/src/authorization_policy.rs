@@ -127,19 +127,33 @@ impl PermissionEvaluator for WasmAuthorizationPolicyEvaluator {
     async fn evaluate(&self, request: PermissionRequest) -> Result<PermissionDecision, AuthError> {
         let synthetic = Self::build_synthetic_exchange(&request);
 
-        let mut store = self.ctx.create_store(synthetic.properties.clone());
+        let deadline = crate::deadline::invocation_deadline(self.ctx.config.timeout_secs);
+        let timeout_wasm = WasmError::Timeout {
+            plugin: self.ctx.module_path.display().to_string(),
+            timeout_secs: self.ctx.config.timeout_secs,
+        };
+        let timeout_auth = AuthError::ProviderUnavailable(format!(
+            "wasm authorization policy evaluate failed: {timeout_wasm:?}"
+        ));
+        let mut store = self
+            .ctx
+            .create_store_with_deadline(synthetic.properties.clone(), Some(deadline));
 
-        let plugin = AuthorizationPolicyGuest::instantiate_async(
-            &mut store,
-            &self.ctx.component,
-            &self.ctx.linker,
-        )
-        .await
-        .map_err(|e| {
-            AuthError::ProviderUnavailable(format!(
-                "wasm authorization policy instantiation failed: {e}"
-            ))
-        })?;
+        let plugin =
+            crate::deadline::with_invoke_deadline_at(deadline, timeout_auth.clone(), async {
+                AuthorizationPolicyGuest::instantiate_async(
+                    &mut store,
+                    &self.ctx.component,
+                    &self.ctx.linker,
+                )
+                .await
+                .map_err(|e| {
+                    AuthError::ProviderUnavailable(format!(
+                        "wasm authorization policy instantiation failed: {e}"
+                    ))
+                })
+            })
+            .await?;
 
         let wasm_exchange = serde_bridge::exchange_to_wasm(&synthetic).map_err(|e| {
             AuthError::ProviderUnavailable(format!("wasm exchange serialization failed: {e}"))
@@ -155,23 +169,28 @@ impl PermissionEvaluator for WasmAuthorizationPolicyEvaluator {
         let result: Result<
             Option<String>,
             crate::security_policy_bindings::camel::plugin::types::WasmError,
-        > = crate::error::peel_concurrent(
-            store
-                .as_context_mut()
-                .run_concurrent(async |accessor| plugin.call_evaluate(accessor, ap_exchange).await)
-                .await,
-            |e| {
-                let wasm_err = self.ctx.classify_error(e);
-                AuthError::ProviderUnavailable(format!(
-                    "wasm authorization policy evaluate failed: {wasm_err:?}"
-                ))
-            },
-            |e| {
-                AuthError::ProviderUnavailable(format!(
-                    "wasm authorization policy evaluate trapped: {e}"
-                ))
-            },
-        )?;
+        > = crate::deadline::with_invoke_deadline_at(deadline, timeout_auth, async move {
+            crate::error::peel_concurrent(
+                store
+                    .as_context_mut()
+                    .run_concurrent(async |accessor| {
+                        plugin.call_evaluate(accessor, ap_exchange).await
+                    })
+                    .await,
+                |e| {
+                    let wasm_err = self.ctx.classify_error(e);
+                    AuthError::ProviderUnavailable(format!(
+                        "wasm authorization policy evaluate failed: {wasm_err:?}"
+                    ))
+                },
+                |e| {
+                    AuthError::ProviderUnavailable(format!(
+                        "wasm authorization policy evaluate trapped: {e}"
+                    ))
+                },
+            )
+        })
+        .await?;
 
         match result {
             Ok(None) => Ok(PermissionDecision::Granted),

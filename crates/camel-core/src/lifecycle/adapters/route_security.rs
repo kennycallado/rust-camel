@@ -21,6 +21,9 @@ use camel_api::security_policy::{
 };
 use camel_api::{BoxProcessor, CamelError, Exchange};
 use camel_auth::{ProviderEntry, ProviderRegistry};
+#[cfg(test)]
+pub(crate) use camel_component_api::wrapper_uri::MAX_WRAPPER_DEPTH;
+pub(crate) use camel_component_api::wrapper_uri::{effective_consumer_uri, unwrap_delegate_uri};
 use tower::{Layer, Service};
 
 use crate::lifecycle::application::route_definition::RouteDefinition;
@@ -59,24 +62,6 @@ pub(crate) fn transport_from_uri(uri: &str) -> TransportId {
     scheme_transport(effective_consumer_uri(uri)).unwrap_or(TransportId::Http)
 }
 
-/// Wrapper (delegating) consumer schemes: the component's consumer forwards
-/// consumption to a nested delegate URI carried inside the `from` URI, so the
-/// route's EFFECTIVE consumer is the delegate's.
-///
-/// `master` is the repo's only such component —
-/// `master:<lock-name>:<delegate-uri>`, parsed by
-/// `MasterUriConfig::parse` (`camel-master/src/config.rs`). Add a scheme here
-/// when a component starts a nested consumer on a delegate URI (the parse
-/// shape must then also be extended below).
-const WRAPPER_SCHEMES: [&str; 1] = ["master"];
-
-/// Maximum wrapper nesting (`master:a:master:b:http://…`). A chain deeper than
-/// this stays wrapped so a pathological URI terminates: plan compilation
-/// rejects it with a route-naming error, while the strict terminal-scheme
-/// helpers (`route_is_http_consumer`, `bind_key_from_uri`) classify the
-/// remaining wrapper as non-HTTP / non-listener (fail-closed).
-const MAX_WRAPPER_DEPTH: usize = 8;
-
 /// Rejection message for a wrapper chain with more than one wrapper layer.
 pub(crate) const NESTED_WRAPPER_REJECTION: &str = "nested wrapper chains are not supported";
 
@@ -87,47 +72,6 @@ pub(crate) const WRAPPED_NON_SERVER_SECURITY_REJECTION: &str =
 /// Rejection message for a `master:` raw URI whose wrapper shape is invalid.
 pub(crate) const MALFORMED_WRAPPER_REJECTION: &str =
     "malformed wrapper URI; expected master:<lock>:<delegate>";
-
-/// Strip ONE wrapper layer, returning the delegate URI.
-///
-/// Mirrors `MasterUriConfig::parse` (`camel-master/src/config.rs`):
-/// `splitn(3, ':')` — wrapper scheme, wrapper argument (the lock name), then
-/// the delegate URI verbatim (which may itself be wrapped, or contain `:` in
-/// its authority). A malformed wrapper URI (`master:lock` with no delegate,
-/// empty args) does NOT unwrap: it stays whatever the wrapper scheme is.
-fn unwrap_delegate_uri(uri: &str) -> Option<&str> {
-    let mut parts = uri.splitn(3, ':');
-    let scheme = parts.next()?;
-    if !WRAPPER_SCHEMES.contains(&scheme) {
-        return None;
-    }
-    let wrapper_arg = parts.next()?;
-    let delegate = parts.next()?;
-    if wrapper_arg.is_empty() || delegate.is_empty() {
-        return None;
-    }
-    Some(delegate)
-}
-
-/// Resolve the route's EFFECTIVE consumer URI by unwrapping delegating wrapper
-/// layers (`master:<lock>:http://…` → `http://…`).
-///
-/// Termination is the [`MAX_WRAPPER_DEPTH`] bound (the cycle guard): each
-/// layer strips its own prefix; a chain still wrapped at the bound returns
-/// the remaining wrapper URI (plan compilation rejects it with a route-naming
-/// error, and strict terminal-scheme helpers treat it as non-HTTP /
-/// non-listener, fail-closed) instead of recursing forever. Anything not a
-/// recognised wrapper is terminal and returned verbatim.
-pub(crate) fn effective_consumer_uri(uri: &str) -> &str {
-    let mut current = uri;
-    for _ in 0..MAX_WRAPPER_DEPTH {
-        let Some(delegate) = unwrap_delegate_uri(current) else {
-            break;
-        };
-        current = delegate;
-    }
-    current
-}
 
 /// `true` when the route's EFFECTIVE consumer IS the HTTP transport
 /// (`http`/`https` scheme — the camel-http component, plain and rest-lowered
@@ -248,7 +192,7 @@ fn resolve_plan_provider(
 /// ([`WRAPPED_NON_SERVER_SECURITY_REJECTION`]) when it declares any security.
 /// Rejected wrapper shapes are never classified as non-server delegates:
 /// chains with more than one wrapper layer ([`NESTED_WRAPPER_REJECTION`]),
-/// chains still wrapped after [`MAX_WRAPPER_DEPTH`], and malformed `master:`
+/// chains still wrapped after [`camel_component_api::wrapper_uri::MAX_WRAPPER_DEPTH`], and malformed `master:`
 /// wrappers ([`MALFORMED_WRAPPER_REJECTION`]) are rejected with a route-naming
 /// error before the transport lookup.
 pub fn compile_route_security_plan(

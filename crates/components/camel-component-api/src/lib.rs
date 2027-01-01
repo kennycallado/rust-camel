@@ -28,6 +28,7 @@ pub mod test_support;
 #[cfg(feature = "tls")]
 pub mod tls_provider;
 pub mod tls_source;
+pub mod wrapper_uri;
 
 pub use bundle::ComponentBundle;
 pub use component::Component;
