@@ -728,16 +728,28 @@ endpoint (never managed) SHALL keep the existing Public pass-through.
 The authentication snapshot of a protected (`Authenticated` or
 `Authorized`) plan SHALL consist of the plan's `provider_ref`, the
 `Arc<ProviderEntry>` it resolves to in the context's provider registry
-(retained and compared with `Arc::ptr_eq`), and the **effective** audience
-binding, defined as the kernel rule in `camel_auth::kernel_authenticate`:
-the plan's `audience_binding` when `Some` (including `Some(empty)`, which
-suppresses fallback), otherwise the resolved provider entry's
-`audience_binding`. `provider_ref` SHALL compare exactly; effective
-audience bindings SHALL compare as order- and duplicate-insensitive sets
-(absent and empty sets are equivalent); a different provider entry
-instance SHALL NOT be equivalent, even with equal content. A connection's
-admitted snapshot SHALL be taken from the admission context before
-authentication and SHALL NOT be overwritten afterwards.
+(retained and compared with `Arc::ptr_eq`), and the plan's
+`audience_binding` as the single binding identity — there is no fallback
+to the resolved provider entry's binding. Present audience bindings SHALL
+compare as order- and duplicate-insensitive sets within the authentication
+snapshot only; an absent binding
+(`None`) and a present empty binding (`Some(empty)`) SHALL NOT be
+equivalent. That set normalization SHALL NOT extend to the plan
+fingerprint or to `enforce_dispatch`: both compare the raw binding with
+exact equality, so an in-place publication that only reorders or duplicates
+the plan's audience vector yields a different plan fingerprint, re-checks
+the connection, and fails the exact binding equality against the admitted
+carrier, closing it with 1008. `provider_ref` SHALL compare exactly; a different provider
+entry instance SHALL NOT be equivalent, even with equal content. A context
+whose plan `audience_binding` is absent while its resolved provider entry
+declares an audience binding is inconsistent: the authentication snapshot
+SHALL be absent for that context (fail closed), the upgrade handler SHALL
+refuse that upgrade with 401 Unauthorized before credential extraction and
+authentication (`camel_auth::kernel_authenticate` is not reached) and SHALL
+register no connection, and re-check treats an established connection's
+snapshot as non-equivalent to it. A
+connection's admitted snapshot SHALL be taken from the admission context
+before authentication and SHALL NOT be overwritten afterwards.
 
 For an established connection, an absent policy entry, an absent plan, or a
 `Public` plan SHALL NOT close the connection (consumer stop owns teardown),
@@ -780,8 +792,8 @@ and SHALL follow the lifetime close contract (1008 when idle and accepted
 within the bound, otherwise disconnect). It SHALL increment `e:ws:authz`
 and emit a warning log without principal claims. Connections that still
 satisfy the new plan — including a semantically equivalent replacement plan
-with the same provider entry — SHALL remain open and continue to receive
-server pushes. The plan comparison SHALL retain the compared policy `Arc`
+whose raw plan fields are equal and whose provider entry instance is the
+same — SHALL remain open and continue to receive server pushes. The plan comparison SHALL retain the compared policy `Arc`
 instance (no bare-address identity reuse). This requirement covers in-place
 publication on a live binding; ordinary route file reload retains its
 stop/start teardown (close code 1001). In the scenarios of this
@@ -812,21 +824,53 @@ same decision yields a disconnect without 1008.
 #### Scenario: provider or effective audience binding change closes the connection
 
 - **GIVEN** an established connection admitted under a protected plan
-- **WHEN** the path policy is published in place with a plan whose
-  `provider_ref` or effective audience binding is not equivalent to the
-  admitted binding (an order-only audience reordering is equivalent and
-  does not close)
+- **WHEN** the provider entry changes or the path policy is published in
+  place with a plan whose `provider_ref` or raw `audience_binding` differs
+  from the admitted plan binding (the plan's `audience_binding` is the
+  effective binding; there is no provider fallback, and an order-only
+  reordering is not equivalent)
 - **THEN** the non-equivalent connection closes with close code 1008 and is
   removed from the registry
 
 #### Scenario: plan audience override masking a provider binding tightening
 
-- **GIVEN** an established connection admitted under a plan whose
-  `Some(empty)` audience binding suppresses a non-empty provider fallback
+- **GIVEN** an established connection admitted under a protected plan whose
+  present empty audience binding (`Some(empty)`) is its binding identity
+  while its resolved provider entry declares a non-empty audience binding
 - **WHEN** the path policy is published in place with `audience_binding:
-  None`, which inherits the non-empty provider binding
-- **THEN** the effective binding differs and the connection closes with
-  close code 1008
+  None` and the same provider entry
+- **THEN** the provider binding is not inherited; the published context is
+  inconsistent, its authentication snapshot is absent, and the connection
+  closes with close code 1008 and is removed from the registry
+
+#### Scenario: in-place audience reordering closes the connection with 1008
+
+- **GIVEN** an established connection admitted under a protected plan whose
+  raw audience binding is `["api", "web"]`
+- **WHEN** the path policy is published in place with the same audiences
+  reordered to `["web", "api"]` and the same provider entry
+- **THEN** the plan fingerprint changes and the dispatch exact-binding check
+  fails, so the connection closes with close code 1008 and is removed from
+  the registry (set normalization applies only to the authentication
+  snapshot, not to dispatch equality)
+
+#### Scenario: reloading an established connection into an inconsistent context closes it with 1008
+
+- **GIVEN** an established connection admitted under a consistent protected
+  plan whose binding matches its provider entry
+- **WHEN** the path policy is published in place with a context whose plan
+  `audience_binding` is absent while its resolved provider entry declares an
+  audience binding
+- **THEN** the connection closes with close code 1008 and is removed from
+  the registry
+
+#### Scenario: inconsistent plan-absent bound-provider admission fails closed
+
+- **GIVEN** a path whose security context has a plan with `audience_binding:
+  None` and a provider entry that declares an audience binding
+- **WHEN** a client attempts an upgrade with a valid credential
+- **THEN** the upgrade is rejected with 401 Unauthorized and no connection is
+  registered
 
 #### Scenario: protected-absent-protected sequence keeps a valid carrier
 

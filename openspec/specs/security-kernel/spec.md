@@ -12,14 +12,15 @@ The system SHALL compile a `RouteSecurityPlan` for every server route
 at staging time, before any listener binds. The plan SHALL carry an
 `AccessMode` (`Public`, `Authenticated`, or `Authorized`), a
 `provider_ref` (mandatory for `Authenticated`/`Authorized`, absent
-for `Public`), the route's `credential_sources`, and an
-`audience_binding` slot reserved for future enforcement.
+for `Public`), the route's `credential_sources`, and an enforced
+`audience_binding` populated from the resolved provider's binding or
+from the route-level audience override.
 
-A route that declares a security policy, provider, or authenticator
-SHALL be classified `Authenticated` or `Authorized`; it SHALL NOT be
-downgraded to `Public` by omission of wiring. A route that declares
-none of these is `Public` by default, subject to the per-bind exposure
-gate.
+A route that declares a security policy, provider, authenticator, or a
+route-level audience override SHALL be classified `Authenticated` or
+`Authorized`; it SHALL NOT be downgraded to `Public` by omission of
+wiring. A route that declares none of these is `Public` by default, subject
+to the per-bind exposure gate.
 
 Classification SHALL unwrap delegating wrapper schemes
 (`master:<lock>:<delegate>`) with the core wrapper helper before
@@ -232,6 +233,50 @@ renamed: embedding compile rejects wrapped server route declaring security -> em
 - **THEN** exactly one reaches the inner step and the other fails with
   `CamelError::CircuitOpen` without reaching it
 
+An audience-only route SHALL resolve a provider like any other secured
+route (the sole registered provider implicitly when exactly one exists) and
+SHALL fail compilation with a route-naming error when no provider resolves;
+it SHALL NOT classify `Public`.
+
+Route-level audience overrides SHALL be complete and backed. A route whose
+declared audience override set is empty
+(`security_audiences() == Some([])`) SHALL fail compilation with a
+route-naming error, mirroring the YAML DSL rule; an empty override SHALL
+NOT compile to an audience binding with no audiences. A route audience
+override against a resolved provider whose `audience_binding` is absent
+SHALL fail compilation with a route-naming error (audience override
+requires a provider audience binding). When a provider binding is present,
+the plan binding SHALL carry the provider's accepted issuers verbatim and
+the route's audiences; for the native reservation binding the issuer set
+stays empty, and enforcement is the authenticator's contract.
+
+#### Scenario: empty route audience override fails compilation
+
+- **GIVEN** an embedded server route definition carrying an empty route
+  audience override (`with_security_audiences(vec![])`) and a resolvable
+  provider
+- **WHEN** plan compilation runs
+- **THEN** compilation fails with a route-naming error and no plan is
+  produced
+
+#### Scenario: route audience override without provider binding fails compilation
+
+- **GIVEN** an embedded server route definition carrying a route audience
+  override and a resolved provider whose provider entry has no audience
+  binding
+- **WHEN** plan compilation runs
+- **THEN** compilation fails with a route-naming error naming the route and
+  requiring a provider audience binding
+
+#### Scenario: audience-only route is never Public
+
+- **GIVEN** an embedded server route definition declaring only a route
+  audience override
+- **WHEN** plan compilation runs with zero resolvable providers
+- **THEN** compilation fails with a route-naming error (the route is not
+  classified `Public`); when a provider resolves, the plan is `Authenticated`
+  or `Authorized` with `audience_binding` carrying the override
+
 ### Requirement: Fail-closed principal enforcement
 
 The authorization layer SHALL fail closed when a non-`Public` route
@@ -241,7 +286,19 @@ override grants. A pipeline returned by the public embedding entry
 points SHALL enforce the same dispatch check the controller dispatch
 path enforces (`camel_auth::enforce_dispatch`): a non-`Public` plan
 requires the kernel-minted carrier, absent or wrong-provider is
-denied. The dispatch denial SHALL be a raw denial returned to the
+denied. The plan's `audience_binding` SHALL be the single binding identity for
+authentication, caching, and dispatch: `kernel_authenticate` builds the
+authenticator request constraints and the authn cache key from
+`plan.audience_binding`, and mints the carrier recording the same binding
+(authn cache hits return a carrier carrying that binding); there is no
+fallback to the provider entry's binding when the plan's binding is absent:
+a plan with an absent binding against a provider that declares one SHALL be
+rejected before cache lookup. The authn cache key SHALL distinguish an absent
+binding from a present binding even when both carry empty sets.
+`enforce_dispatch` SHALL require provider equality **and** audience-binding
+equality with `plan.audience_binding`: a carrier minted for a pipeline with
+the same provider but a different audience binding SHALL be denied, whether
+the carrier came from a cold authentication or a warm cache hit. The dispatch denial SHALL be a raw denial returned to the
 pipeline caller: it SHALL precede the route error handler,
 unit-of-work hooks, and every route step, so no configured handler
 can absorb, transform, or recover from it. The gate SHALL isolate
@@ -329,6 +386,25 @@ denial, with or without a configured route error handler.
   carrier minted through `idp-b`
 - **THEN** the pipeline returns `CamelError::Unauthenticated` naming
   the provider mismatch and the policy was never evaluated
+
+#### Scenario: embedded pipeline denies a carrier minted under a different audience binding
+
+- **GIVEN** two compiled pipelines sharing the same provider with different
+  route audience bindings (`aud-a` and `aud-b`)
+- **WHEN** the second pipeline receives a carrier minted for the first
+  pipeline
+- **THEN** the pipeline returns `CamelError::Unauthenticated` naming the
+  audience-binding mismatch and no route step executes
+
+#### Scenario: warm cache hit preserves the minted binding identity
+
+- **GIVEN** a compiled pipeline whose plan binding carries `aud-a` and an
+  attached authn cache, after a successful authentication was cached
+- **WHEN** a second authentication hits the cache and the returned carrier
+  is dispatched to a pipeline whose plan binding carries `aud-b` for the
+  same provider
+- **THEN** the cached carrier still records `aud-a` and is denied by the
+  `aud-b` pipeline
 
 ### Requirement: Authenticated principal unforgeability
 
@@ -795,4 +871,79 @@ keep their component-owned gates.
 - **GIVEN** a leading `MasterConsumer` whose delegate received the forwarded context
 - **WHEN** leadership is lost, accepted work drains, and the delegate task exits
 - **THEN** the delegate's context value is dropped and not retained after release, while shared dependencies held by the stored context remain valid
+
+### Requirement: Request-scoped authenticator constraint enforcement
+
+The authentication kernel SHALL pass the plan's effective audience binding
+to `TokenAuthenticator::authenticate`. An implementation that overrides
+`authenticate` SHALL enforce the request-scoped audiences and accepted
+issuers or reject the request; the kernel does not re-check a returned
+principal. An implementation that inherits the trait-default `authenticate`
+SHALL fail closed with `CamelError::Unauthenticated` carrying the message
+`authenticator does not support request-scoped audience/issuer constraints`
+whenever either the request's audiences or accepted issuers is non-empty,
+and SHALL delegate to `authenticate_bearer` when both are empty.
+`StaticTokenAuthenticator` SHALL override `authenticate`: a non-empty
+audience set requires the principal's audience to intersect it, a non-empty
+accepted-issuer set requires the principal's issuer to match, and empty sets
+preserve the constructor-fixed behavior. The `JwtValidator` blanket
+authenticator SHALL, in request-scoped REPLACEMENT mode, fail closed when
+exactly one of audiences or accepted issuers is empty, BEFORE invoking
+signature validation (no signature-only acceptance for either incomplete
+direction); it SHALL validate both sets when both are non-empty and delegate
+to full validation when both are empty. Native providers keep the
+`{issuers: [], audiences: []}` reservation binding at compile time and
+enforce route audience overrides through the static authenticator.
+
+#### Scenario: trait default fails closed on request-scoped constraints
+
+- **GIVEN** a third-party `TokenAuthenticator` that implements only
+  `authenticate_bearer` and a request carrying a non-empty audiences or
+  accepted-issuers set
+- **WHEN** `authenticate` runs
+- **THEN** the request is rejected with `CamelError::Unauthenticated` whose
+  message is `authenticator does not support request-scoped audience/issuer
+  constraints`
+
+#### Scenario: trait default delegates when both constraint sets are empty
+
+- **GIVEN** the same third-party authenticator and a request with empty
+  audiences and empty accepted issuers
+- **WHEN** `authenticate` runs
+- **THEN** the result is the `authenticate_bearer` result
+
+#### Scenario: staged YAML route with native provider and audiences rejects an empty-audience credential
+
+- **GIVEN** a server route (`from: http://...`) YAML document with the roles
+  form, `provider: native`, and `audiences: [x]`, compiled through the
+  native security compile context and staged through the route controller
+  (the consumer captures the compiled plan and providers)
+- **WHEN** the native credential's principal has an empty audience and
+  `kernel_authenticate` runs against the captured plan
+- **THEN** the request is rejected with `CamelError::Unauthenticated`
+
+#### Scenario: native authenticator accepts a credential with the declared audience
+
+- **GIVEN** a native credential whose principal carries audience `[x]` and a
+  staged server route declaring `audiences: [x]`
+- **WHEN** the credential authenticates against the compiled plan
+- **THEN** authentication succeeds
+
+#### Scenario: native authenticator enforces accepted issuers
+
+- **GIVEN** a native principal with issuer `native` and a request with a
+  non-empty accepted-issuer set
+- **WHEN** the accepted set contains the principal's issuer
+- **THEN** authentication succeeds; otherwise it fails with
+  `CamelError::Unauthenticated`
+
+#### Scenario: JWT replacement mode fails closed without signature validation for either incomplete direction
+
+- **GIVEN** a `JwtValidator` blanket authenticator that counts
+  `validate_signature` calls and a request-scoped request with exactly one
+  non-empty dimension (issuers empty with audiences `[x]`, or audiences
+  empty with issuers `[a]`)
+- **WHEN** `authenticate` runs
+- **THEN** the request is rejected with `CamelError::Unauthenticated` and
+  `validate_signature` was called zero times
 
