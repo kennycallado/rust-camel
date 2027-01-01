@@ -74,6 +74,10 @@ an incomplete mTLS identity, and a TLS/plaintext mismatch on a shared listener.
   rejected unconditionally (including inside an embedded reference), and
   absolute paths are rejected outright — the former per-boot materialization
   carve-out under `std::env::temp_dir()` has no producer.
+- Producer timeouts: `connectTimeoutMs` (default 10000) limits the connection.
+  `defaultDeadlineMs` (default 30000, `0` disables) applies when `deadline_ms`
+  is absent. The deadline applies to each retry attempt. The local timer covers
+  the response future, not the later response stream.
 
 ## Log-level policy
 

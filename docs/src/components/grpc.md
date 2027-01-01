@@ -64,6 +64,9 @@ grpc://<host>:<port>/<package>.<Service>/<Method>?protoFile=<path>&transport=<mo
 | `clientCaPath` | consumer (mtls) | — | Path to the client CA certificate for mTLS |
 | `clientCertPath` | producer (mtls) | — | Path to the client TLS certificate |
 | `clientKeyPath` | producer (mtls) | — | Path to the client TLS key |
+| `connectTimeoutMs` | no | `10000` | Producer: time limit to open the connection, in milliseconds |
+| `defaultDeadlineMs` | no | `30000` | Producer: deadline for a call that has no `deadline_ms`. `0` disables it |
+| `deadline_ms` | no | — | Producer: deadline for each call. It overrides `defaultDeadlineMs` |
 
 ## Consumer
 
@@ -78,6 +81,16 @@ The Consumer supports four RPC modes. It auto-detects the mode from the proto me
 `grpc://127.0.0.1:50051/helloworld.Greeter/SayHello?protoFile=helloworld.proto&transport=plaintext` sends the Exchange body as a gRPC call. The Producer holds a lazy pool of connections. It reports endpoint health through `RuntimeObservability`.
 
 The Producer requires `transport=plaintext` or `transport=tls` in the URI (ADR-0033). The legacy `tls=true` key is rejected: a URI cannot carry a TLS configuration, so `tls=true` can never be satisfied and fails closed. `tls=false` still parses and means explicit plaintext. Under `tls`, the endpoint URL is rewritten to `https://`. The `insecure_skip_verify=true` option hard-errors. The component fails closed on an incomplete mTLS identity.
+
+### Timeouts
+
+The Producer opens the connection on the first call. `connectTimeoutMs` limits that step.
+
+The Producer sends the deadline to the server as gRPC metadata and also applies a local timer. To turn off the default deadline, set `defaultDeadlineMs=0`. Do not use `deadline_ms=0` for that purpose, because it sets a deadline of zero.
+
+For server-streaming and bidirectional calls, the local timer stops when the response headers arrive. After that point, only the server can apply the deadline to the response stream.
+
+The Producer retries a call that fails with `DEADLINE_EXCEEDED`. The default policy allows 10 attempts. The deadline applies to each attempt, so the total time can be much longer than one deadline.
 
 ## Security
 
