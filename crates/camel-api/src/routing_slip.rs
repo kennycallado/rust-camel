@@ -1,11 +1,22 @@
 use crate::filter::TargetSource;
 
+/// Default cap on the number of hops a routing slip may contain.
+///
+/// This is the single source for the DSL default.
+pub const DEFAULT_MAX_HOPS: usize = 1_000;
+
 #[derive(Clone)]
 pub struct RoutingSlipConfig {
     pub expression: TargetSource,
     pub uri_delimiter: String,
     pub cache_size: i32,
     pub ignore_invalid_endpoints: bool,
+    /// Cap on the number of hops in a routing slip.
+    ///
+    /// The routing slip processor counts non-empty trimmed segments before any
+    /// cache lookup or endpoint resolution and fails with `ProcessorError`
+    /// above this cap.
+    pub max_hops: usize,
 }
 
 impl RoutingSlipConfig {
@@ -15,6 +26,7 @@ impl RoutingSlipConfig {
             uri_delimiter: ",".to_string(),
             cache_size: 1000,
             ignore_invalid_endpoints: false,
+            max_hops: DEFAULT_MAX_HOPS,
         }
     }
 
@@ -32,6 +44,12 @@ impl RoutingSlipConfig {
         self.ignore_invalid_endpoints = ignore;
         self
     }
+
+    /// Sets the maximum number of hops allowed in a routing slip.
+    pub fn max_hops(mut self, cap: usize) -> Self {
+        self.max_hops = cap;
+        self
+    }
 }
 
 impl std::fmt::Debug for RoutingSlipConfig {
@@ -40,6 +58,7 @@ impl std::fmt::Debug for RoutingSlipConfig {
             .field("uri_delimiter", &self.uri_delimiter)
             .field("cache_size", &self.cache_size)
             .field("ignore_invalid_endpoints", &self.ignore_invalid_endpoints)
+            .field("max_hops", &self.max_hops)
             .finish()
     }
 }
@@ -86,5 +105,24 @@ mod tests {
         let debug = format!("{cfg:?}");
         assert!(debug.contains("RoutingSlipConfig"));
         assert!(debug.contains("uri_delimiter"));
+    }
+
+    #[test]
+    fn routing_slip_default_max_hops_is_1000() {
+        let cfg = RoutingSlipConfig::new(noop_expr());
+        assert_eq!(cfg.max_hops, DEFAULT_MAX_HOPS);
+        assert_eq!(cfg.max_hops, 1_000);
+    }
+
+    #[test]
+    fn routing_slip_max_hops_builder_overrides_and_debug_lists_field() {
+        let cfg = RoutingSlipConfig::new(noop_expr()).max_hops(4);
+        let debug = format!("{cfg:?}");
+        assert_eq!(cfg.max_hops, 4);
+        assert!(
+            debug.contains("max_hops"),
+            "debug missing max_hops: {debug}"
+        );
+        assert!(debug.contains('4'), "debug missing 4: {debug}");
     }
 }

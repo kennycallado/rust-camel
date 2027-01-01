@@ -46,6 +46,8 @@ Two caveats:
 
 Resolved endpoints are cached (`cache_size`, default 1000).
 
+A hop cap fails closed. The processor counts non-empty trimmed segments before any cache lookup or endpoint resolution. More than `max_hops` segments (default `DEFAULT_MAX_HOPS` = 1000, configurable on `RoutingSlipConfig` and the `routing_slip` step) returns a `ProcessorError` that names the cap and the count. The error omits all slip URI text.
+
 A static `to:` URI carrying a runtime template is rejected at load; see the [`to` step docs](../yaml-dsl/step-verbs/basic.md#dynamic-destination).
 
 The Routing Slip is sequential. The [Recipient List](recipient-list.md) also evaluates its expression once. It sends a copy to every endpoint and aggregates the results, instead of threading one exchange through a chain. Use the Routing Slip when the exchange must visit a sequence of endpoints in order, each one building on the last. Use the Recipient List for one-shot fan-out to an independent set. The [Dynamic Router](dynamic-router.md) re-evaluates its destination after every hop, so it suits a path that each endpoint steers.

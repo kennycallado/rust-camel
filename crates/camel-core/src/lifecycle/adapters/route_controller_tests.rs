@@ -1033,6 +1033,7 @@ fn resolve_steps_covers_remaining_builder_step_arms() {
                 uri_delimiter: ";".into(),
                 cache_size: 16,
                 ignore_invalid_endpoints: true,
+                max_hops: 1000,
             }],
             &producer_ctx,
             &controller.registry,

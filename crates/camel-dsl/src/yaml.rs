@@ -1985,6 +1985,7 @@ pub(crate) fn route_step_to_declarative_step(
                     uri_delimiter,
                     cache_size,
                     ignore_invalid_endpoints,
+                    max_hops,
                 },
         }) => {
             let expression = parse_language_expression(
@@ -2007,6 +2008,7 @@ pub(crate) fn route_step_to_declarative_step(
                 uri_delimiter,
                 cache_size,
                 ignore_invalid_endpoints,
+                max_hops,
             }))
         }
         RouteDslStep::RecipientList(RecipientListStep {

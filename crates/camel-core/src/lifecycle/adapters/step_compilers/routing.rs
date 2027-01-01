@@ -118,6 +118,7 @@ impl StepCompiler for RoutingCompiler {
                 uri_delimiter,
                 cache_size,
                 ignore_invalid_endpoints,
+                max_hops,
             } => {
                 let meta = eval_meta(ctx, &expression.language, "routing_slip", step_index, None);
                 let expression = compile_language_expression(ctx.languages, &expression)?;
@@ -128,7 +129,8 @@ impl StepCompiler for RoutingCompiler {
                 let config = camel_api::RoutingSlipConfig::new(expression)
                     .uri_delimiter(uri_delimiter)
                     .cache_size(cache_size)
-                    .ignore_invalid_endpoints(ignore_invalid_endpoints);
+                    .ignore_invalid_endpoints(ignore_invalid_endpoints)
+                    .max_hops(max_hops);
 
                 let resolver = endpoint_resolver_factory::make_endpoint_resolver(
                     Arc::clone(&ctx.component_ctx),

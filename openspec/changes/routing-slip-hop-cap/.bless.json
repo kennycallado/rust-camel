@@ -1,0 +1,12 @@
+{
+  "kind": "plan",
+  "change": "routing-slip-hop-cap",
+  "mission": 869,
+  "bd": "rc-x5rwa",
+  "verdict": "APPROVED",
+  "blessed": true,
+  "hash": "sha256:95d85c4f9e99b2d3ed236de002035bae59aa7a2049f0952c3fc1c8d591ece2e9",
+  "expert": "experts/e_gpt",
+  "date": "2027-01-01",
+  "notes": "No fixes required. Task 1.3 checks all five mocks after each reply, closing the round-2 finding. Strict OpenSpec validation passed, and the repository hash command reproduced the supplied plan hash. This approves the plan, not an implementation.\n\nSelf-grill (self-grill-proposals; outcome: confirm):\n1. Glossary — What does a hop count? One non-empty trimmed segment, including a duplicate or invalid destination; not a cache miss or a distinct endpoint (CONTEXT-MAP.md:7; crates/camel-processor/CONTEXT.md:39; specs/eip-routing-slip/spec.md:60-76).\n2. Sharpen — What does the YAML runtime test establish beyond parse and compile? The five-hop request returns ProcessorError naming cap 4 and count 5 without URI text. The direct producer waits for the route reply, so the test can inspect arrivals after each result (tasks.md:138-139; specs/eip-routing-slip/spec.md:32-43; crates/components/camel-direct/src/lib.rs:380; crates/camel-dsl/tests/throw_step_tests.rs:69-80).\n3. Scenario — What if mock:e receives an exchange, or was never created? An arrival fails the all-five empty check after rejection or the exact [a, b, c, d] check after success. An absent endpoint contributes no arrivals. The shared counter orders arrivals across endpoints (tasks.md:139; crates/components/camel-mock/src/lib.rs:234-248,383; crates/components/camel-mock/src/inner.rs:88,531).\n4. Cross-reference — Does implementation need a cache change, a new builder method, or an ADR? No. The count guard precedes the existing resolution loop, whose resolver already checks the cache. The existing builder stores the config. The plan follows the existing dynamic router precedent and confines compiler changes to carrying the declared value (design.md:10-27,148-161; tasks.md:43-50,119-133,156-163; crates/camel-processor/src/routing_slip.rs:45-70; crates/camel-processor/src/endpoint_pipeline.rs:57-69; crates/camel-builder/src/lib.rs:984-987)."
+}

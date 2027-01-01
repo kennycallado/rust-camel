@@ -53,6 +53,18 @@ impl Service<Exchange> for RoutingSlipService {
                 Err(e) => return Err(e),
             };
 
+            let hops = slip
+                .split(&config.uri_delimiter)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .count();
+            if hops > config.max_hops {
+                return Err(CamelError::ProcessorError(format!(
+                    "Routing slip exceeded max hops ({}): slip contained {} URIs",
+                    config.max_hops, hops
+                )));
+            }
+
             for uri in slip.split(&config.uri_delimiter) {
                 let uri = uri.trim();
                 if uri.is_empty() {
@@ -431,6 +443,415 @@ mod tests {
         assert!(
             result.is_err(),
             "a failed slip expression must fail the step"
+        );
+    }
+
+    fn recording_resolver(
+        resolver_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        producer_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        failing_uri: Option<&str>,
+    ) -> camel_api::EndpointResolver {
+        let failing_uri = failing_uri.map(str::to_string);
+        Arc::new(move |uri: &str| {
+            resolver_calls.lock().unwrap().push(uri.to_string());
+            if uri.starts_with("mock:") {
+                let calls = producer_calls.clone();
+                let uri = uri.to_string();
+                let failing = failing_uri.as_deref() == Some(uri.as_str());
+                Some(BoxProcessor::from_fn(move |ex| {
+                    calls.lock().unwrap().push(uri.clone());
+                    Box::pin(async move {
+                        if failing {
+                            Err(CamelError::ProcessorError(
+                                "sentinel producer failure".to_string(),
+                            ))
+                        } else {
+                            Ok(ex)
+                        }
+                    })
+                }))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn slip_config(slip: &str) -> RoutingSlipConfig {
+        let slip = slip.to_string();
+        RoutingSlipConfig::new(camel_api::TargetSource::Sync(Arc::new(
+            move |_ex: &Exchange| Some(slip.clone()),
+        )))
+    }
+
+    fn recorded(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        calls.lock().unwrap().clone()
+    }
+
+    fn new_calls() -> Arc<std::sync::Mutex<Vec<String>>> {
+        Arc::new(std::sync::Mutex::new(Vec::new()))
+    }
+
+    #[tokio::test]
+    async fn routing_slip_cap_four_rejects_five_hops_with_zero_resolver_and_producer_calls() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config("mock:a,mock:b,mock:c,mock:d,mock:e").max_hops(4);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert!(message.contains("Routing slip"), "message: {message}");
+        assert!(message.contains('4'), "message: {message}");
+        assert!(message.contains('5'), "message: {message}");
+        for uri in ["mock:a", "mock:b", "mock:c", "mock:d", "mock:e"] {
+            assert!(
+                !message.contains(uri),
+                "message leaked URI {uri}: {message}"
+            );
+        }
+        assert!(
+            recorded(&resolver_calls).is_empty(),
+            "resolver calls: {:?}",
+            recorded(&resolver_calls)
+        );
+        assert!(
+            recorded(&producer_calls).is_empty(),
+            "producer calls: {:?}",
+            recorded(&producer_calls)
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_slip_cap_four_accepts_four_hops_in_order() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config("mock:a,mock:b,mock:c,mock:d").max_hops(4);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_eq!(
+            recorded(&resolver_calls),
+            vec!["mock:a", "mock:b", "mock:c", "mock:d"]
+        );
+        assert_eq!(
+            recorded(&producer_calls),
+            vec!["mock:a", "mock:b", "mock:c", "mock:d"]
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_slip_default_cap_rejects_1001_hops_with_zero_resolver_calls() {
+        use camel_api::routing_slip::DEFAULT_MAX_HOPS;
+
+        assert_eq!(DEFAULT_MAX_HOPS, 1_000);
+        let slip = (0..=DEFAULT_MAX_HOPS)
+            .map(|i| format!("mock:k{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config(&slip);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert!(message.contains("Routing slip"), "message: {message}");
+        assert!(message.contains("1000"), "message: {message}");
+        assert!(message.contains("1001"), "message: {message}");
+        assert!(
+            recorded(&resolver_calls).is_empty(),
+            "resolver calls: {:?}",
+            recorded(&resolver_calls)
+        );
+        assert!(
+            recorded(&producer_calls).is_empty(),
+            "producer calls: {:?}",
+            recorded(&producer_calls)
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_slip_empty_and_whitespace_segments_do_not_count() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config("mock:a,,  ,mock:b,mock:c,mock:d,").max_hops(4);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_eq!(
+            recorded(&resolver_calls),
+            vec!["mock:a", "mock:b", "mock:c", "mock:d"]
+        );
+        assert_eq!(
+            recorded(&producer_calls),
+            vec!["mock:a", "mock:b", "mock:c", "mock:d"]
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_slip_invalid_destination_counts_and_cached_endpoint_reused() {
+        let resolver_calls_cap2 = new_calls();
+        let producer_calls_cap2 = new_calls();
+        let resolver_cap2 = recording_resolver(
+            resolver_calls_cap2.clone(),
+            producer_calls_cap2.clone(),
+            None,
+        );
+        let config_cap2 = slip_config("mock:a,missing:x,mock:a")
+            .ignore_invalid_endpoints(true)
+            .max_hops(2);
+
+        let mut svc_cap2 = RoutingSlipService::new(config_cap2, resolver_cap2);
+        let result_cap2 = svc_cap2
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result_cap2 {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert!(message.contains("Routing slip"), "message: {message}");
+        assert!(message.contains('2'), "message: {message}");
+        assert!(message.contains('3'), "message: {message}");
+        assert!(
+            recorded(&resolver_calls_cap2).is_empty(),
+            "cap-2 resolver calls: {:?}",
+            recorded(&resolver_calls_cap2)
+        );
+        assert!(
+            recorded(&producer_calls_cap2).is_empty(),
+            "cap-2 producer calls: {:?}",
+            recorded(&producer_calls_cap2)
+        );
+
+        let resolver_calls_cap3 = new_calls();
+        let producer_calls_cap3 = new_calls();
+        let resolver_cap3 = recording_resolver(
+            resolver_calls_cap3.clone(),
+            producer_calls_cap3.clone(),
+            None,
+        );
+        let config_cap3 = slip_config("mock:a,missing:x,mock:a")
+            .ignore_invalid_endpoints(true)
+            .max_hops(3);
+
+        let mut svc_cap3 = RoutingSlipService::new(config_cap3, resolver_cap3);
+        let result_cap3 = svc_cap3
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        assert!(
+            result_cap3.is_ok(),
+            "cap-3 expected Ok, got {result_cap3:?}"
+        );
+        assert_eq!(recorded(&resolver_calls_cap3), vec!["mock:a", "missing:x"]);
+        assert_eq!(recorded(&producer_calls_cap3), vec!["mock:a", "mock:a"]);
+    }
+
+    #[tokio::test]
+    async fn routing_slip_invalid_destination_stops_slip_without_later_dispatch() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config("mock:a,missing:x,mock:b")
+            .ignore_invalid_endpoints(false)
+            .max_hops(3);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert!(message.contains("Invalid endpoint"), "message: {message}");
+        assert_eq!(recorded(&resolver_calls), vec!["mock:a", "missing:x"]);
+        assert_eq!(recorded(&producer_calls), vec!["mock:a"]);
+    }
+
+    #[tokio::test]
+    async fn routing_slip_producer_error_stops_slip_without_later_dispatch() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(
+            resolver_calls.clone(),
+            producer_calls.clone(),
+            Some("mock:fail"),
+        );
+        let config = slip_config("mock:a,mock:fail,mock:b").max_hops(3);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert_eq!(message, "sentinel producer failure");
+        assert_eq!(recorded(&resolver_calls), vec!["mock:a", "mock:fail"]);
+        assert_eq!(recorded(&producer_calls), vec!["mock:a", "mock:fail"]);
+    }
+
+    #[tokio::test]
+    async fn routing_slip_custom_delimiter_counts_hops() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config("mock:a|mock:b|mock:c|mock:d|mock:e")
+            .uri_delimiter("|")
+            .max_hops(4);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert!(message.contains("Routing slip"), "message: {message}");
+        assert!(message.contains('4'), "message: {message}");
+        assert!(message.contains('5'), "message: {message}");
+        for uri in ["mock:a", "mock:b", "mock:c", "mock:d", "mock:e"] {
+            assert!(
+                !message.contains(uri),
+                "message leaked URI {uri}: {message}"
+            );
+        }
+        assert!(
+            recorded(&resolver_calls).is_empty(),
+            "resolver calls: {:?}",
+            recorded(&resolver_calls)
+        );
+        assert!(
+            recorded(&producer_calls).is_empty(),
+            "producer calls: {:?}",
+            recorded(&producer_calls)
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_slip_zero_cap_rejects_one_hop() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config("mock:a").max_hops(0);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        let message = match result {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected ProcessorError, got {other}"),
+            Ok(_) => panic!("expected ProcessorError, got Ok"),
+        };
+        assert!(message.contains("Routing slip"), "message: {message}");
+        assert!(message.contains('0'), "message: {message}");
+        assert!(message.contains('1'), "message: {message}");
+        assert!(
+            recorded(&resolver_calls).is_empty(),
+            "resolver calls: {:?}",
+            recorded(&resolver_calls)
+        );
+        assert!(
+            recorded(&producer_calls).is_empty(),
+            "producer calls: {:?}",
+            recorded(&producer_calls)
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_slip_zero_cap_accepts_empty_slip() {
+        let resolver_calls = new_calls();
+        let producer_calls = new_calls();
+        let resolver = recording_resolver(resolver_calls.clone(), producer_calls.clone(), None);
+        let config = slip_config(",  ,").max_hops(0);
+
+        let mut svc = RoutingSlipService::new(config, resolver);
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Exchange::new(Message::new("test")))
+            .await;
+
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert!(
+            recorded(&resolver_calls).is_empty(),
+            "resolver calls: {:?}",
+            recorded(&resolver_calls)
+        );
+        assert!(
+            recorded(&producer_calls).is_empty(),
+            "producer calls: {:?}",
+            recorded(&producer_calls)
         );
     }
 }

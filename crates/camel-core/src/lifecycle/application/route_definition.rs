@@ -243,6 +243,7 @@ pub enum BuilderStep {
         uri_delimiter: String,
         cache_size: i32,
         ignore_invalid_endpoints: bool,
+        max_hops: usize,
     },
     /// A Splitter sub-pipeline: config + nested steps to execute per fragment.
     Split {
@@ -1646,7 +1647,7 @@ mod tests {
                     }))),
                 }
             ),
-            "RoutingSlip { config: RoutingSlipConfig { uri_delimiter: \",\", cache_size: 1000, ignore_invalid_endpoints: false } }"
+            "RoutingSlip { config: RoutingSlipConfig { uri_delimiter: \",\", cache_size: 1000, ignore_invalid_endpoints: false, max_hops: 1000 } }"
         );
 
         assert_eq!(
@@ -1863,9 +1864,10 @@ mod tests {
                     uri_delimiter: ",".into(),
                     cache_size: 1000,
                     ignore_invalid_endpoints: false,
+                    max_hops: 1000,
                 }
             ),
-            "DeclarativeRoutingSlip { expression: LanguageExpressionDef { language: \"simple\", source: \"${body}\" }, uri_delimiter: \",\", cache_size: 1000, ignore_invalid_endpoints: false }"
+            "DeclarativeRoutingSlip { expression: LanguageExpressionDef { language: \"simple\", source: \"${body}\" }, uri_delimiter: \",\", cache_size: 1000, ignore_invalid_endpoints: false, max_hops: 1000 }"
         );
 
         // -- group G: DeclarativeRecipientList ---------------------------------

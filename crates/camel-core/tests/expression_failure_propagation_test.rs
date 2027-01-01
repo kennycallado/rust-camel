@@ -360,6 +360,7 @@ fn failing_steps(key: &str) -> Vec<BuilderStep> {
             uri_delimiter: ",".to_string(),
             cache_size: 8,
             ignore_invalid_endpoints: true,
+            max_hops: 1000,
         }],
         "recipient_list" => vec![BuilderStep::DeclarativeRecipientList {
             expression: rhai(PARSE_FLOAT),

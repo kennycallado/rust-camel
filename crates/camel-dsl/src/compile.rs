@@ -1833,11 +1833,13 @@ fn compile_declarative_step_with_threshold(
             uri_delimiter,
             cache_size,
             ignore_invalid_endpoints,
+            max_hops,
         }) => Ok(BuilderStep::DeclarativeRoutingSlip {
             expression,
             uri_delimiter,
             cache_size,
             ignore_invalid_endpoints,
+            max_hops,
         }),
         DeclarativeStep::RecipientList(RecipientListStepDef {
             expression,
@@ -6284,7 +6286,8 @@ routes:
                 },
                 uri_delimiter: ",".into(),
                 cache_size: 1000,
-                ignore_invalid_endpoints: false
+                ignore_invalid_endpoints: false,
+                max_hops: 1000
             })),
             "routing_slip"
         );
@@ -7003,12 +7006,168 @@ routes:
             uri_delimiter: ",".into(),
             cache_size: 500,
             ignore_invalid_endpoints: false,
+            max_hops: 1000,
         });
         let result = compile_declarative_step(step);
         assert!(matches!(
             result.unwrap(),
             BuilderStep::DeclarativeRoutingSlip { .. }
         ));
+    }
+
+    #[test]
+    fn routing_slip_yaml_max_hops_defaults_and_overrides() {
+        let overridden = crate::yaml::parse_yaml(
+            r#"
+routes:
+  - id: routing-slip-max-hops-override
+    from: "direct:in"
+    steps:
+      - routing_slip:
+          simple: "${body}"
+          max_hops: 4
+"#,
+        )
+        .expect("routing slip override YAML must parse and compile");
+        let defaulted = crate::yaml::parse_yaml(
+            r#"
+routes:
+  - id: routing-slip-max-hops-default
+    from: "direct:in"
+    steps:
+      - routing_slip:
+          simple: "${body}"
+"#,
+        )
+        .expect("routing slip default YAML must parse and compile");
+
+        let BuilderStep::DeclarativeRoutingSlip { max_hops, .. } = &overridden[0].steps()[0] else {
+            panic!(
+                "expected DeclarativeRoutingSlip, got {:?}",
+                overridden[0].steps()[0]
+            );
+        };
+        assert_eq!(*max_hops, 4, "explicit max_hops must reach the step");
+
+        let BuilderStep::DeclarativeRoutingSlip { max_hops, .. } = &defaulted[0].steps()[0] else {
+            panic!(
+                "expected DeclarativeRoutingSlip, got {:?}",
+                defaulted[0].steps()[0]
+            );
+        };
+        assert_eq!(
+            *max_hops,
+            camel_api::routing_slip::DEFAULT_MAX_HOPS,
+            "absent max_hops must default to DEFAULT_MAX_HOPS"
+        );
+        assert_eq!(*max_hops, 1000);
+    }
+
+    async fn routing_slip_mock_arrivals(
+        mock: &camel_component_mock::MockComponent,
+    ) -> Vec<(u64, String)> {
+        let mut arrivals = Vec::new();
+        for name in ["a", "b", "c", "d", "e"] {
+            if let Some(endpoint) = mock.get_endpoint(name) {
+                for index in endpoint.get_arrival_indices().await {
+                    arrivals.push((index, name.to_string()));
+                }
+            }
+        }
+        arrivals.sort_by_key(|(index, _)| *index);
+        arrivals
+    }
+
+    fn routing_slip_exchange(slip: &str) -> camel_api::Exchange {
+        let mut message = camel_api::Message::new("routing slip payload");
+        message.set_header("slip", camel_api::Value::String(slip.to_string()));
+        camel_api::Exchange::new(message)
+    }
+
+    #[tokio::test]
+    async fn routing_slip_yaml_route_max_hops_reaches_processor() {
+        use tower::ServiceExt;
+
+        let mut ctx = camel_core::CamelContext::builder()
+            .build()
+            .await
+            .expect("build context");
+        let mock = camel_component_mock::MockComponent::new();
+        ctx.register_component(mock.clone());
+        ctx.register_component(camel_component_direct::DirectComponent::new());
+
+        let definitions = crate::yaml::parse_yaml(
+            r#"
+routes:
+  - id: routing-slip-max-hops-cap
+    from: "direct:in"
+    steps:
+      - routing_slip:
+          simple: "${header.slip}"
+          max_hops: 4
+"#,
+        )
+        .expect("routing slip YAML must parse and compile");
+        for definition in definitions {
+            ctx.add_route_definition(definition)
+                .await
+                .expect("route definition must add");
+        }
+        ctx.start().await.expect("context must start");
+
+        let component = ctx
+            .registry()
+            .get("direct")
+            .expect("direct component registered");
+        let producer_ctx = ctx.producer_context();
+        let endpoint = component
+            .create_endpoint("direct:in", &ctx)
+            .expect("direct endpoint must resolve");
+        let producer = endpoint
+            .create_producer(
+                Arc::new(camel_component_api::NoOpComponentContext),
+                &producer_ctx,
+            )
+            .expect("direct producer must build");
+
+        let result = producer
+            .clone()
+            .oneshot(routing_slip_exchange("mock:a,mock:b,mock:c,mock:d,mock:e"))
+            .await;
+        let err = result.expect_err("five-hop slip must be rejected by cap 4");
+        let msg = match &err {
+            CamelError::ProcessorError(msg) => msg.clone(),
+            other => panic!("expected ProcessorError, got {other:?}"),
+        };
+        assert!(
+            msg.contains("Routing slip"),
+            "error must name the routing slip: {msg}"
+        );
+        assert!(msg.contains("4"), "error must name cap 4: {msg}");
+        assert!(msg.contains("5"), "error must name count 5: {msg}");
+        assert!(
+            !msg.contains("mock:"),
+            "error must not leak any slip URI: {msg}"
+        );
+        assert!(
+            routing_slip_mock_arrivals(&mock).await.is_empty(),
+            "rejected slip must not dispatch to any mock endpoint"
+        );
+
+        let result = producer
+            .oneshot(routing_slip_exchange("mock:a,mock:b,mock:c,mock:d"))
+            .await;
+        result.expect("four-hop slip must succeed under cap 4");
+
+        let arrivals = routing_slip_mock_arrivals(&mock).await;
+        let names: Vec<String> = arrivals.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(
+            names,
+            vec!["a", "b", "c", "d"],
+            "at-cap slip must dispatch in order to a, b, c, d and never e"
+        );
+
+        ctx.stop().await.expect("context must stop");
     }
 
     #[test]

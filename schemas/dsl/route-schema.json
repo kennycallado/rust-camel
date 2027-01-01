@@ -3089,6 +3089,13 @@
             "null"
           ]
         },
+        "max_hops": {
+          "default": 1000,
+          "description": "Maximum number of non-empty slip segments the routing slip may contain;\ndefaults to `camel_api::routing_slip::DEFAULT_MAX_HOPS`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "minijinja": {
           "default": null,
           "description": "Inline MiniJinja template shorthand; lowers to language `minijinja`.",

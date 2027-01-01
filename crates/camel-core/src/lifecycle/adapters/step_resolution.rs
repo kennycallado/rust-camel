@@ -1063,6 +1063,7 @@ mod tests {
                 uri_delimiter: ";".into(),
                 cache_size: 16,
                 ignore_invalid_endpoints: true,
+                max_hops: 1000,
             },
             BuilderStep::RecipientList {
                 config: camel_api::recipient_list::RecipientListConfig::new(

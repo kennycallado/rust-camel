@@ -1508,6 +1508,7 @@ mod tests {
                 uri_delimiter: ",".to_string(),
                 cache_size: 0,
                 ignore_invalid_endpoints: false,
+                max_hops: 1000,
             }],
         );
         assert_eq!(
@@ -1576,6 +1577,7 @@ mod tests {
                 uri_delimiter: ",".into(),
                 cache_size: 0,
                 ignore_invalid_endpoints: false,
+                max_hops: 1000,
             }],
         );
         assert_eq!(

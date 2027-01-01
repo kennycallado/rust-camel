@@ -1,0 +1,57 @@
+{
+  "kind": "holistic",
+  "change": "routing-slip-hop-cap",
+  "mission": 869,
+  "bd": "rc-x5rwa",
+  "verdict": "APPROVED",
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_fallback": null,
+  "timestamp": "2027-01-01T18:12:41+01:00",
+  "spec_bless_hash": "sha256:d345ee2e93174cbd17c31dafd4ee32fe35ebd65e25efa680763150de5f547bdb",
+  "impl_base": "4ac2245ad",
+  "impl_head": "4c0fec5ad8f5b01efd3d333e62962a3cc6691829",
+  "findings": [
+    {
+      "severity": "minor",
+      "location": "docs/src/yaml-dsl/step-verbs/routing.md:122-135",
+      "issue": "The routing_slip YAML field table enumerates every AST field but omits the new max_hops, while the sibling dynamic_router table lists max_iterations (routing.md:156). The hand-maintained YAML step reference is stale against the regenerated route schema.",
+      "evidence": "routing.md routing_slip table lists simple/rhai/js/minijinja/language/source/uri_delimiter/cache_size/ignore_invalid_endpoints and stops; schemas/dsl/route-schema.json publishes max_hops (default 1000). The dynamic_router table directly below carries a max_iterations row, so the house convention is field tables tracking the AST.",
+      "why_it_matters": "A YAML author reading the official step reference cannot discover max_hops; the docs and the schema diverge for the same step, which is exactly the asymmetry the project avoided when max_iterations was added.",
+      "suggested_fix": "Add a row: | max_hops | integer | no | 1000 | Max slip hops before failing closed | to the routing_slip table in routing.md.",
+      "resolution": {
+        "status": "resolved",
+        "evidence": "routing.md:136 now carries | max_hops | integer | no | 1000 | Max non-empty slip segments before failing closed |; semantics match the implementation (non-empty trimmed segments, fail closed); parity with the dynamic_router table restored."
+      }
+    },
+    {
+      "severity": "minor",
+      "location": "docs/src/eip/routing-slip.md:27",
+      "issue": "The EIP guide describes the loop (split, resolve, call in turn) with no mention of the new fail-closed hop cap; dynamic-router.md:31 documents its iteration-cap safeguard in prose.",
+      "evidence": "routing-slip.md paragraph lists uri_delimiter splitting and sequential calls but never states the 1000-hop default cap or that an over-cap slip now fails with ProcessorError. dynamic-router.md explicitly names 'An iteration cap (max_iterations, default 1000)'.",
+      "why_it_matters": "The cap is the change's security-motivated behavior (CWE-770 / ADR-0032, mission 869): slips over 1000 hops now fail where they previously ran. The guide page is the discoverability surface for that semantic, and the sibling EIP page documents the analogous guard.",
+      "suggested_fix": "Add one sentence to routing-slip.md naming the cap, its DEFAULT_MAX_HOPS=1000 default, the fail-closed error, and the DSL max_hops field.",
+      "resolution": {
+        "status": "resolved",
+        "evidence": "routing-slip.md:49 adds: hop cap fails closed; processor counts non-empty trimmed segments before any cache lookup or endpoint resolution; more than max_hops segments (default DEFAULT_MAX_HOPS = 1000, configurable on RoutingSlipConfig and the routing_slip step) returns ProcessorError naming cap and count, omitting all slip URI text. Every claim verified against crates/camel-processor/src/routing_slip.rs:56-66."
+      }
+    }
+  ],
+  "follow_up": {
+    "round": 2,
+    "verdict": "APPROVED",
+    "scope": "Re-read both uncommitted docs diffs; no source/docs edits by reviewer. Both Minor findings resolved as prescribed. git status shows only the two docs files and this review JSON modified.",
+    "residual_notes": [
+      "docs/** changed, so the doc-guide-test gate (mdbook test) belongs in the recorded sweep; the added text has no links or code blocks, so it cannot affect mdbook test, but gates-local should be the final run after these edits land and its exit codes recorded in the park report per Task 1.6."
+    ]
+  },
+  "verified": [
+    "All 16 blessed spec scenarios map 1:1 to named tests, read line-by-line: 2 camel-api config tests, 10 camel-processor guard/loop tests (zero resolver+producer call assertions, URI-leak assertions, exact ordering, sentinel error equality, cache-hit bypass, custom delimiter, zero-cap both legs), 2 camel-dsl tests incl. the real-CamelContext runtime test, 1 camel-builder characterization test, schema+TS scenario via cargo xtask schema --check.",
+    "Guard placement verified in source: camel-processor/src/routing_slip.rs:56-66 counts non-empty trimmed segments immediately after slip resolution (after the expression match at :50-54) and before the loop whose first pipeline.resolve is at :74, so no resolver call or cache lookup can precede the over-cap error. Error message format matches the blessed design exactly and omits all URI text.",
+    "Scope compliance: every changed path is inside the allowed set (camel-api/camel-processor/camel-dsl/camel-builder/**, the seven named camel-core fixture/plumbing files, schemas/**, camel-lint schema, openspec change dir, plus the two docs files from the round-1 findings); workspace-wide grep confirms no other RoutingSlipConfig/RoutingSlipStepDef/DeclarativeRoutingSlip exhaustive literal exists (all other matches are ..-wildcards or the two updated Debug strings); camel-master has zero references.",
+    "Task 1.3 same-commit rule holds: camel-dsl and camel-core sides both land in 4738b5000. Doc comments landed in a follow-up docs commit 4c0fec5ad which re-ran schema generation; each commit is self-consistent (schema --check would pass at 8d7963ea7 and 4c0fec5ad).",
+    "Executed in the worktree (CARGO_TARGET_DIR=/home/shared/tmp/routing-slip-hop-cap/target, TMPDIR=/home/shared/tmp): cargo xtask schema --check -> exit 0 ('OK: all schemas and TS types match.'); cargo test -p camel-api --lib routing_slip -> 6 passed, exit 0; cargo test -p camel-processor --lib routing_slip -> 23 passed, exit 0; cargo test -p camel-dsl --lib routing_slip -> 4 passed, exit 0 (includes routing_slip_yaml_route_max_hops_reaches_processor); openspec validate routing-slip-hop-cap --type change --strict --json -> valid, exit 0. schemas/dsl/route-schema.json and crates/camel-lint/schema/route-schema.json are byte-identical (cmp).",
+    "Runtime-test patterns are canonical: producer bootstrap matches throw_step_tests.rs:69-78 / metric_step_tests.rs / on_exception_* precedent; CamelContext::builder already used inside compile.rs:9670; mock get_endpoint(name)/get_arrival_indices() -> Vec<u64> exist as used; camel-dsl dev-deps already carry camel-component-mock, camel-component-direct, tower+util; no unwrap/sleep added outside tests; no new dependency.",
+    "Round 2 (docs fixes): re-read both uncommitted diffs only; max_hops row and fail-closed paragraph verified word-by-word against implementation semantics; implementer-reported lint-doc-links/lint-metric-labels/fmt exit 0 are plausible for prose-only additions (no links, no code blocks added)."
+  ],
+  "gaps": "Implementer reports STAGE 4 gate evidence (gates-local.sh exit 0, 31 passed/0 failed/4 skipped, lanes 9/0/0; schema --check 0; strict validate valid; all §4 cargo lanes and build-workspace exit 0) plus lint-doc-links/lint-metric-labels/fmt exit 0 on the docs edits; reviewer independently executed schema --check, the three --lib routing_slip lanes, and strict validate (all exit 0) but did not re-run gates-local or mdbook test. Since docs/** changed after the STAGE 4 sweep, the final park run of gates-local (which includes doc-guide-test when docs/** changed) must post-date these edits; the added prose cannot affect mdbook test, so risk is nominal. Task 1.6 park report must record the exit codes."
+}

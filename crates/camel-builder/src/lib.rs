@@ -3562,6 +3562,28 @@ mod tests {
     }
 
     #[test]
+    fn routing_slip_with_config_preserves_max_hops() {
+        use camel_api::{RoutingSlipConfig, TargetSource};
+
+        let route = RouteBuilder::from("direct:start")
+            .route_id("routing-slip-max-hops-test")
+            .routing_slip_with_config(
+                RoutingSlipConfig::new(TargetSource::Sync(Arc::new(|_| {
+                    Some("mock:a".to_string())
+                })))
+                .max_hops(7),
+            )
+            .build()
+            .unwrap();
+
+        if let BuilderStep::RoutingSlip { config } = &route.steps()[0] {
+            assert_eq!(config.max_hops, 7);
+        } else {
+            panic!("Expected RoutingSlip step");
+        }
+    }
+
+    #[test]
     fn test_builder_marshal_adds_processor_step() {
         let definition = RouteBuilder::from("timer:tick")
             .route_id("test-route")

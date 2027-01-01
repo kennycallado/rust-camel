@@ -236,6 +236,7 @@ fn routing_slip_steps(ignore_invalid_endpoints: bool) -> Vec<BuilderStep> {
         uri_delimiter: ",".to_string(),
         cache_size: 8,
         ignore_invalid_endpoints,
+        max_hops: 1000,
     }]
 }
 

@@ -133,6 +133,7 @@ Route through a list of endpoints carried on the exchange.
 | `uri_delimiter` | string | no | `,` | URI delimiter |
 | `cache_size` | integer | no | `1000` | Endpoint cache size |
 | `ignore_invalid_endpoints` | bool | no | `false` | Skip invalid endpoints |
+| `max_hops` | integer | no | `1000` | Max non-empty slip segments before failing closed |
 
 ```yaml
 - routing_slip:

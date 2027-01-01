@@ -4,6 +4,7 @@ use noyalib::compat::serde_yaml as serde_yml;
 
 use std::collections::BTreeMap;
 
+use camel_api::routing_slip::DEFAULT_MAX_HOPS;
 use serde::Deserialize;
 #[cfg(feature = "schema")]
 use serde_json::json;
@@ -3198,6 +3199,10 @@ fn default_max_iterations() -> usize {
     1000
 }
 
+fn default_max_hops() -> usize {
+    DEFAULT_MAX_HOPS
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -3233,6 +3238,10 @@ pub struct RoutingSlipData {
     pub cache_size: i32,
     #[serde(default)]
     pub ignore_invalid_endpoints: bool,
+    /// Maximum number of non-empty slip segments the routing slip may contain;
+    /// defaults to `camel_api::routing_slip::DEFAULT_MAX_HOPS`.
+    #[serde(default = "default_max_hops")]
+    pub max_hops: usize,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema, ts_rs::TS))]

@@ -13,4 +13,9 @@ minijinja: string | null, language: string | null, source: string | null,
  * Path to a script file, resolved relative to the route file and read at
  * load time; the extension picks the language unless `language` is set.
  */
-source_file: string | null, uri_delimiter: string, cache_size: number, ignore_invalid_endpoints: boolean, };
+source_file: string | null, uri_delimiter: string, cache_size: number, ignore_invalid_endpoints: boolean, 
+/**
+ * Maximum number of non-empty slip segments the routing slip may contain;
+ * defaults to `camel_api::routing_slip::DEFAULT_MAX_HOPS`.
+ */
+max_hops: number, };

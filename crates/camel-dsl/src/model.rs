@@ -539,6 +539,8 @@ pub struct RoutingSlipStepDef {
     pub uri_delimiter: String,
     pub cache_size: i32,
     pub ignore_invalid_endpoints: bool,
+    /// Maximum number of non-empty slip segments the routing slip may contain.
+    pub max_hops: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
