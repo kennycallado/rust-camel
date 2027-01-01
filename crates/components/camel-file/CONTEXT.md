@@ -21,13 +21,22 @@ Spec reference: `docs/superpowers/specs/2026-06-20-rc-o6o-framework-contract-bug
   absolute value would otherwise discard the base on `Path::join`) and
   `validate_path_is_within_base` (canonicalize-based base containment). Both in `src/path_guard.rs`.
 - **`fileExist` URI param**: `Override` (default), `Append`, `Fail`, `Ignore`, `TryRename`.
-  Unknown values raise `CamelError::InvalidUri` at config time. On Unix, the `Fail`,
-  `Append`, and done-file opens use `O_NOFOLLOW` (`open_options_no_follow`, `src/path_guard.rs`):
+  Unknown values raise `CamelError::InvalidUri` at config time. On Unix, the `Fail`
+  open uses `O_NOFOLLOW` (`open_options_no_follow`, `src/path_guard.rs`), while the
+  producer opens of existing paths (`Append`, done file) use
+  `open_options_no_follow_nonblocking` (`O_NOFOLLOW | O_NONBLOCK`) plus a
+  regular-file `fstat` check on the opened handle:
   a SYMLINK LEAF fails the open, closing the check/open race for the final path
-  component. Any symlinked component below the configured base is rejected at
-  validation time — leaf or intermediate, in-base or escaping — via a cumulative
-  `symlink_metadata` chain scan; containment is verified against the nearest
-  existing ancestor (canonicalized), and `FileProducer::call` re-verifies
+  component. A non-regular target (FIFO with a reader, device, directory) is
+  rejected with `CamelError::ProcessorError` naming the path and the operation,
+  and a FIFO with no reader fails promptly with `ENXIO` (`CamelError::Io`).
+  Device opens are not guaranteed to be nonblocking under `O_NONBLOCK`; such a
+  device can hold a blocking-pool thread until the open returns, and the handle
+  check rejects it only afterward (documented limit). Any symlinked component
+  below the configured base is rejected at validation time — leaf or
+  intermediate, in-base or escaping — via a cumulative `symlink_metadata` chain
+  scan; containment is verified against the nearest existing ancestor
+  (canonicalized), and `FileProducer::call` re-verifies
   containment after `autoCreate`-created directories, before the first open or
   rename. The deterministic symlinked-ancestor escape is closed; the documented
   residual is now a concurrently planted symlink between validation and
@@ -55,9 +64,14 @@ Spec reference: `docs/superpowers/specs/2026-06-20-rc-o6o-framework-contract-bug
   production durability contract above is unchanged.
 - **`doneFileName` URI param**: done-marker filename pattern with `${file:name}`
   substitution. The substituted name passes through the SAME confinement as the body
-  write (`validate_relative_filename` + `validate_path_is_within_base`) and is written
-  with `O_NOFOLLOW` — a header-controlled `CamelFileName` cannot smuggle an absolute
-  path or `..` into the done-file side path.
+  write (`validate_relative_filename` + `validate_path_is_within_base`) and is opened
+  with `open_options_no_follow_nonblocking` (`O_NOFOLLOW | O_NONBLOCK`) plus the
+  regular-file `fstat` check: a non-regular marker target is rejected with
+  `CamelError::ProcessorError` naming the marker path and the operation, and a FIFO
+  marker with no reader fails promptly with `ENXIO` (`CamelError::Io`) — a
+  header-controlled `CamelFileName` cannot smuggle an absolute path or `..` into the
+  done-file side path. Device marker opens are subject to the same blocking-open limit
+  as the `Append` open (see the `fileExist` bullet).
 - **`maxWriteBytes` URI param**: u64, default `0` (unlimited). When > 0, the producer
   rejects bodies larger than the cap (text bodies pre-checked; stream bodies copied
   through a `take(max+1)` and error when the copied count exceeds the cap).
@@ -74,11 +88,16 @@ Spec reference: `docs/superpowers/specs/2026-06-20-rc-o6o-framework-contract-bug
   `FileConfig::validate` (`src/lib.rs`).
 - **`durable=maybe` (or any non-boolean)**: rejected with `CamelError::InvalidUri` by
   `parse_bool_param`.
-- **Symlink leafs on producer opens (Unix)**: `Fail`, `Append`, and done-file opens carry
-  `O_NOFOLLOW`; a symlink FINAL component fails the open with `ELOOP`. Any symlinked
-  component below the configured base is rejected at validation time — leaf or
-  intermediate, in-base or escaping; the residual is narrowed to a concurrently
-  planted symlink between validation and mkdir/open (see Accepted names / values).
+- **Symlink leafs on producer opens (Unix)**: `Fail` opens keep the
+  `open_options_no_follow` helper (`O_NOFOLLOW`), and the `Append` and done-file
+  opens use `open_options_no_follow_nonblocking` (`O_NOFOLLOW | O_NONBLOCK`) plus
+  the regular-file handle check; a symlink FINAL component fails the open with
+  `ELOOP`. The atomic-write temp open keeps inline `create_new` + `O_NOFOLLOW` in
+  `atomic_write.rs` (same flags, not the `open_options_no_follow` helper). Any
+  symlinked component below the configured base is rejected at validation time —
+  leaf or intermediate, in-base or escaping; the residual is narrowed to a
+  concurrently planted symlink between validation and mkdir/open (see Accepted
+  names / values).
 - **Body larger than `maxWriteBytes`** (when > 0): rejected with
   `CamelError::ProcessorError` naming the limit.
 - **Cross-filesystem rename (EXDEV)**: if the OS rejects the rename with EXDEV (errno 18),
@@ -106,8 +125,12 @@ Spec reference: `openspec/changes/file-confine-open-move/specs/file-component/sp
 ### Active-file open
 
 - The consumer opens the active file with `open_options_no_follow_nonblocking`
-  (`src/path_guard.rs`). On Unix the flags are `O_NOFOLLOW | O_NONBLOCK`. The producer's
-  flag set (`open_options_no_follow`) is unchanged.
+  (`src/path_guard.rs`). On Unix the flags are `O_NOFOLLOW | O_NONBLOCK`. Among
+  producer opens, only `Fail` keeps the `open_options_no_follow` helper; the
+  atomic-write temp open keeps inline `create_new` + `O_NOFOLLOW` in
+  `atomic_write.rs` (same flags, not the helper); and the `Append` and done-file
+  opens use the same nonblocking no-follow flag set plus a regular-file handle
+  check (File Producer contract surface above).
 - If the open succeeds, `open_consumer_active_file` (`src/poll_logic.rs`) checks the
   opened handle's metadata: on Unix any non-regular handle is rejected before any read.
   A symlink leaf fails at open with `ELOOP`. A socket may fail at open before the metadata

@@ -12,8 +12,9 @@ mod poll_logic;
 mod polling_consumer;
 
 use path_guard::{
-    is_valid_temp_prefix, open_options_no_follow, path_contains_traversal,
-    validate_path_is_within_base, validate_relative_filename,
+    is_valid_temp_prefix, open_options_no_follow, open_options_no_follow_nonblocking,
+    open_regular_file_no_follow_nonblocking, path_contains_traversal, validate_path_is_within_base,
+    validate_relative_filename,
 };
 use poll_logic::poll_directory;
 
@@ -1262,20 +1263,23 @@ impl Service<Exchange> for FileProducer {
                 FileExistStrategy::Ignore if target_path.exists() => return Ok(exchange),
                 FileExistStrategy::Append => {
                     // Append: write directly without temp file (append is inherently non-atomic).
-                    // O_NOFOLLOW (via open_options_no_follow) closes the dangling-symlink escape:
-                    // a symlink leaf fails the open instead of being followed outside the base.
+                    // The nonblocking no-follow open plus the regular-file handle check closes
+                    // the dangling-symlink escape and rejects a FIFO/device target before any
+                    // body bytes are written (a writerless FIFO fails promptly with ENXIO).
                     let mut file = tokio::time::timeout(
                         config.write_timeout,
-                        open_options_no_follow()
-                            .append(true)
-                            .create(true)
-                            .open(&target_path),
+                        open_regular_file_no_follow_nonblocking(
+                            open_options_no_follow_nonblocking()
+                                .append(true)
+                                .create(true),
+                            &target_path,
+                            "open file for append",
+                        ),
                     )
                     .await
                     .map_err(|_| {
                         CamelError::ProcessorError("Timeout opening file for append".into())
-                    })?
-                    .map_err(CamelError::from)?;
+                    })??;
 
                     write_body_with_charset(
                         body,
@@ -1334,15 +1338,17 @@ impl Service<Exchange> for FileProducer {
                 validate_path_is_within_base(dir_path, &done_path)?;
                 tokio::time::timeout(
                     config.write_timeout,
-                    open_options_no_follow()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&done_path),
+                    open_regular_file_no_follow_nonblocking(
+                        open_options_no_follow_nonblocking()
+                            .write(true)
+                            .create(true)
+                            .truncate(true),
+                        &done_path,
+                        "create done file",
+                    ),
                 )
                 .await
-                .map_err(|_| CamelError::ProcessorError("Timeout creating done file".into()))?
-                .map_err(CamelError::from)?;
+                .map_err(|_| CamelError::ProcessorError("Timeout creating done file".into()))??;
             }
 
             // 4. Set output header
@@ -3841,6 +3847,448 @@ mod tests {
         let exchange = result.expect("poll_one_file must swallow the open error");
         assert!(exchange.is_none(), "FIFO must not produce an exchange");
         println!("FIFO_PROBE_OK");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn producer_fifo_probe_child() {
+        use tower::ServiceExt;
+
+        let Ok(mode) = std::env::var("CAMEL_FILE_PRODUCER_FIFO_PROBE_MODE") else {
+            return;
+        };
+        let base = std::path::PathBuf::from(
+            std::env::var("CAMEL_FILE_FIFO_PROBE_DIR")
+                .expect("CAMEL_FILE_FIFO_PROBE_DIR must be set"),
+        );
+        let enxio = std::io::Error::from_raw_os_error(libc::ENXIO).to_string();
+        match mode.as_str() {
+            "append" => {
+                let component = FileComponent::new();
+                let ctx = NoOpComponentContext;
+                let endpoint = component
+                    .create_endpoint(&format!("file:{}?fileExist=Append", base.display()), &ctx)
+                    .unwrap();
+                let ctx = test_producer_ctx();
+                let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+
+                let mut exchange = Exchange::new(Message::new("ignored"));
+                exchange.input.set_header(
+                    "CamelFileName",
+                    serde_json::Value::String("pipe".to_string()),
+                );
+
+                let msg = match producer.oneshot(exchange).await {
+                    Err(CamelError::Io(msg)) => msg,
+                    Err(other) => panic!("expected CamelError::Io, got {other}"),
+                    Ok(_) => panic!("expected CamelError::Io, got Ok"),
+                };
+                assert!(
+                    msg.contains(&enxio),
+                    "expected ENXIO text '{enxio}' in error message: {msg}"
+                );
+                assert!(!msg.contains("Timeout"), "unexpected timeout error: {msg}");
+                println!("PRODUCER_FIFO_PROBE_OK");
+            }
+            "done" => {
+                let component = FileComponent::new();
+                let ctx = NoOpComponentContext;
+                let endpoint = component
+                    .create_endpoint(
+                        &format!(
+                            "file:{}?fileExist=Override&doneFileName=marker",
+                            base.display()
+                        ),
+                        &ctx,
+                    )
+                    .unwrap();
+                let ctx = test_producer_ctx();
+                let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+
+                let mut exchange = Exchange::new(Message::new("payload"));
+                exchange.input.set_header(
+                    "CamelFileName",
+                    serde_json::Value::String("body.txt".to_string()),
+                );
+
+                let msg = match producer.oneshot(exchange).await {
+                    Err(CamelError::Io(msg)) => msg,
+                    Err(other) => panic!("expected CamelError::Io, got {other}"),
+                    Ok(_) => panic!("expected CamelError::Io, got Ok"),
+                };
+                assert!(
+                    msg.contains(&enxio),
+                    "expected ENXIO text '{enxio}' in error message: {msg}"
+                );
+                assert!(!msg.contains("Timeout"), "unexpected timeout error: {msg}");
+                assert_eq!(
+                    std::fs::read_to_string(base.join("body.txt")).unwrap(),
+                    "payload"
+                );
+                use std::os::unix::fs::FileTypeExt;
+                assert!(
+                    std::fs::symlink_metadata(base.join("marker"))
+                        .unwrap()
+                        .file_type()
+                        .is_fifo(),
+                    "marker must remain a FIFO"
+                );
+                println!("PRODUCER_FIFO_PROBE_OK");
+            }
+            other => panic!("unexpected CAMEL_FILE_PRODUCER_FIFO_PROBE_MODE: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn producer_append_fifo_no_reader_rejected_without_blocking_unix() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let fifo = base.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `mkfifo` does not retain the pointer.
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert!(
+            std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "expected a FIFO at {}",
+            fifo.display()
+        );
+
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::producer_fifo_probe_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CAMEL_FILE_PRODUCER_FIFO_PROBE_MODE", "append")
+        .env("CAMEL_FILE_FIFO_PROBE_DIR", base)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+            .await
+            .expect("FIFO probe blocked")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("PRODUCER_FIFO_PROBE_OK"),
+            "missing PRODUCER_FIFO_PROBE_OK marker in stdout: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn producer_done_file_fifo_no_reader_rejected_without_blocking_unix() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let marker = base.join("marker");
+        let marker_c = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `marker_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `mkfifo` does not retain the pointer.
+        let rc = unsafe { libc::mkfifo(marker_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "expected a FIFO at {}",
+            marker.display()
+        );
+
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::producer_fifo_probe_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CAMEL_FILE_PRODUCER_FIFO_PROBE_MODE", "done")
+        .env("CAMEL_FILE_FIFO_PROBE_DIR", base)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+            .await
+            .expect("FIFO probe blocked")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("PRODUCER_FIFO_PROBE_OK"),
+            "missing PRODUCER_FIFO_PROBE_OK marker in stdout: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn producer_append_fifo_with_reader_rejected_with_processor_error_unix() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let fifo = base.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `mkfifo` does not retain the pointer.
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        // SAFETY: `fifo_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `open` does not retain the pointer.
+        let reader = unsafe { libc::open(fifo_c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        assert!(
+            reader >= 0,
+            "open reader failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let component = FileComponent::new();
+        let ctx = NoOpComponentContext;
+        let endpoint = component
+            .create_endpoint(&format!("file:{}?fileExist=Append", base.display()), &ctx)
+            .unwrap();
+        let ctx = test_producer_ctx();
+        let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+
+        let mut exchange = Exchange::new(Message::new("attacker bytes"));
+        exchange.input.set_header(
+            "CamelFileName",
+            serde_json::Value::String("pipe".to_string()),
+        );
+
+        let msg = match producer.oneshot(exchange).await {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected CamelError::ProcessorError, got {other}"),
+            Ok(_) => panic!("expected CamelError::ProcessorError, got Ok"),
+        };
+        let fifo_text = fifo.display().to_string();
+        assert!(
+            msg.contains(fifo_text.as_str()),
+            "message must name the FIFO path '{fifo_text}': {msg}"
+        );
+        assert!(
+            msg.contains("append"),
+            "message must name the append operation: {msg}"
+        );
+
+        let mut buf = [0u8; 64];
+        // SAFETY: `reader` is a valid descriptor opened above and `buf` is a
+        // writable buffer of the length passed; `read` does not retain either
+        // pointer.
+        let n = unsafe { libc::read(reader, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "FIFO read failed: {err}"
+            );
+        } else {
+            assert_eq!(n, 0, "FIFO received {n} bytes: {:?}", &buf[..n as usize]);
+        }
+
+        // SAFETY: `reader` is a valid descriptor opened above and closed once
+        // here.
+        let rc = unsafe { libc::close(reader) };
+        assert_eq!(rc, 0, "close failed: {}", std::io::Error::last_os_error());
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn producer_done_file_fifo_with_reader_rejected_with_processor_error_unix() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let marker = base.join("marker");
+        let marker_c = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `marker_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `mkfifo` does not retain the pointer.
+        let rc = unsafe { libc::mkfifo(marker_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        // SAFETY: `marker_c` is a valid NUL-terminated C string for the lifetime
+        // of the call and `open` does not retain the pointer.
+        let reader = unsafe { libc::open(marker_c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        assert!(
+            reader >= 0,
+            "open reader failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let component = FileComponent::new();
+        let ctx = NoOpComponentContext;
+        let endpoint = component
+            .create_endpoint(
+                &format!(
+                    "file:{}?fileExist=Override&doneFileName=marker",
+                    base.display()
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let ctx = test_producer_ctx();
+        let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+
+        let mut exchange = Exchange::new(Message::new("payload"));
+        exchange.input.set_header(
+            "CamelFileName",
+            serde_json::Value::String("body.txt".to_string()),
+        );
+
+        let msg = match producer.oneshot(exchange).await {
+            Err(CamelError::ProcessorError(msg)) => msg,
+            Err(other) => panic!("expected CamelError::ProcessorError, got {other}"),
+            Ok(_) => panic!("expected CamelError::ProcessorError, got Ok"),
+        };
+        let marker_text = marker.display().to_string();
+        assert!(
+            msg.contains(marker_text.as_str()),
+            "message must name the marker path '{marker_text}': {msg}"
+        );
+        assert!(
+            msg.contains("done"),
+            "message must name the done-file operation: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("body.txt")).unwrap(),
+            "payload"
+        );
+
+        let mut buf = [0u8; 64];
+        // SAFETY: `reader` is a valid descriptor opened above and `buf` is a
+        // writable buffer of the length passed; `read` does not retain either
+        // pointer.
+        let n = unsafe { libc::read(reader, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "marker FIFO read failed: {err}"
+            );
+        } else {
+            assert_eq!(
+                n,
+                0,
+                "marker FIFO received {n} bytes: {:?}",
+                &buf[..n as usize]
+            );
+        }
+
+        // SAFETY: `reader` is a valid descriptor opened above and closed once
+        // here.
+        let rc = unsafe { libc::close(reader) };
+        assert_eq!(rc, 0, "close failed: {}", std::io::Error::last_os_error());
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn producer_regular_append_and_done_file_still_work() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let component = FileComponent::new();
+        let component_ctx = NoOpComponentContext;
+
+        // (a) regular append appends to the existing content.
+        std::fs::write(base.join("append.txt"), "old").unwrap();
+        let endpoint = component
+            .create_endpoint(
+                &format!("file:{}?fileExist=Append", base.display()),
+                &component_ctx,
+            )
+            .unwrap();
+        let ctx = test_producer_ctx();
+        let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+        let mut exchange = Exchange::new(Message::new("new"));
+        exchange.input.set_header(
+            "CamelFileName",
+            serde_json::Value::String("append.txt".to_string()),
+        );
+        producer.oneshot(exchange).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(base.join("append.txt")).unwrap(),
+            "oldnew"
+        );
+
+        // (b) a prepopulated regular marker is truncated to empty.
+        std::fs::write(base.join("marker"), "stale-marker").unwrap();
+        let endpoint = component
+            .create_endpoint(
+                &format!(
+                    "file:{}?fileExist=Override&doneFileName=marker",
+                    base.display()
+                ),
+                &component_ctx,
+            )
+            .unwrap();
+        let ctx = test_producer_ctx();
+        let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+        let mut exchange = Exchange::new(Message::new("payload"));
+        exchange.input.set_header(
+            "CamelFileName",
+            serde_json::Value::String("body.txt".to_string()),
+        );
+        producer.oneshot(exchange).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(base.join("body.txt")).unwrap(),
+            "payload"
+        );
+        assert!(base.join("marker").exists(), "marker must exist");
+        assert_eq!(std::fs::read_to_string(base.join("marker")).unwrap(), "");
+
+        // (c) an absent marker path is created empty.
+        assert!(!base.join("fresh-marker").exists());
+        let endpoint = component
+            .create_endpoint(
+                &format!(
+                    "file:{}?fileExist=Override&doneFileName=fresh-marker",
+                    base.display()
+                ),
+                &component_ctx,
+            )
+            .unwrap();
+        let ctx = test_producer_ctx();
+        let producer = endpoint.create_producer(rt(), &ctx).unwrap();
+        let mut exchange = Exchange::new(Message::new("second"));
+        exchange.input.set_header(
+            "CamelFileName",
+            serde_json::Value::String("body2.txt".to_string()),
+        );
+        producer.oneshot(exchange).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(base.join("body2.txt")).unwrap(),
+            "second"
+        );
+        assert!(
+            base.join("fresh-marker").exists(),
+            "fresh-marker must exist"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("fresh-marker")).unwrap(),
+            ""
+        );
     }
 
     #[cfg(unix)]

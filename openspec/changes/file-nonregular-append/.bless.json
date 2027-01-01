@@ -1,0 +1,60 @@
+{
+  "kind": "plan",
+  "change": "file-nonregular-append",
+  "mission": 868,
+  "bd": "rc-fxx5e",
+  "verdict": "APPROVED",
+  "blessed": true,
+  "hash": "sha256:dfa9b59ec62ca024d0282ffbdf452547c0bae4e6a20b196557ed92a43bf3cb25",
+  "spec_hash": "sha256:3a28a54209cbae3edf313869c0fd4a0bc09bdd0a67517bc979943912bed293e2",
+  "expert": "experts/e_gpt",
+  "reviewer": "@reviewers/r_glm",
+  "reviewer_verdict": "APPROVE (plan review round 2; Critical signature coercion, 2 minors fixed)",
+  "date": "2027-01-01",
+  "routes": "plan blessing gate; 1st pass + 2 re-blesses (cap 3 re-blesses)",
+  "history": [
+    {
+      "kind": "spec",
+      "round": "first pass",
+      "hash": "sha256:d468e67532d7d577ace499e4e398bfe802be5773712750f5b7c9473020e4c996",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 1",
+      "hash": "sha256:25b5708d026e43093e16899f6b74b99fe69820e965bc368b7901d8a40dff5dea",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "spec",
+      "round": "re-bless 2",
+      "hash": "sha256:3a28a54209cbae3edf313869c0fd4a0bc09bdd0a67517bc979943912bed293e2",
+      "verdict": "APPROVE",
+      "expert": "experts/e_gpt",
+      "commit": "b42fc299b"
+    },
+    {
+      "kind": "plan",
+      "round": "first pass",
+      "hash": "sha256:450c0f56f6f54d78637c2420daef9e217032dee8de7973dcd08e16b0963f0588",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 1",
+      "hash": "sha256:7bd8d98911662d348feae5b72da2628a13168ee0112e2a225cae7d5cc3c44f71",
+      "verdict": "BLESS-WITH-FIXES",
+      "expert": "experts/e_gpt"
+    },
+    {
+      "kind": "plan",
+      "round": "re-bless 2",
+      "hash": "sha256:dfa9b59ec62ca024d0282ffbdf452547c0bae4e6a20b196557ed92a43bf3cb25",
+      "verdict": "APPROVE",
+      "expert": "experts/e_gpt"
+    }
+  ]
+}

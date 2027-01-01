@@ -86,6 +86,53 @@ pub(crate) fn open_options_no_follow_nonblocking() -> OpenOptions {
     }
 }
 
+/// Open a file that may already exist without following a symlink leaf and
+/// without blocking on a FIFO open, then (Unix) verify from the opened
+/// handle's metadata (`fstat`, not a path re-lookup) that it is a regular
+/// file.
+///
+/// `opts` must be built from [`open_options_no_follow_nonblocking`] (Unix:
+/// `O_NOFOLLOW | O_NONBLOCK`); the caller adds the open mode flags
+/// (`append + create` for `fileExist=Append`, `write + create + truncate` for
+/// the done-file marker). `operation` names the caller's action in the
+/// rejection message.
+///
+/// On Unix a non-regular handle (FIFO with a live reader, device, directory,
+/// socket) is rejected with `CamelError::ProcessorError` naming the operation
+/// and path before any body bytes can reach it. A FIFO with no reader fails at
+/// open with `CamelError::Io` carrying the platform `ENXIO` message (`No such
+/// device or address (os error 6)`), because `O_NONBLOCK` makes the write open
+/// return instead of waiting for a reader. Open errors otherwise propagate
+/// unchanged via `CamelError::from`. Device opens are not guaranteed to be
+/// nonblocking under `O_NONBLOCK`; such a device can hold a blocking-pool
+/// thread until the open syscall returns, and the handle type check rejects it
+/// only after the open returns. The caller's `write_timeout` bounds the wait
+/// around the open and the metadata check, not the lifetime of an
+/// already-started blocking syscall.
+///
+/// On non-Unix platforms there is no `O_NOFOLLOW`/`O_NONBLOCK` equivalent: the
+/// plain open fallback is kept unchanged and no handle type check runs.
+pub(crate) async fn open_regular_file_no_follow_nonblocking(
+    opts: &OpenOptions,
+    path: &std::path::Path,
+    operation: &str,
+) -> Result<tokio::fs::File, CamelError> {
+    let file = opts.open(path).await.map_err(CamelError::from)?;
+    #[cfg(unix)]
+    {
+        let meta = file.metadata().await.map_err(CamelError::from)?;
+        if !meta.file_type().is_file() {
+            return Err(CamelError::ProcessorError(format!(
+                "cannot {operation} '{}': target is not a regular file",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = operation;
+    Ok(file)
+}
+
 pub(crate) fn is_valid_temp_prefix(prefix: &str) -> bool {
     !prefix.contains('\0')
         && !std::path::Path::new(prefix).is_absolute()

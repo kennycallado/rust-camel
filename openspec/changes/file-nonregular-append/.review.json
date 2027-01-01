@@ -1,0 +1,26 @@
+{
+  "change": "file-nonregular-append",
+  "bd": "rc-fxx5e",
+  "mission": 868,
+  "verdict": "APPROVE",
+  "reviewer": "@reviewers/r_glm",
+  "date": "2027-01-01",
+  "impl_hash": "sha256:dfa9b59ec62ca024d0282ffbdf452547c0bae4e6a20b196557ed92a43bf3cb25",
+  "branch": "feature/file-nonregular-append",
+  "range": "b42fc299b..6b6c3027e (spec bless, plan bless, implementation)",
+  "findings": "none requiring action after fix; holistic review APPROVE-WITH-FINDINGS with 3 minor: (1) test assert vs n==-1 fixed and re-reviewed APPROVE, folded into 6b6c3027e; (2) optional sentence in docs/src/components/file.md out of mission scope (not edited, noted in park report); (3) red-run verification note (design probe evidence recorded)",
+  "proofs": {
+    "fifo_append_no_reader_bounded": "src/lib.rs::producer_append_fifo_no_reader_rejected_without_blocking_unix + producer_fifo_probe_child (mode append: CamelError::Io ENXIO, 3s parent timeout)",
+    "fifo_done_file_no_reader_bounded": "src/lib.rs::producer_done_file_fifo_no_reader_rejected_without_blocking_unix + producer_fifo_probe_child (mode done: body kept, marker stays FIFO)",
+    "fifo_append_with_reader_processor_error": "src/lib.rs::producer_append_fifo_with_reader_rejected_with_processor_error_unix (ProcessorError names path+append, zero bytes)",
+    "fifo_done_file_with_reader_processor_error": "src/lib.rs::producer_done_file_fifo_with_reader_rejected_with_processor_error_unix (ProcessorError names marker path+done, body kept, zero marker bytes)",
+    "regular_append_and_done_marker": "src/lib.rs::producer_regular_append_and_done_file_still_work (oldnew; stale marker truncated empty; absent marker created empty)",
+    "non_unix_audit": "all libc/O_* usage inside cfg(unix); sysroot has no supported non-Unix target (only wasm32-wasip2, unsupported by tokio fs); source audit recorded"
+  },
+  "gates": "all 39 gates exit 0: fmt, clippy workspace+kafka+cli+cli-nodefault, all cargo xtask lint-* (incl. lint-test-sleep, lint-unbounded-wait, lint-unsafe-safety, lint-secrets, lint-context-citations), lint-gates-lanes, schema-check, doc-build, cargo build --workspace, cargo test --workspace --lib, hexagonal boundaries, cargo test -p camel-component-file, openspec validate --strict, scripts/gates-local.sh; N/A/skipped: lint-commits (conductor rule: no remote fetch), doc-guide-test (docs/** unchanged), cargo-audit (network gate, local sweep skips; CI owns)",
+  "residual_risks": [
+    "device opens that still block under O_NONBLOCK can hold a blocking-pool thread until the open returns (documented spec/CONTEXT.md limit, unchanged from consumer path)",
+    "3 s child-probe timeout could flake on a pathologically loaded machine (~10x headroom vs immediate ENXIO)",
+    "optional user-doc sentence in docs/src/components/file.md left for a follow-up (out of mission scope)"
+  ]
+}
