@@ -123,14 +123,27 @@ same decision yields a disconnect without 1008.
 - **THEN** the connection closes with close code 1008 and is removed from
   the registry
 
-#### Scenario: provider or plan audience binding change closes the connection
+#### Scenario: provider or effective audience binding change closes the connection
 
 - **GIVEN** an established connection admitted under a protected plan
 - **WHEN** the provider entry changes or the path policy is published in
   place with a plan whose `provider_ref` or raw `audience_binding` differs
-  from the admitted plan binding
+  from the admitted plan binding (the plan's `audience_binding` is the
+  effective binding; there is no provider fallback, and an order-only
+  reordering is not equivalent)
 - **THEN** the non-equivalent connection closes with close code 1008 and is
   removed from the registry
+
+#### Scenario: plan audience override masking a provider binding tightening
+
+- **GIVEN** an established connection admitted under a protected plan whose
+  present empty audience binding (`Some(empty)`) is its binding identity
+  while its resolved provider entry declares a non-empty audience binding
+- **WHEN** the path policy is published in place with `audience_binding:
+  None` and the same provider entry
+- **THEN** the provider binding is not inherited; the published context is
+  inconsistent, its authentication snapshot is absent, and the connection
+  closes with close code 1008 and is removed from the registry
 
 #### Scenario: in-place audience reordering closes the connection with 1008
 

@@ -1,6 +1,6 @@
 {
   "verdict": "APPROVED",
-  "hash": "sha256:42a907665dab8883d336bf2d3823a017133bb63e51c732df700f754216b39608",
+  "hash": "sha256:352ba7aae1328a09d6857bc731d539a2819cc8e6752801ada504ac41b8ffaf32",
   "expert": "@experts/e_gpt",
   "agent": "experts/e_gpt",
   "kind": "plan",
@@ -31,6 +31,19 @@
       "new_hash": "sha256:42a907665dab8883d336bf2d3823a017133bb63e51c732df700f754216b39608",
       "note": "wording-only: inconsistent plan-absent/bound-provider upgrade is refused 401 by require_admission_snapshot before credential extraction and kernel_authenticate (matches blessed Task 3.1 step 5 and impl 12b21e75a); no behavior/plan change",
       "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-sit5f-merge-spec-amend-2027-01-01.md"
+    },
+    {
+      "id": "e_opus-ws-archive-scenario-reconcile-2027-01-01",
+      "verdict": "APPROVED",
+      "kind": "spec-wording",
+      "expert": "@experts/e_opus",
+      "agent": "experts/e_opus",
+      "date": "2027-01-01",
+      "artifact": "specs/ws-component/spec.md",
+      "old_hash": "sha256:42a907665dab8883d336bf2d3823a017133bb63e51c732df700f754216b39608",
+      "new_hash": "sha256:352ba7aae1328a09d6857bc731d539a2819cc8e6752801ada504ac41b8ffaf32",
+      "note": "archive reconciliation: retain canonical scenario headers 'provider or effective audience binding change closes the connection' and 'plan audience override masking a provider binding tightening' with single-identity bodies (no provider fallback; Some(empty)->None publish is an inconsistent context, closes 1008); no behavior/code change",
+      "ruling": ".opencode/fleet/inbox/reference/ruling-eopus-rc-sit5f-archive-scenario-2027-01-01.md"
     }
   ]
 }
