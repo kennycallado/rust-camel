@@ -156,7 +156,7 @@ tokio-tungstenite = "0.30"
 tonic = { version = "0.14", features = ["transport", "tls-native-roots"] }
 prost = { version = "0.14" }
 prost-reflect = { version = "0.16", features = ["serde"] }
-protox = "=0.9.1"
+protox = "=0.10.0"
 tonic-prost-build = { version = "0.14" }
 tonic-prost = { version = "0.14" }
 tower = { version = "0.5", features = ["util", "timeout", "limit", "buffer"] }
@@ -245,7 +245,7 @@ webpki-roots = "1"
 # Pure-Rust PKCS12 writer for the producer-TLS integration fixtures. Produces
 # Java-compatible trusted-cert and private-key-chain entries; legacy PBES1
 # algorithms are not needed (`default-features = false`).
-p12-keystore = { version = "0.2", default-features = false }
+p12-keystore = { version = "0.4", default-features = false }
 axum = { version = "0.8" }
 http = "1"
 # hyper 1 core, feature-less by default: each crate opts into the

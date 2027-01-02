@@ -21,10 +21,10 @@ is "embedded in standard builds". That statement is false.
 
 ## Decision
 
-Compile `.proto` source in-process with `protox` 0.9.1. The workspace
-pins the exact version `=0.9.1`. The compiler builds the pool by decoding
-`encode_file_descriptor_set()`. It never calls `Compiler::descriptor_pool()`,
-which reports a wrong `packed` flag.
+Compile `.proto` source in-process with `protox`. The workspace
+pins the exact version (see `protox` in the root `Cargo.toml`). The compiler
+builds the pool by decoding `encode_file_descriptor_set()`. It never calls
+`Compiler::descriptor_pool()`, which reports a wrong `packed` flag.
 
 Two guards protect the process. A bracket-nesting scan rejects depth above
 64 in every source file and in descriptor-set option text. `catch_unwind`

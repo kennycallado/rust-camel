@@ -70,12 +70,11 @@ are treated as missing.
 The adapter SHALL enable `capture_tool_calls` and SHALL emit one complete
 `ChatEvent::ToolCall` per tool-call id (full arguments JSON) at stream end,
 preserving today's per-id buffering so parallel tool calls in one turn each
-produce their own event. It SHALL NOT emit on `ChatStreamEvent::ToolCallChunk`
-(which carries partial argument deltas). Recorded genai limitation: the genai
-OpenAI streamer reads only the FIRST tool call of each delta
-(`delta_tool_calls.first()`); several tool calls packed into a single delta
-would lose all but the first with no error signal — the adapter SHALL pin this
-behaviour with a test so a future genai upgrade surfaces the change.
+produce their own event, including several tool calls packed into a single
+streaming delta (genai 0.7 iterates every packed call; the genai 0.6
+first-only limitation is gone and no first-only pin remains). It SHALL NOT
+emit on `ChatStreamEvent::ToolCallChunk` (which carries partial argument
+deltas).
 
 #### Scenario: chunked tool-call arguments collapse to one complete call
 
@@ -93,14 +92,14 @@ behaviour with a test so a future genai upgrade surfaces the change.
 - **THEN** two `ToolCall` events are emitted, one per id, each with complete
   arguments, before the single `Finished`
 
-#### Scenario: multiple calls inside one delta pin the genai limitation
+#### Scenario: multiple calls inside one delta surface one event per call
 
 - **GIVEN** a wiremock server packing two tool calls into a single streaming
   delta
 - **WHEN** `chat_stream` consumes the stream
-- **THEN** only the first tool call is emitted (genai reads
-  `delta_tool_calls.first()`) — the test documents and pins this known
-  limitation
+- **THEN** two `ToolCall` events are emitted, one per tool-call id, each with
+  complete arguments (genai 0.7 iterates every call packed in a delta; the
+  genai 0.6 first-only limitation is gone)
 
 ### Requirement: Embeddings return vectors in request order with usage
 

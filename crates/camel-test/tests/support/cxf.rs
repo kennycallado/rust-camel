@@ -281,8 +281,8 @@ impl TestTlsStores {
         let leaf_cert =
             p12_keystore::Certificate::from_der(&leaf.cert_der).expect("keystore leaf DER");
         let ca_cert = p12_keystore::Certificate::from_der(&ca.der()).expect("keystore CA DER");
-        let chain =
-            p12_keystore::PrivateKeyChain::new(&leaf.key_der, b"cxf-client", [leaf_cert, ca_cert]);
+        let key = p12_keystore::PrivateKey::from_der(&leaf.key_der).expect("keystore key DER");
+        let chain = p12_keystore::PrivateKeyChain::new("cxf-client", key, [leaf_cert, ca_cert]);
         let mut store = p12_keystore::KeyStore::new();
         store.add_entry(
             "cxf-client",

@@ -124,11 +124,9 @@ async fn start_tls_broker() -> TlsBrokerFixture {
         p12_keystore::Certificate::from_der(server_cert.der()).expect("broker keystore server DER");
     let ca_entry =
         p12_keystore::Certificate::from_der(ca_cert.der()).expect("broker keystore CA DER");
-    let chain = p12_keystore::PrivateKeyChain::new(
-        server_key.serialize_der(),
-        b"broker",
-        [server_entry, ca_entry],
-    );
+    let key =
+        p12_keystore::PrivateKey::from_der(&server_key.serialize_der()).expect("broker key DER");
+    let chain = p12_keystore::PrivateKeyChain::new("broker", key, [server_entry, ca_entry]);
     let mut store = p12_keystore::KeyStore::new();
     store.add_entry(
         "broker",

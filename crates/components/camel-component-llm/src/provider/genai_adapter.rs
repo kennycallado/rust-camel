@@ -866,7 +866,10 @@ async fn build_client_from_config(
     }
     .map_err(|e| LlmError::InvalidRequest(format!("llm hardened client: {e}")))?;
 
-    Ok(genai::Client::builder().with_reqwest(hardened).build())
+    genai::Client::builder()
+        .with_reqwest(hardened)
+        .build()
+        .map_err(|e| map_genai_error(&e, LlmHttpPolicy::chat()))
 }
 
 // ============================================================================

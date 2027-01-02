@@ -167,7 +167,7 @@ jobs:
       # Save only on release tags and manual dispatch. Dev builds run on
       # every main push and would spend the shared 10 GB quota on a cache
       # that is only read by the next dev build (bd rc-ve2ba).
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         if: ${{ !inputs.dev-profile || matrix.in-dev-profile }}
         with:
           save-if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
@@ -366,7 +366,7 @@ jobs:
         with:
           toolchain: stable
       # Release notes only need xtask; same quota rule as the build job (bd rc-ve2ba).
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
 
@@ -452,7 +452,7 @@ jobs:
           [ "$ok" -eq 1 ] || exit 1
 
       - name: Create release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: dist/camel-*
           body: ${{ steps.notes.outputs.body }}

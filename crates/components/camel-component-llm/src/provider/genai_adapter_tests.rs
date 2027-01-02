@@ -329,6 +329,7 @@ fn map_error_401_403_authfailed() {
             status,
             canonical_reason: status.canonical_reason().unwrap_or("").into(),
             body: "access denied".into(),
+            headers: Box::default(),
         };
         assert!(matches!(
             map_genai_error(&err, LlmHttpPolicy::chat()),
@@ -343,6 +344,7 @@ fn map_error_404_model_not_found() {
         status: reqwest::StatusCode::NOT_FOUND,
         canonical_reason: "Not Found".into(),
         body: "model gpt-99 does not exist".into(),
+        headers: Box::default(),
     };
 
     match map_genai_error(&err, LlmHttpPolicy::chat()) {
@@ -361,6 +363,7 @@ fn map_error_400_422_invalid_request() {
             status,
             canonical_reason: status.canonical_reason().unwrap_or("").into(),
             body: "bad request".into(),
+            headers: Box::default(),
         };
         assert!(matches!(
             map_genai_error(&err, LlmHttpPolicy::chat()),
@@ -379,6 +382,7 @@ fn map_error_5xx_provider_unavailable() {
             status,
             canonical_reason: status.canonical_reason().unwrap_or("").into(),
             body: "server error".into(),
+            headers: Box::default(),
         };
         assert!(matches!(
             map_genai_error(&err, LlmHttpPolicy::chat()),
@@ -796,7 +800,10 @@ async fn client_built_once_under_concurrency() {
                 .no_proxy()
                 .build()
                 .map_err(|err| LlmError::Network(format!("test reqwest client: {err}")))?;
-            Ok(genai::Client::builder().with_reqwest(client).build())
+            genai::Client::builder()
+                .with_reqwest(client)
+                .build()
+                .map_err(|err| LlmError::Network(format!("test genai client: {err}")))
         })
     });
 
@@ -1003,7 +1010,10 @@ mod wiremock_chat {
                     .no_proxy()
                     .build()
                     .map_err(|err| LlmError::Network(format!("test reqwest client: {err}")))?;
-                Ok(genai::Client::builder().with_reqwest(client).build())
+                genai::Client::builder()
+                    .with_reqwest(client)
+                    .build()
+                    .map_err(|err| LlmError::Network(format!("test genai client: {err}")))
             })
         })
     }
@@ -1300,13 +1310,13 @@ mod wiremock_chat {
         assert!(matches!(finish_reason, Some(FinishReason::ToolCall)));
     }
 
-    /// Pins the known genai general-path limitation: when a single SSE delta
-    /// packs two tool calls and carries no `finish_reason`, genai processes
-    /// only `delta_tool_calls.first()`. The finish reason arrives in a later
-    /// chunk, so the finish-reason path (which iterates every tool call) is
-    /// bypassed and exactly one tool call reaches Camel.
+    /// Pins the genai 0.7 packed-delta behavior: a single SSE delta carrying
+    /// two tool calls and no `finish_reason` surfaces one event per tool call
+    /// id, matching the multi-delta parallel-call contract above. (genai 0.6
+    /// processed only `delta_tool_calls.first()`; 0.7 iterates every packed
+    /// call, so the old first-only pin no longer describes upstream.)
     #[tokio::test]
-    async fn openai_two_calls_in_one_delta_only_first_pinned() {
+    async fn openai_two_calls_in_one_delta_both_surfaced() {
         let body = sse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"Paris\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{\"zone\":\"UTC\"}"}}]}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
@@ -1322,12 +1332,15 @@ mod wiremock_chat {
         let calls = tool_calls(&events);
         assert_eq!(
             calls.len(),
-            1,
-            "genai general path keeps only the first tool call: {events:?}"
+            2,
+            "genai 0.7 surfaces every tool call packed in one delta: {events:?}"
         );
         assert_eq!(calls[0].0, "call_1");
         assert_eq!(calls[0].1, "get_weather");
         assert_eq!(calls[0].2, r#"{"location":"Paris"}"#);
+        assert_eq!(calls[1].0, "call_2");
+        assert_eq!(calls[1].1, "get_time");
+        assert_eq!(calls[1].2, r#"{"zone":"UTC"}"#);
         assert_last_is_finished(&events);
     }
 
@@ -1444,7 +1457,12 @@ mod wiremock_embed {
                     .map_err(|err| {
                         crate::error::LlmError::Network(format!("test reqwest client: {err}"))
                     })?;
-                Ok(genai::Client::builder().with_reqwest(client).build())
+                genai::Client::builder()
+                    .with_reqwest(client)
+                    .build()
+                    .map_err(|err| {
+                        crate::error::LlmError::Network(format!("test genai client: {err}"))
+                    })
             })
         })
     }
@@ -1800,7 +1818,10 @@ mod wiremock_ollama {
                     .no_proxy()
                     .build()
                     .map_err(|err| LlmError::Network(format!("test reqwest client: {err}")))?;
-                Ok(genai::Client::builder().with_reqwest(client).build())
+                genai::Client::builder()
+                    .with_reqwest(client)
+                    .build()
+                    .map_err(|err| LlmError::Network(format!("test genai client: {err}")))
             })
         })
     }
@@ -1961,7 +1982,10 @@ mod wiremock_error {
                     .no_proxy()
                     .build()
                     .map_err(|err| LlmError::Network(format!("test reqwest client: {err}")))?;
-                Ok(genai::Client::builder().with_reqwest(client).build())
+                genai::Client::builder()
+                    .with_reqwest(client)
+                    .build()
+                    .map_err(|err| LlmError::Network(format!("test genai client: {err}")))
             })
         })
     }
@@ -2917,7 +2941,10 @@ mod staged_deadline {
                     None,
                 )
                 .map_err(|err| LlmError::Network(format!("test hardened client: {err}")))?;
-                Ok(genai::Client::builder().with_reqwest(client).build())
+                genai::Client::builder()
+                    .with_reqwest(client)
+                    .build()
+                    .map_err(|err| LlmError::Network(format!("test genai client: {err}")))
             })
         })
     }
@@ -3484,7 +3511,10 @@ mod response_body_cap {
                     .no_proxy()
                     .build()
                     .map_err(|err| LlmError::Network(format!("test reqwest client: {err}")))?;
-                Ok(genai::Client::builder().with_reqwest(client).build())
+                genai::Client::builder()
+                    .with_reqwest(client)
+                    .build()
+                    .map_err(|err| LlmError::Network(format!("test genai client: {err}")))
             })
         })
     }
