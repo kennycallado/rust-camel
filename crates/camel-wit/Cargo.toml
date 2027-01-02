@@ -17,5 +17,5 @@ include = ["src/**/*", "wit/**/*", "README.md", "Cargo.toml"]
 workspace = true
 
 [dev-dependencies]
-wit-parser = "0.263.0"
+wit-parser = "0.264.0"
 wit-component = { version = "0.263.0", default-features = false }
