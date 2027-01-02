@@ -13699,7 +13699,7 @@ async fn inflight_permit_held_after_handler_drop_until_task_ends() {
         std::task::Poll::Ready(()) => panic!("request task must stay parked while pipeline runs"),
     }
 
-    let mut sibling = Box::pin(dispatch_consume_request(
+    let mut sibling = std::pin::pin!(dispatch_consume_request(
         state.clone(),
         consume_request("GET", "/sibling"),
     ));
